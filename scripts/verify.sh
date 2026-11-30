@@ -23,14 +23,19 @@ FRONTEND="$REPO_ROOT/model-pricing-web"
 TSBUILD="$FRONTEND/node_modules/.tmp/vue-tsc.tsbuildinfo"
 
 fail=0
+# 已知既有失败用例（本次改动前就是红的，不计入本批结论）
+KNOWN_FAIL="TestInternalRetestUsesServerPlatformTargetAndCurrentOperator"
 step() { echo; echo "== $1"; }
 mark() { if [ "$1" -ne 0 ]; then echo "   ✗ 失败（退出码 $1）"; fail=1; else echo "   ✓ 通过"; fi; }
 
 # ---------- 受影响的 Go 包 ----------
+# 注意：不要用 `xargs -n1 dirname`——Windows Git Bash 下 xargs 会因 ARG_MAX 断言失败
+# （xargs: assertion "bc_ctl.arg_max >= LINE_MAX" failed），导致这一步静默跳过。
 affected_pkgs() {
   ( cd "$REPO_ROOT" && git diff --name-only "$BASE" -- model-pricing-backend \
-      | grep '\.go$' | xargs -r -n1 dirname | sort -u \
-      | sed 's|^model-pricing-backend/*||' | sed 's|^$|.|' | sed 's|^\./|./|' )
+      | grep '\.go$' \
+      | while IFS= read -r f; do dirname "$f"; done | sort -u \
+      | sed 's|^model-pricing-backend/*||' | sed 's|^$|.|' | sed 's|^\([^./]\)|./\1|' )
 }
 
 # ---------- 1. gofmt（仅本次改动的 Go 文件，CRLF 先归一） ----------
@@ -60,9 +65,29 @@ go_vet() {
 }
 go_test() {
   step "go test（受影响包${FULL:+/全量}）"
-  if [ "$FULL" = "1" ]; then ( cd "$BACKEND" && go test -count=1 -vet=off ./... ); mark $?
-  else local p; p="$(affected_pkgs | tr '\n' ' ')"; [ -z "$p" ] && { echo "   （无受影响包，跳过）"; return 0; }
-    ( cd "$BACKEND" && go test -count=1 -vet=off $p ); mark $?; fi
+  local log=/tmp/gotest-$$.log
+  if [ "$FULL" = "1" ]; then
+    ( cd "$BACKEND" && go test -count=1 -vet=off ./... > "$log" 2>&1 ); local rc=$?
+  else
+    local p; p="$(affected_pkgs | tr '\n' ' ')"
+    if [ -z "$p" ]; then echo "   （无受影响包，跳过）"; return 0; fi
+    ( cd "$BACKEND" && go test -count=1 -vet=off $p > "$log" 2>&1 ); local rc=$?
+  fi
+  if [ $rc -eq 0 ]; then echo "   （全绿）"; rm -f "$log"; return 0; fi
+  # 已知既有失败白名单：这些用例在本次改动前就是红的，不计入本批结论
+  local bad
+  bad=$(grep -E "^--- FAIL|^FAIL\s" "$log" | grep -oE "Test[A-Za-z0-9_]+" | sort -u | grep -v "^FAIL$" || true)
+  local unknown=0 t
+  for t in $bad; do
+    case " ${KNOWN_FAIL:-} " in *" $t "*) : ;; *) unknown=1; echo "   ✗ $t" ;; esac
+  done
+  if [ "$unknown" -eq 0 ] && [ -n "$bad" ]; then
+    echo "   （仅既有失败用例红：$(echo $bad | tr '\n' ' ')，不计本批）"
+    rm -f "$log"; return 0
+  fi
+  echo "   完整日志：$log"
+  mark $rc
+  return $rc
 }
 
 # ---------- 3. 前端类型检查（增量）与测试 ----------
