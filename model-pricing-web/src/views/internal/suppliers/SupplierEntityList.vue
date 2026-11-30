@@ -22,6 +22,27 @@ const rows = ref<SupplierEntityDTO[]>([]), loading = ref(false), error = ref("")
 const aliasesSupported = ref<boolean>();
 const filters = reactive({ keyword: routeValue(route.query.keyword), region: routeValue(route.query.region) });
 const page = ref(1), size = ref(20), total = ref(0);
+
+/**
+ * 表格列宽预算（v2 任务 07 收尾）。
+ *
+ * 九列最小宽度合计 1400（操作列已收到 200、主体状态 130、归属采购人 150），
+ * 但实际容器宽 = 视口 − 350（侧边栏 + 页面留白）：1600→1250、1440→1090、1280→930。
+ * 硬塞不可能，因此按视口隐藏「扫一眼就够、档案详情里仍有」的列，
+ * 而不是牺牲「归属采购人 / 主体状态 / 税率」这些决定要不要动手的关键列：
+ *
+ *   ≥1750（容器 ≥1400）：九列全显
+ *   <1750：隐藏「联系人」「更新时间」      → 1070，够 1600(1250) / 1440(1090)
+ *   <1400：再隐藏「税率 / 结算币种」       → 900，够 1280(930)
+ *
+ * 三个断点的实测 scrollWidth / clientWidth 见交付报告。
+ */
+const viewport = ref(typeof window === "undefined" ? 1600 : window.innerWidth);
+const showContact = computed(() => viewport.value >= 1750);
+const showTax = computed(() => viewport.value >= 1400);
+// 列增减必须让 el-table 重建，否则 Element Plus 的列注册不会跟着变（只挂 v-if 会失效）。
+const tableKey = computed(() => `cols-${showContact.value ? 1 : 0}${showTax.value ? 1 : 0}`);
+function syncViewport() { viewport.value = window.innerWidth; }
 const dialogOpen = ref(false), saving = ref(false), reloadingConflict = ref(false), saveError = ref(""), saveConflict = ref(false), profileReloadKey = ref(0), current = ref<SupplierEntityDTO>();
 const mergePreviewOpen = ref(false), mergePreviewSource = ref<SupplierEntityDTO>();
 const f12Open = ref(false), f12Supplier = ref<SupplierEntityDTO>();
@@ -163,6 +184,7 @@ function formatDate(value: string) { return new Date(value).toLocaleString("zh-C
 function changePage(value: number) { page.value = value; void load(); }
 function openF12(profile: SupplierEntityDTO) { f12Supplier.value = profile; f12Open.value = true; }
 onMounted(async () => {
+  window.addEventListener("resize", syncViewport);
   await load();
   // 从供应商管理点「新建供应商」过来：直接打开新建表单，省一次点击。
   if (route.query.create === "1") {
@@ -172,7 +194,7 @@ onMounted(async () => {
     void router.replace({ path: route.path, query: next });
   }
 });
-onBeforeUnmount(() => { active = false; listRequest?.abort(); });
+onBeforeUnmount(() => { active = false; listRequest?.abort(); window.removeEventListener("resize", syncViewport); });
 </script>
 
 <template>
@@ -195,23 +217,23 @@ onBeforeUnmount(() => { active = false; listRequest?.abort(); });
     <el-alert v-if="!error && aliasesSupported === false" title="当前数据库未提供供应商曾用名结构；名称修改和曾用名搜索暂不可用，其他主体资料可继续维护。" type="warning" show-icon :closable="false" />
     <div v-loading="loading" class="supplier-entity-table">
       <el-empty v-if="!rows.length && !loading && !error" description="暂无供应商主体" />
-      <el-table v-else :data="rows" row-key="id">
+      <el-table v-else :key="tableKey" :data="rows" row-key="id">
         <el-table-column label="供应商主体" min-width="210"><template #default="{ row }"><strong>{{ row.name }}</strong><div v-if="row.aliases.length" class="muted">曾用名：{{ row.aliases.join("、") }}</div><div class="muted mono">ID {{ row.id }} · 修订 {{ row.revision }}</div></template></el-table-column>
         <el-table-column label="主体属性" width="110"><template #default="{ row }"><el-tag v-if="row.subject_attribute" size="small" :type="row.subject_attribute === 'OVERSEAS' ? 'warning' : 'success'">{{ subjectAttributeLabel(row.subject_attribute) }}</el-tag><el-tag v-else size="small" type="info" effect="plain">待核对</el-tag></template></el-table-column>
         <el-table-column label="区域" width="100"><template #default="{ row }">{{ regionLabel(row.region) }}</template></el-table-column>
-        <el-table-column label="税率 / 结算币种" min-width="170"><template #default="{ row }">{{ formatTax(row.tax_rate) }}<div class="muted">{{ currencyLabel(row.settlement_currency) }}</div></template></el-table-column>
-        <el-table-column label="联系人" min-width="170"><template #default="{ row }">{{ row.contact || "未填写" }}<div class="muted">{{ row.phone || "未填写电话" }}</div></template></el-table-column>
-        <el-table-column label="主体状态" width="145"><template #default="{ row }"><el-tag :type="row.status === 'FROZEN' ? 'danger' : 'success'">{{ row.status === 'FROZEN' ? '已冻结' : '正常' }}</el-tag><div class="muted entity-state">{{ row.established ? "已完成首次接入" : "尚未完成首次接入" }}</div></template></el-table-column>
-        <el-table-column label="归属采购人" min-width="170"><template #default="{ row }">
+        <el-table-column v-if="showTax" label="税率 / 结算币种" min-width="170"><template #default="{ row }">{{ formatTax(row.tax_rate) }}<div class="muted">{{ currencyLabel(row.settlement_currency) }}</div></template></el-table-column>
+        <el-table-column v-if="showContact" label="联系人" min-width="170"><template #default="{ row }">{{ row.contact || "未填写" }}<div class="muted">{{ row.phone || "未填写电话" }}</div></template></el-table-column>
+        <el-table-column label="主体状态" width="130"><template #default="{ row }"><el-tag :type="row.status === 'FROZEN' ? 'danger' : 'success'">{{ row.status === 'FROZEN' ? '已冻结' : '正常' }}</el-tag><div class="muted entity-state">{{ row.established ? "已完成首次接入" : "尚未完成首次接入" }}</div></template></el-table-column>
+        <el-table-column label="归属采购人" min-width="150"><template #default="{ row }">
           <el-tooltip :content="row.buyer_id ? `员工 ID ${row.buyer_id}` : '还没有任何归属流水'" placement="top">
             <span :class="{ muted: !row.buyer_name }">{{ row.buyer_name || "未分配" }}</span>
           </el-tooltip>
           <div class="muted">{{ row.can_edit ? "当前账号可维护" : "只读" }}</div>
         </template></el-table-column>
-        <el-table-column label="更新时间" min-width="160"><template #default="{ row }">{{ formatDate(row.updated_at) }}</template></el-table-column>
+        <el-table-column v-if="showContact" label="更新时间" min-width="160"><template #default="{ row }">{{ formatDate(row.updated_at) }}</template></el-table-column>
         <!-- 操作列收口（v2 任务 07）：高频入口留成文字按钮，低频收进 ⋯。
              上个版本 4 个按钮要 330px，整表超出容器、必须横向滚动才看得见。 -->
-        <el-table-column label="操作" width="220"><template #default="{ row }">
+        <el-table-column label="操作" width="200"><template #default="{ row }">
           <el-button link type="primary" size="small" @click="openF12(row)">合同 / 授信</el-button>
           <el-button link type="primary" size="small" :disabled="!row.can_edit" @click="resetForm(row)">维护</el-button>
           <el-dropdown trigger="click" @command="(command: string) => onRowCommand(command, row)">
