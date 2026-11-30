@@ -35,6 +35,8 @@ const supplierTab = ref<"login" | "register">("login");
 const mobile = ref("");
 const code = ref("1234");
 const companyName = ref("");
+// 商务主体属性：v0.2.3 版本变更说明 §3.2 要求「显式选择、不预选、不由平台/部署位置/税率/币种反推」。
+const subjectAttribute = ref<"" | "DOMESTIC" | "OVERSEAS">("");
 const region = ref<"CN" | "OVERSEAS">("CN");
 const creditCode = ref("");
 const contact = ref("");
@@ -159,6 +161,7 @@ async function submitSupplierRegister() {
   if (!mobile.value.trim() || !code.value.trim() || !companyName.value.trim()) {
     error.value = "请填写手机号、验证码和企业名称。"; return;
   }
+  if (!subjectAttribute.value) { error.value = "请选择商务主体属性（国内主体 / 海外主体）。"; return; }
   if (!agreement.value) { error.value = "请先勾选确认规则。"; return; }
   busy.value = true;
   try {
@@ -166,6 +169,7 @@ async function submitSupplierRegister() {
       mobile: mobile.value.trim(),
       code: code.value.trim(),
       company_name: companyName.value.trim(),
+      subject_attribute: subjectAttribute.value,
       region: region.value,
       credit_code: creditCode.value.trim(),
       contact: contact.value.trim(),
@@ -276,7 +280,14 @@ async function submitSupplierRegister() {
                   <el-input id="reg-company" v-model="companyName" placeholder="请输入企业名称" :disabled="busy" />
                 </div>
                 <div>
-                  <label for="reg-region">主体属性 / 部署节点</label>
+                  <label for="reg-attribute">商务主体属性</label>
+                  <el-select id="reg-attribute" v-model="subjectAttribute" style="width: 100%" placeholder="请选择（不预选）" :disabled="busy">
+                    <el-option value="DOMESTIC" label="国内主体" />
+                    <el-option value="OVERSEAS" label="海外主体" />
+                  </el-select>
+                </div>
+                <div>
+                  <label for="reg-region">业务平台 / 部署节点</label>
                   <el-select id="reg-region" v-model="region" style="width: 100%" :disabled="busy">
                     <el-option value="CN" label="国内" />
                     <el-option value="OVERSEAS" label="海外" />

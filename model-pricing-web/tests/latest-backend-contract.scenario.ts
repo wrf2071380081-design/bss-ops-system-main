@@ -6,7 +6,7 @@ import { createPinia, setActivePinia } from "pinia";
 import { changeRequestsApi } from "../src/api/changeRequests";
 import { customerPortalApi } from "../src/api/customerPortal";
 import { customerQuotesApi } from "../src/api/customerQuotes";
-import { internalModelApplicationsApi, supplierModelApplicationsApi } from "../src/api/supplierModelApplications";
+import { internalModelApplicationsApi } from "../src/api/supplierModelApplications";
 import { useSessionStore } from "../src/stores/session";
 
 const storage = new Map<string, string>();
@@ -30,7 +30,7 @@ test("latest change-request, customer kind and model-application contracts map w
     const detail = await changeRequestsApi.get("31"); assert.equal(detail.steps[0]?.approverId, "5"); assert.equal((detail.payload as { level_code: string }).level_code, "GOLD");
     const context = await customerQuotesApi.context("12"); assert.equal(context.priceBook?.items[0]?.unitPrice, "2.70000000"); assert.equal(context.history.list[0]?.id, "22");
     const quote = (await customerPortalApi.quotes({ page: 1, size: 10, kind: "QUOTE" })).list[0]!; assert.equal(quote.canAccept, true); assert.equal(quote.status, "DRAFT");
-    session.portal = "supplier"; const submitted = await supplierModelApplicationsApi.submit({ modelName: "Kimi K3", vendorId: 8, payload: { model_code: "kimi-k3" } }); assert.equal(submitted.duplicateCandidates[0]?.matchedOn, "ALIAS");
+    // 供应商侧「新模型申请」已按任务 09 §2.3 下线，此处不再断言它的提交流程。
     session.portal = "internal"; assert.equal((await internalModelApplicationsApi.list({ page: 1, size: 10 })).total, 0); assert.equal((await internalModelApplicationsApi.decide("101", { action: "MERGE", targetSkuId: 40 })).status, "MERGED");
   } finally { server.close(); storage.clear(); }
 });

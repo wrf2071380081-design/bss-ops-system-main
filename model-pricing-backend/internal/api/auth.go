@@ -129,7 +129,10 @@ type SupplierRegisterRequest struct {
 	Mobile      string `json:"mobile"`
 	Code        string `json:"code"`
 	CompanyName string `json:"company_name"`
-	Region      string `json:"region"` // CN / OVERSEAS
+	// SubjectAttribute：商务主体属性 DOMESTIC / OVERSEAS，必填且不预选
+	// （v0.2.3 版本变更说明 §3.2：不由平台、部署位置、税率或币种反推）。
+	SubjectAttribute string `json:"subject_attribute"`
+	Region           string `json:"region"` // 历史 region 标记，仅用于一致性校验
 	CreditCode  string `json:"credit_code"`
 	Contact     string `json:"contact"`
 	LicenseName string `json:"license_name"`
@@ -152,6 +155,7 @@ func SupplierRegisterHandler(svc *auth.Service) gin.HandlerFunc {
 			Phone:       req.Mobile,
 			Code:        req.Code,
 			CompanyName: req.CompanyName,
+			SubjectAttribute: req.SubjectAttribute,
 			Region:      req.Region,
 			CreditCode:  req.CreditCode,
 			Contact:     req.Contact,

@@ -65,22 +65,6 @@ func RegionForAttribute(attribute string) string {
 	}
 }
 
-// AttributeForRegion 是历史 region 标记 → 主体属性的反向映射（region 已 DEPRECATED）。
-// 自助注册表单目前只收「区域」，而产品口径是「属性 → 派生区域/币种」，
-// 所以注册侧需要这一层反向推导；未识别的 region 返回空串，由调用方拒绝。
-//
-// 正反两个方向放在同一个文件里，避免 auth 层再抄一份映射（v2 任务 08 红线）。
-func AttributeForRegion(region string) string {
-	switch strings.ToUpper(strings.TrimSpace(region)) {
-	case "CN":
-		return SubjectAttributeDomestic
-	case "OVERSEAS":
-		return SubjectAttributeOverseas
-	default:
-		return ""
-	}
-}
-
 // DefaultTaxRateForAttribute 是新建主体的税率缺省值（比率口径，4 位小数，与库 numeric(6,4) 对齐）：
 // 国内 6%，海外 0%。返回 nil 表示「不该给默认值」（属性为空或不属于枚举）。
 //

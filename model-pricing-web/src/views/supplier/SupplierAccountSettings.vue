@@ -185,6 +185,9 @@ onMounted(loadAccount);
     <el-button text @click="loadAccount">重新加载</el-button>
   </el-alert>
 
+  <!-- Tab 与原型对齐：vAccountPage → vTab('account',['账户资料','操作记录']) -->
+  <el-tabs v-model="activeTab" class="supplier-tabs" @tab-change="onTabChange">
+    <el-tab-pane label="账户资料" name="profile">
       <section v-loading="loading" class="panel account-card">
         <div class="account-card__head"><h2>账户设置</h2></div>
 
@@ -275,6 +278,28 @@ onMounted(loadAccount);
           <el-button type="primary" size="small" :loading="saving" :disabled="!account" @click="save">保存账户设置</el-button>
         </div>
       </section>
+    </el-tab-pane>
+
+    <el-tab-pane label="操作记录" name="logs">
+      <section v-loading="logsLoading" class="panel account-card">
+        <div class="account-card__head"><h2>操作记录</h2></div>
+        <el-alert v-if="logsError" :title="logsError" type="error" :show-icon="true" :closable="false">
+          <el-button text @click="loadLogs">重新加载</el-button>
+        </el-alert>
+        <el-table :data="logs" size="small" empty-text="暂无操作记录">
+          <el-table-column label="操作" min-width="160">
+            <template #default="{ row }"><el-button link type="primary" @click="detail = row">{{ row.action }}</el-button></template>
+          </el-table-column>
+          <el-table-column label="对象" min-width="180" prop="object" />
+          <el-table-column label="操作人" width="140" prop="operator" />
+          <el-table-column label="时间" width="180">
+            <template #default="{ row }">{{ formatDateTime(row.operatedAt) }}</template>
+          </el-table-column>
+        </el-table>
+        <p class="muted">共 {{ logsTotal }} 条，显示最近 50 条。</p>
+      </section>
+    </el-tab-pane>
+  </el-tabs>
 
   <el-dialog :model-value="Boolean(detail)" :title="detail?.action || '操作详情'" width="min(560px, 94vw)" @close="detail = null">
     <template v-if="detail">

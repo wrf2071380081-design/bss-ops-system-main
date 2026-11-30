@@ -23,6 +23,8 @@ var (
 	ErrSupplierExists = errors.New("supplier exists")
 	// ErrInvalidRegister 注册参数不完整/非法。
 	ErrInvalidRegister = errors.New("invalid register input")
+	// ErrSubjectAttributeRequired 注册时没选商务主体属性（v0.2.3 §3.2 要求显式选择）。
+	ErrSubjectAttributeRequired = errors.New("subject attribute required")
 	// ErrSupplierRegionInvalid 注册时给的区域不在 CN / OVERSEAS 枚举里，
 	// 无法派生主体属性与结算币种（v2 任务 08）。
 	ErrSupplierRegionInvalid = errors.New("supplier region invalid")
@@ -39,7 +41,7 @@ func ToAppErr(err error) apperr.Error {
 		return apperr.ErrUnauthorized
 	case errors.Is(err, ErrSupplierExists):
 		return apperr.ErrConflict
-	case errors.Is(err, ErrInvalidRegister), errors.Is(err, ErrSupplierRegionInvalid):
+	case errors.Is(err, ErrInvalidRegister), errors.Is(err, ErrSupplierRegionInvalid), errors.Is(err, ErrSubjectAttributeRequired):
 		return apperr.ErrInvalidParams
 	default:
 		return apperr.ErrSystem

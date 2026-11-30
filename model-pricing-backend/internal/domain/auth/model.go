@@ -123,7 +123,12 @@ type SupplierRegisterInput struct {
 	Phone       string
 	Code        string
 	CompanyName string
-	Region      string // CN / OVERSEAS
+	// SubjectAttribute 是商务主体属性（DOMESTIC / OVERSEAS），**必须由用户显式选择**。
+	// v0.2.3 版本变更说明 §3.2：不由平台、部署位置、税率或币种反推。
+	SubjectAttribute string
+	// Region 是历史 region 标记（已 DEPRECATED），由属性派生；若入参给了且与派生值不一致，
+	// 视为调用方矛盾请求，直接拒绝。
+	Region      string // CN / OVERSEAS（派生值，仅做一致性校验）
 	CreditCode  string
 	Contact     string
 	LicenseName string

@@ -1,7 +1,7 @@
 // Package supplier 的 portal_profile.go：供应商门户「主体档案」只读视图（批次 7a）。
 //
 // 与内部门户档案（profile.go，M3，/api/internal/suppliers）的区别：
-//   - 本文件是 **/api/supplier/profile**（供应商门户），看的是**自己**的主体；
+//   - 本文件是供应商门户的主体档案读取（已下线），看的是**自己**的主体；
 //   - 身份只从登录态解析（subject_operator.id → subject_id → supplier_profile.id），
 //     绝不接受请求参数指定 supplier_id；
 //   - 供应商门户**不挂 RequirePerm**（SUPPLIER 角色零内部权限点），隔离靠身份解析。

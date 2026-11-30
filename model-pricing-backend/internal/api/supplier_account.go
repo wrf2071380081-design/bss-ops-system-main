@@ -2,7 +2,7 @@
 //
 // 与 supplier_portal_profile.go（批次 7a，只读、打码、读旧模型 supplier_profile+legal_subject）的分工：
 //   - 本文件服务于**页面「账户设置」**：读新模型 `supplier`（A/B 线共用那张表），字段明文、可写；
-//   - 旧接口 `/supplier/profile` 保持原语义不动，避免已对接方返工。
+//   - 旧的主体档案接口已在任务 09 §2.3 下线，账户设置不再与它并存。
 //
 // 鉴权：供应商门户**不挂 RequirePerm**（SUPPLIER 角色零内部权限点，挂了必然 403），只走 AuthN；
 // 隔离靠「供应商身份只从登录态解析」——account.owner_type/owner_id → supplier.id

@@ -1,7 +1,7 @@
 // Package api 的 supplier_portal_profile.go：供应商门户「主体档案」只读接口（批次 7a）。
 //
 // ⚠️ 别和 internal/api/supplier_profile.go 搞混：那个是 `/api/internal/suppliers`
-// （内部门户 M3），本文件是 `/api/supplier/profile`（供应商门户）。
+// （内部门户 M3），本文件是供应商门户的主体档案接口（已按任务 09 §2.3 下线）。
 //
 // 鉴权：供应商门户**不挂 RequirePerm**（SUPPLIER 角色零内部权限点，挂了必然 403），
 // 只走 AuthN；隔离靠「供应商身份只从登录态解析」——
@@ -10,7 +10,7 @@
 // 字段剔除：DTO 物理不含成本/毛利/平台售价键（也没有 settle_type 原值，
 // 只暴露由它推导的 paymentTerms），因此无需运行时 fieldmask.Apply。
 //
-// 本批**只实现 GET**；PUT /api/supplier/profile 未注册（返回 404）。
+// 本批**只实现 GET**；PUT 从未注册。
 package api
 
 import (
@@ -45,7 +45,6 @@ func NewSupplierPortalProfileHandler(svc *supplier.PortalProfileService, supplie
 //	@Success	200	{object}	api.APIResponse	"code=0；data=PortalProfile{id,legalName,registrationNoMasked,status,qualificationStatus,contactName,contactPhoneMasked,settlementCurrency,paymentTerms,updatedAt}"
 //	@Failure	401	{object}	api.APIResponse	"code=10002 未认证（非 SUPPLIER 身份）"
 //	@Failure	404	{object}	api.APIResponse	"code=10004 档案不存在"
-//	@Router		/api/supplier/profile [get]
 func (h *SupplierPortalProfileHandler) GetPortalProfile(c *gin.Context) {
 	op := middleware.OperatorFrom(c)
 	if op == nil || op.OperatorType != "SUPPLIER" {

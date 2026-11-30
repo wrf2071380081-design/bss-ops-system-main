@@ -12,8 +12,8 @@ import type {
 } from "./supplierAccount.types";
 
 // 账户设置只走 `/supplier/account`（读 A/B 线共用的 supplier 表，明文、可写）。
-// v0.2.3 原型里没有「主体档案」也没有「资质提交」：`GET /supplier/profile` 与
-// `/supplier/qualifications` 的调用与类型已按任务 09 §2.3 删除，不再保留兼容分支。
+// v0.2.3 原型里没有「主体档案」也没有「资质提交」：这两块的门户接口调用与类型
+// 已按任务 09 §2.3 删除，不再保留兼容分支。
 export const supplierAccountApi = {
   // 所有响应都过一遍契约校验：regionLocked 缺失必须报错，不能静默渲染成可编辑。
   getAccount: async (): Promise<SupplierAccountDTO> =>

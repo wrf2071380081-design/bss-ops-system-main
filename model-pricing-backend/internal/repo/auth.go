@@ -430,15 +430,22 @@ func (r *AuthRepo) CreateSupplierWithAccount(ctx context.Context, in auth.Suppli
 		// 时间戳在 Go 侧取一次并复用到行与流水：读取侧会逐微秒比对两者，
 		// 各写各的 now() 会立刻被判为不一致。
 		now := time.Now().UTC().Truncate(time.Microsecond)
-		// 商务字段与内部新增同源：属性/币种/税率一律由 supply 包派生，这里不做任何映射。
-		// 注册表单只收 region，所以先反向推属性；未识别的 region 直接拒，不写半条档案。
-		attribute := supply.AttributeForRegion(in.Region)
+		// 商务字段：属性由用户显式选择（v0.2.3 版本变更说明 §3.2：不由平台、部署位置、
+		// 税率或币种反推），币种与税率一律由属性派生——派生函数只在 supply 包里有一份。
+		attribute := supply.SubjectAttributeOf(in.SubjectAttribute)
+		if attribute != supply.SubjectAttributeDomestic && attribute != supply.SubjectAttributeOverseas {
+			return auth.ErrSubjectAttributeRequired
+		}
 		settlementCurrency := supply.SettleCurrencyForAttribute(attribute)
 		taxRate := supply.DefaultTaxRateForAttribute(attribute)
-		if attribute == "" || settlementCurrency == "" || taxRate == nil {
-			return auth.ErrSupplierRegionInvalid
+		if settlementCurrency == "" || taxRate == nil {
+			return auth.ErrSubjectAttributeRequired
 		}
 		region := supply.RegionForAttribute(attribute)
+		// 兼容老前端传 region：给了就必须与属性派生值一致，否则是自相矛盾的请求。
+		if in.Region != "" && in.Region != region {
+			return auth.ErrSupplierRegionInvalid
+		}
 		var supplierID int64
 		if err := tx.Raw(
 			`INSERT INTO supplier (name, region, registration_no, contact, phone, status,

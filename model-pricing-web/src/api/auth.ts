@@ -40,6 +40,8 @@ export interface SupplierRegisterPayload {
   mobile: string;
   code: string;
   company_name: string;
+  /** 商务主体属性：必填、不预选（v0.2.3 版本变更说明 §3.2：不由平台/部署位置/税率/币种反推）。 */
+  subject_attribute: "DOMESTIC" | "OVERSEAS";
   region: "CN" | "OVERSEAS";
   credit_code: string;
   contact: string;

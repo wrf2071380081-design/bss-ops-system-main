@@ -2,6 +2,8 @@
 import { computed, onBeforeUnmount, onMounted, ref } from "vue";
 import { useRouter } from "vue-router";
 import { supplierModelsApi } from "../../api/supplierModels";
+import { supplierSubmissionsApi } from "../../api/supplierSubmissions";
+import type { SupplierSubmissionDTO } from "../../api/supplierSubmissions.types";
 import type { SupplierModelPageDTO, SupplierModelResourceDTO } from "../../api/supplierModels.types";
 import { resourceBlockLabels } from "../../api/resources.contract";
 import { modelTypeLabels } from "../../api/standardModels.contract";
@@ -123,11 +125,31 @@ function priceChange(row: SupplierModelResourceDTO) {
 }
 function openDetail(row: SupplierModelResourceDTO) { selected.value = row; detailOpen.value = true; }
 function rowClass({ row }: { row: SupplierModelResourceDTO }) { return row.state === "OFFLINE" ? "row-muted" : ""; }
+// 原型 vPortalModels：vTab('portalModels',['模型管理','申报记录'])
+const activeTab = ref<"models" | "history">("models");
+const history = ref<SupplierSubmissionDTO[]>([]);
+const historyLoading = ref(false);
+const historyError = ref("");
+async function loadHistory() {
+  if (historyLoading.value) return;
+  historyLoading.value = true; historyError.value = "";
+  try {
+    const page = await supplierSubmissionsApi.list({ page: 1, size: 50 });
+    history.value = page.list;
+  } catch (value) {
+    historyError.value = message(value);
+  } finally { historyLoading.value = false; }
+}
+function onTabChange(name: string | number) {
+  if (name === "history" && !history.value.length) void loadHistory();
+}
 onMounted(() => { void load(); });
 onBeforeUnmount(() => { active = false; request?.abort(); });
 </script>
 
 <template>
+  <el-tabs v-model="activeTab" class="supplier-tabs" @tab-change="onTabChange">
+    <el-tab-pane label="模型管理" name="models">
   <section class="panel supplier-model-panel" v-loading="loading">
     <h2 class="card-title">模型管理</h2>
 
@@ -181,6 +203,25 @@ onBeforeUnmount(() => { active = false; request?.abort(); });
       </template>
     </el-table>
   </section>
+    </el-tab-pane>
+
+    <el-tab-pane label="申报记录" name="history">
+      <section class="panel supplier-model-panel" v-loading="historyLoading">
+        <el-alert v-if="historyError" :title="historyError" type="error" :show-icon="true" :closable="false">
+          <el-button text @click="loadHistory">重新加载</el-button>
+        </el-alert>
+        <el-table :data="history" size="small" empty-text="暂无申报记录">
+          <el-table-column label="申报编号" min-width="160" prop="submission_no" />
+          <el-table-column label="类型" width="110">
+            <template #default="{ row }">{{ row.kind === "PRICE_CHANGE" ? "价格变更" : "模型新增" }}</template>
+          </el-table-column>
+          <el-table-column label="模型数" width="90" prop="row_count" />
+          <el-table-column label="状态" width="120" prop="status" />
+          <el-table-column label="提交时间" width="190" prop="created_at" />
+        </el-table>
+      </section>
+    </el-tab-pane>
+  </el-tabs>
 
   <el-drawer v-model="detailOpen" title="模型详情" size="min(720px, 94vw)">
     <template v-if="selected">

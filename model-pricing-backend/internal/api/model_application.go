@@ -2,8 +2,6 @@
 //
 // 契约（设计文档 §8.5 接口清单 + §3.3 状态总表）：
 //
-//	供应商侧  POST /api/supplier/model-applications        提交申请（幂等）
-//	          GET  /api/supplier/model-applications        申请进度与驳回原因（行级过滤）
 //	内部侧    GET  /api/internal/model-applications        列表（M1:V，支持状态/供应商筛选）
 //	          POST /api/internal/model-applications/:id/decision   审核（M1:E，幂等）
 //
@@ -40,81 +38,6 @@ func applicationErrToAppErr(err error) apperr.Error {
 }
 
 // SupplierApplicationHandler 供应商侧新模型申请。
-type SupplierApplicationHandler struct {
-	supplierSvc *supplier.Service
-}
-
-// NewSupplierApplicationHandler 构造供应商侧 handler。
-func NewSupplierApplicationHandler(svc *supplier.Service) *SupplierApplicationHandler {
-	return &SupplierApplicationHandler{supplierSvc: svc}
-}
-
-// SubmitApplication 提交新模型申请。
-//
-// @Summary 提交新模型申请
-// @Description 供应商提交拟引入的新模型。payload 为自由结构（能力/上下文/模态/期望定价等）。提交时按 model_name 与已有 SKU 做相似度查重，结果落在 dup_top3 供内部审核参考（只提示不拦截）。
-// @Tags 供应商-新模型申请
-// @Accept json
-// @Produce json
-// @Security BearerAuth
-// @Param Idempotency-Key header string true "幂等键"
-// @Param body body supplier.SubmitApplicationInput true "{model_name, vendor_id?, payload}"
-// @Success 200 {object} api.APIResponse "code=0；data=ModelApplication（status=SUBMITTED）"
-// @Failure 400 {object} api.APIResponse "code=10001 参数非法（model_name/payload 缺失或非 JSON 对象）"
-// @Failure 401 {object} api.APIResponse "code=10002 未认证"
-// @Failure 403 {object} api.APIResponse "code=10003 非供应商主体"
-// @Router /api/supplier/model-applications [post]
-func (h *SupplierApplicationHandler) SubmitApplication(c *gin.Context) {
-	sup, op, ok := resolveSupplierFrom(c, h.supplierSvc)
-	if !ok {
-		return
-	}
-	var in supplier.SubmitApplicationInput
-	if err := c.ShouldBindJSON(&in); err != nil {
-		response.Error(c, apperr.ErrInvalidParams)
-		return
-	}
-	res, err := h.supplierSvc.SubmitModelApplication(
-		c.Request.Context(), sup.ID, in, op.OperatorID, requestIDOf(c))
-	if err != nil {
-		response.Error(c, applicationErrToAppErr(err))
-		return
-	}
-	middleware.SetIdempotencyResult(c, res)
-	response.Success(c, res)
-}
-
-// ListApplications 我的申请列表（申请进度与驳回原因）。
-//
-// @Summary 我的模型申请列表
-// @Description 行级过滤：仅返回本供应商主体的申请。支持 status 筛选（SUBMITTED/MERGED/APPROVED/REJECTED）。
-// @Tags 供应商-新模型申请
-// @Produce json
-// @Security BearerAuth
-// @Param status query string false "状态筛选（空=全部）"
-// @Param page query int false "页码（默认 1）"
-// @Param size query int false "每页大小（默认 20，上限 200）"
-// @Success 200 {object} api.APIResponse "code=0；data={list,total,page,size}"
-// @Failure 401 {object} api.APIResponse "code=10002 未认证"
-// @Router /api/supplier/model-applications [get]
-func (h *SupplierApplicationHandler) ListApplications(c *gin.Context) {
-	sup, _, ok := resolveSupplierFrom(c, h.supplierSvc)
-	if !ok {
-		return
-	}
-	page, size := parsePageQuery(c)
-	res, err := h.supplierSvc.ListModelApplications(c.Request.Context(), sup.ID, supplier.ApplicationQuery{
-		Status: c.Query("status"),
-		Page:   page,
-		Size:   size,
-	})
-	if err != nil {
-		response.Error(c, applicationErrToAppErr(err))
-		return
-	}
-	response.Success(c, res)
-}
-
 // ModelApplicationHandler 内部侧申请审核。
 type ModelApplicationHandler struct {
 	supplierSvc *supplier.Service

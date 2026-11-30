@@ -94,7 +94,6 @@ func quoteErrToAppErr(err error) apperr.Error {
 // @Failure 400 {object} api.APIResponse "code=10001 参数非法"
 // @Failure 401 {object} api.APIResponse "code=10002 未认证"
 // @Failure 404 {object} api.APIResponse "code=10004 供应商档案不存在"
-// @Router /api/supplier/skus [get]
 func (h *SupplierHandler) ListSupplierSKUs(c *gin.Context) {
 	if _, _, ok := h.resolveSupplier(c); !ok {
 		return

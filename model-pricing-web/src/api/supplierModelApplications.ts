@@ -1,6 +1,6 @@
 import { assertContractId } from "../domain/contractId";
 import { apiRequest } from "./http";
-import type { DecideModelApplicationRequest, DuplicateCandidateDTO, InternalModelApplicationListParams, ModelApplicationPayload, SubmitSupplierModelApplicationRequest, SupplierModelApplicationDTO, SupplierModelApplicationListParams, SupplierModelApplicationPageDTO } from "./supplierModelApplications.types";
+import type { DecideModelApplicationRequest, DuplicateCandidateDTO, InternalModelApplicationListParams, ModelApplicationPayload, SupplierModelApplicationDTO, SupplierModelApplicationPageDTO } from "./supplierModelApplications.types";
 
 interface ApplicationWireDTO {
   id: string | number; supplier_id: string | number; model_name: string; vendor_id: string | number | null;
@@ -21,16 +21,9 @@ function mapApplication(row: ApplicationWireDTO): SupplierModelApplicationDTO {
 function mapPage(data: { list: ApplicationWireDTO[]; total: number; page: number; size: number }): SupplierModelApplicationPageDTO {
   return { ...data, list: data.list.map(mapApplication) };
 }
-const supplierBase = "/supplier/model-applications";
+// 供应商侧「新模型申请」不在 v0.2.3 原型里（任务 09 §2.3 已下线），
+// 这里只保留内部审批面板要用的接口。
 const internalBase = "/internal/model-applications";
-export const supplierModelApplicationsApi = {
-  list: (params: SupplierModelApplicationListParams) => apiRequest<{ list: ApplicationWireDTO[]; total: number; page: number; size: number }>({ url: supplierBase, method: "GET", params }).then(mapPage),
-  submit: (draft: SubmitSupplierModelApplicationRequest) => {
-    const payload = { model_name: draft.modelName, vendor_id: draft.vendorId, payload: draft.payload };
-    return apiRequest<ApplicationWireDTO>({ url: supplierBase, method: "POST", data: payload,
-      idempotency: { scope: "supplier:model-application:submit", payload } }).then(mapApplication);
-  },
-};
 export const internalModelApplicationsApi = {
   list: (params: InternalModelApplicationListParams) => apiRequest<{ list: ApplicationWireDTO[]; total: number; page: number; size: number }>({ url: internalBase, method: "GET", params }).then(mapPage),
   decide: (applicationId: string, draft: DecideModelApplicationRequest) => {

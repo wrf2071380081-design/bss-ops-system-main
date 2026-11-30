@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"golang.org/x/crypto/bcrypt"
+	"model_bss/internal/domain/supply"
 )
 
 // FailLimiter 抽象登录失败计数（pkg/cache 实现）。
@@ -184,14 +185,20 @@ func (s *Service) RegisterSupplier(ctx context.Context, in SupplierRegisterInput
 	in.Phone = strings.TrimSpace(in.Phone)
 	in.CompanyName = strings.TrimSpace(in.CompanyName)
 	in.Region = strings.TrimSpace(in.Region)
-	if in.Phone == "" || in.CompanyName == "" || (in.Region != "CN" && in.Region != "OVERSEAS") {
+	// 商务主体属性由用户显式选择（v0.2.3 版本变更说明 §3.2）；region 已 DEPRECATED，
+	// 只做一致性校验，不再是必填项。
+	if in.Phone == "" || in.CompanyName == "" {
 		return nil, ErrInvalidRegister
+	}
+	if supply.SubjectAttributeOf(in.SubjectAttribute) == "" {
+		return nil, ErrSubjectAttributeRequired
 	}
 	acct, err := s.store.CreateSupplierWithAccount(ctx, in)
 	if err != nil {
 		return nil, err
 	}
-	return s.issueSession(ctx, acct, "SUPPLIER", in.CompanyName, in.Region)
+	// 会话里的 region 仍按属性派生，保持与 supplier 行一致。
+	return s.issueSession(ctx, acct, "SUPPLIER", in.CompanyName, supply.RegionForAttribute(supply.SubjectAttributeOf(in.SubjectAttribute)))
 }
 
 // Logout 按 token 明文吊销会话。
