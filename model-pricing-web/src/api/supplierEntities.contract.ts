@@ -179,7 +179,8 @@ export function buildSupplierEntitySave(form: SupplierEntityForm, reason: string
     try { percent = new Decimal(taxInput); } catch { throw new Error("税率需填写 0～100 之间的百分比。"); }
     if (!percent.isFinite() || percent.isNegative() || percent.greaterThan(100)) throw new Error("税率需填写 0～100 之间的百分比。");
     if (percent.decimalPlaces() > 2) throw new Error("当前数据库最多支持 0.01 个百分点精度。");
-    taxRate = percent.div(100).toFixed(8);
+    // 库是 numeric(6,4) 的比率：上送 4 位，和后端 canonicalSupplierData / 读侧一致。
+    taxRate = percent.div(100).toFixed(4);
   }
   const body: SupplierEntitySaveBody = {
     name, subject_attribute: form.subject_attribute, region, registration_no: form.registration_no.trim(), contact: form.contact.trim(), phone: form.phone.trim(),
@@ -235,7 +236,7 @@ export function normalizeSupplierEntity(value: unknown): SupplierEntityDTO {
     return value;
   };
   return { id, buyer_id: buyerID, name: row.name, aliases: [...aliases], aliases_supported: row.aliases_supported, region: row.region, registration_no: row.registration_no,
-    contact: row.contact, phone: row.phone, tax_rate: row.tax_rate === null ? null : new Decimal(row.tax_rate).toFixed(8),
+    contact: row.contact, phone: row.phone, tax_rate: row.tax_rate === null ? null : new Decimal(row.tax_rate).toFixed(4),
     settlement_currency: row.settlement_currency,
     settle_currency: (typeof row.settle_currency === "string" ? row.settle_currency : row.settlement_currency) as "CNY" | "USD",
     subject_attribute: subjectAttribute, remark: row.remark,

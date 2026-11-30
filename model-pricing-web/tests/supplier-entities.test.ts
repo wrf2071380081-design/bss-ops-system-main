@@ -13,7 +13,7 @@ test("supplier entity save converts percent to ratio and omits buyer assignment"
     name: "示例供应商", subject_attribute: "DOMESTIC" as const, region: "CN", registration_no: "", contact: "联系人", phone: "",
     tax_rate_percent: "6.25", settlement_currency: "CNY", remark: "", ...freeTextDefaults,
   }, "供应商建档");
-  assert.equal(body.tax_rate, "0.06250000");
+  assert.equal(body.tax_rate, "0.0625");
   assert.equal("buyer_id" in body, false);
   assert.equal("established" in body, false);
   assert.equal(body.reason, "供应商建档");
@@ -22,7 +22,7 @@ test("supplier entity save converts percent to ratio and omits buyer assignment"
 test("supplier entity response preserves canonical bigint strings and edit authority", () => {
   const profile = normalizeSupplierEntity({
     id: "9007199254740993", buyer_id: "7", name: "示例供应商", subject_attribute: "DOMESTIC" as const, region: "CN", registration_no: "",
-    aliases_supported: true, contact: "", phone: "", tax_rate: "0.06000000", settlement_currency: "CNY", remark: "", established: false,
+    aliases_supported: true, contact: "", phone: "", tax_rate: "0.0600", settlement_currency: "CNY", remark: "", established: false,
     status: "ACTIVE", revision: "1", created_at: "2026-10-22T00:00:00Z", updated_at: "2026-10-22T00:00:00Z", can_edit: true,
   });
   assert.equal(profile.id, "9007199254740993");
@@ -50,7 +50,7 @@ test("supplier zero tax rate remains distinct from a missing rate", () => {
     name: "零税率供应商", subject_attribute: "DOMESTIC" as const, region: "CN", registration_no: "", contact: "", phone: "",
     tax_rate_percent: "0", settlement_currency: "CNY", remark: "", ...freeTextDefaults,
   }, "确认零税率");
-  assert.equal(body.tax_rate, "0.00000000");
+  assert.equal(body.tax_rate, "0.0000");
   assert.equal(normalizeSupplierEntity({
     id: "8", buyer_id: "7", name: "税率待补供应商", aliases_supported: true, region: "CN", registration_no: "",
     contact: "", phone: "", tax_rate: null, settlement_currency: "CNY", remark: "", established: false,

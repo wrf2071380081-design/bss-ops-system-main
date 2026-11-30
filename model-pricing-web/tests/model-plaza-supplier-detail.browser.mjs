@@ -48,7 +48,7 @@ try {
   });
   await page.route("**/api/internal/resources/filter-options?**", route => route.fulfill({ contentType: "application/json", body: JSON.stringify({ code: 0, data: resourceOptions([source, other, otherSupplier]) }) }));
   await page.route("**/api/internal/resources/filter-options", route => route.fulfill({ contentType: "application/json", body: JSON.stringify({ code: 0, data: resourceOptions([source, other, otherSupplier]) }) }));
-  await page.route("**/api/internal/supplier-entities/21", route => route.fulfill({ contentType: "application/json", body: JSON.stringify({ code: 0, message: "ok", data: { id: "21", buyer_id: "7", name: "供应商甲", aliases: [], aliases_supported: true, region: "CN", registration_no: "91310000TEST001", contact: "联系人甲", phone: "13800000000", tax_rate: "0.06000000", settlement_currency: "CNY", established: true, status: "ACTIVE", revision: "1", created_at: "2026-10-20T01:00:00Z", updated_at: "2026-10-20T01:00:00Z", can_edit: true }, requestId: "supplier-detail-test" }) }));
+  await page.route("**/api/internal/supplier-entities/21", route => route.fulfill({ contentType: "application/json", body: JSON.stringify({ code: 0, message: "ok", data: { id: "21", buyer_id: "7", name: "供应商甲", aliases: [], aliases_supported: true, region: "CN", registration_no: "91310000TEST001", contact: "联系人甲", phone: "13800000000", tax_rate: "0.0600", settlement_currency: "CNY", established: true, status: "ACTIVE", revision: "1", created_at: "2026-10-20T01:00:00Z", updated_at: "2026-10-20T01:00:00Z", can_edit: true }, requestId: "supplier-detail-test" }) }));
   await page.route("**/api/internal/contracts?**", route => {
     const url = new URL(route.request().url());
     assert.equal(url.searchParams.get("subject_type"), "SUPPLIER");

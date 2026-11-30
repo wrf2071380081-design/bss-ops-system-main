@@ -22,30 +22,41 @@ func TestSupplierSnapshotComparisonUsesTaxValueNotPointerIdentity(t *testing.T) 
 	}
 }
 
-func TestSupplierTaxRateStorageUsesPercentAndRejectsLoss(t *testing.T) {
+// 迁移 000086 起 supplier.tax_rate 与 customer_profile 同口径：numeric(6,4) 的**比率**。
+// 写侧不再 ×100，只做值域/精度校验；读侧不再 ÷100。
+func TestSupplierTaxRateStorageKeepsRatioWithFourDecimals(t *testing.T) {
 	for _, tc := range []struct{ input, want string }{
-		{"0", "0.00"},
-		{"0.06", "6.00"},
-		{"0.0625", "6.25"},
-		{"1", "100.00"},
+		{"0", "0.0000"},
+		{"0.06", "0.0600"},
+		{"0.0625", "0.0625"},
+		{"1", "1.0000"},
 	} {
 		got, err := supplierTaxRateToDB(supplierTaxRateValue(tc.input))
 		if err != nil || got != tc.want {
 			t.Fatalf("supplierTaxRateToDB(%q) = %q, %v; want %q", tc.input, got, err, tc.want)
 		}
 	}
-	if _, err := supplierTaxRateToDB(supplierTaxRateValue("0.00000001")); err == nil {
-		t.Fatal("tax rate finer than the native numeric(6,2) percentage column was accepted")
+	// 超过 4 位小数会被库静默四舍五入，必须在应用层拒绝。
+	if _, err := supplierTaxRateToDB(supplierTaxRateValue("0.00001")); err == nil {
+		t.Fatal("tax rate finer than numeric(6,4) was accepted")
+	}
+	// 越界（百分数误传）必须被拒，不能写进 100 倍的值。
+	if _, err := supplierTaxRateToDB(supplierTaxRateValue("6")); err == nil {
+		t.Fatal("percentage-style tax rate must be rejected")
 	}
 	if got, err := supplierTaxRateToDB(nil); err != nil || got != nil {
 		t.Fatalf("missing tax rate must map to SQL NULL: %v, %v", got, err)
 	}
 }
 
-func TestSupplierTaxRateReadConvertsStoredPercentToRatio(t *testing.T) {
-	got, err := supplierTaxRateFromDB("6.25")
-	if err != nil || got == nil || *got != "0.06250000" {
+func TestSupplierTaxRateReadKeepsStoredRatio(t *testing.T) {
+	got, err := supplierTaxRateFromDB("0.0625")
+	if err != nil || got == nil || *got != "0.0625" {
 		t.Fatalf("supplierTaxRateFromDB returned %v, %v", got, err)
+	}
+	// 旧百分数存量（6.25）不再是合法读值：库已迁移，出现即视为脏数据。
+	if _, err := supplierTaxRateFromDB("6.25"); err == nil {
+		t.Fatal("legacy percentage value must be rejected after the ratio migration")
 	}
 }
 

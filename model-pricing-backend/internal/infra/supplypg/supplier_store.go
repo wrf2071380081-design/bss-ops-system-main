@@ -50,6 +50,12 @@ func NewSupplierStore(schema string, db *sql.DB, resolve ModelTxResolver, log Re
 	return store, nil
 }
 
+// supplierTaxRateToDB / supplierTaxRateFromDB 是 supplier.tax_rate 的单位边界。
+//
+// 迁移 000086 起库列是 numeric(6,4) 的**比率**（0.0600 = 6%），与 customer_profile 一致，
+// 所以这两个函数不再做 ×100 / ÷100，只做值域与精度校验 + 4 位小数规范化。
+// 历史坑：迁移前这里是「比率↔百分数」换算，删掉换算时务必两边同时改，
+// 否则会写进 100 倍的值（由 ck_supplier_tax_rate 兜底拒绝）。
 func supplierTaxRateToDB(ratio *string) (any, error) {
 	if ratio == nil {
 		return nil, nil
@@ -58,19 +64,18 @@ func supplierTaxRateToDB(ratio *string) (any, error) {
 	if err != nil || rate.IsNegative() || rate.GreaterThan(decimal.NewFromInt(1)) {
 		return "", &supply.FieldError{Path: "tax_rate", Reason: "expected ratio between zero and one"}
 	}
-	percent := rate.Mul(decimal.NewFromInt(100))
-	if !percent.Equal(percent.Round(2)) {
-		return "", &supply.FieldError{Path: "tax_rate", Reason: "native database supports at most 0.01 percentage-point precision"}
+	if !rate.Equal(rate.Round(4)) {
+		return "", &supply.FieldError{Path: "tax_rate", Reason: "expected at most four decimal places"}
 	}
-	return percent.StringFixed(2), nil
+	return rate.StringFixed(4), nil
 }
 
-func supplierTaxRateFromDB(percent string) (*string, error) {
-	rate, err := decimal.NewFromString(percent)
-	if err != nil || rate.IsNegative() || rate.GreaterThan(decimal.NewFromInt(100)) || !rate.Equal(rate.Round(2)) {
+func supplierTaxRateFromDB(ratio string) (*string, error) {
+	rate, err := decimal.NewFromString(ratio)
+	if err != nil || rate.IsNegative() || rate.GreaterThan(decimal.NewFromInt(1)) || !rate.Equal(rate.Round(4)) {
 		return nil, supply.ErrReadContract
 	}
-	canonical := rate.Div(decimal.NewFromInt(100)).StringFixed(8)
+	canonical := rate.StringFixed(4)
 	return &canonical, nil
 }
 

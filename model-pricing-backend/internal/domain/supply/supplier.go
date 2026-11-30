@@ -65,15 +65,18 @@ func RegionForAttribute(attribute string) string {
 	}
 }
 
-// DefaultTaxRateForAttribute 是新建主体的税率缺省值（ratio 口径，8 位小数）：
+// DefaultTaxRateForAttribute 是新建主体的税率缺省值（比率口径，4 位小数，与库 numeric(6,4) 对齐）：
 // 国内 6%，海外 0%。返回 nil 表示「不该给默认值」（属性为空或不属于枚举）。
+//
+// 位数必须与 canonicalSupplierData / supplierTaxRateFromDB / 前端 toFixed(4) 一致：
+// 读侧与提交侧位数不同会让 supplierDataEqual 的 DeepEqual 判不等，每次编辑白建一条版本。
 func DefaultTaxRateForAttribute(attribute string) *string {
 	var rate string
 	switch attribute {
 	case SubjectAttributeDomestic:
-		rate = "0.06000000"
+		rate = "0.0600"
 	case SubjectAttributeOverseas:
-		rate = "0.00000000"
+		rate = "0.0000"
 	default:
 		return nil
 	}
@@ -226,7 +229,13 @@ func canonicalSupplierData(data SupplierData) (SupplierData, error) {
 		if rate.GreaterThan(decimal.NewFromInt(1)) {
 			return data, invalid("tax_rate", "expected ratio between zero and one")
 		}
-		canonicalRate := rate.StringFixed(8)
+		// 税率统一 4 位小数：supplier.tax_rate 已是 numeric(6,4) 比率口径（迁移 000086）。
+		// monetaryDecimal 允许 8 位，这里再收紧，避免 0.06251 被库静默四舍五入，
+		// 也避免读侧（4 位）与提交侧（8 位）位数不一致导致「值未变却建版」。
+		if !rate.Equal(rate.Round(4)) {
+			return data, invalid("tax_rate", "expected at most four decimal places")
+		}
+		canonicalRate := rate.StringFixed(4)
 		data.TaxRate = &canonicalRate
 	}
 	return data, nil

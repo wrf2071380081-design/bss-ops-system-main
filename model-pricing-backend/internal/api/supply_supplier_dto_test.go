@@ -12,7 +12,7 @@ import (
 // 与门户的 camelCase DTO 是两套键名，错位不会编译报错、只会让页面显示空，
 // 所以把 9 个新字段的键名钉在这里。
 func TestSupplierEntityDTOExposesCommercialDefaultsAsSnakeCase(t *testing.T) {
-	rate := "0.06000000"
+	rate := "0.0600"
 	profile := &supply.Supplier{
 		ID: "1001", BuyerID: "7", Status: "ACTIVE", Revision: 3,
 		CreatedAt: time.Date(2026, 11, 20, 10, 0, 0, 0, time.UTC),

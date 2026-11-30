@@ -15,7 +15,8 @@ func supplierProfileData() SupplierData {
 func supplierTaxRate(value string) *string { return &value }
 
 func TestSupplierTaxRateUsesExactRatioAndExplicitCurrency(t *testing.T) {
-	for _, tc := range []struct{ input, want string }{{"0", "0.00000000"}, {"0.06", "0.06000000"}, {"1", "1.00000000"}, {"0.00000001", "0.00000001"}, {"1.00000000", "1.00000000"}} {
+	// 迁移 000086 起税率统一 4 位小数（库 numeric(6,4)）；8 位的 0.00000001 已不再接受。
+	for _, tc := range []struct{ input, want string }{{"0", "0.0000"}, {"0.06", "0.0600"}, {"1", "1.0000"}, {"0.0625", "0.0625"}, {"1.0000", "1.0000"}} {
 		t.Run(tc.input, func(t *testing.T) {
 			data := supplierProfileData()
 			data.TaxRate = supplierTaxRate(tc.input)
@@ -42,7 +43,7 @@ func TestSupplierCreateBindsAuthenticatedCreatorAndAuditsAtomically(t *testing.T
 	if err != nil {
 		t.Fatalf("create supplier: %v", err)
 	}
-	if created.ID != "101" || created.BuyerID != "7" || created.Established || created.Status != "ACTIVE" || created.Revision != 1 || created.Data.TaxRate == nil || *created.Data.TaxRate != "0.06000000" {
+	if created.ID != "101" || created.BuyerID != "7" || created.Established || created.Status != "ACTIVE" || created.Revision != 1 || created.Data.TaxRate == nil || *created.Data.TaxRate != "0.0600" {
 		t.Fatalf("unexpected initial supplier: %+v", created)
 	}
 	if len(db.assignments) != 1 || db.assignments[0] != "101:7:7" {
@@ -200,7 +201,7 @@ func TestSupplierUpdatePreservesBindingAndDerivedFacts(t *testing.T) {
 	data.SubjectAttribute = "OVERSEAS"
 	data.SettlementCurrency = "USD"
 	updated, err := svc.Update(context.Background(), writeMeta("7"), "11", 1, data)
-	if err != nil || updated.Revision != 2 || updated.BuyerID != "7" || !updated.Established || updated.Data.TaxRate == nil || *updated.Data.TaxRate != "0.06000000" || updated.Data.SettlementCurrency != "USD" || !updated.UpdatedAt.Equal(modelNow.Add(time.Hour)) {
+	if err != nil || updated.Revision != 2 || updated.BuyerID != "7" || !updated.Established || updated.Data.TaxRate == nil || *updated.Data.TaxRate != "0.0600" || updated.Data.SettlementCurrency != "USD" || !updated.UpdatedAt.Equal(modelNow.Add(time.Hour)) {
 		t.Fatalf("profile update changed binding or derived facts: %+v %v", updated, err)
 	}
 	if len(db.operations) != 1 || db.operations[0].Action != "UPDATE" || db.operations[0].Before.Data.Name != "示例供应商" || db.operations[0].After.Data.Name != "新主体名称" || db.operations[0].RequestID != "request-test" || db.operations[0].ActorID != "7" {

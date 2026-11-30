@@ -83,7 +83,7 @@ try {
   const createData = createEnvelope.data?.data ?? createEnvelope.data;
   const supplierID = String(createData.id);
   assert.match(supplierID, /^[1-9]\d*$/);
-  assert.equal(createData.tax_rate, "0.06250000");
+  assert.equal(createData.tax_rate, "0.0625");
   const createList = await createListWait;
   assert.equal(createList.status(), 200, `created supplier reload failed with HTTP ${createList.status()}`);
   const row = page.getByRole("row").filter({ hasText: supplierName });
