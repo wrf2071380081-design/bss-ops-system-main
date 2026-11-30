@@ -1023,9 +1023,15 @@ func (s *SubmissionStore) EnsureTestResource(ctx context.Context, row *TestRow) 
 	// resource 上有唯一约束 (supplier_id, standard_model_id, region)：
 	// 同一主体对同一模型只允许一个资源，重复发起测试或同一模型多行申报都会撞上。
 	// 因此先 ON CONFLICT DO NOTHING，再回查取 id——已存在则复用，不再报 500。
+	// 任务 14 §4.1：建资源时必须带上**主体当前归属采购人**（assignment_log 最新一条），
+	// 否则资源一出生就是「未分配采购人」，读侧会判数据不完整（409），
+	// 而办理人又拿不到 revision 去做技术接入 —— 又一条死循环。
 	if _, err := tx.ExecContext(ctx, `INSERT INTO `+s.table("resource")+`
-(standard_model_id, supplier_id, supplier_model_name, standard_model_name_snapshot, region, coefficient, state)
-VALUES ($1,$2,$3,$4,$5,$6::numeric,'PENDING_TEST')
+(standard_model_id, supplier_id, supplier_model_name, standard_model_name_snapshot, region, coefficient, state, buyer_id)
+VALUES ($1,$2,$3,$4,$5,$6::numeric,'PENDING_TEST',
+        (SELECT new_staff_id FROM `+s.table("assignment_log")+`
+          WHERE entity_type='supplier' AND entity_id=$2 AND field='buyer_id'
+          ORDER BY id DESC LIMIT 1))
 ON CONFLICT (supplier_id, standard_model_id, region) DO NOTHING`,
 		row.StandardModelID, row.SupplierID, row.SupplierModelName, modelName, row.Region, row.Coefficient); err != nil {
 		return 0, err

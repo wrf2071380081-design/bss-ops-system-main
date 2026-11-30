@@ -167,7 +167,14 @@ func (s *ResourceReadStore) load(ctx context.Context, tx *sql.Tx, where string, 
 	// B allocates physical resources to attach draft tests. They become formal
 	// supply resources only when approval materializes the authoritative A
 	// control snapshot. Keep these allocations out of both lists and details.
-	where = "(" + where + ") AND (NOT EXISTS (SELECT 1 FROM " + s.table("submission_row") + " sr WHERE sr.resource_id=r.id) OR EXISTS (SELECT 1 FROM " + s.table("operation_log") + " ctl WHERE ctl.entity_type='resource' AND ctl.entity_id=r.id AND ctl.action='RESOURCE_REVISION'))"
+	// 任务 14 §4.1 修复：原条件只放行「没有申报行」或「已走过 RESOURCE_REVISION（已接入）」的资源，
+	// 于是**审批已通过、还没完成技术办理**的资源（有申报行、无 REVISION 日志）在详情页 404，
+	// 办理人拿不到 revision 就无法完成接入 —— 死循环。
+	// 正确口径：要藏的是**草稿态**分配，不是「所有挂了申报行的资源」。
+	// 判据改为：没有申报行 / 已接入（有 REVISION 日志）/ 关联的申报已不是草稿。
+	where = "(" + where + ") AND (NOT EXISTS (SELECT 1 FROM " + s.table("submission_row") + " sr WHERE sr.resource_id=r.id)" +
+		" OR EXISTS (SELECT 1 FROM " + s.table("operation_log") + " ctl WHERE ctl.entity_type='resource' AND ctl.entity_id=r.id AND ctl.action='RESOURCE_REVISION')" +
+		" OR EXISTS (SELECT 1 FROM " + s.table("submission_row") + " sr JOIN " + s.table("submission") + " sub ON sub.id=sr.submission_id WHERE sr.resource_id=r.id AND sub.status <> 'DRAFT'))"
 	rows, err := tx.QueryContext(ctx, `SELECT r.id::text,r.supplier_id::text,r.standard_model_id::text,r.region,r.supplier_model_name,r.coefficient::text,r.buyer_id::text,r.state,r.ever_admitted,r.latest_test_report_id::text,r.created_at,r.updated_at,admission.admitted_at,s.id::text,s.name,s.region,s.status,m.name,m.official_id,m.company,m.model_type FROM `+s.table("resource")+` r LEFT JOIN LATERAL (SELECT min(l.created_at) AS admitted_at FROM `+s.table("operation_log")+` l WHERE l.entity_type='resource' AND l.entity_id=r.id AND l.action='RESOURCE_REVISION' AND l."after"->>'operation'='ADMIT') admission ON TRUE LEFT JOIN `+s.table("supplier")+` s ON s.id=r.supplier_id LEFT JOIN `+s.table("standard_model")+` m ON m.id=r.standard_model_id WHERE `+where+` ORDER BY r.id ASC`, args...)
 	if err != nil {
 		return nil, err

@@ -2,6 +2,8 @@ package api
 
 import (
 	"context"
+	"errors"
+
 	"github.com/shopspring/decimal"
 	"regexp"
 	"time"
@@ -9,6 +11,7 @@ import (
 	"github.com/gin-gonic/gin"
 	"model_bss/internal/domain/supply"
 	"model_bss/internal/infra/supplypg"
+	"model_bss/pkg/apperr"
 	"model_bss/pkg/response"
 )
 
@@ -111,6 +114,14 @@ func resourceWorkflowHandler(reader SupplyResourceWorkflowReader) gin.HandlerFun
 		actor := supplyActor(c)
 		result, err := reader.GetResourceWorkflow(c.Request.Context(), actor, c.Param("id"))
 		if err != nil {
+			// 任务 14 §4.2：资源数据不完整（例如还没分配采购人）时，ForUpdate 会返回
+			// ErrReadContract，落到 default 就是 500「系统错误」——用户既看不懂也没法修。
+			// 这里单独翻译成可执行的 409，别让它再冒充服务端故障。
+			if errors.Is(err, supply.ErrReadContract) {
+				response.Error(c, apperr.New(apperr.ErrIdempotency.Code,
+					"该资源数据不完整，暂时无法办理：请先确认主体已分配采购人、申报行证据齐全后重试", 409))
+				return
+			}
 			supplyHTTPError(c, err)
 			return
 		}

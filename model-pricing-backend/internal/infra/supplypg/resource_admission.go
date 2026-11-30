@@ -157,19 +157,21 @@ func (t *resourceAdmissionTransaction) AppendAdmissionEffect(ctx context.Context
 	// 资料缺失/无效时不得自动接入，交给上层产出「必要商务事项 + 办理人」。
 	// 注意：这里只读，不写任何状态；不合格时整笔事务回滚。
 	var validContract int
-	if err := t.tx.QueryRowContext(ctx, `SELECT count(*) FROM `+t.work.state.table("contract")+`
-WHERE subject_type='SUPPLIER' AND subject_id=$1 AND status='ACTIVE'`, t.staged.SupplierID).Scan(&validContract); err != nil {
+	if err := t.tx.QueryRowContext(ctx, activeContractCountSQL(t.work.state.table("contract")),
+		t.staged.SupplierID).Scan(&validContract); err != nil {
+		// 任务 14 §2.2：**fail loud**。查询出错就是查询出错，绝不吞成「按无授信处理」——
+		// 上一版把列名写错（credit_line 根本没有 supplier_id/status）却被 catch 成 0，
+		// 结果授信分支永远不生效，持有有效授信的主体被误拦 409，且没有任何报错痕迹。
 		return err
 	}
 	if validContract == 0 {
-		var credit int
-		if err := t.tx.QueryRowContext(ctx, `SELECT count(*) FROM `+t.work.state.table("credit_line")+`
-WHERE supplier_id=$1 AND status='ACTIVE'`, t.staged.SupplierID).Scan(&credit); err != nil {
-			// 授信表不存在/结构不同时不阻断合同路径，按「无授信」处理。
-			credit = 0
+		var validCredit int
+		if err := t.tx.QueryRowContext(ctx, validCreditCountSQL(t.work.state.table("credit_line")),
+			t.staged.SupplierID).Scan(&validCredit); err != nil {
+			return err
 		}
-		if credit == 0 {
-			return supply.ErrBusinessPreconditionRequired
+		if err := requireBusinessBasis(validContract, validCredit); err != nil {
+			return err
 		}
 	}
 	meta := supply.WriteMeta{ActorID: e.ActorID, Reason: e.Reason, RequestID: e.RequestID}
@@ -210,4 +212,36 @@ func admissionEventPayload(e supply.ResourceAdmissionEffect) map[string]any {
 		"origin_row_id": r.OriginRowID, "origin_row_version": version(r.OriginRowVersion), "target_version": version(r.TargetVersion), "formal_config_id": r.FormalConfigID, "formal_config_revision": version(r.FormalConfigRevision),
 		"report_id": r.LatestReportID, "report_sequence": version(r.LatestReportSequence), "flow_id": p.FlowID, "node_id": p.NodeID, "flow_revision": version(p.FlowRevision), "actor_id": e.ActorID, "reason": e.Reason, "request_id": e.RequestID, "completion_note": e.CompletionNote, "occurred_at": e.OccurredAt.UTC().Truncate(time.Microsecond),
 	}
+}
+
+// activeContractCountSQL 数「现行有效合同」：主体维度 + status=ACTIVE。
+func activeContractCountSQL(table string) string {
+	return `SELECT count(*) FROM ` + table + `
+WHERE subject_type='SUPPLIER' AND subject_id=$1 AND status='ACTIVE'`
+}
+
+// validCreditCountSQL 数「当前有效版本」的授信（任务 14 §2.1 口径，与任务 02 的授信模型一致）：
+//   - 主体维度 subject_type/subject_id（credit_line **没有** supplier_id 列）
+//   - 方向 SUPPLIER_TO_US（供应商给我们授信）
+//   - 平台维度按 platform 分链，**任一平台**有当前有效版本即算有授信
+//   - 版本口径：按 (subject,direction,currency,platform) 各链取 max(version)，
+//     即「最新且未被新版本取代」的那条；不能直接拿 version 最大的历史行当有效
+//   - 金额/币种不参与判定（规则 14 只要求「有可用授信」）
+//   - credit_line **没有 status 列**，有效性完全由版本链表达
+func validCreditCountSQL(table string) string {
+	return `SELECT count(*) FROM ` + table + ` c
+WHERE c.subject_type='SUPPLIER' AND c.subject_id=$1 AND c.direction='SUPPLIER_TO_US'
+  AND c.version = (
+    SELECT max(c2.version) FROM ` + table + ` c2
+     WHERE c2.subject_type = c.subject_type AND c2.subject_id = c.subject_id
+       AND c2.direction = c.direction AND c2.currency = c.currency
+       AND c2.platform IS NOT DISTINCT FROM c.platform)`
+}
+
+// requireBusinessBasis 是纯判定（便于单测）：有现行合同或有有效授信即满足规则 14。
+func requireBusinessBasis(activeContract, validCredit int) error {
+	if activeContract > 0 || validCredit > 0 {
+		return nil
+	}
+	return supply.ErrBusinessPreconditionRequired
 }

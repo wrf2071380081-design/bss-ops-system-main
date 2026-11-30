@@ -485,13 +485,11 @@ func RegisterNativeSupplyFlowRoutes(internal *gin.RouterGroup, runtime *SupplyCh
 			supplyHTTPError(c, err)
 			return
 		}
-		tx, err := supplypg.GORMModelTxFromContext(c.Request.Context())
-		if err != nil {
-			supplyHTTPError(c, err)
-			return
-		}
+		// 回执用**独立连接**读：ApproveVersioned 提交后，请求上下文里的 tx 已经关闭，
+		// 再拿它查询会报 "transaction has already been committed"，最终变成 500，
+		// 而审批其实已经成功（任务 14 实测：submission 24 status=PROCESSING 但接口 500）。
 		var revision, status string
-		if err := tx.QueryRowContext(c.Request.Context(), `SELECT revision::text,status FROM public.submission WHERE id=$1`, id).Scan(&revision, &status); err != nil {
+		if err := runtime.raw.QueryRowContext(c.Request.Context(), `SELECT revision::text,status FROM public.submission WHERE id=$1`, id).Scan(&revision, &status); err != nil {
 			supplyHTTPError(c, err)
 			return
 		}
