@@ -212,6 +212,11 @@ func (s *F12RecordService) ReviseContract(ctx context.Context, meta WriteMeta, c
 		if versions[maxVersion].Status == "ARCHIVED" {
 			return ErrF12ContractArchived
 		}
+		// 续版未显式给适用平台时沿用上一版本：续版是「同一份合同的换版」，
+		// 不该因为前端没带这个字段就把适用范围清空（v2 任务 02）。
+		if len(canonical.AppliesToPlatforms) == 0 {
+			canonical.AppliesToPlatforms = append([]string(nil), versions[maxVersion].AppliesToPlatforms...)
+		}
 		expectedUploader := meta.ActorID
 		for _, version := range versions {
 			if version.FileID == canonical.FileID {

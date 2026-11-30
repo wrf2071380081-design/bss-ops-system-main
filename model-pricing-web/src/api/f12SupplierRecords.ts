@@ -1,6 +1,6 @@
 import { apiFileDownloadRequest, apiRequest } from "./http";
 import { normalizeF12Contracts, normalizeF12Credits, normalizeF12CreditInput, normalizeF12LatestContract } from "./f12SupplierRecords.contract";
-import type { F12ContractRecord, F12SubjectType } from "./f12SupplierRecords.contract";
+import type { F12ContractRecord, F12Platform, F12SubjectType } from "./f12SupplierRecords.contract";
 import { normalizeF12Readiness } from "./f12Readiness.contract";
 
 const defaultPage = 1, defaultSize = 20;
@@ -82,14 +82,19 @@ export const f12SubjectRecordsApi = {
   attachmentFile(subjectType: F12SubjectType, subjectID: string, fileID: string, purpose: "CONTRACT" | "CREDIT") {
     return apiFileDownloadRequest({ url: `${attachmentsURL}/${encodeURIComponent(fileID)}`, params: { subject_type: subjectType, subject_id: subjectID, purpose } });
   },
-  async createContract(input: { subjectType: F12SubjectType; subjectID: string; documentName: string; documentNo: string; fileID: string; reason: string }, lifecycle: string, flowContext?: F12FlowWriteContext) {
-    const body = { subject_type: input.subjectType, subject_id: input.subjectID, document_name: input.documentName.trim(), document_no: input.documentNo.trim(), file_id: input.fileID, ...flowFields(flowContext), reason: input.reason.trim() };
+  async createContract(input: { subjectType: F12SubjectType; subjectID: string; documentName: string; documentNo: string; fileID: string; reason: string; appliesToPlatforms?: F12Platform[] }, lifecycle: string, flowContext?: F12FlowWriteContext) {
+    const body = { subject_type: input.subjectType, subject_id: input.subjectID, document_name: input.documentName.trim(), document_no: input.documentNo.trim(), file_id: input.fileID,
+      // 不选平台就不传该字段（后端把空当作「未登记适用范围」），不要送空数组以外的占位。
+      ...(input.appliesToPlatforms && input.appliesToPlatforms.length ? { applies_to_platforms: input.appliesToPlatforms } : {}),
+      ...flowFields(flowContext), reason: input.reason.trim() };
     const row = await apiRequest<unknown>({ method: "POST", url: contractsURL, data: body, idempotency: { scope: contractsURL, payload: body, lifecycle } });
     assertF12WriteReceipt(row, { subjectType: input.subjectType, subjectID: input.subjectID, version: 1, status: "PROCESSING" });
   },
-  async reviseContract(contractKey: string, expectedVersion: number, input: { subjectType: F12SubjectType; subjectID: string; documentName: string; documentNo: string; fileID: string; reason: string }, lifecycle: string, flowContext?: F12FlowWriteContext) {
+  async reviseContract(contractKey: string, expectedVersion: number, input: { subjectType: F12SubjectType; subjectID: string; documentName: string; documentNo: string; fileID: string; reason: string; appliesToPlatforms?: F12Platform[] }, lifecycle: string, flowContext?: F12FlowWriteContext) {
     const url = `${contractsURL}/${contractKey}/versions`;
     const body = { subject_type: input.subjectType, subject_id: input.subjectID, document_name: input.documentName.trim(), document_no: input.documentNo.trim(), file_id: input.fileID,
+      // 续版显式带上平台；不带时后端会沿用上一版本，不会清空。
+      ...(input.appliesToPlatforms && input.appliesToPlatforms.length ? { applies_to_platforms: input.appliesToPlatforms } : {}),
       ...flowFields(flowContext), expected_latest_version: String(expectedVersion), reason: input.reason.trim() };
     const row = await apiRequest<unknown>({ method: "POST", url, data: body, idempotency: { scope: url, payload: body, lifecycle } });
     assertF12WriteReceipt(row, { subjectType: input.subjectType, subjectID: input.subjectID, version: expectedVersion + 1, key: contractKey });
@@ -101,9 +106,10 @@ export const f12SubjectRecordsApi = {
     const row = await apiRequest<unknown>({ method: "POST", url, data: body, idempotency: { scope: url, payload: body, lifecycle } });
     assertF12WriteReceipt(row, { subjectType: record.subject_type, subjectID: record.subject_id, version: record.version + 1, status: "ARCHIVED", key: record.contract_key });
   },
-  async addCreditVersion(input: { subjectType: F12SubjectType; subjectID: string; direction: string; amount: string; currency: string; documentName: string; documentNo: string; fileID: string; expectedVersion: number; reason: string }, lifecycle: string, flowContext?: F12FlowWriteContext) {
+  async addCreditVersion(input: { subjectType: F12SubjectType; subjectID: string; direction: string; amount: string; currency: string; documentName: string; documentNo: string; fileID: string; expectedVersion: number; reason: string; platform?: F12Platform }, lifecycle: string, flowContext?: F12FlowWriteContext) {
     const credit = normalizeF12CreditInput(input.amount, input.currency);
     const body = { subject_type: input.subjectType, subject_id: input.subjectID, direction: input.direction, ...credit,
+      ...(input.platform ? { platform: input.platform } : {}),
       document_name: input.documentName.trim(), document_no: input.documentNo.trim(), file_id: input.fileID, ...flowFields(flowContext), expected_latest_version: String(input.expectedVersion), reason: input.reason.trim() };
     const row = await apiRequest<unknown>({ method: "POST", url: creditsURL, data: body, idempotency: { scope: creditsURL, payload: body, lifecycle } });
     assertF12WriteReceipt(row, { subjectType: input.subjectType, subjectID: input.subjectID, version: input.expectedVersion + 1 });

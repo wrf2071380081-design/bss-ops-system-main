@@ -3,6 +3,8 @@ import { assertContractId } from "../domain/contractId.ts";
 
 export type F12SubjectType = "SUPPLIER" | "CUSTOMER";
 export type F12CreditDirection = "SUPPLIER_TO_US" | "US_TO_CUSTOMER";
+/** 业务平台（v2 任务 02）：合同可多选，授信单选；与主体属性、资源部署节点都不是一回事。 */
+export type F12Platform = "CN" | "OVERSEAS";
 
 // Keep the pre-upload form check consistent with the F12 decimal(20,2) write contract.
 export function normalizeF12CreditInput(rawAmount: string, rawCurrency: string) {
@@ -21,6 +23,8 @@ export interface F12ContractRecord {
   source_flow_id?: string; source_module_key?: string; source_flow_revision?: number;
   /** Derived for display from trusted flow source + authenticated created_by; never accepted from the API input. */
   actual_operator_id?: string;
+  /** 适用业务平台（v2 任务 02）；空数组 = 未登记适用范围。 */
+  applies_to_platforms?: F12Platform[];
   signed_at: string | null; created_at: string; updated_at: string;
 }
 export interface F12CreditRecord {
@@ -30,9 +34,13 @@ export interface F12CreditRecord {
   source_flow_id?: string; source_module_key?: string; source_flow_revision?: number;
   /** Derived for display from trusted flow source + authenticated created_by; never accepted from the API input. */
   actual_operator_id?: string;
+  /** 适用业务平台（v2 任务 02）；缺省 = 历史未登记。 */
+  platform?: F12Platform;
 }
 export interface F12CurrentCredit {
   direction: F12CreditDirection; currency: string;
+  /** 该份授信的平台；同主体不同平台是**两份**授信，聚合键必须带上它。 */
+  platform?: F12Platform;
   status: "AVAILABLE" | "AMBIGUOUS_VERSION" | "INVALID_LEGACY_AMOUNT";
   latest_version?: number;
   record?: F12CreditRecord;
@@ -55,6 +63,25 @@ function timestamp(value: unknown, nullable = false): string | null {
 function version(value: unknown): number {
   if (!Number.isSafeInteger(value) || Number(value) < 1) throw new Error("合同/授信版本格式不正确。");
   return Number(value);
+}
+
+function platformOf(row: Record<string, unknown>): F12Platform | undefined {
+  const value = row.platform;
+  if (value === undefined || value === null || value === "") return undefined;
+  if (value !== "CN" && value !== "OVERSEAS") throw new Error("合同/授信适用平台格式不正确。");
+  return value;
+}
+
+function platformsOf(row: Record<string, unknown>): F12Platform[] | undefined {
+  const value = row.applies_to_platforms;
+  if (value === undefined || value === null) return undefined;
+  if (!Array.isArray(value) || value.length > 2) throw new Error("合同适用平台格式不正确。");
+  const out: F12Platform[] = [];
+  for (const item of value) {
+    if (item !== "CN" && item !== "OVERSEAS") throw new Error("合同适用平台取值不正确。");
+    if (!out.includes(item)) out.push(item);
+  }
+  return out;
 }
 
 function expectedDirection(subjectType: F12SubjectType): F12CreditDirection {
@@ -105,6 +132,7 @@ export function normalizeF12Contract(value: unknown, subjectType: F12SubjectType
     ...(createdBy ? { created_by: createdBy } : {}),
     ...flowSource(row, createdBy),
     ...(typeof row.is_latest === "boolean" ? { is_latest: row.is_latest } : {}),
+    ...(platformsOf(row) ? { applies_to_platforms: platformsOf(row) } : {}),
     signed_at: timestamp(row.signed_at, true), created_at: createdAt, updated_at: updatedAt };
 }
 
@@ -135,6 +163,7 @@ export function normalizeF12Credit(value: unknown, subjectType: F12SubjectType =
     ...(optionalText(row, "file_id") ? { file_id: optionalText(row, "file_id") } : {}),
     ...(optionalText(row, "reason") ? { reason: optionalText(row, "reason") } : {}),
     ...(createdBy ? { created_by: createdBy } : {}),
+    ...(platformOf(row) ? { platform: platformOf(row) } : {}),
     ...flowSource(row, createdBy) };
 }
 
@@ -156,17 +185,20 @@ export function normalizeF12Credits(value: unknown, pageNo: number, size: number
     const row = object(value);
     if (row.direction !== direction || typeof row.currency !== "string" || !/^[A-Z]{3}$/.test(row.currency) ||
         !["AVAILABLE", "AMBIGUOUS_VERSION", "INVALID_LEGACY_AMOUNT"].includes(String(row.status))) throw new Error("当前授信状态不正确。");
+    const platform = platformOf(row);
     const status = row.status as F12CurrentCredit["status"];
     const latestVersion = row.latest_version === undefined ? undefined : version(row.latest_version);
     if (status === "AVAILABLE") {
       const record = normalizeF12Credit(row.record, subjectType, expectedSubjectID);
       if (record.direction !== direction || record.currency !== row.currency || (latestVersion !== undefined && record.version !== latestVersion) || !new Decimal(record.amount).isPositive()) throw new Error("当前授信金额与维度不一致。");
-      return { direction, currency: row.currency, status, ...(latestVersion !== undefined ? { latest_version: latestVersion } : { latest_version: record.version }), record };
+      if (record.platform !== platform) throw new Error("当前授信平台与明细不一致。");
+      return { direction, currency: row.currency, ...(platform ? { platform } : {}), status, ...(latestVersion !== undefined ? { latest_version: latestVersion } : { latest_version: record.version }), record };
     }
     if (row.record !== undefined) throw new Error("异常版本不可附带当前授信金额。");
-    return { direction, currency: row.currency, status, ...(latestVersion !== undefined ? { latest_version: latestVersion } : {}) };
+    return { direction, currency: row.currency, ...(platform ? { platform } : {}), status, ...(latestVersion !== undefined ? { latest_version: latestVersion } : {}) };
   });
+  // 维度 = 方向 + 币种 + 平台：同主体国内/海外两份授信是合法并存，不能算「维度重复」。
   const dimensions = new Set<string>();
-  for (const row of current) { const key = `${row.direction}:${row.currency}`; if (dimensions.has(key)) throw new Error("当前授信维度重复。"); dimensions.add(key); }
+  for (const row of current) { const key = `${row.direction}:${row.currency}:${row.platform ?? ""}`; if (dimensions.has(key)) throw new Error("当前授信维度重复。"); dimensions.add(key); }
   return { ...rows, current };
 }

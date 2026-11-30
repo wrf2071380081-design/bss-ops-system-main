@@ -3,7 +3,7 @@ import { computed, onBeforeUnmount, reactive, ref, watch } from "vue";
 import { ElMessage } from "element-plus";
 import { f12SubjectRecordsApi } from "../../../api/f12SupplierRecords";
 import type { F12FlowWriteContext } from "../../../api/f12SupplierRecords";
-import type { F12ContractRecord, F12CreditRecord, F12CurrentCredit, F12SubjectType } from "../../../api/f12SupplierRecords.contract";
+import type { F12ContractRecord, F12CreditRecord, F12CurrentCredit, F12Platform, F12SubjectType } from "../../../api/f12SupplierRecords.contract";
 import { normalizeF12CreditInput } from "../../../api/f12SupplierRecords.contract";
 import type { F12ReadinessSnapshot } from "../../../api/f12Readiness.contract";
 import { ApiError } from "../../../domain/common";
@@ -46,8 +46,11 @@ const refreshedContract = ref<F12ContractRecord | null>(null);
 const contractFile = ref<File | null>(null), creditFile = ref<File | null>(null);
 const uploadedContractFile = ref<{ id: string; name: string } | null>(null), uploadedCreditFile = ref<{ id: string; name: string } | null>(null);
 const contractUploadLifecycle = ref(""), contractWriteLifecycle = ref(""), creditUploadLifecycle = ref(""), creditWriteLifecycle = ref(""), archiveWriteLifecycle = ref("");
-const contractForm = reactive({ amount: "", documentName: "", documentNo: "", reason: "" });
-const creditForm = reactive({ amount: "", currency: "CNY", documentName: "", documentNo: "", reason: "" });
+const contractForm = reactive({ amount: "", documentName: "", documentNo: "", reason: "", platforms: [] as F12Platform[] });
+// 授信平台必选但不预选（国内/海外二选一）；历史数据为空表示未登记，只能看不能猜。
+const creditForm = reactive({ amount: "", currency: "CNY", documentName: "", documentNo: "", reason: "", platform: "" as F12Platform | "" });
+const platformLabel = (value?: string) => value === "CN" ? "国内平台" : value === "OVERSEAS" ? "海外平台" : "未登记";
+const platformsLabel = (values?: F12Platform[]) => (values && values.length ? values.map(platformLabel).join(" + ") : "未登记");
 // 原型：币种不在表单里选，跟着主体走（国内人民币、海外美元），只在标签上体现。
 const currency = computed(() => (props.currency || "CNY").toUpperCase());
 const currencyText = computed(() => (currency.value === "USD" ? "美元 USD" : "人民币 CNY"));
@@ -177,7 +180,7 @@ function openCreateContract() {
   if (!canManage.value || saving.value || loading.value || error.value) return;
   contractError.value = ""; clearContractConflict();
   editingContract.value = null;
-  contractForm.amount = ""; contractForm.documentName = ""; contractForm.documentNo = ""; contractForm.reason = "";
+  contractForm.amount = ""; contractForm.documentName = ""; contractForm.documentNo = ""; contractForm.reason = ""; contractForm.platforms = [];
   contractFile.value = null; uploadedContractFile.value = null;
   contractUploadLifecycle.value = newLifecycle("contract-attachment"); contractWriteLifecycle.value = newLifecycle("contract-create"); contractDialog.value = true;
 }
@@ -186,6 +189,8 @@ function openReviseContract(row: F12ContractRecord) {
   contractError.value = ""; clearContractConflict();
   editingContract.value = row;
   contractForm.amount = ""; contractForm.documentName = row.document_name || ""; contractForm.documentNo = row.document_no || ""; contractForm.reason = "";
+  // 续版默认沿用上一版的适用范围（后端也会兜底继承，这里只是让界面如实显示）。
+  contractForm.platforms = [...(row.applies_to_platforms ?? [])];
   contractFile.value = null; uploadedContractFile.value = null;
   contractUploadLifecycle.value = newLifecycle("contract-attachment"); contractWriteLifecycle.value = newLifecycle("contract-revision"); contractDialog.value = true;
 }
@@ -225,7 +230,7 @@ function onCreditFileChange(event: Event) {
 function openCreditDialog() {
   if (!canManage.value || saving.value || loading.value || error.value) return;
   creditError.value = ""; clearCreditConflict();
-  creditForm.amount = ""; creditForm.currency = currency.value; creditForm.documentName = ""; creditForm.documentNo = ""; creditForm.reason = "";
+  creditForm.amount = ""; creditForm.currency = currency.value; creditForm.documentName = ""; creditForm.documentNo = ""; creditForm.reason = ""; creditForm.platform = "";
   creditFile.value = null; uploadedCreditFile.value = null;
   creditUploadLifecycle.value = newLifecycle("credit-attachment"); creditWriteLifecycle.value = newLifecycle("credit-version"); creditDialog.value = true;
 }
@@ -255,7 +260,7 @@ async function saveContract() {
   try {
     const fileID = await getContractFileID(snapshot);
     if (!fileID || !isCurrentSubject(snapshot)) return;
-    const input = { subjectType: snapshot.subjectType, subjectID: snapshot.subjectID, documentName: contractForm.documentName, documentNo: contractForm.documentNo, fileID, reason: contractReason() };
+    const input = { subjectType: snapshot.subjectType, subjectID: snapshot.subjectID, documentName: contractForm.documentName, documentNo: contractForm.documentNo, fileID, reason: contractReason(), appliesToPlatforms: [...contractForm.platforms] };
     if (editingContract.value) {
       await f12SubjectRecordsApi.reviseContract(editingContract.value.contract_key!, editingContract.value.version, input, lifecycle, snapshot.flowContext);
     } else {
@@ -371,7 +376,10 @@ async function refreshArchiveConflict() {
   }
 }
 
-function currentCredit(currency: string) { return currentCredits.value.find(row => row.currency === currency); }
+// 授信的唯一键是「币种 + 平台」：同主体国内/海外是两份，不能只按币种取。
+function currentCredit(currency: string, platform?: F12Platform | "") {
+  return currentCredits.value.find(row => row.currency === currency && (row.platform ?? "") === (platform ?? ""));
+}
 function creditStatusLabel(status: F12CurrentCredit["status"]) {
   if (status === "AVAILABLE") return "有效";
   if (status === "AMBIGUOUS_VERSION") return "版本不明确，需核对";
@@ -388,7 +396,8 @@ type MergedRow = {
   version: number; latest: boolean; versions: number;
   contract?: F12ContractRecord; credit?: F12CreditRecord;
 };
-const latestCreditVersion = (currency: string) => Math.max(0, ...credits.value.filter(row => row.currency === currency).map(row => row.version));
+const latestCreditVersion = (currency: string, platform?: F12Platform) =>
+  Math.max(0, ...credits.value.filter(row => row.currency === currency && (row.platform ?? "") === (platform ?? "")).map(row => row.version));
 const mergedRows = computed<MergedRow[]>(() => {
   const rows: MergedRow[] = [];
   for (const row of contracts.value) {
@@ -403,12 +412,12 @@ const mergedRows = computed<MergedRow[]>(() => {
   }
   for (const row of credits.value) {
     rows.push({
-      key: `credit-${row.id}`, kind: "CREDIT", name: `授信 · ${row.currency}`,
+      key: `credit-${row.id}`, kind: "CREDIT", name: `授信 · ${row.currency}${row.platform ? ` · ${platformLabel(row.platform)}` : ""}`,
       documentName: row.document_name || "credit.pdf", documentNo: row.document_no || "—",
       quota: creditAmount(row), createdAt: row.created_at, operator: row.created_by || "—",
       note: row.reason || "未记录", fileID: row.file_id, version: row.version,
-      latest: row.version === latestCreditVersion(row.currency),
-      versions: credits.value.filter(item => item.currency === row.currency).length,
+      latest: row.version === latestCreditVersion(row.currency, row.platform),
+      versions: credits.value.filter(item => item.currency === row.currency && (item.platform ?? "") === (row.platform ?? "")).length,
       credit: row,
     });
   }
@@ -419,7 +428,9 @@ const historyRows = computed(() => {
   const target = historyTarget.value;
   if (!target) return [] as MergedRow[];
   return mergedRows.value.filter(row => row.kind === target.kind &&
-    (target.kind === "CONTRACT" ? (row.contract?.document_no || row.contract?.id) === (target.contract?.document_no || target.contract?.id) : row.credit?.currency === target.credit?.currency));
+    (target.kind === "CONTRACT"
+      ? (row.contract?.document_no || row.contract?.id) === (target.contract?.document_no || target.contract?.id)
+      : row.credit?.currency === target.credit?.currency && (row.credit?.platform ?? "") === (target.credit?.platform ?? "")));
 });
 function openHistory(row: MergedRow) { historyTarget.value = row; }
 function createFromMenu(command: string) {
@@ -463,10 +474,13 @@ async function saveCreditVersion() {
   if (!creditForm.documentName.trim() || !creditForm.documentNo.trim() || !creditForm.amount.trim()) {
     creditError.value = "请填写资料名称、资料编号和授信额度。"; return;
   }
+  // 平台必选：同主体国内/海外是两份独立授信，选错平台会建到错误维度上。
+  if (!creditForm.platform) { creditError.value = "请选择适用业务平台（国内/海外）。"; return; }
   let credit: ReturnType<typeof normalizeF12CreditInput>;
   try { credit = normalizeF12CreditInput(creditForm.amount, creditForm.currency); }
   catch (value) { creditError.value = value instanceof Error ? value.message : "请检查额度和币种。"; return; }
-  const existing = currentCredit(credit.currency);
+  const platform = creditForm.platform;
+  const existing = currentCredit(credit.currency, platform);
   if (existing?.status === "AMBIGUOUS_VERSION") { creditError.value = "当前维度存在重复版本，需先核对历史记录后再维护。"; return; }
   const snapshot = captureSubject();
   const uploadLifecycle = creditUploadLifecycle.value;
@@ -482,6 +496,7 @@ async function saveCreditVersion() {
     if (!isCurrentSubject(snapshot)) return;
     const direction = snapshot.subjectType === "CUSTOMER" ? "US_TO_CUSTOMER" : "SUPPLIER_TO_US";
     await f12SubjectRecordsApi.addCreditVersion({ subjectType: snapshot.subjectType, subjectID: snapshot.subjectID, direction, ...credit,
+      platform,
       documentName: creditForm.documentName, documentNo: creditForm.documentNo, fileID: uploadedCreditFile.value.id, expectedVersion: existing?.latest_version ?? existing?.record?.version ?? 0, reason: creditReason() }, writeLifecycle, snapshot.flowContext);
     if (!isCurrentSubject(snapshot)) return;
     creditDialog.value = false; creditPage.value = 1; emit("changed"); await load();
@@ -503,14 +518,14 @@ async function refreshCreditConflict() {
   if (!isCurrentSubject(snapshot)) return;
   if (error.value) { creditError.value = `刷新失败：${error.value}；授信草稿及附件均保留。`; return; }
   const currency = creditForm.currency.trim().toUpperCase();
-  const latest = currentCredit(currency);
+  const latest = currentCredit(currency, creditForm.platform);
   if (latest?.status === "AMBIGUOUS_VERSION") {
     creditConflictReady.value = false;
     creditError.value = "刷新后仍发现重复授信版本，不能自动重试；请先核对历史记录。";
     return;
   }
   const version = latest?.latest_version ?? latest?.record?.version ?? 0;
-  creditError.value = `已刷新 ${currency} 当前版本（V${version}）；授信草稿及已上传附件均保留。核对后可重试。`;
+  creditError.value = `已刷新 ${currency} · ${platformLabel(creditForm.platform || undefined)} 当前版本（V${version}）；授信草稿及已上传附件均保留。核对后可重试。`;
   creditWriteLifecycle.value = newLifecycle("credit-version");
   if (props.flowContext) {
     emit("refresh-flow-context");
@@ -612,6 +627,7 @@ onBeforeUnmount(() => { ++sequence; ++subjectEpoch; request?.abort(); });
         <el-table-column prop="document_no" label="合同编号" min-width="140"><template #default="{ row }">{{ row.document_no || "—" }}</template></el-table-column>
         <el-table-column label="版本" width="110"><template #default="{ row }">V{{ row.version }}<span v-if="row.is_latest === true" class="latest-version">当前版本</span><span v-else-if="row.is_latest === false" class="historical-version">历史版本</span></template></el-table-column>
         <el-table-column label="状态" width="100"><template #default="{ row }">{{ row.status === "ARCHIVED" ? "已归档" : "办理中" }}</template></el-table-column>
+        <el-table-column label="适用平台" min-width="130"><template #default="{ row }">{{ platformsLabel(row.applies_to_platforms) }}</template></el-table-column>
         <el-table-column label="附件" min-width="140"><template #default="{ row }"><el-button v-if="canDownloadAttachment && row.file_id" link type="primary" :loading="downloading === row.file_id" @click="downloadFile(row.file_id, 'CONTRACT', row.document_name || 'contract.pdf')">下载 {{ row.has_attachment ? "附件" : "" }}</el-button><span v-else>{{ row.has_attachment ? "旧附件暂不可下载" : "未关联" }}</span></template></el-table-column>
         <el-table-column prop="created_by" :label="subjectType === 'SUPPLIER' ? '操作人' : '登记人ID'" width="100"><template #default="{ row }">{{ row.created_by || "—" }}</template></el-table-column>
         <el-table-column v-if="subjectType !== 'SUPPLIER'" label="实际办理人ID" width="120"><template #default="{ row }">{{ row.actual_operator_id || "—" }}</template></el-table-column>
@@ -623,8 +639,9 @@ onBeforeUnmount(() => { ++sequence; ++subjectEpoch; request?.abort(); });
       <el-pagination v-if="contractTotal > historyPageSize" class="history-pagination contract-history-pagination" :current-page="contractPage" :page-size="historyPageSize" :total="contractTotal" layout="total, prev, pager, next" :disabled="loading" @current-change="changeContractPage" />
 
       <h4>当前授信</h4>
-      <el-table :data="currentCredits" row-key="currency" size="small" empty-text="未登记授信">
+      <el-table :data="currentCredits" :row-key="(row: F12CurrentCredit) => `${row.currency}-${row.platform ?? ''}`" size="small" empty-text="未登记授信">
         <el-table-column prop="currency" label="币种" width="100" />
+        <el-table-column label="适用平台" width="120"><template #default="{ row }">{{ platformLabel(row.platform) }}</template></el-table-column>
         <el-table-column label="方向" min-width="140"><template #default="{ row }">{{ row.direction === "SUPPLIER_TO_US" ? "供应商 → 我方" : "我方 → 客户" }}</template></el-table-column>
         <el-table-column label="额度" min-width="160"><template #default="{ row }">{{ creditAmount(row.record) }}</template></el-table-column>
         <el-table-column label="状态" min-width="180"><template #default="{ row }">{{ creditStatusLabel(row.status) }}</template></el-table-column>
@@ -635,6 +652,7 @@ onBeforeUnmount(() => { ++sequence; ++subjectEpoch; request?.abort(); });
       <el-table :data="credits" row-key="id" size="small" empty-text="暂无授信记录">
         <el-table-column label="额度" min-width="150"><template #default="{ row }">{{ creditAmount(row) }}</template></el-table-column>
         <el-table-column label="方向" min-width="140"><template #default="{ row }">{{ row.direction === "SUPPLIER_TO_US" ? "供应商 → 我方" : "我方 → 客户" }}</template></el-table-column>
+        <el-table-column label="适用平台" width="120"><template #default="{ row }">{{ platformLabel(row.platform) }}</template></el-table-column>
         <el-table-column prop="document_name" label="依据名称" min-width="150"><template #default="{ row }">{{ row.document_name || "旧结构未记录名称" }}</template></el-table-column>
         <el-table-column prop="document_no" label="依据编号" min-width="130"><template #default="{ row }">{{ row.document_no || "—" }}</template></el-table-column>
         <el-table-column prop="version" label="版本" width="80" />
@@ -679,6 +697,12 @@ onBeforeUnmount(() => { ++sequence; ++subjectEpoch; request?.abort(); });
           <el-form-item label="资料名称"><el-input v-model="contractForm.documentName" maxlength="128" :disabled="saving" aria-label="资料名称" /></el-form-item>
           <el-form-item label="资料编号"><el-input v-model="contractForm.documentNo" maxlength="128" :disabled="saving" aria-label="资料编号" /></el-form-item>
           <el-form-item :label="`授信额度（${currencyText}），合同可留空`"><el-input v-model="contractForm.amount" inputmode="decimal" :disabled="saving" aria-label="授信额度" /></el-form-item>
+          <el-form-item label="适用业务平台">
+            <el-select v-model="contractForm.platforms" multiple collapse-tags placeholder="可多选，不选表示未登记" :disabled="saving" aria-label="适用业务平台">
+              <el-option label="国内平台" value="CN" /><el-option label="海外平台" value="OVERSEAS" />
+            </el-select>
+            <small>与主体属性、资源部署节点是三个概念：一个主体可同时适用两个平台。</small>
+          </el-form-item>
           <el-form-item label="附件上传">
             <input class="f12-file" type="file" accept=".pdf,.png,.jpg,.jpeg" :disabled="saving || loading" @change="onContractFileChange">
             <small>2 MB 以内；{{ uploadedContractFile?.name || contractFile?.name || (editingContract?.file_id ? '不选新文件则沿用本版本附件' : '首次登记必须上传附件') }}</small>
@@ -698,6 +722,12 @@ onBeforeUnmount(() => { ++sequence; ++subjectEpoch; request?.abort(); });
           <el-form-item label="资料名称"><el-input v-model="creditForm.documentName" maxlength="128" :disabled="saving" aria-label="资料名称" /></el-form-item>
           <el-form-item label="资料编号"><el-input v-model="creditForm.documentNo" maxlength="128" :disabled="saving" aria-label="资料编号" /></el-form-item>
           <el-form-item :label="`授信额度（${currencyText}）`"><el-input v-model="creditForm.amount" inputmode="decimal" placeholder="正数，最多两位小数" :disabled="saving" aria-label="授信额度" /></el-form-item>
+          <el-form-item label="适用业务平台">
+            <el-select v-model="creditForm.platform" placeholder="必选：国内平台 / 海外平台" :disabled="saving" aria-label="适用业务平台">
+              <el-option label="国内平台" value="CN" /><el-option label="海外平台" value="OVERSEAS" />
+            </el-select>
+            <small>同一平台只有一份授信；已有额度请走续版，换平台请新建。</small>
+          </el-form-item>
           <el-form-item label="附件上传">
             <input class="f12-file" type="file" accept=".pdf,.png,.jpg,.jpeg" :disabled="saving || loading" @change="onCreditFileChange">
             <small>2 MB 以内；{{ uploadedCreditFile?.name || creditFile?.name || '每个授信版本都需提供对应依据附件' }}</small>

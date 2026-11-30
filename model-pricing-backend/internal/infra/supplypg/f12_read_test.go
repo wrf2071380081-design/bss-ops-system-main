@@ -76,11 +76,14 @@ func TestF12LatestCreditQueryReusesFilterBindings(t *testing.T) {
 	q := supply.F12CreditQuery{SubjectType: "SUPPLIER", SubjectID: "21", Direction: "SUPPLIER_TO_US", Currency: "CNY", AsOf: &cutoff}
 	where, args := f12CreditWhere(q)
 	query, gotArgs := f12LatestCreditQuery(`"public"."credit_line"`, where, args, "")
+	// v2 任务 02：同主体可有多平台授信，最新版分组必须带上 COALESCE(platform,'')，
+	// 否则国内/海外两份会被当成同一份的重复版本。
 	wantQuery := `SELECT c.id::text,c.subject_type,c.subject_id::text,c.direction,c.amount::text,c.currency,c.version,c.effective_at,c.created_at
 FROM "public"."credit_line" c JOIN (
- SELECT direction,currency,MAX(version) AS version FROM "public"."credit_line" c WHERE c.subject_type=$1 AND c.subject_id=$2 AND c.direction=$3 AND c.currency=$4 AND c.created_at <= $5 GROUP BY direction,currency
-) current ON current.direction=c.direction AND current.currency=c.currency AND current.version=c.version
-WHERE c.subject_type=$1 AND c.subject_id=$2 AND c.direction=$3 AND c.currency=$4 AND c.created_at <= $5 ORDER BY c.direction,c.currency,c.id`
+ SELECT direction,currency,COALESCE(platform,'') AS platform,MAX(version) AS version FROM "public"."credit_line" c WHERE c.subject_type=$1 AND c.subject_id=$2 AND c.direction=$3 AND c.currency=$4 AND c.created_at <= $5 GROUP BY direction,currency,COALESCE(platform,'')
+) current ON current.direction=c.direction AND current.currency=c.currency
+        AND COALESCE(c.platform,'')=current.platform AND current.version=c.version
+WHERE c.subject_type=$1 AND c.subject_id=$2 AND c.direction=$3 AND c.currency=$4 AND c.created_at <= $5 ORDER BY c.direction,c.currency,COALESCE(c.platform,''),c.id`
 	if query != wantQuery {
 		t.Fatalf("latest credit query changed unexpectedly:\n%s", query)
 	}

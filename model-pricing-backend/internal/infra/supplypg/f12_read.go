@@ -222,9 +222,10 @@ func f12CreditProjection(columns map[string]bool) string {
 func f12LatestCreditQuery(table, where string, args []any, metadata string) (string, []any) {
 	query := `SELECT c.id::text,c.subject_type,c.subject_id::text,c.direction,c.amount::text,c.currency,c.version,c.effective_at,c.created_at` + metadata + `
 FROM ` + table + ` c JOIN (
- SELECT direction,currency,MAX(version) AS version FROM ` + table + ` c WHERE ` + where + ` GROUP BY direction,currency
-) current ON current.direction=c.direction AND current.currency=c.currency AND current.version=c.version
-WHERE ` + where + ` ORDER BY c.direction,c.currency,c.id`
+ SELECT direction,currency,COALESCE(platform,'') AS platform,MAX(version) AS version FROM ` + table + ` c WHERE ` + where + ` GROUP BY direction,currency,COALESCE(platform,'')
+) current ON current.direction=c.direction AND current.currency=c.currency
+        AND COALESCE(c.platform,'')=current.platform AND current.version=c.version
+WHERE ` + where + ` ORDER BY c.direction,c.currency,COALESCE(c.platform,''),c.id`
 	// The same predicate and placeholders appear in both SELECT scopes, so one
 	// binding list serves both occurrences.
 	return query, append([]any(nil), args...)

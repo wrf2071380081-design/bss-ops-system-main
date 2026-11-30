@@ -72,8 +72,10 @@ type F12CreditRecord struct {
 }
 
 type F12CurrentCredit struct {
-	Direction     string           `json:"direction"`
-	Currency      string           `json:"currency"`
+	Direction string `json:"direction"`
+	Currency  string `json:"currency"`
+	// Platform 是该份授信的适用业务平台（CN/OVERSEAS）；空串 = 历史未登记。
+	Platform      string           `json:"platform,omitempty"`
 	Status        string           `json:"status"`
 	LatestVersion uint64           `json:"latest_version"`
 	Record        *F12CreditRecord `json:"record,omitempty"`
@@ -185,7 +187,13 @@ func f12CreditDirection(subjectType string) string {
 	}
 }
 
-func f12CreditDimension(row *F12CreditRecord) string { return row.Direction + "\x00" + row.Currency }
+// f12CreditDimension 是「一份授信」的身份：方向 + 币种 + 适用平台。
+//
+// v2 任务 02 起同一主体可以有两份授信（国内平台 + 海外平台），
+// 只按方向+币种分组会把它们误判成同一份的版本冲突（AMBIGUOUS_VERSION）。
+func f12CreditDimension(row *F12CreditRecord) string {
+	return row.Direction + "\x00" + row.Currency + "\x00" + row.Platform
+}
 
 func (r *F12Reader) ListCredits(ctx context.Context, q F12CreditQuery) (*F12CreditPage, error) {
 	if r == nil || r.store == nil {
@@ -257,7 +265,7 @@ func (r *F12Reader) ListCredits(ctx context.Context, q F12CreditQuery) (*F12Cred
 	for _, key := range keys {
 		candidates := groups[key]
 		row := candidates[0]
-		projection := &F12CurrentCredit{Direction: row.Direction, Currency: row.Currency, LatestVersion: row.Version}
+		projection := &F12CurrentCredit{Direction: row.Direction, Currency: row.Currency, Platform: row.Platform, LatestVersion: row.Version}
 		switch {
 		case len(candidates) > 1:
 			projection.Status = "AMBIGUOUS_VERSION"
