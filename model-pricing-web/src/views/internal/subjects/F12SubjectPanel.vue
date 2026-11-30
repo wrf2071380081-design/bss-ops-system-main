@@ -393,6 +393,8 @@ const isMerged = computed(() => props.layout === "merged");
 type MergedRow = {
   key: string; kind: "CONTRACT" | "CREDIT"; name: string; documentName: string; documentNo: string;
   quota: string; createdAt: string; operator: string; note: string; fileID?: string;
+  /** 适用业务平台文案；空值统一显示「未登记」，不允许留白（否则看起来像漏填）。 */
+  platform: string;
   version: number; latest: boolean; versions: number;
   contract?: F12ContractRecord; credit?: F12CreditRecord;
 };
@@ -406,6 +408,7 @@ const mergedRows = computed<MergedRow[]>(() => {
       documentName: row.document_name || "contract.pdf", documentNo: row.document_no || "—", quota: "—",
       createdAt: row.created_at, operator: row.created_by || "—", note: row.reason || "未记录",
       fileID: row.file_id, version: row.version, latest: row.is_latest === true,
+      platform: platformsLabel(row.applies_to_platforms),
       versions: contracts.value.filter(item => (item.document_no || item.id) === (row.document_no || row.id)).length,
       contract: row,
     });
@@ -416,6 +419,7 @@ const mergedRows = computed<MergedRow[]>(() => {
       documentName: row.document_name || "credit.pdf", documentNo: row.document_no || "—",
       quota: creditAmount(row), createdAt: row.created_at, operator: row.created_by || "—",
       note: row.reason || "未记录", fileID: row.file_id, version: row.version,
+      platform: platformLabel(row.platform),
       latest: row.version === latestCreditVersion(row.currency, row.platform),
       versions: credits.value.filter(item => item.currency === row.currency && (item.platform ?? "") === (row.platform ?? "")).length,
       credit: row,
@@ -600,6 +604,7 @@ onBeforeUnmount(() => { ++sequence; ++subjectEpoch; request?.abort(); });
         <el-table :data="mergedRows" row-key="key" size="small" empty-text="暂无合同或授信记录">
           <el-table-column label="类型／名称" min-width="180"><template #default="{ row }">{{ row.name }}<span v-if="row.version > 1" class="merged-version">V{{ row.version }}</span></template></el-table-column>
           <el-table-column label="资料编号" min-width="170"><template #default="{ row }">{{ row.documentNo }}</template></el-table-column>
+          <el-table-column label="适用平台" min-width="130"><template #default="{ row }">{{ row.platform }}</template></el-table-column>
           <el-table-column label="授信额度" min-width="120"><template #default="{ row }">{{ row.quota }}</template></el-table-column>
           <el-table-column label="时间" min-width="150"><template #default="{ row }">{{ formatDate(row.createdAt) }}</template></el-table-column>
           <el-table-column label="操作人" min-width="100"><template #default="{ row }">{{ row.operator }}</template></el-table-column>
