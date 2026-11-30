@@ -453,6 +453,109 @@ func (t *supplierTransaction) StaffActive(ctx context.Context, id string) (bool,
 	return active, err
 }
 
+// CurrentBuyer 读最新归属；没有任何流水时返回空串（首次补分配的场景，不是错误）。
+func (t *supplierTransaction) CurrentBuyer(ctx context.Context, supplierID string) (string, error) {
+	if t == nil || t.tx == nil || !modelIdentity(supplierID) {
+		return "", supply.ErrDependencyUnavailable
+	}
+	current, _, err := t.store.supplierBuyerChain(ctx, t.tx, supplierID)
+	if err != nil {
+		return "", err
+	}
+	return current, nil
+}
+
+// AppendBuyerAssignment 只追加一条归属变更流水。assignment_log 是流水表：
+// 最新归属按 ORDER BY id DESC 读，历史行永不改写。
+func (t *supplierTransaction) AppendBuyerAssignment(ctx context.Context, supplierID, oldBuyer, newBuyer, changedBy string, at time.Time) error {
+	if t == nil || t.tx == nil || !modelIdentity(supplierID) || !modelIdentity(newBuyer) || !modelIdentity(changedBy) || at.IsZero() {
+		return supply.ErrDependencyUnavailable
+	}
+	if oldBuyer != "" && !modelIdentity(oldBuyer) {
+		return supply.ErrReadContract
+	}
+	_, err := t.tx.ExecContext(ctx, `INSERT INTO `+t.store.table("assignment_log")+` (entity_type,entity_id,field,old_staff_id,new_staff_id,changed_by,changed_at) VALUES('supplier',$1,'buyer_id',NULLIF($2,'')::bigint,$3,$4,$5)`, supplierID, oldBuyer, newBuyer, changedBy, at)
+	return err
+}
+
+// AdvanceSupplierRevision 只推进 revision/updated_at/updated_by，并登记 staged
+// 供审计快照比对。归属不在 supplier 表上，所以这里不写任何档案字段——
+// 与 UpdateSupplier 的「Data 必须变」相反，这里正是「Data 不变、只有归属变」的通道。
+func (t *supplierTransaction) AdvanceSupplierRevision(ctx context.Context, input *supply.Supplier, expected uint64, actorID string) error {
+	if t == nil || t.tx == nil || t.current == nil || t.staged != nil || input == nil || !modelIdentity(actorID) {
+		return supply.ErrRevisionConflict
+	}
+	if input.ID != t.current.ID || expected != t.current.Revision || input.Revision != expected+1 || input.Revision > math.MaxInt64 {
+		return supply.ErrRevisionConflict
+	}
+	if input.BuyerID == t.current.BuyerID || !modelIdentity(input.BuyerID) {
+		return supply.ErrReadContract
+	}
+	if !reflect.DeepEqual(input.Data, t.current.Data) || !reflect.DeepEqual(input.Aliases, t.current.Aliases) ||
+		input.Status != t.current.Status || input.Established != t.current.Established || !input.CreatedAt.Equal(t.current.CreatedAt) {
+		return supply.ErrReadContract
+	}
+	// supplier 表没有 revision 列：修订号来自 operation_log 快照（verifySupplierAuditSnapshot
+	// 会把它回填到 profile.Revision）。这里只推 updated_at/updated_by，并用 updated_at 做
+	// 乐观锁——归属变更不该改任何档案字段。
+	result, err := t.tx.ExecContext(ctx, `UPDATE `+t.store.table("supplier")+` SET updated_at=$2,updated_by=$3 WHERE id=$1 AND updated_at=$4`,
+		input.ID, input.UpdatedAt, actorID, t.current.UpdatedAt)
+	if err != nil {
+		return err
+	}
+	affected, err := result.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if affected != 1 {
+		return supply.ErrRevisionConflict
+	}
+	staged := input.Clone()
+	staged.AuditStatus = ""
+	t.staged = staged
+	return nil
+}
+
+// BuyerNames 批量取内部员工姓名，供「归属采购人」列展示。
+// 只查 internal_staff，不掺权限判断；非法 id 直接忽略（历史脏数据不该炸整页）。
+func (s *SupplierStore) BuyerNames(ctx context.Context, ids []string) (map[string]string, error) {
+	out := map[string]string{}
+	if s == nil || s.db == nil {
+		return nil, supply.ErrDependencyUnavailable
+	}
+	clean := make([]string, 0, len(ids))
+	seen := map[string]struct{}{}
+	for _, id := range ids {
+		if !modelIdentity(id) {
+			continue
+		}
+		if _, ok := seen[id]; ok {
+			continue
+		}
+		seen[id] = struct{}{}
+		clean = append(clean, id)
+	}
+	if len(clean) == 0 {
+		return out, nil
+	}
+	rows, err := s.db.QueryContext(ctx, `SELECT id::text,name FROM `+s.table("internal_staff")+` WHERE id = ANY($1::bigint[])`, clean)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var id, name string
+		if err := rows.Scan(&id, &name); err != nil {
+			return nil, err
+		}
+		out[id] = name
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
 func (t *supplierTransaction) AppendSupplierOperation(ctx context.Context, op supply.SupplierOperation) error {
 	if t == nil || t.tx == nil || t.logged || op.EntityType != "supplier" || !modelIdentity(op.EntityID) || !modelIdentity(op.ActorID) || op.Reason == "" || op.RequestID == "" || op.OccurredAt.IsZero() || op.After == nil || op.After.ID != op.EntityID {
 		return supply.ErrReadContract
@@ -779,29 +882,41 @@ func (s *SupplierStore) supplierAliases(ctx context.Context, tx *sql.Tx, supplie
 }
 
 func (s *SupplierStore) currentSupplierBuyer(ctx context.Context, tx *sql.Tx, id string) (string, error) {
-	rows, err := tx.QueryContext(ctx, `SELECT old_staff_id::text,new_staff_id::text,changed_by::text FROM `+s.table("assignment_log")+` WHERE entity_type='supplier' AND entity_id=$1 AND field='buyer_id' ORDER BY id`, id)
+	current, found, err := s.supplierBuyerChain(ctx, tx, id)
 	if err != nil {
 		return "", err
 	}
-	defer rows.Close()
-	var current string
-	for rows.Next() {
-		var old, next, changedBy sql.NullString
-		if err := rows.Scan(&old, &next, &changedBy); err != nil {
-			return "", err
-		}
-		if (current == "" && old.Valid) || (current != "" && (!old.Valid || old.String != current)) || !next.Valid || !changedBy.Valid || !modelIdentity(next.String) || !modelIdentity(changedBy.String) {
-			return "", supply.ErrReadContract
-		}
-		current = next.String
-	}
-	if err := rows.Err(); err != nil {
-		return "", err
-	}
-	if current == "" {
+	// 读档口径保持原样：没有流水 = 审计链不完整，由调用方降级为 INCOMPLETE。
+	if !found {
 		return "", supply.ErrReadContract
 	}
 	return current, nil
+}
+
+// supplierBuyerChain 读最新归属（assignment_log 只追加，最新 = ORDER BY id DESC），
+// 并逐条校验链条自洽。found=false 表示一条流水都没有——是否算错误由调用方决定：
+// 读档算不完整，变更归属时则允许「首次补分配」。
+func (s *SupplierStore) supplierBuyerChain(ctx context.Context, tx *sql.Tx, id string) (current string, found bool, err error) {
+	rows, err := tx.QueryContext(ctx, `SELECT old_staff_id::text,new_staff_id::text,changed_by::text FROM `+s.table("assignment_log")+` WHERE entity_type='supplier' AND entity_id=$1 AND field='buyer_id' ORDER BY id`, id)
+	if err != nil {
+		return "", false, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var old, next, changedBy sql.NullString
+		if err := rows.Scan(&old, &next, &changedBy); err != nil {
+			return "", false, err
+		}
+		if (current == "" && old.Valid) || (current != "" && (!old.Valid || old.String != current)) || !next.Valid || !changedBy.Valid || !modelIdentity(next.String) || !modelIdentity(changedBy.String) {
+			return "", false, supply.ErrReadContract
+		}
+		current = next.String
+		found = true
+	}
+	if err := rows.Err(); err != nil {
+		return "", false, err
+	}
+	return current, found, nil
 }
 
 // ListQualifications returns only display metadata and the presence of an

@@ -14,6 +14,7 @@ import (
 	"github.com/gin-gonic/gin"
 	"model_bss/internal/api/middleware"
 	"model_bss/internal/domain/supply"
+	"model_bss/pkg/apperr"
 	"model_bss/pkg/perm"
 	"model_bss/pkg/response"
 )
@@ -46,8 +47,11 @@ type supplierQualificationUpdateRequest struct {
 }
 
 type supplySupplierDTO struct {
-	ID                 string   `json:"id"`
+	ID string `json:"id"`
+	// BuyerID 是归属采购人的 internal_staff.id；BuyerName 由后端 JOIN 出来，
+	// 前端别再拿 ID 自己猜名字（v2 任务 06）。
 	BuyerID            string   `json:"buyer_id"`
+	BuyerName          string   `json:"buyer_name"`
 	Name               string   `json:"name"`
 	Aliases            []string `json:"aliases"`
 	AliasesSupported   bool     `json:"aliases_supported"`
@@ -131,7 +135,7 @@ func supplyCanEditSupplier(c *gin.Context) bool {
 	return slices.Contains(op.Perms, perm.M3Edit)
 }
 
-func supplierDTO(profile *supply.Supplier, actor string, canMaintain bool, aliasesSupported bool) supplySupplierDTO {
+func supplierDTO(profile *supply.Supplier, actor string, canMaintain bool, aliasesSupported bool, buyerName string) supplySupplierDTO {
 	aliases := append([]string{}, profile.Aliases...)
 	// 编辑入口只看「是不是归属采购人 / 有没有 M3:E 维护授权」，不再看审计链完整度。
 	// 审计不完整（自助注册、历史数据）时 revision 不可信，保存走「重建基线」通道
@@ -139,7 +143,7 @@ func supplierDTO(profile *supply.Supplier, actor string, canMaintain bool, alias
 	// 因此这里不能因为 audit_status 就把入口关掉（2026-11-23 业务确认）。
 	canEdit := actor == profile.BuyerID || canMaintain
 	return supplySupplierDTO{
-		ID: profile.ID, BuyerID: profile.BuyerID, Name: profile.Data.Name,
+		ID: profile.ID, BuyerID: profile.BuyerID, BuyerName: buyerName, Name: profile.Data.Name,
 		Aliases: aliases, AliasesSupported: aliasesSupported,
 		Region: profile.Data.Region, RegistrationNo: profile.Data.RegistrationNo,
 		Contact: profile.Data.Contact, Phone: profile.Data.Phone,
@@ -187,9 +191,19 @@ func (h *supplySupplierHandler) list(c *gin.Context) {
 		supplyHTTPError(c, err)
 		return
 	}
+	// 归属采购人姓名：整页一次批量查，别每行一条 SQL。
+	buyerIDs := make([]string, 0, len(result.List))
+	for i := range result.List {
+		buyerIDs = append(buyerIDs, result.List[i].BuyerID)
+	}
+	buyerNames, err := h.reader.BuyerNames(c.Request.Context(), buyerIDs)
+	if err != nil {
+		supplyHTTPError(c, err)
+		return
+	}
 	dto := supplySupplierPageDTO{List: make([]supplySupplierDTO, 0, len(result.List)), Total: result.Total, Page: result.Page, Size: result.Size, AliasesSupported: aliasesSupported}
 	for i := range result.List {
-		dto.List = append(dto.List, supplierDTO(&result.List[i], supplyActor(c), supplyCanEditSupplier(c), aliasesSupported))
+		dto.List = append(dto.List, supplierDTO(&result.List[i], supplyActor(c), supplyCanEditSupplier(c), aliasesSupported, buyerNames[result.List[i].BuyerID]))
 	}
 	response.Success(c, dto)
 }
@@ -218,7 +232,12 @@ func (h *supplySupplierHandler) get(c *gin.Context) {
 		supplyHTTPError(c, err)
 		return
 	}
-	response.Success(c, supplierDTO(profile, supplyActor(c), supplyCanEditSupplier(c), aliasesSupported))
+	names, err := h.reader.BuyerNames(c.Request.Context(), []string{profile.BuyerID})
+	if err != nil {
+		supplyHTTPError(c, err)
+		return
+	}
+	response.Success(c, supplierDTO(profile, supplyActor(c), supplyCanEditSupplier(c), aliasesSupported, names[profile.BuyerID]))
 }
 
 func (h *supplySupplierHandler) qualifications(c *gin.Context) {
@@ -530,6 +549,61 @@ func (h *supplySupplierHandler) update(c *gin.Context) {
 	h.result(c, profile)
 }
 
+type supplyBuyerChangeRequest struct {
+	StaffID string `json:"staff_id"`
+	Reason  string `json:"reason"`
+}
+
+type supplyBuyerChangeDTO struct {
+	BuyerID   string `json:"buyer_id"`
+	BuyerName string `json:"buyer_name"`
+	Revision  uint64 `json:"revision,string"`
+}
+
+// changeBuyer 变更归属采购人（POST /supplier-entities/:id/buyer）。
+//
+// 权限口径：**仅 PLATFORM_ADMIN**。理由：归属变更等于「把这个主体派给谁」，
+// 属于管理动作；如果放开给当前归属人（转交），一旦误转就没人能改回来——
+// 当前归属人自己无权再改，只有超管能救。本批按最小面实现，产品若要「可转交」再单独放开。
+func (h *supplySupplierHandler) changeBuyer(c *gin.Context) {
+	if !h.ready(c) {
+		return
+	}
+	op := middleware.OperatorFrom(c)
+	if op == nil || !perm.AnyRoleCan(op.Roles, func(code string) bool { return code == perm.RolePlatformAdmin }) {
+		response.Error(c, apperr.New(apperr.ErrForbidden.Code, "仅平台管理员可以变更归属采购人", apperr.ErrForbidden.Status))
+		return
+	}
+	id := c.Param("id")
+	if _, err := planPositiveID(id); err != nil {
+		supplyHTTPError(c, err)
+		return
+	}
+	var req supplyBuyerChangeRequest
+	if err := decodeSupplyRequest(c, &req, []string{"staff_id", "reason"}); err != nil {
+		supplyHTTPError(c, err)
+		return
+	}
+	meta, err := supplyWriteMeta(c, strings.TrimSpace(req.Reason))
+	if err != nil {
+		supplyHTTPError(c, err)
+		return
+	}
+	updated, err := h.writer.ChangeBuyer(c.Request.Context(), meta, id, strings.TrimSpace(req.StaffID))
+	if err != nil {
+		supplyHTTPError(c, err)
+		return
+	}
+	names, err := h.reader.BuyerNames(c.Request.Context(), []string{updated.BuyerID})
+	if err != nil {
+		supplyHTTPError(c, err)
+		return
+	}
+	dto := supplyBuyerChangeDTO{BuyerID: updated.BuyerID, BuyerName: names[updated.BuyerID], Revision: updated.Revision}
+	middleware.SetIdempotencyResult(c, dto)
+	response.Success(c, dto)
+}
+
 // planRevisionToken 解析档案保存携带的修订号，允许 0 表示「档案链不可信，按重建基线处理」。
 // 其余口径与 planPositiveID 一致：必须是规范化的十进制串。
 func planRevisionToken(value string) (uint64, error) {
@@ -551,7 +625,12 @@ func (h *supplySupplierHandler) result(c *gin.Context, profile *supply.Supplier)
 		supplyHTTPError(c, err)
 		return
 	}
-	dto := supplierDTO(profile, supplyActor(c), supplyCanEditSupplier(c), aliasesSupported)
+	names, err := h.reader.BuyerNames(c.Request.Context(), []string{profile.BuyerID})
+	if err != nil {
+		supplyHTTPError(c, err)
+		return
+	}
+	dto := supplierDTO(profile, supplyActor(c), supplyCanEditSupplier(c), aliasesSupported, names[profile.BuyerID])
 	if _, err := strconv.ParseInt(dto.ID, 10, 64); err != nil {
 		supplyHTTPError(c, supply.ErrReadContract)
 		return

@@ -22,6 +22,14 @@ func NewSupplierReader(store SupplierReadStore) *SupplierReader {
 	return &SupplierReader{store: store, qualificationStore: qualificationStore}
 }
 
+// BuyerNames 批量把归属采购人 ID 翻成姓名（只用于展示）。
+func (r *SupplierReader) BuyerNames(ctx context.Context, ids []string) (map[string]string, error) {
+	if r == nil || r.store == nil {
+		return nil, ErrDependencyUnavailable
+	}
+	return r.store.BuyerNames(ctx, ids)
+}
+
 func (r *SupplierReader) AliasesSupported(ctx context.Context) (bool, error) {
 	if r == nil || r.store == nil {
 		return false, ErrDependencyUnavailable

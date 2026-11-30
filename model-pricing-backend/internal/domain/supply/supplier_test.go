@@ -143,6 +143,28 @@ func (db *supplierMemory) CreateSupplier(_ context.Context, profile *Supplier) e
 	db.profiles[profile.ID] = profile.Clone()
 	return nil
 }
+// CurrentBuyer / AppendBuyerAssignment / AdvanceSupplierRevision 是 v2 任务 06 加的
+// 归属变更通道，内存桩按最小行为实现，够 ChangeBuyer 的用例跑通。
+func (db *supplierMemory) CurrentBuyer(_ context.Context, supplierID string) (string, error) {
+	if profile, ok := db.profiles[supplierID]; ok {
+		return profile.BuyerID, nil
+	}
+	return "", nil
+}
+
+func (db *supplierMemory) AppendBuyerAssignment(_ context.Context, supplierID, oldBuyer, newBuyer, changedBy string, _ time.Time) error {
+	db.assignments = append(db.assignments, supplierID+":"+oldBuyer+"->"+newBuyer+":"+changedBy)
+	return nil
+}
+
+func (db *supplierMemory) AdvanceSupplierRevision(_ context.Context, input *Supplier, _ uint64, _ string) error {
+	if input == nil {
+		return ErrRevisionConflict
+	}
+	db.profiles[input.ID] = input.Clone()
+	return nil
+}
+
 func (db *supplierMemory) CreateSupplierAssignment(_ context.Context, supplierID, buyerID, changedBy string, _ time.Time) error {
 	if db.failAssign {
 		return ErrDependencyUnavailable

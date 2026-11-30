@@ -68,14 +68,16 @@ type SupplySupplierMergePreviewReader interface {
 type SupplySupplierWriter interface {
 	Create(context.Context, supply.WriteMeta, supply.SupplierData) (*supply.Supplier, error)
 	Update(context.Context, supply.WriteMeta, string, uint64, supply.SupplierData) (*supply.Supplier, error)
+	// ChangeBuyer 变更归属采购人：只追加 assignment_log 流水，不覆盖历史。
+	ChangeBuyer(context.Context, supply.WriteMeta, string, string) (*supply.Supplier, error)
 }
 type SupplyDeps struct {
-	PlanWriter                 SupplyPlanWriter
-	PricePlanWriter            SupplyPricePlanWriter
-	PlanExecutor               SupplyPlanExecutor
-	ResourceAdmitter           SupplyResourceAdmitter
+	PlanWriter       SupplyPlanWriter
+	PricePlanWriter  SupplyPricePlanWriter
+	PlanExecutor     SupplyPlanExecutor
+	ResourceAdmitter SupplyResourceAdmitter
 	// ManualResources 允许给零货源模型手工登记一条资源（PENDING_TEST）。
-	ManualResources *supplypg.ManualResourceStore
+	ManualResources            *supplypg.ManualResourceStore
 	ResourceStages             SupplyResourceStages
 	ResourceConfigBinder       SupplyResourceConfigBinder
 	ApprovedPriceWriter        SupplyApprovedPriceWriter
@@ -204,6 +206,8 @@ func RegisterSupplyRoutes(internal *gin.RouterGroup, deps SupplyDeps) {
 	supplierEntities.POST("/:id/merge-preview", mergePreview.preview)
 	supplierEntities.POST("", idem, seh.create)
 	supplierEntities.PUT("/:id", idem, seh.update)
+	// 归属采购人变更（v2 任务 06）：写接口，必须有幂等键；权限在 handler 里收敛到 PLATFORM_ADMIN。
+	supplierEntities.POST("/:id/buyer", idem, seh.changeBuyer)
 	contracts := internal.Group("/contracts")
 	contracts.Use(requireSupplyInternalStaff)
 	f12h := &supplyF12ReadHandler{reader: deps.F12Reader}

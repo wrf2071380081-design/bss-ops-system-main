@@ -54,6 +54,8 @@ export interface SupplierEntityDTO {
   id: string;
   /** 空串表示尚未分配采购人（自助注册后待分配）。 */
   buyer_id: string;
+  /** 归属采购人姓名，由后端带出；空串=未分配（不要拿 buyer_id 自己猜）。 */
+  buyer_name: string;
   name: string;
   aliases: string[];
   aliases_supported: boolean;
@@ -235,7 +237,9 @@ export function normalizeSupplierEntity(value: unknown): SupplierEntityDTO {
     if (typeof value !== "string") throw new Error(`供应商主体响应 ${key} 格式不正确。`);
     return value;
   };
-  return { id, buyer_id: buyerID, name: row.name, aliases: [...aliases], aliases_supported: row.aliases_supported, region: row.region, registration_no: row.registration_no,
+  // 老响应可能没有 buyer_name：缺省按空串（配合 buyer_id 判「未分配」），不报错。
+  const buyerName = typeof row.buyer_name === "string" ? row.buyer_name : "";
+  return { id, buyer_id: buyerID, buyer_name: buyerName, name: row.name, aliases: [...aliases], aliases_supported: row.aliases_supported, region: row.region, registration_no: row.registration_no,
     contact: row.contact, phone: row.phone, tax_rate: row.tax_rate === null ? null : new Decimal(row.tax_rate).toFixed(4),
     settlement_currency: row.settlement_currency,
     settle_currency: (typeof row.settle_currency === "string" ? row.settle_currency : row.settlement_currency) as "CNY" | "USD",

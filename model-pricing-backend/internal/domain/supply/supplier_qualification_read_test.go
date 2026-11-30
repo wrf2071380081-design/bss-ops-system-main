@@ -25,6 +25,11 @@ func (s *supplierQualificationReadMemory) List(context.Context, SupplierListQuer
 	return &SupplierPage{}, nil
 }
 
+// BuyerNames 是 v2 任务 06 新增的读能力，这个桩只测资质读取。
+func (s *supplierQualificationReadMemory) BuyerNames(context.Context, []string) (map[string]string, error) {
+	return map[string]string{}, nil
+}
+
 func (s *supplierQualificationReadMemory) ListQualifications(_ context.Context, id string, query SupplierQualificationQuery) (*SupplierQualificationPage, error) {
 	s.query = query
 	if s.err != nil {

@@ -18,6 +18,17 @@ export const supplierEntitiesApi = {
   async list(params: { page: number; size: number; keyword?: string; region?: string }, signal?: AbortSignal) {
     return normalizeSupplierEntityPage(await apiRequest<unknown>({ url: base, params, signal }), params.page, params.size);
   },
+  /**
+   * 变更归属采购人。assignment_log 是只追加的流水，这里只发「新人」，
+   * 旧人由后端读最新一条得出，前端不参与。
+   */
+  async changeBuyer(id: string, staffID: string, reason: string, lifecycle: string) {
+    const url = `${base}/${id}/buyer`;
+    const body = { staff_id: staffID, reason: reason.trim() };
+    return apiRequest<{ buyer_id: string; buyer_name: string; revision: string }>({
+      method: "POST", url, data: body, idempotency: { scope: url, payload: body, lifecycle },
+    });
+  },
   async get(id: string, signal?: AbortSignal) {
     return normalizeSupplierEntity(await apiRequest<unknown>({ url: `${base}/${id}`, signal }));
   },

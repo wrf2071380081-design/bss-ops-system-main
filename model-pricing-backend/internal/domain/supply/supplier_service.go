@@ -98,6 +98,91 @@ func (s *SupplierService) Create(ctx context.Context, meta WriteMeta, data Suppl
 	}
 	return result, nil
 }
+
+// ChangeBuyer 变更归属采购人（v2 任务 06）。
+//
+// assignment_log 是只追加的流水：变更 = 追加一条 (old_staff_id, new_staff_id)，
+// 最新归属永远按 ORDER BY id DESC 读，绝不 UPDATE 历史行。
+// 归属不在 supplier 表上，所以这里只推进 revision + updated_at 并写一条审计快照，
+// 让 audit_status 能重新对齐（自助注册的档案 revision=0，用 BASELINE 动作起链）。
+func (s *SupplierService) ChangeBuyer(ctx context.Context, meta WriteMeta, id, staffID string) (*Supplier, error) {
+	if err := s.checkWrite(meta); err != nil {
+		return nil, err
+	}
+	if !validID(id) {
+		return nil, invalid("id", "expected positive bigint string")
+	}
+	if !validID(staffID) {
+		return nil, invalid("staff_id", "expected positive bigint string")
+	}
+	var result *Supplier
+	err := s.work.Within(ctx, func(tx SupplierTransaction) error {
+		if tx == nil {
+			return ErrDependencyUnavailable
+		}
+		current, err := tx.SupplierForUpdate(ctx, id)
+		if err != nil {
+			return err
+		}
+		if current == nil {
+			return ErrNotFound
+		}
+		if current.Status != "ACTIVE" && current.Status != "FROZEN" {
+			return ErrReadContract
+		}
+		// 目标必须是启用中的内部员工（离职/停用的人不该被派活）。
+		active, err := tx.StaffActive(ctx, staffID)
+		if err != nil {
+			return err
+		}
+		if !active {
+			return invalid("staff_id", "expected an active staff")
+		}
+		latest, err := tx.CurrentBuyer(ctx, id)
+		if err != nil {
+			return err
+		}
+		// 值未变不写归属流水（与「值未变不建版」同口径）：不追加 assignment_log、
+		// 不推进修订号。但存储层要求「每个供应商事务都必须留一条审计」，
+		// 所以这里补一条 UPDATE_NOOP（既有动作），它对档案没有任何副作用。
+		if latest == staffID {
+			now := s.now().UTC().Truncate(time.Microsecond)
+			if err := appendSupplierOperation(ctx, tx, current, current, meta, "UPDATE_NOOP", now); err != nil {
+				return err
+			}
+			result = current.Clone()
+			return nil
+		}
+		now := s.now().UTC().Truncate(time.Microsecond)
+		if err := tx.AppendBuyerAssignment(ctx, id, latest, staffID, meta.ActorID, now); err != nil {
+			return err
+		}
+		updated := current.Clone()
+		updated.BuyerID = staffID
+		updated.Revision = current.Revision + 1
+		updated.UpdatedAt = now
+		// AuditStatus 是读取时算出来的结论，落库前必须清空。
+		updated.AuditStatus = ""
+		if err := tx.AdvanceSupplierRevision(ctx, updated, current.Revision, meta.ActorID); err != nil {
+			return err
+		}
+		action := "UPDATE"
+		if current.Revision == 0 {
+			// 链不可信（自助注册）的档案从 rev 1 重新起算，动作语义是 BASELINE。
+			action = "BASELINE"
+		}
+		if err := appendSupplierOperation(ctx, tx, current, updated, meta, action, now); err != nil {
+			return err
+		}
+		result = updated.Clone()
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	return result, nil
+}
+
 func (s *SupplierService) Update(ctx context.Context, meta WriteMeta, id string, expected uint64, data SupplierData) (*Supplier, error) {
 	if err := s.checkWrite(meta); err != nil {
 		return nil, err

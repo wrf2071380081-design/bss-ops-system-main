@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { onBeforeUnmount, onMounted, reactive, ref } from "vue";
+import { computed, onBeforeUnmount, onMounted, reactive, ref } from "vue";
 import { useRoute, useRouter } from "vue-router";
 import Decimal from "decimal.js";
 import { supplierEntitiesApi } from "../../../api/supplierEntities";
@@ -10,6 +10,8 @@ import SupplierMergePreviewDialog from "./SupplierMergePreviewDialog.vue";
 import F12SubjectPanel from "../subjects/F12SubjectPanel.vue";
 import SubjectDuplicateDialog from "../../../components/SubjectDuplicateDialog.vue";
 import { subjectConflictsFrom, type SubjectConflict } from "../../../domain/subjectConflict";
+import { useSessionStore } from "../../../stores/session";
+import { workbenchApi, type WorkbenchPersonDTO } from "../../../modules/workbench/api/workbench";
 
 const regionLabels = { CN: "国内", OVERSEAS: "海外" } as const;
 const subjectAttributeLabels = { DOMESTIC: "国内主体", OVERSEAS: "海外主体" } as const;
@@ -25,6 +27,47 @@ const mergePreviewOpen = ref(false), mergePreviewSource = ref<SupplierEntityDTO>
 const f12Open = ref(false), f12Supplier = ref<SupplierEntityDTO>();
 // 查重命中（后端 400 + data.candidates）时的出口；候选由后端给，前端不预判。
 const duplicateOpen = ref(false), duplicateCandidates = ref<SubjectConflict[]>([]), duplicateMessage = ref("");
+
+// 归属采购人变更（v2 任务 06）：后端只允许 PLATFORM_ADMIN，前端同口径，
+// 非超管看到按钮是禁用的，点了也只会 403。
+const session = useSessionStore();
+const canChangeBuyer = computed(() => session.user?.roleCodes?.includes("PLATFORM_ADMIN") === true);
+const buyerOpen = ref(false), buyerSaving = ref(false), buyerError = ref(""), buyerTarget = ref<SupplierEntityDTO>();
+const buyerForm = reactive({ staffId: "", reason: "" });
+const buyerPeople = ref<WorkbenchPersonDTO[]>([]), buyerPeopleLoading = ref(false);
+const buyerName = computed(() => buyerPeople.value.find(p => String(p.id) === buyerForm.staffId)?.name || "");
+
+async function loadBuyerPeople() {
+  if (buyerPeople.value.length || buyerPeopleLoading.value) return;
+  buyerPeopleLoading.value = true;
+  try { buyerPeople.value = await workbenchApi.people(); }
+  catch (value) { buyerError.value = message(value); }
+  finally { buyerPeopleLoading.value = false; }
+}
+function openBuyerDialog(row: SupplierEntityDTO) {
+  if (!canChangeBuyer.value) return;
+  buyerTarget.value = row;
+  buyerForm.staffId = row.buyer_id || "";
+  buyerForm.reason = "";
+  buyerError.value = "";
+  buyerOpen.value = true;
+  void loadBuyerPeople();
+}
+async function submitBuyerChange() {
+  const row = buyerTarget.value;
+  if (!row || buyerSaving.value) return;
+  if (!buyerForm.staffId) { buyerError.value = "请选择归属采购人。"; return; }
+  if (!buyerForm.reason.trim()) { buyerError.value = "请填写变更原因。"; return; }
+  buyerSaving.value = true; buyerError.value = "";
+  try {
+    await supplierEntitiesApi.changeBuyer(row.id, buyerForm.staffId, buyerForm.reason, crypto.randomUUID());
+    buyerOpen.value = false;
+    // 变更后当前账号可能不再是归属人（can_edit 会变 false），必须重新拉列表，不能缓存旧权限。
+    await load();
+  } catch (value) {
+    buyerError.value = message(value);
+  } finally { buyerSaving.value = false; }
+}
 const message = (value: unknown) => value instanceof ApiError ? value.message : value instanceof Error ? value.message : "操作失败，请稍后重试。";
 let listRequest: AbortController | undefined;
 let active = true;
@@ -154,9 +197,14 @@ onBeforeUnmount(() => { active = false; listRequest?.abort(); });
         <el-table-column label="税率 / 结算币种" min-width="170"><template #default="{ row }">{{ formatTax(row.tax_rate) }}<div class="muted">{{ currencyLabel(row.settlement_currency) }}</div></template></el-table-column>
         <el-table-column label="联系人" min-width="170"><template #default="{ row }">{{ row.contact || "未填写" }}<div class="muted">{{ row.phone || "未填写电话" }}</div></template></el-table-column>
         <el-table-column label="主体状态" width="145"><template #default="{ row }"><el-tag :type="row.status === 'FROZEN' ? 'danger' : 'success'">{{ row.status === 'FROZEN' ? '已冻结' : '正常' }}</el-tag><div class="muted entity-state">{{ row.established ? "已完成首次接入" : "尚未完成首次接入" }}</div></template></el-table-column>
-        <el-table-column label="归属采购人" min-width="150"><template #default="{ row }">员工 ID {{ row.buyer_id }}<div class="muted">{{ row.can_edit ? "当前账号可维护" : "只读" }}</div></template></el-table-column>
+        <el-table-column label="归属采购人" min-width="170"><template #default="{ row }">
+          <el-tooltip :content="row.buyer_id ? `员工 ID ${row.buyer_id}` : '还没有任何归属流水'" placement="top">
+            <span :class="{ muted: !row.buyer_name }">{{ row.buyer_name || "未分配" }}</span>
+          </el-tooltip>
+          <div class="muted">{{ row.can_edit ? "当前账号可维护" : "只读" }}</div>
+        </template></el-table-column>
         <el-table-column label="更新时间" min-width="160"><template #default="{ row }">{{ formatDate(row.updated_at) }}</template></el-table-column>
-        <el-table-column label="操作" width="250"><template #default="{ row }"><el-button link type="primary" @click="openF12(row)">合同 / 授信</el-button><el-button link type="primary" @click="openMergePreview(row)">合并预览</el-button><el-button link type="primary" :disabled="!row.can_edit" @click="resetForm(row)">维护</el-button></template></el-table-column>
+        <el-table-column label="操作" width="330"><template #default="{ row }"><el-button link type="primary" @click="openF12(row)">合同 / 授信</el-button><el-button link type="primary" :disabled="!canChangeBuyer" @click="openBuyerDialog(row)">变更归属</el-button><el-button link type="primary" @click="openMergePreview(row)">合并预览</el-button><el-button link type="primary" :disabled="!row.can_edit" @click="resetForm(row)">维护</el-button></template></el-table-column>
       </el-table>
     </div>
     <div class="catalog-pagination"><el-pagination :current-page="page" :page-size="size" :total="total" layout="total, prev, pager, next" @current-change="changePage" /></div>
@@ -165,6 +213,27 @@ onBeforeUnmount(() => { active = false; listRequest?.abort(); });
   <SupplierProfileForm v-model="dialogOpen" :profile="current" :aliases-supported="aliasesSupported" :saving="saving" :reloading="reloadingConflict" :reload-key="profileReloadKey" :conflict="saveConflict" :error="saveError" @save="save" @reload="reloadConflictProfile" />
   <SupplierMergePreviewDialog v-model="mergePreviewOpen" :source="mergePreviewSource" />
   <SubjectDuplicateDialog v-model="duplicateOpen" pool="SUPPLIER" :message="duplicateMessage" :candidates="duplicateCandidates" @open="openDuplicateArchive" />
+
+  <!-- 变更归属采购人（v2 任务 06）：只追加流水，不覆盖历史 -->
+  <el-dialog v-model="buyerOpen" :title="`变更归属采购人 · ${buyerTarget?.name || ''}`" width="min(520px, 94vw)" :close-on-click-modal="false">
+    <el-alert v-if="buyerError" :title="buyerError" type="error" :closable="false" show-icon />
+    <el-form label-position="top" :disabled="buyerSaving">
+      <el-form-item label="归属采购人" required>
+        <el-select v-model="buyerForm.staffId" filterable :loading="buyerPeopleLoading" placeholder="选择启用中的内部员工" style="width: 100%">
+          <el-option v-for="person in buyerPeople" :key="person.id" :label="person.name" :value="String(person.id)" />
+        </el-select>
+        <small class="muted">当前：{{ buyerTarget?.buyer_name || "未分配" }}</small>
+      </el-form-item>
+      <el-form-item label="变更原因" required>
+        <el-input v-model="buyerForm.reason" type="textarea" :rows="3" maxlength="500" placeholder="例如：原采购人离职，转交 林舟 跟进" />
+      </el-form-item>
+    </el-form>
+    <p class="muted">变更会追加一条归属流水并推进修订号；合同/授信随之对新的归属人可写。</p>
+    <template #footer>
+      <el-button :disabled="buyerSaving" @click="buyerOpen = false">取消</el-button>
+      <el-button type="primary" :loading="buyerSaving" @click="submitBuyerChange">确认变更{{ buyerName ? `为 ${buyerName}` : "" }}</el-button>
+    </template>
+  </el-dialog>
 
   <el-dialog v-model="f12Open" :title="`${f12Supplier?.name || '供应商'} · 合同与授信`" width="min(900px, 96vw)" destroy-on-close>
     <F12SubjectPanel v-if="f12Supplier" subject-type="SUPPLIER" :subject-id="f12Supplier.id" :can-manage="f12Supplier.can_edit" :currency="f12Supplier.settlement_currency" @changed="load" />

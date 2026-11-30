@@ -291,6 +291,9 @@ type SupplierPage struct {
 type SupplierReadStore interface {
 	Get(context.Context, string) (*Supplier, error)
 	List(context.Context, SupplierListQuery) (*SupplierPage, error)
+	// BuyerNames 批量取 internal_staff 姓名（只用来展示归属采购人；
+	// 别让前端拿 buyer_id 自己猜名字，也别在这里掺权限判断）。
+	BuyerNames(context.Context, []string) (map[string]string, error)
 }
 
 // SupplierQualification contains only safe qualification metadata. The native
@@ -334,6 +337,14 @@ type SupplierTransaction interface {
 	SupplierForUpdate(context.Context, string) (*Supplier, error)
 	CreateSupplier(context.Context, *Supplier) error
 	CreateSupplierAssignment(context.Context, string, string, string, time.Time) error
+	// CurrentBuyer 读最新归属（assignment_log 只追加，最新一条 = ORDER BY id DESC）。
+	// 没有任何流水时返回空串，不报错。
+	CurrentBuyer(context.Context, string) (string, error)
+	// AppendBuyerAssignment 只追加一条归属变更流水，绝不 UPDATE 历史行。
+	AppendBuyerAssignment(context.Context, string, string, string, string, time.Time) error
+	// AdvanceSupplierRevision 只推进 revision/updated_at/updated_by，
+	// 并登记 staged 供审计快照比对；不改任何档案字段（归属不在 supplier 表上）。
+	AdvanceSupplierRevision(context.Context, *Supplier, uint64, string) error
 	UpdateSupplier(context.Context, *Supplier, uint64) error
 	SupplierUsage(context.Context, string) (SupplierUsage, error)
 	CurrencyEnabled(context.Context, string) (bool, error)

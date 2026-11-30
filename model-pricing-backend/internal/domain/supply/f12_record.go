@@ -20,7 +20,7 @@ var (
 	// ErrSubjectOwnerMissing：主体没有采购人/责任人分配链，合同授信的写入口无法判定归属。
 	// 单独成型是为了给出可操作的文案——此前落到 ErrReadContract 再被 default 吞成
 	// 「系统错误」，用户既不知道为什么也修不了（与 2026-11-26 那次事故同类）。
-	ErrSubjectOwnerMissing = errors.New("该供应商尚未分配采购人，请先到供应商管理补分配后再维护合同/授信")
+	ErrSubjectOwnerMissing = errors.New("该供应商尚未分配归属采购人，请在「供应商主体」列表用「变更归属采购人」指定后再维护合同/授信")
 )
 
 type F12ContractVersion struct {

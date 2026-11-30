@@ -26,7 +26,7 @@ func TestSupplierEntityDTOExposesCommercialDefaultsAsSnakeCase(t *testing.T) {
 			LogRetentionPolicy: "留存 90 天", DefaultSLA: "99.9%",
 		},
 	}
-	raw, err := json.Marshal(supplierDTO(profile, "7", true, true))
+	raw, err := json.Marshal(supplierDTO(profile, "7", true, true, "系统管理员"))
 	if err != nil {
 		t.Fatalf("marshal dto: %v", err)
 	}
@@ -51,7 +51,7 @@ func TestSupplierEntityDTOExposesCommercialDefaultsAsSnakeCase(t *testing.T) {
 	}
 	// 空值必须序列化成空串而不是 null，前端契约按 string 校验。
 	profile.Data.DefaultSLA = ""
-	raw, err = json.Marshal(supplierDTO(profile, "7", true, true))
+	raw, err = json.Marshal(supplierDTO(profile, "7", true, true, "系统管理员"))
 	if err != nil {
 		t.Fatalf("marshal dto: %v", err)
 	}

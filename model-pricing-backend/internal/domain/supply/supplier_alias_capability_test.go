@@ -15,6 +15,12 @@ func (supplierAliasCapabilityBase) List(context.Context, SupplierListQuery) (*Su
 	return &SupplierPage{}, nil
 }
 
+// BuyerNames 是 v2 任务 06 给读接口加的能力：这个桩只测曾用名能力，
+// 归属采购人姓名给空表即可。
+func (supplierAliasCapabilityBase) BuyerNames(context.Context, []string) (map[string]string, error) {
+	return map[string]string{}, nil
+}
+
 type supplierAliasCapabilityStore struct {
 	supplierAliasCapabilityBase
 	supported bool

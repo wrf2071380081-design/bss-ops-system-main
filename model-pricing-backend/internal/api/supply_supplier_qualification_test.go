@@ -28,6 +28,10 @@ func (f *supplierQualificationHTTPFake) List(context.Context, supply.SupplierLis
 	return &supply.SupplierPage{List: []supply.Supplier{}, Page: 1, Size: 20}, nil
 }
 
+func (f *supplierQualificationHTTPFake) BuyerNames(context.Context, []string) (map[string]string, error) {
+	return map[string]string{}, nil
+}
+
 func (f *supplierQualificationHTTPFake) ListQualifications(_ context.Context, id string, query supply.SupplierQualificationQuery) (*supply.SupplierQualificationPage, error) {
 	f.query = query
 	return &supply.SupplierQualificationPage{List: []supply.SupplierQualification{{ID: "81", SupplierID: id, Name: "营业执照", HasAttachment: true, FileReference: f.fileRef, UploadedAt: time.Date(2026, 10, 24, 0, 0, 0, 0, time.UTC)}}, Total: 1, Page: query.Page, Size: query.Size}, nil
