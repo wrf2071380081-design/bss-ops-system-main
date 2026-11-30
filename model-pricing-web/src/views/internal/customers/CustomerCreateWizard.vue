@@ -23,6 +23,8 @@ import { customerDetailApi, type CustomerProfileDTO } from "../../../api/custome
 import { ApiError } from "../../../domain/common";
 import { workbenchApi, type WorkbenchPersonDTO } from "../../../modules/workbench/api/workbench";
 import CustomerOnboardingStartForm from "./CustomerOnboardingStartForm.vue";
+import SubjectDuplicateDialog from "../../../components/SubjectDuplicateDialog.vue";
+import { subjectConflictsFrom, type SubjectConflict } from "../../../domain/subjectConflict";
 
 const props = defineProps<{ visible: boolean }>();
 const emit = defineEmits<{
@@ -31,6 +33,12 @@ const emit = defineEmits<{
 }>();
 
 const router = useRouter();
+const duplicateOpen = ref(false), duplicateCandidates = ref<SubjectConflict[]>([]), duplicateMessage = ref("");
+function openDuplicateArchive(candidate: SubjectConflict) {
+  duplicateOpen.value = false;
+  emit("update:visible", false);
+  void router.push(`/internal/customers/${candidate.id}`);
+}
 const message = (value: unknown) =>
   value instanceof ApiError ? value.message : value instanceof Error ? value.message : "操作失败，请稍后重试。";
 
@@ -134,7 +142,15 @@ async function submitStep1() {
     step.value = 2;
     emit("created", profile);
   } catch (value) {
-    // 重名等 409 直接展示后端文案（"该客户名称已存在"），不要自己编。
+    // 查重命中：后端 400 + data.candidates，换成"选择已有档案"出口；
+    // 其余错误（含候选结构不符）仍按原样展示后端文案。
+    const candidates = subjectConflictsFrom(value);
+    if (candidates.length) {
+      duplicateCandidates.value = candidates;
+      duplicateMessage.value = message(value);
+      duplicateOpen.value = true;
+      return;
+    }
     error.value = message(value);
   } finally {
     submitting.value = false;
@@ -268,6 +284,7 @@ onMounted(() => { void loadPeople(); });
       </template>
     </template>
   </el-dialog>
+  <SubjectDuplicateDialog v-model="duplicateOpen" pool="CUSTOMER" :message="duplicateMessage" :candidates="duplicateCandidates" @open="openDuplicateArchive" />
 </template>
 
 <style scoped>

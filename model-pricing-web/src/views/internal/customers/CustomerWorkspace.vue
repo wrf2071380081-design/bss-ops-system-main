@@ -15,6 +15,8 @@ import { PERMISSIONS } from "../../../domain/permissions";
 import { usePermissionStore } from "../../../stores/permission";
 import { useSessionStore } from "../../../stores/session";
 import CustomerTransferDialog from "./CustomerTransferDialog.vue";
+import SubjectDuplicateDialog from "../../../components/SubjectDuplicateDialog.vue";
+import { subjectConflictsFrom, type SubjectConflict } from "../../../domain/subjectConflict";
 import QuoteApprovalDialog from "./QuoteApprovalDialog.vue";
 import QuoteApprovalDetail from "./QuoteApprovalDetail.vue";
 
@@ -650,29 +652,51 @@ function validateBeforeSubmit() {
 const submitting = ref(false);
 /**
  * 新客户先落档案再出报价：客户档案要销售归属（owner_sales_operator_id），取当前登录人。
- * 同名客户后端直接 409，交给下面统一展示后端文案，不自己编。
+ * 查重命中时后端回 400 + data.candidates，本函数打开候选出口并返回 null（不当失败处理）。
  */
-async function ensureCustomer(): Promise<string> {
+async function ensureCustomer(): Promise<string | null> {
   if (!form.isNewCustomer) return form.customerId;
   const operatorId = session.user?.staffId;
   if (!operatorId) throw new Error("当前登录身份缺少销售归属，无法新建客户；请改用正式内部账号，或先在客户管理选择已有客户。");
-  const profile = await customerDetailApi.createCustomer({
-    legal_name: form.customerName.trim(),
-    subject_type: "COMPANY",
-    // 报价单里没有单独的「主体属性」选择：业务区域即平台区域，按它派生属性（国内→DOMESTIC）。
-    // 需要精确区分主体属性时到客户档案维护（v2 任务 01 的属性编辑口）。
-    subject_attribute: form.region === "OVERSEAS" ? "OVERSEAS" : "DOMESTIC",
-    region: form.region,
-    settlement_currency: form.currency,
-    owner_sales_operator_id: operatorId,
-    reason: "客户报价单新建客户",
-  });
+  const profile = await createCustomerOrOfferDuplicates(operatorId);
+  if (!profile) return null;
   const customerId = String(profile.id);
   form.customerId = customerId;
   form.isNewCustomer = false;
   void loadCustomers();
   return customerId;
 }
+
+// 主体查重命中（供应商/客户共用同一契约）：只换出口，判据完全由后端给，
+// 前端不自己比名称/编号。候选结构不符时退回原来的抛错路径。
+const duplicateOpen = ref(false), duplicateCandidates = ref<SubjectConflict[]>([]), duplicateMessage = ref("");
+async function createCustomerOrOfferDuplicates(operatorId: number) {
+  try {
+    return await customerDetailApi.createCustomer({
+      legal_name: form.customerName.trim(),
+      subject_type: "COMPANY",
+      // 报价单里没有单独的「主体属性」选择：业务区域即平台区域，按它派生属性（国内→DOMESTIC）。
+      // 需要精确区分主体属性时到客户档案维护（v2 任务 01 的属性编辑口）。
+      subject_attribute: form.region === "OVERSEAS" ? "OVERSEAS" : "DOMESTIC",
+      region: form.region,
+      settlement_currency: form.currency,
+      owner_sales_operator_id: operatorId,
+      reason: "客户报价单新建客户",
+    });
+  } catch (error) {
+    const candidates = subjectConflictsFrom(error);
+    if (!candidates.length) throw error;
+    duplicateCandidates.value = candidates;
+    duplicateMessage.value = message(error);
+    duplicateOpen.value = true;
+    return null;
+  }
+}
+function openDuplicateArchive(candidate: SubjectConflict) {
+  duplicateOpen.value = false;
+  void router.push(`/internal/customers/${candidate.id}`);
+}
+
 /**
  * 提交/保存/导出的统一入口：先做「严重报价提示」拦截。
  * 平台不设毛利红线，只有毛利率 < 3% 时要销售明确知悉一次（点「已知悉」）才继续，与原型一致。
@@ -707,6 +731,7 @@ async function saveDraft(exportAfter: boolean, submitAfter = false) {
   submitting.value = true;
   try {
     const customerId = await ensureCustomer();
+    if (!customerId) return; // 查重命中：已打开候选出口，不当作失败弹 toast
     const validTo = new Date(Date.now() + 30 * 24 * 3600 * 1000).toISOString();
     // 一条报价行（模型 + 来源）展开成该来源的全部价项：单价 = 官方价 × 报价系数。
     // 系数一并提交——它是主数据，导出按系数出，不能事后从单价倒推。
@@ -1620,6 +1645,9 @@ onMounted(async () => {
       :owner-name="transferTarget?.owner_name || ''"
       @transferred="loadCustomers"
     />
+
+    <!-- 客户池查重命中：候选由后端给，选一条去它的客户档案继续办理 -->
+    <SubjectDuplicateDialog v-model="duplicateOpen" pool="CUSTOMER" :message="duplicateMessage" :candidates="duplicateCandidates" @open="openDuplicateArchive" />
   </section>
 </template>
 

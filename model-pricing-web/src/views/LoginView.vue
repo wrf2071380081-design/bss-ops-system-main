@@ -4,6 +4,8 @@ import { useRoute, useRouter } from "vue-router";
 import { ElMessage } from "element-plus";
 import { login, loginSupplierMobile, registerSupplier } from "../api/auth";
 import { ApiError } from "../domain/common";
+import SubjectDuplicateDialog from "../components/SubjectDuplicateDialog.vue";
+import { subjectConflictsFrom, type SubjectConflict } from "../domain/subjectConflict";
 import { useSessionStore, type PortalType } from "../stores/session";
 import { usePermissionStore } from "../stores/permission";
 
@@ -147,6 +149,10 @@ async function submitSupplierLogin() {
   }
 }
 
+// 自助注册命中主体池查重：只展示候选与指引（匿名用户没有内部档案权限，
+// 给一个点了会 403 的「打开档案」反而更糟）。关联已有档案属任务 05 的范围。
+const duplicateOpen = ref(false), duplicateCandidates = ref<SubjectConflict[]>([]), duplicateMessage = ref("");
+
 async function submitSupplierRegister() {
   if (busy.value) return;
   error.value = "";
@@ -168,7 +174,14 @@ async function submitSupplierRegister() {
     });
     await finish(result, companyName.value.trim());
   } catch (cause) {
-    error.value = errorText(cause);
+    const candidates = subjectConflictsFrom(cause);
+    if (candidates.length) {
+      duplicateCandidates.value = candidates;
+      duplicateMessage.value = errorText(cause);
+      duplicateOpen.value = true;
+    } else {
+      error.value = errorText(cause);
+    }
   } finally {
     busy.value = false;
   }
@@ -293,6 +306,14 @@ async function submitSupplierRegister() {
       </div>
     </section>
   </main>
+  <SubjectDuplicateDialog
+    v-model="duplicateOpen"
+    pool="SUPPLIER"
+    :message="duplicateMessage"
+    :candidates="duplicateCandidates"
+    :actionable="false"
+    hint="自助注册暂不支持关联已有档案：请改用其他企业名称注册，或联系对接采购人用已有档案开通门户账号。"
+  />
 </template>
 
 <style scoped>

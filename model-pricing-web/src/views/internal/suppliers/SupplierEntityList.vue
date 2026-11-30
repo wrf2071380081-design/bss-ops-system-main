@@ -8,6 +8,8 @@ import { ApiError } from "../../../domain/common";
 import SupplierProfileForm from "./SupplierProfileForm.vue";
 import SupplierMergePreviewDialog from "./SupplierMergePreviewDialog.vue";
 import F12SubjectPanel from "../subjects/F12SubjectPanel.vue";
+import SubjectDuplicateDialog from "../../../components/SubjectDuplicateDialog.vue";
+import { subjectConflictsFrom, type SubjectConflict } from "../../../domain/subjectConflict";
 
 const regionLabels = { CN: "国内", OVERSEAS: "海外" } as const;
 const subjectAttributeLabels = { DOMESTIC: "国内主体", OVERSEAS: "海外主体" } as const;
@@ -21,6 +23,8 @@ const page = ref(1), size = ref(20), total = ref(0);
 const dialogOpen = ref(false), saving = ref(false), reloadingConflict = ref(false), saveError = ref(""), saveConflict = ref(false), profileReloadKey = ref(0), current = ref<SupplierEntityDTO>();
 const mergePreviewOpen = ref(false), mergePreviewSource = ref<SupplierEntityDTO>();
 const f12Open = ref(false), f12Supplier = ref<SupplierEntityDTO>();
+// 查重命中（后端 400 + data.candidates）时的出口；候选由后端给，前端不预判。
+const duplicateOpen = ref(false), duplicateCandidates = ref<SubjectConflict[]>([]), duplicateMessage = ref("");
 const message = (value: unknown) => value instanceof ApiError ? value.message : value instanceof Error ? value.message : "操作失败，请稍后重试。";
 let listRequest: AbortController | undefined;
 let active = true;
@@ -57,6 +61,12 @@ function resetForm(profile?: SupplierEntityDTO) {
   saveError.value = ""; saveConflict.value = false; dialogOpen.value = true;
 }
 function openMergePreview(profile: SupplierEntityDTO) { mergePreviewSource.value = profile; mergePreviewOpen.value = true; }
+/** 打开候选档案：落到该主体的「档案与办理」（F12 合同授信面板所在页签）。 */
+function openDuplicateArchive(candidate: SubjectConflict) {
+  duplicateOpen.value = false;
+  dialogOpen.value = false;
+  void router.push({ path: `/internal/suppliers/${candidate.id}/models`, query: { tab: "profile" } });
+}
 async function save(form: SupplierEntityForm, saveReason: string) {
   if (saving.value || reloadingConflict.value || saveConflict.value) return;
   saving.value = true; saveError.value = ""; saveConflict.value = false;
@@ -64,7 +74,20 @@ async function save(form: SupplierEntityForm, saveReason: string) {
     await supplierEntitiesApi.save(form, saveReason, crypto.randomUUID(), current.value);
     if (!active) return;
     dialogOpen.value = false; await load();
-  } catch (value) { if (active) { saveError.value = message(value); saveConflict.value = value instanceof ApiError && value.httpStatus === 409; } }
+  } catch (value) {
+    if (!active) return;
+    // 查重命中：后端已经用 400 + candidates 说明撞了哪条，这里只换出口，不改判据。
+    const candidates = subjectConflictsFrom(value);
+    if (candidates.length) {
+      duplicateCandidates.value = candidates;
+      duplicateMessage.value = message(value);
+      duplicateOpen.value = true;
+      saveConflict.value = false;
+      return;
+    }
+    saveError.value = message(value);
+    saveConflict.value = value instanceof ApiError && value.httpStatus === 409;
+  }
   finally { if (active) saving.value = false; }
 }
 async function reloadConflictProfile() {
@@ -141,6 +164,7 @@ onBeforeUnmount(() => { active = false; listRequest?.abort(); });
 
   <SupplierProfileForm v-model="dialogOpen" :profile="current" :aliases-supported="aliasesSupported" :saving="saving" :reloading="reloadingConflict" :reload-key="profileReloadKey" :conflict="saveConflict" :error="saveError" @save="save" @reload="reloadConflictProfile" />
   <SupplierMergePreviewDialog v-model="mergePreviewOpen" :source="mergePreviewSource" />
+  <SubjectDuplicateDialog v-model="duplicateOpen" pool="SUPPLIER" :message="duplicateMessage" :candidates="duplicateCandidates" @open="openDuplicateArchive" />
 
   <el-dialog v-model="f12Open" :title="`${f12Supplier?.name || '供应商'} · 合同与授信`" width="min(900px, 96vw)" destroy-on-close>
     <F12SubjectPanel v-if="f12Supplier" subject-type="SUPPLIER" :subject-id="f12Supplier.id" :can-manage="f12Supplier.can_edit" :currency="f12Supplier.settlement_currency" @changed="load" />
