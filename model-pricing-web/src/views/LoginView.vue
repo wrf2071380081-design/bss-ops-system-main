@@ -98,7 +98,7 @@ async function finish(result: Parameters<typeof session.startSession>[0], displa
   const destination = typeof redirect === "string" && redirect.startsWith(`/${target}/`)
     ? router.resolve(redirect) : null;
   // 只校验「路由存在 + 需要登录 + portal 匹配」是不够的：登录前所在的页面未必是
-  // 当前账号有权访问的页面。典型场景——平台管理员在「账号管理」页退出登录，
+  // 当前账号有权访问的页面。典型场景——超级管理员在「账号管理」页退出登录，
   // redirect 仍是 /internal/accounts，换成新员工账号登录后会被送回该页，
   // 路由守卫判定无权 → 落地即 /403（用户看到「无权访问」，点返回才恢复）。
   // 所以落地前必须再校验一次目标 routeKey，无权就回该门户首页。

@@ -12,7 +12,7 @@ import { staffPositionsApi, STAFF_POSITION_LABELS, type StaffPosition } from "..
 
 // 后端 RoleSummaryDTO 目前不返回 role.code（见 docs/api/12-org-permissions.md §5），
 // 所以「超管 / 领导 / 员工」只能按角色名排到前面。后端补 code 后只改 ROLE_PRIORITY 这一处。
-const ROLE_PRIORITY = ["平台管理员", "领导", "员工"];
+const ROLE_PRIORITY = ["超级管理员", "领导", "员工"];
 // 与后端 internal/domain/orgperm/staff.go 的 loginIDRe / mobileRe 保持一致，前置拦截减少 400。
 const LOGIN_ID_RE = /^[a-z][a-z0-9_]{3,31}$/;
 const MOBILE_RE = /^1[3-9]\d{9}$/;
@@ -377,7 +377,7 @@ async function revokeRole(roleId: string, roleName: string) {
       <h1>账号管理</h1>
       <p>维护平台内部员工账号：新建、修改资料、重置口令与角色授权。</p>
     </div>
-    <el-tag type="warning" effect="plain">仅平台管理员可见</el-tag>
+    <el-tag type="warning" effect="plain">仅超级管理员可见</el-tag>
   </section>
 
   <el-alert
@@ -525,7 +525,7 @@ async function revokeRole(roleId: string, roleName: string) {
             <el-option v-for="role in assignableRoles" :key="role.id" :label="role.name" :value="role.id" />
           </el-select>
           <div class="muted">
-            选「平台管理员」等于授予账号管理权与全部权限点；只做业务选「员工」或对应职能角色。
+            选「超级管理员」等于授予账号管理权与全部权限点；只做业务选「员工」或对应职能角色。
           </div>
         </el-form-item>
       </template>

@@ -42,7 +42,8 @@ const regionLabel = (region: string) => region === "CN" ? "国内" : region === 
 const testLabel = (tested: boolean, passed: boolean) => !tested ? "未测" : passed ? "通过" : "未通过";
 
 /** 供应商视角的接入状态只有三档（原型固定三项）；待测试与待接入合并为「待接入」。 */
-const accessStatusLabels: Record<string, string> = { PENDING_ACCESS: "已测试", ADMITTED: "已接入", OFFLINE: "已下架" };
+// 原型话术（v0.2.3 vPortalModels）：待接入 / 已接入 / 已下架，不暴露内部「已测试」状态
+const accessStatusLabels: Record<string, string> = { PENDING_ACCESS: "待接入", ADMITTED: "已接入", OFFLINE: "已下架" };
 const defaultAccessStatuses = ["PENDING_ACCESS", "ADMITTED", "OFFLINE"];
 /** 模型类型固定四项（原型），不随该主体实际拥有的类型增减。 */
 const defaultModelTypes = ["TEXT", "IMAGE", "VIDEO", "AUDIO"];
@@ -145,22 +146,26 @@ onBeforeUnmount(() => { active = false; request?.abort(); });
     </el-alert>
 
     <el-table :data="filtered" row-key="id" :row-class-name="rowClass" class="model-table">
-      <el-table-column label="对应标准模型" min-width="180" sortable prop="model_name">
+      <!-- 列与顺序对齐 v0.2.3 原型 vPortalModels：供方模型名称 / 平台标准名称 / 模型类型 /
+           模型公司 / 采购倍率 / 状态 / 价格变更 -->
+      <el-table-column label="供方模型名称" min-width="190" sortable prop="supplier_model_id" />
+      <el-table-column label="平台标准名称" min-width="180" sortable prop="model_name">
         <template #default="{ row }">
           <el-button link type="primary" @click="openDetail(row)">{{ row.model_name }}</el-button>
         </template>
       </el-table-column>
-      <el-table-column label="接口模型 ID" min-width="190" sortable prop="supplier_model_id" />
-      <el-table-column label="模型公司" min-width="140" sortable prop="company" />
       <el-table-column label="模型类型" width="110" sortable prop="model_type" :formatter="(row: SupplierModelResourceDTO) => modelTypeLabels[row.model_type] || row.model_type" />
-      <el-table-column label="当前供货报价系数" width="170" align="right" sortable :sort-method="(a: SupplierModelResourceDTO, b: SupplierModelResourceDTO) => Number(a.coefficient) - Number(b.coefficient)">
+      <el-table-column label="模型公司" min-width="140" sortable prop="company" />
+      <el-table-column label="采购倍率" width="130" align="right" sortable :sort-method="(a: SupplierModelResourceDTO, b: SupplierModelResourceDTO) => Number(a.coefficient) - Number(b.coefficient)">
         <template #default="{ row }">{{ coefficientText(row.coefficient) }}</template>
       </el-table-column>
-      <el-table-column label="接入状态" width="130" sortable :sort-method="(a: SupplierModelResourceDTO, b: SupplierModelResourceDTO) => stateLabel(a.state).localeCompare(stateLabel(b.state), 'zh-CN')">
+      <el-table-column label="状态" width="110" sortable :sort-method="(a: SupplierModelResourceDTO, b: SupplierModelResourceDTO) => stateLabel(a.state).localeCompare(stateLabel(b.state), 'zh-CN')">
         <template #default="{ row }"><el-tag :type="stateType(row.state)">{{ stateLabel(row.state) }}</el-tag></template>
       </el-table-column>
-      <el-table-column label="操作" width="130" align="center">
-        <template #default><span class="muted">—</span></template>
+      <el-table-column label="价格变更" width="120" align="center">
+        <template #default="{ row }">
+          <el-button link type="primary" :disabled="row.state === 'OFFLINE'" @click="priceChange(row)">价格变更</el-button>
+        </template>
       </el-table-column>
 
       <template #empty>

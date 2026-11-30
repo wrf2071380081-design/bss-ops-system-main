@@ -22,14 +22,16 @@ onMounted(async () => {
   // 认领前「申报 / 模型管理」会撞 404 记录不存在：直接把人送到账户设置页，
   // 配合顶部提示说清原因，而不是让他在报错页里打转。
   if (pendingClaim.value && lockedPaths.includes(route.path)) {
-    void router.replace("/supplier/profile");
+    void router.replace("/supplier/account");
   }
 });
 
+// 菜单与顺序逐字对齐 v0.2.3 原型：['申报','模型管理','账户设置']
+// （Token-Ops-v0.2.3.html：portal?['申报','模型管理','账户设置'].map(...)）
 const menu = [
-  { path: "/supplier/home", label: "模型新增", mark: "▤" },
+  { path: "/supplier/home", label: "申报", mark: "▤" },
   { path: "/supplier/models", label: "模型管理", mark: "◇" },
-  { path: "/supplier/profile", label: "账户设置", mark: "○" },
+  { path: "/supplier/account", label: "账户设置", mark: "○" },
 ];
 
 function isActive(path: string) {

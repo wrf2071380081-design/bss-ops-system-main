@@ -5,7 +5,7 @@ import { ApiError } from "../../domain/common";
 const basePath = "/api/internal/org-permissions";
 const staffPath = `${basePath}/staff`;
 const readableIdentities = new Set(["ADMIN_OP", "VIEWER"]);
-// 账号管理只允许平台管理员：与后端 perm.CanManageStaff 同口径（LEADER 持 M11:E 也不行）。
+// 账号管理只允许超级管理员：与后端 perm.CanManageStaff 同口径（LEADER 持 M11:E 也不行）。
 const manageableIdentities = new Set(["ADMIN_OP"]);
 
 // 组织 id 用数字字符串，与真实后端一致（org_unit.id 是 bigint，DTO 里转字符串；code 恒等于 id）。
@@ -22,7 +22,7 @@ const organizations: OrganizationNodeDTO[] = [
 ];
 
 const roles: RoleSummaryDTO[] = [
-  { id: "1", name: "平台管理员", description: "全平台权限，唯一可管理账号的角色。", portal: "internal", memberCount: 1, dataScope: "ALL", permissions: [{ code: "M11:V", module: "组织与权限", action: "查看" }, { code: "M11:E", module: "组织与权限", action: "编辑" }], fieldRestrictions: [] },
+  { id: "1", name: "超级管理员", description: "全平台权限，唯一可管理账号的角色。", portal: "internal", memberCount: 1, dataScope: "ALL", permissions: [{ code: "M11:V", module: "组织与权限", action: "查看" }, { code: "M11:E", module: "组织与权限", action: "编辑" }], fieldRestrictions: [] },
   { id: "2", name: "领导", description: "审批与配置权；不含账号管理。", portal: "internal", memberCount: 2, dataScope: "ALL", permissions: [{ code: "M11:V", module: "组织与权限", action: "查看" }, { code: "M1:A", module: "模型管理", action: "审批" }], fieldRestrictions: [] },
   { id: "3", name: "员工", description: "查看全量 + 业务编辑，无审批与账号管理。", portal: "internal", memberCount: 3, dataScope: "ALL", permissions: [{ code: "M1:V", module: "模型管理", action: "查看" }, { code: "M1:E", module: "模型管理", action: "编辑" }], fieldRestrictions: [] },
   { id: "4", name: "模型运营", description: "维护模型主数据并处理官方价格差异。", portal: "internal", memberCount: 6, dataScope: "ALL", permissions: [{ code: "M1:V", module: "模型管理", action: "查看" }, { code: "M1:E", module: "模型管理", action: "编辑" }, { code: "M2:V", module: "官方价格", action: "查看" }, { code: "M2:E", module: "官方价格", action: "处理" }], fieldRestrictions: ["不返回客户授信、押金和成本敏感字段"] },
@@ -38,7 +38,7 @@ const roleById = (id: string) => roles.find((role) => role.id === id);
 const roleRef = (id: string) => {
   const role = roleById(id);
   return role
-    ? { id: role.id, code: role.name === "平台管理员" ? "PLATFORM_ADMIN" : role.name === "领导" ? "LEADER" : role.name === "员工" ? "STAFF" : role.name, name: role.name, dataScope: role.dataScope, portal: role.portal }
+    ? { id: role.id, code: role.name === "超级管理员" ? "PLATFORM_ADMIN" : role.name === "领导" ? "LEADER" : role.name === "员工" ? "STAFF" : role.name, name: role.name, dataScope: role.dataScope, portal: role.portal }
     : { id, code: id, name: `角色 ${id}`, dataScope: "ALL", portal: "internal" as const };
 };
 const orgNameOf = (id: string) => {
@@ -193,12 +193,12 @@ export const orgPermissionHandlers = [
       if (!row) throw new ApiError(404, "员工不存在");
       const roleId = String(params.roleId);
       if (!row.roles.some((held) => held.id === roleId)) throw new ApiError(400, "该角色未授予，无法回收");
-      // 最后一个平台管理员保护：与后端 ErrLastPlatformAdmin 同口径。
+      // 最后一个超级管理员保护：与后端 ErrLastPlatformAdmin 同口径。
       const isPlatformAdmin = (id: string) => roleRef(id).code === "PLATFORM_ADMIN";
       if (isPlatformAdmin(roleId)) {
         const remaining = staff.filter((item) =>
           item.id !== row.id && item.roles.some((held) => held.id === roleId));
-        if (remaining.length === 0) throw new ApiError(400, "不允许回收最后一个平台管理员角色或停用唯一平台管理员");
+        if (remaining.length === 0) throw new ApiError(400, "不允许回收最后一个超级管理员角色或停用唯一超级管理员");
       }
       row.roles = row.roles.filter((held) => held.id !== roleId);
       return result(row);

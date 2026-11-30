@@ -546,52 +546,10 @@ func registerPortal(api *gin.RouterGroup, portal string, deps Deps) {
 	// SUPPLIER 角色零内部权限点，不挂 RequirePerm；只走 AuthN + DataScope，
 	// 隔离靠服务层按 supplier_id（登录态解析）硬过滤。
 	if portal == "supplier" && deps.SupplierSvc != nil {
-		h := NewSupplierHandler(deps.SupplierSvc, deps.SupplierQuoteSvc)
-		protected.GET("/skus", h.ListSupplierSKUs)
-		if deps.SupplierQuoteSvc != nil {
-			protected.POST("/quotes",
-				middleware.Idempotency(deps.IdemStore, middleware.DefaultBizKey),
-				h.SubmitQuote,
-			)
-			// 静态路由必须先于 /quotes/:id 注册，避免被路径参数吃掉。
-			protected.GET("/quotes/history", h.ListQuoteHistory)
-			protected.GET("/quotes/:id", h.GetQuote)
-			// 撤回报价（产品反馈 2）：写操作挂幂等（红线 5）。
-			// 同段其它路由一样不挂 RequirePerm——SUPPLIER 角色零内部权限点，
-			// 隔离靠仓储层 UPDATE ... WHERE supplier_id = ?（登录态解析）。
-			protected.POST("/quotes/:id/withdraw",
-				middleware.Idempotency(deps.IdemStore, middleware.DefaultBizKey),
-				h.WithdrawQuote,
-			)
-		}
-		// 5c 批量导入：模板下载（只读）/ 上传预览（不落库）/ 确认入库（挂幂等）
-		if deps.SupplierImportSvc != nil {
-			ih := NewSupplierImportHandler(deps.SupplierSvc, deps.SupplierImportSvc)
-			protected.GET("/quotes/template", ih.DownloadQuoteTemplate)
-			protected.POST("/quotes/import/preview", ih.PreviewQuoteImport)
-			protected.POST("/quotes/import/confirm",
-				middleware.Idempotency(deps.IdemStore, middleware.DefaultBizKey),
-				ih.ConfirmQuoteImport,
-			)
-		}
-		// 新模型申请（供应商侧）：提交挂幂等；查询走行级过滤（仅本主体）。
-		// 契约：设计文档 §8.5 接口清单 POST/GET /api/supplier/model-applications。
-		{
-			ah := NewSupplierApplicationHandler(deps.SupplierSvc)
-			protected.POST("/model-applications",
-				middleware.Idempotency(deps.IdemStore, middleware.DefaultBizKey),
-				ah.SubmitApplication,
-			)
-			protected.GET("/model-applications", ah.ListApplications)
-		}
-		// 主体档案（批次 7a）：只读 GET。同段其它路由一样**不挂 RequirePerm**
-		// （SUPPLIER 角色零内部权限点），隔离靠身份从登录态解析——
-		// subject_operator.id → subject_id → supplier_profile.id。
-		// ⚠️ PUT /profile 本批不实现（可写字段在库里无列，见批次 7a 报告 §遗留）。
-		if deps.SupplierPortalProfileSvc != nil {
-			ph := NewSupplierPortalProfileHandler(deps.SupplierPortalProfileSvc, deps.SupplierSvc)
-			protected.GET("/profile", ph.GetPortalProfile)
-		}
+		// v0.2.3 原型里供应商门户只有「申报 / 模型管理 / 账户设置」三个模块：
+		// 供应商侧报价（/skus、/quotes*）、新模型申请（/model-applications）、
+		// 主体档案（/profile）都不存在，已按任务 09 §2.3 下线——
+		// 路由不注册（命中即 404 page not found），前端调用与类型同步删除。
 	}
 
 	// Stage 2：供应商申报（最少单行链路）。

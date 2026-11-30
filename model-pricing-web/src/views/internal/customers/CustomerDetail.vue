@@ -880,7 +880,7 @@ async function withdrawQuoteApproval(target: { id: number; quote_id: number }) {
 // 前端只做「能不能点」的提示，**不要**复制一份后端规则当真相：
 // 角色匹配、同单两步不能同一人、步骤已决策，最终都由服务层裁决（403/400/409 都有文案）。
 const APPROVAL_ROLE_LABELS: Record<string, string> = {
-  PLATFORM_ADMIN: "平台管理员", MODEL_OPS: "模型运营", PROCUREMENT: "采购",
+  PLATFORM_ADMIN: "超级管理员", MODEL_OPS: "模型运营", PROCUREMENT: "采购",
   PRICING_OP: "定价运营", SALES: "销售", FINANCE: "财务", OPS_ADMIN: "运营管理员",
   RETRO_OP: "补录专员", AUDIT_READONLY: "审计只读", LEADER: "领导", STAFF: "员工",
 };

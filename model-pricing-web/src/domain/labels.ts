@@ -154,7 +154,7 @@ export const SOURCE_LABELS: Record<string, string> = {
 
 /** 角色码（operator_role / approval_step.required_role / 权限快照）。 */
 export const ROLE_LABELS: Record<string, string> = {
-  PLATFORM_ADMIN: "平台管理员",
+  PLATFORM_ADMIN: "超级管理员",
   MODEL_OPS: "模型运营",
   PROCUREMENT: "采购",
   PRICING_OP: "定价运营",

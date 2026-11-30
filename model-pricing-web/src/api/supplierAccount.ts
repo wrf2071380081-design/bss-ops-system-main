@@ -5,37 +5,16 @@ import {
   validateSupplierAccountUpdate,
 } from "./supplierAccount.contract";
 import type {
-  CreateSupplierQualificationRequest,
   SupplierAccountDTO,
   SupplierLicenseDTO,
   SupplierOperationLogPage,
-  SupplierPortalProfileDTO,
-  SupplierQualificationSubmissionDTO,
   UpdateSupplierAccountRequest,
 } from "./supplierAccount.types";
 
-// 批次 7a：`GET /supplier/profile` 后端已实现（旧模型：supplier_profile + legal_subject，字段打码）。
-// `PUT /supplier/profile` 与 `/supplier/qualifications` 属批次 7b，**后端尚未实现**（会 404）。
-//
-// 账户设置（本期）走新接口 `/supplier/account`：读 A/B 线共用的 `supplier` 表，明文、可写。
-// 决策 D1：不改动 7a 的 /profile 语义，避免影响已对接调用方；新页面一律用 /account。
+// 账户设置只走 `/supplier/account`（读 A/B 线共用的 supplier 表，明文、可写）。
+// v0.2.3 原型里没有「主体档案」也没有「资质提交」：`GET /supplier/profile` 与
+// `/supplier/qualifications` 的调用与类型已按任务 09 §2.3 删除，不再保留兼容分支。
 export const supplierAccountApi = {
-  getProfile: () =>
-    apiRequest<SupplierPortalProfileDTO>({ url: "/supplier/profile", method: "GET" }),
-  listQualifications: () =>
-    apiRequest<SupplierQualificationSubmissionDTO[]>({
-      url: "/supplier/qualifications",
-      method: "GET",
-    }),
-  submitQualification: (payload: CreateSupplierQualificationRequest) =>
-    apiRequest<SupplierQualificationSubmissionDTO>({
-      url: "/supplier/qualifications",
-      method: "POST",
-      data: payload,
-      idempotency: { scope: "supplier:qualification:submit", payload },
-    }),
-
-  // ---- 账户设置（本期） ----
   // 所有响应都过一遍契约校验：regionLocked 缺失必须报错，不能静默渲染成可编辑。
   getAccount: async (): Promise<SupplierAccountDTO> =>
     validateSupplierAccount(await apiRequest<unknown>({ url: "/supplier/account", method: "GET" })),
