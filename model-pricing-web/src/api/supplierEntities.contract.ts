@@ -56,6 +56,8 @@ export interface SupplierEntityDTO {
   buyer_id: string;
   /** 归属采购人姓名，由后端带出；空串=未分配（不要拿 buyer_id 自己猜）。 */
   buyer_name: string;
+  /** 自助注册后尚未被认领（无归属流水 + 审计不完整）。由后端判定，前端不自己拼条件。 */
+  pending_claim: boolean;
   name: string;
   aliases: string[];
   aliases_supported: boolean;
@@ -239,7 +241,8 @@ export function normalizeSupplierEntity(value: unknown): SupplierEntityDTO {
   };
   // 老响应可能没有 buyer_name：缺省按空串（配合 buyer_id 判「未分配」），不报错。
   const buyerName = typeof row.buyer_name === "string" ? row.buyer_name : "";
-  return { id, buyer_id: buyerID, buyer_name: buyerName, name: row.name, aliases: [...aliases], aliases_supported: row.aliases_supported, region: row.region, registration_no: row.registration_no,
+  const pendingClaim = row.pending_claim === true;
+  return { id, buyer_id: buyerID, buyer_name: buyerName, pending_claim: pendingClaim, name: row.name, aliases: [...aliases], aliases_supported: row.aliases_supported, region: row.region, registration_no: row.registration_no,
     contact: row.contact, phone: row.phone, tax_rate: row.tax_rate === null ? null : new Decimal(row.tax_rate).toFixed(4),
     settlement_currency: row.settlement_currency,
     settle_currency: (typeof row.settle_currency === "string" ? row.settle_currency : row.settlement_currency) as "CNY" | "USD",

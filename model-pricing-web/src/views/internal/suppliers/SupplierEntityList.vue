@@ -20,7 +20,11 @@ const route = useRoute(), router = useRouter();
 const routeValue = (value: unknown) => typeof value === "string" ? value : Array.isArray(value) && typeof value[0] === "string" ? value[0] : "";
 const rows = ref<SupplierEntityDTO[]>([]), loading = ref(false), error = ref("");
 const aliasesSupported = ref<boolean>();
-const filters = reactive({ keyword: routeValue(route.query.keyword), region: routeValue(route.query.region) });
+const filters = reactive({
+  keyword: routeValue(route.query.keyword),
+  region: routeValue(route.query.region),
+  pendingClaim: routeValue(route.query.pending_claim) === "1",
+});
 const page = ref(1), size = ref(20), total = ref(0);
 
 /**
@@ -98,7 +102,7 @@ async function load() {
   const request = listRequest = new AbortController();
   loading.value = true; error.value = "";
   try {
-    const result = await supplierEntitiesApi.list({ page: page.value, size: size.value, keyword: filters.keyword.trim() || undefined, region: filters.region || undefined }, request.signal);
+    const result = await supplierEntitiesApi.list({ page: page.value, size: size.value, keyword: filters.keyword.trim() || undefined, region: filters.region || undefined, pendingClaim: filters.pendingClaim }, request.signal);
     if (!active || request.signal.aborted) return;
     if (page.value > 1 && result.list.length === 0 && result.total > 0) {
       page.value = Math.ceil(result.total / size.value);
@@ -109,7 +113,7 @@ async function load() {
   finally { if (active && !request.signal.aborted) loading.value = false; }
 }
 function query() { page.value = 1; void load(); }
-function reset() { Object.assign(filters, { keyword: "", region: "" }); query(); }
+function reset() { Object.assign(filters, { keyword: "", region: "", pendingClaim: false }); query(); }
 function backToSupplierWorkspace() {
   const query: Record<string, string> = {};
   const mappings: Record<string, string> = { keyword: "return_keyword", region: "return_region", contract: "return_contract", stage: "return_stage", handling: "return_handling", page: "return_page", size: "return_size", sort_by: "return_sort_by", sort_order: "return_sort_order" };
@@ -211,6 +215,7 @@ onBeforeUnmount(() => { active = false; listRequest?.abort(); window.removeEvent
     <form class="entity-filters" @submit.prevent="query">
       <el-input v-model="filters.keyword" clearable aria-label="主体名称搜索" :placeholder="aliasesSupported === true ? '搜索供应商名称 / 曾用名' : '搜索供应商名称'" @keyup.enter="query" />
       <el-select v-model="filters.region" clearable aria-label="主体区域筛选" placeholder="全部区域"><el-option label="国内" value="CN" /><el-option label="海外" value="OVERSEAS" /></el-select>
+      <el-checkbox v-model="filters.pendingClaim" @change="query">只看待认领</el-checkbox>
       <el-button type="primary" native-type="submit">查询</el-button><el-button @click="reset">重置</el-button>
     </form>
     <el-alert v-if="error" :title="error" type="error" show-icon :closable="false"><el-button text @click="load">重新加载</el-button></el-alert>
@@ -228,6 +233,8 @@ onBeforeUnmount(() => { active = false; listRequest?.abort(); window.removeEvent
           <el-tooltip :content="row.buyer_id ? `员工 ID ${row.buyer_id}` : '还没有任何归属流水'" placement="top">
             <span :class="{ muted: !row.buyer_name }">{{ row.buyer_name || "未分配" }}</span>
           </el-tooltip>
+          <!-- 待认领 = 自助注册且没人认领（后端判定 pending_claim），不能只靠 tooltip -->
+          <el-tag v-if="row.pending_claim" size="small" type="warning" effect="plain" class="claim-tag">待认领</el-tag>
           <div class="muted">{{ row.can_edit ? "当前账号可维护" : "只读" }}</div>
         </template></el-table-column>
         <el-table-column v-if="showContact" label="更新时间" min-width="160"><template #default="{ row }">{{ formatDate(row.updated_at) }}</template></el-table-column>
@@ -241,7 +248,7 @@ onBeforeUnmount(() => { active = false; listRequest?.abort(); window.removeEvent
             <template #dropdown>
               <el-dropdown-menu>
                 <!-- 「变更归属」只有 PLATFORM_ADMIN 能用；收进下拉也要保留权限判断，别把 403 提前变成可点。 -->
-                <el-dropdown-item command="buyer" :disabled="!canChangeBuyer">变更归属采购人</el-dropdown-item>
+                <el-dropdown-item command="buyer" :disabled="!canChangeBuyer">{{ row.pending_claim ? "认领" : "变更归属采购人" }}</el-dropdown-item>
                 <el-dropdown-item command="merge">合并预览</el-dropdown-item>
               </el-dropdown-menu>
             </template>

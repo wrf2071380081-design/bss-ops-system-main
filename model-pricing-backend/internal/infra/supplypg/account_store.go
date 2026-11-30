@@ -53,18 +53,20 @@ func (s *AccountStore) table(name string) string { return s.schema + "." + name 
 
 // AccountRecord 是账户设置的完整读模型（一次查询取齐，供 GET/PUT 复用）。
 type AccountRecord struct {
-	ID                int64
-	Name              string
-	Region            string
-	RegistrationNo    string
-	Contact           string
-	Phone             string
-	Status            string
-	SubjectID         int64
-	UpdatedAt         time.Time
-	ResourceCount     int64
-	SubmissionCount   int64
-	EverAdmitted      bool
+	ID              int64
+	Name            string
+	Region          string
+	RegistrationNo  string
+	Contact         string
+	Phone           string
+	Status          string
+	SubjectID       int64
+	UpdatedAt       time.Time
+	ResourceCount   int64
+	SubmissionCount int64
+	EverAdmitted    bool
+	// PendingClaim：自助注册后尚未认领（没有归属流水）。门户据此给引导、内部据此打标。
+	PendingClaim      bool
 	LicenseName       string
 	LicenseRef        string
 	LicenseUploadedAt *time.Time
@@ -184,7 +186,10 @@ SELECT s.id, s.name, s.region,
        (SELECT count(*) FROM %[1]s.resource r WHERE r.supplier_id = s.id),
        (SELECT count(*) FROM %[1]s.submission sub WHERE sub.supplier_id = s.id),
        EXISTS (SELECT 1 FROM %[1]s.resource ra WHERE ra.supplier_id = s.id AND ra.ever_admitted),
-       COALESCE(q.name, ''), COALESCE(q.file_ref, ''), q.uploaded_at
+       COALESCE(q.name, ''), COALESCE(q.file_ref, ''), q.uploaded_at,
+       -- 待认领：一条 buyer_id 归属流水都没有（自助注册后的初始状态）。
+       NOT EXISTS (SELECT 1 FROM %[1]s.assignment_log a
+                    WHERE a.entity_type = 'supplier' AND a.entity_id = s.id AND a.field = 'buyer_id')
   FROM %[1]s.supplier s
   LEFT JOIN LATERAL (
         SELECT sq.name, sq.file_ref, sq.uploaded_at
@@ -218,7 +223,7 @@ func (s *AccountStore) load(ctx context.Context, q rowQuerier, supplierID int64)
 		&rec.MinConsumption, &rec.DataTrainingPolicy, &rec.LogRetentionPolicy, &rec.DefaultSLA,
 		&rec.Status, &rec.SubjectID, &rec.UpdatedAt,
 		&rec.ResourceCount, &rec.SubmissionCount, &rec.EverAdmitted,
-		&rec.LicenseName, &rec.LicenseRef, &uploadedAt,
+		&rec.LicenseName, &rec.LicenseRef, &uploadedAt, &rec.PendingClaim,
 	)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, ErrAccountMissing

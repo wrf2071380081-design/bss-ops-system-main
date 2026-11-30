@@ -1,13 +1,30 @@
 <script setup lang="ts">
-import { ref } from "vue";
+import { onMounted, ref } from "vue";
 import { useRoute, useRouter } from "vue-router";
 import { logout } from "../api/auth";
 import { useSessionStore } from "../stores/session";
+import { supplierAccountApi } from "../api/supplierAccount";
 
 const route = useRoute();
 const router = useRouter();
 const session = useSessionStore();
 const loggingOut = ref(false);
+// 待认领（v2 任务 08）：自助注册的企业在平台认领前没有归属采购人，
+// 申报/模型这类页面还打不开。这里先给出人话说明，别让用户撞「记录不存在」。
+const pendingClaim = ref(false);
+// 认领前只有「账户设置」可用（它读 supplier 表本身，不依赖主体档案）。
+const lockedPaths = ["/supplier/home", "/supplier/models"];
+const isLocked = (path: string) => pendingClaim.value && lockedPaths.includes(path);
+onMounted(async () => {
+  try {
+    pendingClaim.value = (await supplierAccountApi.getAccount()).pendingClaim;
+  } catch { /* 读不到账户就不打扰用户 */ }
+  // 认领前「申报 / 模型管理」会撞 404 记录不存在：直接把人送到账户设置页，
+  // 配合顶部提示说清原因，而不是让他在报错页里打转。
+  if (pendingClaim.value && lockedPaths.includes(route.path)) {
+    void router.replace("/supplier/profile");
+  }
+});
 
 const menu = [
   { path: "/supplier/home", label: "模型新增", mark: "▤" },
@@ -48,12 +65,16 @@ async function signOut() {
         <router-link
           v-for="item in menu"
           :key="item.path"
-          :to="item.path"
+          :to="isLocked(item.path) ? route.path : item.path"
           class="supplier-nav__item"
-          :class="{ 'is-active': isActive(item.path) }"
+          :class="{ 'is-active': isActive(item.path), 'is-locked': isLocked(item.path) }"
+          :aria-disabled="isLocked(item.path)"
+          :title="isLocked(item.path) ? '平台认领后可用' : ''"
+          @click="isLocked(item.path) && $event.preventDefault()"
         >
           <span class="supplier-nav__mark">{{ item.mark }}</span>
           <span>{{ item.label }}</span>
+          <small v-if="isLocked(item.path)" class="supplier-nav__badge">待认领</small>
         </router-link>
       </nav>
 
@@ -69,6 +90,15 @@ async function signOut() {
         <span class="supplier-topbar__title">供应商报价系统</span>
       </header>
       <main class="supplier-content">
+        <el-alert
+          v-if="pendingClaim"
+          class="supplier-pending"
+          type="info"
+          show-icon
+          :closable="false"
+          title="平台正在核对你的企业资料"
+          description="认领通过后即可提交申报、管理模型并维护资料。当前可先完善「账户设置」里的联系方式；如需加急，请联系对接的采购人。"
+        />
         <router-view />
       </main>
     </div>
@@ -87,6 +117,9 @@ async function signOut() {
 .supplier-nav__item { display: flex; align-items: center; gap: 11px; min-height: 42px; padding: 0 12px; border-radius: 10px; color: var(--app-text-secondary); font-size: 13px; text-decoration: none; }
 .supplier-nav__item:hover { background: var(--app-surface-muted); color: var(--app-text-primary); }
 .supplier-nav__item.is-active { background: var(--app-hover-bg); color: var(--app-accent); font-weight: 650; }
+.supplier-nav__item.is-locked { opacity: .5; cursor: not-allowed; }
+.supplier-nav__badge { margin-left: auto; padding: 1px 6px; border-radius: 999px; background: var(--app-surface-muted); color: var(--app-text-muted); font-size: 10px; }
+.supplier-pending { margin-bottom: 14px; }
 .supplier-nav__mark { display: grid; width: 18px; place-items: center; font-size: 14px; }
 .supplier-sidebar__footer { display: grid; gap: 8px; margin-top: auto; padding: 14px 8px 4px; border-top: 1px solid var(--app-border); }
 .supplier-link { color: var(--app-text-muted); font-size: 12px; text-decoration: none; }

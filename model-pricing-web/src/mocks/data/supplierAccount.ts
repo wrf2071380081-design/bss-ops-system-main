@@ -13,6 +13,7 @@ export type AccountVariant = "locked" | "unlocked";
 export const accountFixtures: Record<AccountVariant, SupplierAccountDTO> = {
   locked: {
     id: "1001",
+    pendingClaim: false,
     name: "澄海智算（演示）",
     registrationNo: "DEMO-COMPANY-0000",
     contact: "顾宁",
@@ -38,6 +39,7 @@ export const accountFixtures: Record<AccountVariant, SupplierAccountDTO> = {
   },
   unlocked: {
     id: "1002",
+    pendingClaim: false,
     name: "初禾资源（新注册演示）",
     registrationNo: "DEMO-COMPANY-NEW",
     contact: "吴安",

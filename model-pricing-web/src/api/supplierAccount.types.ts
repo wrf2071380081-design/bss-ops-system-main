@@ -46,6 +46,8 @@ export interface SupplierLicenseDTO {
  *     **页面不再显示也不再提交**（原型已把「首次登记区域」从账户设置里去掉）。 */
 export interface SupplierAccountDTO {
   id: string;
+  /** 平台还没认领这家企业（自助注册后的初始状态）：门户据此给引导、禁用暂不可用入口。 */
+  pendingClaim: boolean;
   name: string;
   registrationNo: string;
   contact: string;

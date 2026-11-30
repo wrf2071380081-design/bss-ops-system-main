@@ -172,6 +172,8 @@ async function submitSupplierRegister() {
       license_name: licenseName.value,
       agreement: agreement.value,
     });
+    // 提示要与门户里的实际状态一致：注册不等于可用，还要等平台认领（v2 任务 08）。
+    ElMessage.success("注册成功，等待平台认领后即可维护资料与提交申报");
     await finish(result, companyName.value.trim());
   } catch (cause) {
     const candidates = subjectConflictsFrom(cause);

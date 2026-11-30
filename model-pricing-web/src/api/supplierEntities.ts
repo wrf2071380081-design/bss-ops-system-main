@@ -15,8 +15,11 @@ async function qualificationFileBase64(file: File): Promise<string> {
 }
 
 export const supplierEntitiesApi = {
-  async list(params: { page: number; size: number; keyword?: string; region?: string }, signal?: AbortSignal) {
-    return normalizeSupplierEntityPage(await apiRequest<unknown>({ url: base, params, signal }), params.page, params.size);
+  async list(params: { page: number; size: number; keyword?: string; region?: string; pendingClaim?: boolean }, signal?: AbortSignal) {
+    // 待认领筛选走服务端（pending_claim=1），不在前端过滤整页。
+    const { pendingClaim, ...rest } = params;
+    const query = pendingClaim ? { ...rest, pending_claim: 1 } : rest;
+    return normalizeSupplierEntityPage(await apiRequest<unknown>({ url: base, params: query, signal }), params.page, params.size);
   },
   /**
    * 变更归属采购人。assignment_log 是只追加的流水，这里只发「新人」，

@@ -23,6 +23,9 @@ var (
 	ErrSupplierExists = errors.New("supplier exists")
 	// ErrInvalidRegister 注册参数不完整/非法。
 	ErrInvalidRegister = errors.New("invalid register input")
+	// ErrSupplierRegionInvalid 注册时给的区域不在 CN / OVERSEAS 枚举里，
+	// 无法派生主体属性与结算币种（v2 任务 08）。
+	ErrSupplierRegionInvalid = errors.New("supplier region invalid")
 )
 
 // ToAppErr 把登录链路的内部错误映射为 HTTP 响应错误码。
@@ -36,7 +39,7 @@ func ToAppErr(err error) apperr.Error {
 		return apperr.ErrUnauthorized
 	case errors.Is(err, ErrSupplierExists):
 		return apperr.ErrConflict
-	case errors.Is(err, ErrInvalidRegister):
+	case errors.Is(err, ErrInvalidRegister), errors.Is(err, ErrSupplierRegionInvalid):
 		return apperr.ErrInvalidParams
 	default:
 		return apperr.ErrSystem

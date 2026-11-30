@@ -101,7 +101,10 @@ type supplierAccountDTO struct {
 	LogRetentionPolicy string              `json:"logRetentionPolicy"`
 	DefaultSLA         string              `json:"defaultSla"`
 	License            *supplierLicenseDTO `json:"license"`
-	UpdatedAt          string              `json:"updatedAt"`
+	// PendingClaim：平台还没认领这家企业（自助注册后的初始状态）。
+	// 门户据此显示引导、禁用暂时不能用的入口，而不是让人撞「记录不存在」。
+	PendingClaim bool   `json:"pendingClaim"`
+	UpdatedAt    string `json:"updatedAt"`
 }
 
 // supplierAccountUpdateRequest 刻意不含 region：原型与 PRD 都把「首次登记区域」
@@ -206,6 +209,7 @@ func regionLockReason(rec *supplypg.AccountRecord) string {
 
 func buildSupplierAccountDTO(rec *supplypg.AccountRecord) supplierAccountDTO {
 	dto := supplierAccountDTO{
+		PendingClaim:       rec.PendingClaim,
 		ID:                 fmt.Sprintf("%d", rec.ID),
 		Name:               rec.Name,
 		RegistrationNo:     rec.RegistrationNo,

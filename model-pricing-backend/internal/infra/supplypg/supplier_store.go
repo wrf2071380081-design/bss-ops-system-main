@@ -640,6 +640,12 @@ func (s *SupplierStore) List(ctx context.Context, query supply.SupplierListQuery
 		nameMatch += ` OR EXISTS (SELECT 1 FROM ` + s.table("supplier_alias") + ` sa WHERE sa.supplier_id=` + s.table("supplier") + `.id AND sa.alias_name ILIKE '%'||$2||'%')`
 	}
 	where := ` WHERE ($1='' OR region=$1) AND ($2='' OR (` + nameMatch + `))`
+	// 「待认领」= 一条 buyer_id 流水都没有。审计是否完整由读侧算，
+	// 但读侧的 INCOMPLETE 恰恰起因于「没有归属人」，所以这里用它等价表达，
+	// 且能下推到 SQL（不能把 audit_status 放进 WHERE）。
+	if query.PendingClaim {
+		where += ` AND NOT EXISTS (SELECT 1 FROM ` + s.table("assignment_log") + ` a WHERE a.entity_type='supplier' AND a.entity_id=` + s.table("supplier") + `.id AND a.field='buyer_id')`
+	}
 	var total int64
 	if err := tx.QueryRowContext(ctx, `SELECT count(*) FROM `+s.table("supplier")+where, query.Region, query.Keyword).Scan(&total); err != nil {
 		return nil, err
@@ -761,6 +767,11 @@ func (s *SupplierStore) loadSupplier(ctx context.Context, tx *sql.Tx, id string,
 		// 没有可信的流水就没法给出可靠的修订号；置 0 让依赖 revision 的
 		// 乐观锁写入自然失效，由调用方按 audit_status 禁用编辑入口。
 		profile.Revision = 0
+	}
+	// 待认领：自助注册产出的档案（无归属 + 审计不完整）。
+	// 必须放在 audit_status 定稿之后判断，否则读到的是还没赋值的空串。
+	if profile.BuyerID == "" && profile.AuditStatus == supply.SupplierAuditIncomplete {
+		profile.PendingClaim = true
 	}
 	return profile.Clone(), nil
 }

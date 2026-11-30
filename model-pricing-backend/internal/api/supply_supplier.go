@@ -70,21 +70,23 @@ type supplySupplierDTO struct {
 	Remark           string `json:"remark"`
 	// 9 个可选自由文本字段（迁移 000083）：联系人职务/邮箱 + 主体默认商务与合规条款。
 	// 空串表示「未填写」，前端按 placeholder 提示，不写默认值。
-	ContactTitle       string    `json:"contact_title"`
-	ContactEmail       string    `json:"contact_email"`
-	DefaultSettlement  string    `json:"default_settlement"`
-	DefaultPayment     string    `json:"default_payment"`
-	InvoicePreference  string    `json:"invoice_preference"`
-	MinConsumption     string    `json:"min_consumption"`
-	DataTrainingPolicy string    `json:"data_training_policy"`
-	LogRetentionPolicy string    `json:"log_retention_policy"`
-	DefaultSLA         string    `json:"default_sla"`
-	Established        bool      `json:"established"`
-	Status             string    `json:"status"`
-	Revision           uint64    `json:"revision,string"`
-	CreatedAt          time.Time `json:"created_at"`
-	UpdatedAt          time.Time `json:"updated_at"`
-	CanEdit            bool      `json:"can_edit"`
+	ContactTitle       string `json:"contact_title"`
+	ContactEmail       string `json:"contact_email"`
+	DefaultSettlement  string `json:"default_settlement"`
+	DefaultPayment     string `json:"default_payment"`
+	InvoicePreference  string `json:"invoice_preference"`
+	MinConsumption     string `json:"min_consumption"`
+	DataTrainingPolicy string `json:"data_training_policy"`
+	LogRetentionPolicy string `json:"log_retention_policy"`
+	DefaultSLA         string `json:"default_sla"`
+	// PendingClaim：自助注册后尚未认领（无归属流水 + 审计不完整）。前端据此显示「待认领」。
+	PendingClaim bool      `json:"pending_claim"`
+	Established  bool      `json:"established"`
+	Status       string    `json:"status"`
+	Revision     uint64    `json:"revision,string"`
+	CreatedAt    time.Time `json:"created_at"`
+	UpdatedAt    time.Time `json:"updated_at"`
+	CanEdit      bool      `json:"can_edit"`
 	// AuditStatus 为 INCOMPLETE 时表示档案本身可读，但缺少可信的建档/变更流水
 	// （典型来源：供应商自助注册只建了 supplier 与 account）。前端据此提示
 	// 「审计信息不完整」并禁用编辑。
@@ -160,6 +162,7 @@ func supplierDTO(profile *supply.Supplier, actor string, canMaintain bool, alias
 		DataTrainingPolicy: profile.Data.DataTrainingPolicy,
 		LogRetentionPolicy: profile.Data.LogRetentionPolicy,
 		DefaultSLA:         profile.Data.DefaultSLA,
+		PendingClaim:       profile.PendingClaim,
 		Established:        profile.Established, Status: profile.Status,
 		Revision: profile.Revision, CreatedAt: profile.CreatedAt, UpdatedAt: profile.UpdatedAt,
 		CanEdit: canEdit, AuditStatus: profile.AuditStatus,
@@ -171,7 +174,7 @@ func (h *supplySupplierHandler) list(c *gin.Context) {
 		supplyHTTPError(c, supply.ErrDependencyUnavailable)
 		return
 	}
-	values, err := supplyQuery(c, "page", "size", "keyword", "region")
+	values, err := supplyQuery(c, "page", "size", "keyword", "region", "pending_claim")
 	if err != nil {
 		supplyHTTPError(c, err)
 		return
@@ -181,7 +184,12 @@ func (h *supplySupplierHandler) list(c *gin.Context) {
 		supplyHTTPError(c, err)
 		return
 	}
-	result, err := h.reader.List(c.Request.Context(), supply.SupplierListQuery{Page: page, Size: size, Keyword: values.Get("keyword"), Region: values.Get("region")})
+	// pending_claim=1 只看待认领；其余值一律当作不筛选，避免前端传 "false" 被当成 true。
+	pendingClaim, err := strconv.ParseBool(values.Get("pending_claim"))
+	if err != nil {
+		pendingClaim = false
+	}
+	result, err := h.reader.List(c.Request.Context(), supply.SupplierListQuery{Page: page, Size: size, Keyword: values.Get("keyword"), Region: values.Get("region"), PendingClaim: pendingClaim})
 	if err != nil {
 		supplyHTTPError(c, err)
 		return

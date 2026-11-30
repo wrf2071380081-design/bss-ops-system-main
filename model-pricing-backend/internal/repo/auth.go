@@ -18,6 +18,7 @@ import (
 
 	"model_bss/internal/domain/auth"
 	"model_bss/internal/domain/subject"
+	"model_bss/internal/domain/supply"
 	"model_bss/internal/infra/subjectpg"
 )
 
@@ -429,13 +430,23 @@ func (r *AuthRepo) CreateSupplierWithAccount(ctx context.Context, in auth.Suppli
 		// 时间戳在 Go 侧取一次并复用到行与流水：读取侧会逐微秒比对两者，
 		// 各写各的 now() 会立刻被判为不一致。
 		now := time.Now().UTC().Truncate(time.Microsecond)
+		// 商务字段与内部新增同源：属性/币种/税率一律由 supply 包派生，这里不做任何映射。
+		// 注册表单只收 region，所以先反向推属性；未识别的 region 直接拒，不写半条档案。
+		attribute := supply.AttributeForRegion(in.Region)
+		settlementCurrency := supply.SettleCurrencyForAttribute(attribute)
+		taxRate := supply.DefaultTaxRateForAttribute(attribute)
+		if attribute == "" || settlementCurrency == "" || taxRate == nil {
+			return auth.ErrSupplierRegionInvalid
+		}
+		region := supply.RegionForAttribute(attribute)
 		var supplierID int64
-		var settlementCurrency string
 		if err := tx.Raw(
-			`INSERT INTO supplier (name, region, registration_no, contact, phone, status, created_at, updated_at)
-			 VALUES (?, ?, ?, ?, ?, 'ACTIVE', ?, ?) RETURNING id, COALESCE(settlement_currency, 'CNY')`,
-			in.CompanyName, in.Region, in.CreditCode, in.Contact, in.Phone, now, now,
-		).Row().Scan(&supplierID, &settlementCurrency); err != nil {
+			`INSERT INTO supplier (name, region, registration_no, contact, phone, status,
+			                       subject_attribute, settlement_currency, tax_rate, created_at, updated_at)
+			 VALUES (?, ?, ?, ?, ?, 'ACTIVE', ?, ?, ?, ?, ?) RETURNING id`,
+			in.CompanyName, region, in.CreditCode, in.Contact, in.Phone,
+			attribute, settlementCurrency, *taxRate, now, now,
+		).Row().Scan(&supplierID); err != nil {
 			if isDuplicateKey(err) {
 				return auth.ErrSupplierExists
 			}
@@ -452,7 +463,7 @@ func (r *AuthRepo) CreateSupplierWithAccount(ctx context.Context, in auth.Suppli
 			}
 			return err
 		}
-		if err := appendSupplierCreateLog(tx, supplierID, in, settlementCurrency, now); err != nil {
+		if err := appendSupplierCreateLog(tx, supplierID, in, settlementCurrency, attribute, taxRate, now); err != nil {
 			return err
 		}
 		acct = &auth.Account{ID: accountID, PortalType: "SUPPLIER", OwnerType: "SUPPLIER", OwnerID: supplierID, LoginID: in.Phone, Status: "ACTIVE"}
@@ -467,7 +478,7 @@ func (r *AuthRepo) CreateSupplierWithAccount(ctx context.Context, in auth.Suppli
 // appendSupplierCreateLog 写一条与 supplier 行逐字段对齐的建档快照。
 // 快照形状必须与 supply.Supplier 的 JSON 一致（读取侧用 DisallowUnknownFields
 // 解码），空别名要写成 [] 而不是省略，否则与读出的空切片不等。
-func appendSupplierCreateLog(tx *gorm.DB, supplierID int64, in auth.SupplierRegisterInput, settlementCurrency string, now time.Time) error {
+func appendSupplierCreateLog(tx *gorm.DB, supplierID int64, in auth.SupplierRegisterInput, settlementCurrency, attribute string, taxRate *string, now time.Time) error {
 	operator := strings.TrimSpace(in.Contact)
 	if operator == "" {
 		operator = in.Phone
@@ -480,8 +491,9 @@ func appendSupplierCreateLog(tx *gorm.DB, supplierID int64, in auth.SupplierRegi
 			"registration_no":     in.CreditCode,
 			"contact":             in.Contact,
 			"phone":               in.Phone,
-			"tax_rate":            nil,
+			"tax_rate":            taxRate,
 			"settlement_currency": settlementCurrency,
+			"subject_attribute":   attribute,
 			"remark":              "",
 		},
 		"aliases":     []string{},

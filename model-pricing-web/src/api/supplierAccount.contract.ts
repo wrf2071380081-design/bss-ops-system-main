@@ -79,8 +79,11 @@ export function validateSupplierAccount(value: unknown): SupplierAccountDTO {
     if (typeof value !== "string") invalid(`账户档案响应不符合约定：${key} 类型异常。`);
     return value;
   };
+  // 老响应可能没有 pendingClaim：缺省按「已认领」处理，避免把正常主体标成待认领。
+  const pendingClaim = row.pendingClaim === true;
   return {
     id: row.id,
+    pendingClaim,
     name: row.name,
     registrationNo: row.registrationNo as string,
     contact: row.contact as string,
