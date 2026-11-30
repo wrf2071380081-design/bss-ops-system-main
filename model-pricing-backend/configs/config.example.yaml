@@ -83,6 +83,10 @@ features:
 test_platform:
   internal_base_url: ""   # 平台自有模型接口，与供应商测试URL分开
   internal_api_key: ""    # 平台自有额度Key；只在本机/部署配置填写，不提交真实值
+  # ⚠️ Demo 专用兜底开关，**生产必须 false**：开启后，供应商门户在平台未接入时，
+  # 对合法配置组产出一条 source=SIMULATED 的 PASS 证据（规则 12「合法配置默认通过」）。
+  # 只影响提交前的本地连通模拟；内部直连测试与运营测试仍必须真发请求（规则 11）。
+  simulate: false
   enable: true
   base_url: ""            # 例：http://10.19.218.33:18080/open-api
   token: ""               # 例：cons-xxxx（不要提交真实值）

@@ -5,6 +5,7 @@ import { ElMessage, ElMessageBox } from "element-plus";
 import { supplierSubmissionsApi } from "../../api/supplierSubmissions";
 import type { SupplierSubmissionDTO, SupplierSubmissionFilterOptionsDTO, SupplierSubmissionListParams } from "../../api/supplierSubmissions.types";
 import { useSessionStore } from "../../stores/session";
+import { formatDateTime } from "../../domain/date";
 import SupplierSubmissionDetailDialog from "./SupplierSubmissionDetailDialog.vue";
 import SupplierFilterSelect from "./SupplierFilterSelect.vue";
 
@@ -200,6 +201,31 @@ onBeforeUnmount(() => { active = false; request?.abort(); });
           <p>填写模型申报，测试和提交使用同一份申报记录。</p>
           <div class="supplier-start__actions"><el-button type="primary" @click="newModel">新建模型申报</el-button></div>
         </div>
+      </section>
+    </el-tab-pane>
+
+    <!-- 原型 vPortalPage 最终覆写：vTab('portal',['发起申报','草稿','申报记录'])（UAT-005） -->
+    <el-tab-pane label="草稿" name="drafts">
+      <section class="panel supplier-list-panel">
+        <div class="record-filters"><span class="record-hint">草稿只在本主体可见；测试与提交仍走「发起申报」里的同一份记录。</span></div>
+        <el-table :data="drafts" size="small" empty-text="暂无草稿">
+          <el-table-column label="申报编号" min-width="160">
+            <template #default="{ row }">{{ row.submission_no || row.id }}</template>
+          </el-table-column>
+          <el-table-column label="类型" width="110">
+            <template #default="{ row }">{{ row.kind === "PRICE_CHANGE" ? "价格变更" : "模型新增" }}</template>
+          </el-table-column>
+          <el-table-column label="模型数" width="90">
+            <template #default="{ row }">{{ row.row_count ?? "—" }}</template>
+          </el-table-column>
+          <el-table-column label="最后更新" width="190">
+            <template #default="{ row }">{{ formatDateTime(row.updated_at) }}</template>
+          </el-table-column>
+          <el-table-column label="操作" width="110">
+            <template #default="{ row }"><el-button link type="primary" @click="editDraft(row)">继续编辑</el-button></template>
+          </el-table-column>
+        </el-table>
+        <p class="record-count">共 {{ drafts.length }} 条</p>
       </section>
     </el-tab-pane>
 

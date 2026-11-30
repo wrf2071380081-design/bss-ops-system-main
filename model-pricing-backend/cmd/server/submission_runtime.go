@@ -31,7 +31,17 @@ func newSupplierSubmissionService(db *gorm.DB, cfg *config.Config, starter api.T
 	if err != nil {
 		return nil, err
 	}
-	return api.NewSupplierSubmissionService(store, groups, starter, time.Now), nil
+	// UAT-001 兜底通道：test_platform.simulate（默认关闭，Demo 用）。
+	// 开启后，供应商门户在平台未接入时产出一条 source=SIMULATED 的 PASS 证据，
+	// 写同一张 test_report、过同一套提交门禁；内部直连/运营测试仍走真实平台（规则 11）。
+	simulate := cfg != nil && cfg.TestPlatform.Simulate
+	var manual *supplypg.ManualTestStore
+	if simulate {
+		if manual, err = supplypg.NewManualTestStore(raw, "public"); err != nil {
+			return nil, err
+		}
+	}
+	return api.NewSupplierSubmissionService(store, groups, starter, manual, simulate, time.Now), nil
 }
 
 // newSupplierModelService 装配供应商门户「模型管理」列表（2026-10-28）。
@@ -54,7 +64,6 @@ func newSupplierModelService(db *gorm.DB) (*api.SupplierModelService, error) {
 	return api.NewSupplierModelService(store), nil
 }
 
-//
 // newSupplierCredentialService 装配供应商**主体级**测试凭据（000046，原型对齐）。
 //
 // 与申报服务分开构造：凭据的生命周期比单张申报长，且「改凭据 → 刷新未提交申报快照」

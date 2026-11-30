@@ -32,6 +32,11 @@ type ManualTestInput struct {
 	Note         string
 	ActorID      int64
 	RequestID    string
+	// Source 标证据来源：空 = MANUAL_SIMULATED（内部手工登记）；
+	// "SIMULATED" = 供应商门户在未接测试平台时的 Demo 模拟（test_platform.simulate）。
+	// 两条通道写同一张 test_report、同一套门禁核验，只在 source 上区分，
+	// 报告与页面据此标明「真跑 / 模拟」（规则 12 末段）。
+	Source string
 }
 
 // ManualTestStore 手工登记测试结果。
@@ -139,11 +144,15 @@ RETURNING id`, resourceID, category, in.Verdict,
 				tps = in.TPS
 			}
 		}
+		source := strings.TrimSpace(in.Source)
+		if source == "" {
+			source = "MANUAL_SIMULATED"
+		}
 		err = tx.QueryRowContext(ctx, `INSERT INTO `+s.table("test_report")+`
 (test_job_id, resource_id, connection_ms, connection_passed, stress_passed, rps, tps, verdict,
  tested_by, tested_at, created_at, source, cache_ratio_available)
-VALUES ($1,$2,$3::numeric,$4,$5,$6::numeric,$7::numeric,$8,$9,$10,$10,'MANUAL_SIMULATED',false)
-RETURNING id`, jobID, resourceID, connectionMS, passed, passed, rps, tps, in.Verdict, in.ActorID, now).Scan(&lastReportID)
+VALUES ($1,$2,$3::numeric,$4,$5,$6::numeric,$7::numeric,$8,$9,$10,$10,$11,false)
+RETURNING id`, jobID, resourceID, connectionMS, passed, passed, rps, tps, in.Verdict, in.ActorID, now, source).Scan(&lastReportID)
 		if err != nil {
 			return 0, fmt.Errorf("insert test report: %w", err)
 		}
@@ -189,4 +198,52 @@ VALUES ('submission_row', $1, 'MANUAL_TEST_RECORD', $2,
 		return 0, err
 	}
 	return lastReportID, nil
+}
+
+// RecordSimulated 写一条**供应商门户 Demo 模拟**的连通性证据（UAT-001）。
+//
+// 与 Record 的区别：Record 是内部手工登记，会落 operation_log 并把 ActorID 当内部员工
+// （两个外键都指向 internal_staff，供应商身份传进去会撞 FK）；这里只写
+// test_job + test_report + submission_row 三处，report.source 标 SIMULATED，
+// 供报告与页面区分「真跑 / 模拟」（规则 12 末段）。资源已由调用方 EnsureTestResource 备好。
+func (s *ManualTestStore) RecordSimulated(ctx context.Context, rowID, resourceID int64, verdict, note string) (int64, error) {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return 0, err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	now := time.Now().UTC()
+	passed := strings.EqualFold(verdict, "pass")
+	var jobID, reportID int64
+	if err := tx.QueryRowContext(ctx, `INSERT INTO `+s.table("test_job")+`
+(resource_id, category, status, verdict, request_payload, created_at, finished_at)
+VALUES ($1,'CONNECTIVITY','SUCCEEDED',$2,$3::jsonb,$4,$4) RETURNING id`,
+		resourceID, verdict, fmt.Sprintf(`{"simulated":true,"note":%q}`, note), now).Scan(&jobID); err != nil {
+		return 0, fmt.Errorf("insert simulated job: %w", err)
+	}
+	if err := tx.QueryRowContext(ctx, `INSERT INTO `+s.table("test_report")+`
+(test_job_id, resource_id, connection_ms, connection_passed, stress_passed, verdict,
+ tested_at, created_at, source, cache_ratio_available)
+VALUES ($1,$2,0,$3,$3,$4,$5,$5,'SIMULATED',false) RETURNING id`,
+		jobID, resourceID, passed, verdict, now).Scan(&reportID); err != nil {
+		return 0, fmt.Errorf("insert simulated report: %w", err)
+	}
+	status := "FAIL"
+	if passed {
+		status = "PASS"
+	}
+	if _, err := tx.ExecContext(ctx, `UPDATE `+s.table("submission_row")+`
+SET test_job_id = $1, test_report_id = $2, connectivity_status = $3 WHERE id = $4`,
+		jobID, reportID, status, rowID); err != nil {
+		return 0, fmt.Errorf("attach simulated evidence: %w", err)
+	}
+	if _, err := tx.ExecContext(ctx, `UPDATE `+s.table("resource")+`
+SET latest_test_report_id = $1, updated_at = $2 WHERE id = $3`, reportID, now, resourceID); err != nil {
+		return 0, fmt.Errorf("update simulated latest report: %w", err)
+	}
+	if err := tx.Commit(); err != nil {
+		return 0, err
+	}
+	return reportID, nil
 }

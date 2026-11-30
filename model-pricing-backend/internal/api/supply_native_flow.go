@@ -9,6 +9,7 @@ import (
 	"model_bss/internal/domain/supply"
 	infra "model_bss/internal/infra/middleware"
 	"model_bss/internal/infra/supplypg"
+	"model_bss/pkg/apperr"
 	"model_bss/pkg/response"
 	"strconv"
 	"strings"
@@ -26,8 +27,8 @@ type nativeFlowRow struct {
 	// 模型新增没有"原系数"，这里返回空串，由前端决定是否出这一列。
 	CurrentCoefficient string `json:"current_coefficient"`
 	Status             string `json:"status"`
-	ResourceID     string `json:"resource_id"`
-	Decision       string `json:"decision"`
+	ResourceID         string `json:"resource_id"`
+	Decision           string `json:"decision"`
 	// Company / ModelType 给审批页的「模型公司 / 模型类型」筛选（原型审批页有这两个筛选）。
 	Company   string `json:"company"`
 	ModelType string `json:"model_type"`
@@ -42,17 +43,17 @@ type nativeFlowRow struct {
 	// 最近一次测试的两项结论与时间：审批页据此提示「压力测试未通过」，
 	// 否则四列有数值、结论却是未通过，审批人会以为只是没测。
 	// 用指针表达三态：true 通过 / false 不通过 / nil 该项还没测过。
-	ConnectionPassed *bool  `json:"connection_passed"`
-	StressPassed     *bool  `json:"stress_passed"`
-	TestedAt         string `json:"tested_at"`
-	ReportCount      int    `json:"report_count"`
-	TestReportID     *string `json:"test_report_id,omitempty"`
+	ConnectionPassed  *bool   `json:"connection_passed"`
+	StressPassed      *bool   `json:"stress_passed"`
+	TestedAt          string  `json:"tested_at"`
+	ReportCount       int     `json:"report_count"`
+	TestReportID      *string `json:"test_report_id,omitempty"`
 	ConnectivityJobID *string `json:"connectivity_job_id,omitempty"`
-	StressJobID      *string `json:"stress_job_id,omitempty"`
-	ProbeStatus      *string `json:"probe_status,omitempty"`
+	StressJobID       *string `json:"stress_job_id,omitempty"`
+	ProbeStatus       *string `json:"probe_status,omitempty"`
 }
 type nativeFlowView struct {
-	Reason               string           `json:"reason,omitempty"`
+	Reason              string           `json:"reason,omitempty"`
 	ID                  string           `json:"id"`
 	SupplierID          string           `json:"supplier_id"`
 	SupplierName        string           `json:"supplier_name"`
@@ -77,8 +78,8 @@ type nativeFlowView struct {
 	Submitter string `json:"submitter"`
 	// 审批结论时间与审批人：取 operation_log 的 APPROVE/REJECT 记录，
 	// 只在供应商申报历史里填充，供「审批记录」表展示。
-	ApprovedAt          *time.Time       `json:"approved_at,omitempty"`
-	Approver            string           `json:"approver,omitempty"`
+	ApprovedAt *time.Time `json:"approved_at,omitempty"`
+	Approver   string     `json:"approver,omitempty"`
 	// ApprovalResult 是逐模型决定的派生结论：通过 / 部分通过 / 不通过（未决定为空）。
 	// 原型列表直接显示「部分通过」，而 submission.status 只能表达 APPROVED/PROCESSING。
 	ApprovalResult string `json:"approval_result,omitempty"`
@@ -436,13 +437,17 @@ func RegisterNativeSupplyFlowRoutes(internal *gin.RouterGroup, runtime *SupplyCh
 			supplyHTTPError(c, err)
 			return
 		}
-		var contract uint64
-		if body.Contract != "" {
-			contract, err = planPositiveID(body.Contract)
-			if err != nil {
-				supplyHTTPError(c, err)
-				return
-			}
+		// UAT-008：技术 + 商务办理人都是必填（规则 14「缺任一不得写入审批决定」）。
+		// 之前缺商务办理人会一路走到领域层报 ErrForbidden，前端看到「无权执行此操作」，
+		// 把「你少填了一个人」错报成「你没权限」。
+		if strings.TrimSpace(body.Contract) == "" {
+			response.Error(c, apperr.New(apperr.ErrInvalidParams.Code, "请指定商务办理人（contract_assignee_id）", 400))
+			return
+		}
+		contract, err := planPositiveID(body.Contract)
+		if err != nil {
+			supplyHTTPError(c, err)
+			return
 		}
 		meta, err := supplyWriteMetaOptional(c, body.Reason, "领导审批")
 		if err != nil {
@@ -468,6 +473,18 @@ func RegisterNativeSupplyFlowRoutes(internal *gin.RouterGroup, runtime *SupplyCh
 					return
 				}
 			}
+		}
+		// UAT-009：正式分派后办理人固定、不可转派（规则 16）。
+		// 之前改派会撞 revision 冲突，返回通用幂等文案，用户看不出"这是不许改派"。
+		preTx, txErr := supplypg.GORMModelTxFromContext(c.Request.Context())
+		if txErr != nil {
+			supplyHTTPError(c, txErr)
+			return
+		}
+		var currentStatus string
+		if err := preTx.QueryRowContext(c.Request.Context(), `SELECT status FROM public.submission WHERE id=$1`, id).Scan(&currentStatus); err == nil && currentStatus != "PENDING_APPROVAL" {
+			response.Error(c, apperr.New(apperr.ErrIdempotency.Code, "该申报已分派办理人，不可改派或转派（规则 16）", 409))
+			return
 		}
 		err = runtime.ApproveVersioned(c.Request.Context(), int64(id), int64(expected), mustFlowInt(meta.ActorID), int64(test), int64(contract), meta.Reason, meta.RequestID, decisions)
 		if err != nil {

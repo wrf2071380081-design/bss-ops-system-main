@@ -47,9 +47,14 @@ type TestPlatform struct {
 	// StressTemplate 是平台上的压测模板名（如 bss压力测试02）。
 	// 启动时拉取一次模板参数，压测按模板发单，避免我们这边硬编码过期参数。
 	StressTemplate string `mapstructure:"stress_template"`
-	Enable          bool   `mapstructure:"enable"`
-	BaseURL         string `mapstructure:"base_url"`
-	Token           string `mapstructure:"token"`
+	// Simulate 是「Demo 演示用」兜底开关，**默认必须关闭**（线上部署保持 false）：
+	// 开启后，供应商门户在测试平台未接入时，对合法配置组产出一条 source=SIMULATED 的
+	// PASS 证据（规则 12「Demo 在配置及必填字段合法时默认模拟通过」）。
+	// 它只影响**提交前的本地连通模拟**；内部直连测试与运营测试仍必须真发请求（规则 11）。
+	Simulate bool   `mapstructure:"simulate"`
+	Enable   bool   `mapstructure:"enable"`
+	BaseURL  string `mapstructure:"base_url"`
+	Token    string `mapstructure:"token"`
 	// WebhookSecret 用于校验回调 X-Signature；为空时回调路由不注册（只靠轮询）。
 	WebhookSecret string        `mapstructure:"webhook_secret"`
 	Timeout       time.Duration `mapstructure:"timeout"`

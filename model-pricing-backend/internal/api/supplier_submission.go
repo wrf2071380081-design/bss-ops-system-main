@@ -52,14 +52,20 @@ type SupplierSubmissionService struct {
 	groups  *supplypg.TestConfigGroupStore
 	starter TestJobStarter
 	clock   func() time.Time
+	// simulate + manual 是 UAT-001 的兜底通道（test_platform.simulate，默认关闭）：
+	// 没有真实测试平台时，供应商门户的「提交前本地连通模拟」（规则 12：Demo 合法配置默认通过）
+	// 产出一条 source=SIMULATED 的 PASS 报告，写同一张 test_report、过同一套提交门禁，
+	// 只是把「证据来源」标清楚。内部直连测试与运营测试仍必须真发请求（规则 11），不走这里。
+	simulate bool
+	manual   *supplypg.ManualTestStore
 }
 
 // NewSupplierSubmissionService 构造服务。
-func NewSupplierSubmissionService(store *supplypg.SubmissionStore, groups *supplypg.TestConfigGroupStore, starter TestJobStarter, clock func() time.Time) *SupplierSubmissionService {
+func NewSupplierSubmissionService(store *supplypg.SubmissionStore, groups *supplypg.TestConfigGroupStore, starter TestJobStarter, manual *supplypg.ManualTestStore, simulate bool, clock func() time.Time) *SupplierSubmissionService {
 	if clock == nil {
 		clock = time.Now
 	}
-	return &SupplierSubmissionService{store: store, groups: groups, starter: starter, clock: clock}
+	return &SupplierSubmissionService{store: store, groups: groups, starter: starter, manual: manual, simulate: simulate, clock: clock}
 }
 
 // now 取当前时间（测试可注入）。
@@ -630,6 +636,15 @@ func (h *supplierSubmissionHandler) startRowTest(ctx context.Context, supplierID
 		}
 		params = cloneStressParams()
 	}
+	// UAT-001：simulate 打开且平台未接入时，产出一条 SIMULATED 证据（默认关闭，线上必须关）。
+	if h.svc.simulate && h.svc.manual != nil && h.svc.starter == nil {
+		reportID, simErr := h.svc.manual.RecordSimulated(ctx, rowID, resourceID, "pass",
+			"Demo simulate：本地未接测试平台，按规则 12「合法配置默认通过」模拟（非真实连通）")
+		if simErr != nil {
+			return "", actionFailed, simErr
+		}
+		return strconv.FormatInt(reportID, 10), actionStarted, nil
+	}
 	result, err := h.svc.starter.Start(ctx, tpdomain.CreateCommand{
 		ResourceID:        strconv.FormatInt(resourceID, 10),
 		TargetFingerprint: fingerprint,
@@ -816,7 +831,8 @@ func (h *supplierSubmissionHandler) rowTest(c *gin.Context) {
 		h.writeTestSnapshot(c, supplierID, submissionID, rowID, category, platformCategory)
 		return
 	}
-	if h.svc.starter == nil {
+	// UAT-001：平台未接入但开了 Demo 模拟开关时，不放 503，交给 startRowTest 产 SIMULATED 证据。
+	if h.svc.starter == nil && !(h.svc.simulate && h.svc.manual != nil) {
 		response.Error(c, apperr.New(apperr.ErrSystem.Code, "测试平台未接入", 503))
 		return
 	}
