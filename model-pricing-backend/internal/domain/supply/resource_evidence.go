@@ -19,6 +19,11 @@ var ErrTestInProgress = errors.New("test is in progress")
 
 var ErrTestEvidenceRequired = errors.New("test evidence is required and must still be valid")
 
+// ErrBusinessPreconditionRequired 是本批（任务 13 / D11-c）新增的商务前置：
+// 规则 14「已有供应商只有现行商务资料有效且适用于本次接入时才沿用；资料缺失/无效/不适用时
+// 须明确必要商务事项和办理人」。接入（自动已接入）前若不满足，必须拦住并给出商务事项。
+var ErrBusinessPreconditionRequired = errors.New("business precondition (valid contract or credit) is required before admission")
+
 func ProposeTestEvidence(r *Resource, report *ResourceReportSummary, now time.Time) (*ResourceEvidenceChange, error) {
 	if r == nil {
 		return nil, ErrNotFound

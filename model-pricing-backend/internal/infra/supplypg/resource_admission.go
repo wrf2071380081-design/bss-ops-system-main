@@ -153,6 +153,25 @@ func (t *resourceAdmissionTransaction) AppendAdmissionEffect(ctx context.Context
 	if *before != *t.before || *after != *t.staged {
 		return supply.ErrReadContract
 	}
+	// D11-c / 规则 14：接入前必须有**有效**商务依据（现行合同 ACTIVE，或有可用授信）。
+	// 资料缺失/无效时不得自动接入，交给上层产出「必要商务事项 + 办理人」。
+	// 注意：这里只读，不写任何状态；不合格时整笔事务回滚。
+	var validContract int
+	if err := t.tx.QueryRowContext(ctx, `SELECT count(*) FROM `+t.work.state.table("contract")+`
+WHERE subject_type='SUPPLIER' AND subject_id=$1 AND status='ACTIVE'`, t.staged.SupplierID).Scan(&validContract); err != nil {
+		return err
+	}
+	if validContract == 0 {
+		var credit int
+		if err := t.tx.QueryRowContext(ctx, `SELECT count(*) FROM `+t.work.state.table("credit_line")+`
+WHERE supplier_id=$1 AND status='ACTIVE'`, t.staged.SupplierID).Scan(&credit); err != nil {
+			// 授信表不存在/结构不同时不阻断合同路径，按「无授信」处理。
+			credit = 0
+		}
+		if credit == 0 {
+			return supply.ErrBusinessPreconditionRequired
+		}
+	}
 	meta := supply.WriteMeta{ActorID: e.ActorID, Reason: e.Reason, RequestID: e.RequestID}
 	if _, err := t.work.state.updateWithContext(ctx, t.tx, after, before.Revision, meta, "ADMIT", resourceWriteContext{Proof: t.proof, CompletionNote: e.CompletionNote}); err != nil {
 		return err

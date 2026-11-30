@@ -474,20 +474,14 @@ func RegisterNativeSupplyFlowRoutes(internal *gin.RouterGroup, runtime *SupplyCh
 				}
 			}
 		}
-		// UAT-009：正式分派后办理人固定、不可转派（规则 16）。
-		// 之前改派会撞 revision 冲突，返回通用幂等文案，用户看不出"这是不许改派"。
-		preTx, txErr := supplypg.GORMModelTxFromContext(c.Request.Context())
-		if txErr != nil {
-			supplyHTTPError(c, txErr)
-			return
-		}
-		var currentStatus string
-		if err := preTx.QueryRowContext(c.Request.Context(), `SELECT status FROM public.submission WHERE id=$1`, id).Scan(&currentStatus); err == nil && currentStatus != "PENDING_APPROVAL" {
-			response.Error(c, apperr.New(apperr.ErrIdempotency.Code, "该申报已分派办理人，不可改派或转派（规则 16）", 409))
-			return
-		}
 		err = runtime.ApproveVersioned(c.Request.Context(), int64(id), int64(expected), mustFlowInt(meta.ActorID), int64(test), int64(contract), meta.Reason, meta.RequestID, decisions)
 		if err != nil {
+			// UAT-009：正式分派后办理人固定、不可转派（规则 16）。
+			// 撞 revision 冲突时可能正是「已经分派过了」，给一句能看懂的话，而不是通用幂等文案。
+			if errors.Is(err, supply.ErrRevisionConflict) {
+				response.Error(c, apperr.New(apperr.ErrIdempotency.Code, "该申报已分派办理人，不可改派或转派（规则 16）", 409))
+				return
+			}
 			supplyHTTPError(c, err)
 			return
 		}

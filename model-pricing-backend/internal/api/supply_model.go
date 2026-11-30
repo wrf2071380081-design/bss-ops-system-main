@@ -132,6 +132,10 @@ func supplyHTTPError(c *gin.Context, err error) {
 		response.Error(c, apperr.New(apperr.ErrIdempotency.Code, "记录状态或操作依据已发生变化，请刷新后核对", 409))
 	case errors.Is(err, supply.ErrTestInProgress):
 		response.Error(c, apperr.New(apperr.ErrIdempotency.Code, "测试进行中，请等待测试完成后再操作", 409))
+	case errors.Is(err, supply.ErrBusinessPreconditionRequired):
+		// 规则 14：商务资料缺失/无效时不自动接入，直接把「要办什么」说清楚。
+		response.Error(c, apperr.New(apperr.ErrConflict.Code,
+			"缺少有效的合同或授信，不能自动接入；请先办理商务事项（合同/授信）后再完成技术办理", 409))
 	case errors.Is(err, supply.ErrTestEvidenceRequired):
 		response.Error(c, apperr.New(apperr.ErrIdempotency.Code, "测试报告未通过或已失效，不能登记接入", 409))
 	case errors.Is(err, supply.ErrDependencyUnavailable):

@@ -104,3 +104,11 @@ test_platform:
 # ============================================================
 uploads:
   dir: "var/uploads"
+
+# 正式接口配置（供应商生产平台）的环境策略
+formal_config:
+  # ⚠️ 演示域名白名单：命中时**只跳过「公网可解析」这一项**，
+  # https、禁 query/fragment/内嵌凭据、禁私网 IP 一律照旧。
+  # 演示环境带 example.com；**生产部署必须清空本列表**。
+  demo_allowed_hosts:
+    - "*.example.com"

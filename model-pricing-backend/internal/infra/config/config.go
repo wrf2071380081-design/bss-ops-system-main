@@ -18,6 +18,8 @@ type Config struct {
 	Docs         Docs         `mapstructure:"docs"`
 	Features     Features     `mapstructure:"features"`
 	TestPlatform TestPlatform `mapstructure:"test_platform"`
+	// FormalConfig 正式接口配置的环境策略（演示域名白名单等）。
+	FormalConfig FormalConfig `mapstructure:"formal_config"`
 	Uploads      Uploads      `mapstructure:"uploads"`
 }
 
@@ -33,6 +35,14 @@ type Uploads struct {
 // 不会因为没配平台而让服务起不来（测试是旁路能力，不该阻断主链路）。
 // Token 属于密钥，只写在被 .gitignore 忽略的 configs/config.yaml 或环境变量里，
 // config.example.yaml 只保留占位。
+// FormalConfig 是正式接口配置（供应商生产平台）相关的环境策略。
+type FormalConfig struct {
+	// DemoAllowedHosts 是**演示域名白名单**（任务 13 / D8-b）：命中时只跳过
+	// 「公网可解析」这一项，https、禁 query/fragment/内嵌凭据、禁私网 IP 一律照旧。
+	// ⚠️ 演示用途：当前演示环境带 *.example.com；**生产必须清空**。
+	DemoAllowedHosts []string `mapstructure:"demo_allowed_hosts"`
+}
+
 type TestPlatform struct {
 	// Internal retests use the platform pool/quota, separate from supplier credentials.
 	InternalBaseURL string `mapstructure:"internal_base_url"`

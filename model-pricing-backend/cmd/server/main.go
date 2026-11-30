@@ -49,6 +49,7 @@ import (
 	"model_bss/internal/infra/config"
 	"model_bss/internal/infra/db"
 	infra_logger "model_bss/internal/infra/logger"
+	"model_bss/internal/infra/supplysecurity"
 	"model_bss/internal/repo"
 	"model_bss/internal/worker"
 	"model_bss/pkg/cache"
@@ -228,6 +229,9 @@ func main() {
 		log.Fatal("get sql db", zap.Error(err))
 	}
 	customerWorkspace := api.NewCustomerWorkspaceRuntime(rawDB)
+	// D8-b：演示域名白名单（只跳过「公网可解析」一项）。演示环境由配置显式打开，
+	// **生产必须把 formal_config.demo_allowed_hosts 清空**。
+	supplysecurity.SetDemoAllowedHosts(cfg.FormalConfig.DemoAllowedHosts)
 	supplyRoutes, err := newSupplyRuntimeDeps(dbClient.DB, idemStore)
 	if err != nil {
 		log.Fatal("initialize A supply routes", zap.Error(err))
