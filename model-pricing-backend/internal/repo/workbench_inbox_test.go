@@ -3,6 +3,8 @@ package repo
 import (
 	"strings"
 	"testing"
+
+	"model_bss/internal/domain/workbench"
 )
 
 func TestWorkbenchInboxSourceUsesNativePlanID(t *testing.T) {
@@ -37,5 +39,27 @@ func TestWorkbenchInboxSourceProjectsPendingQuoteApprovalToEligibleStaff(t *test
 		if !strings.Contains(source, fragment) {
 			t.Fatalf("workbench inbox source is missing approval projection rule %q", fragment)
 		}
+	}
+}
+
+// TestDedupeInboxCollapsesCrossSourceDuplicates 固定「去重口径」——ListInbox 现在
+// 先按这份规则去重、再用去重后的条数当 total（v2 任务 05 §3.3）。
+// 规则：同一件事（归一标题 + 状态相同、业务对象互为前缀）只留业务对象更具体的一行。
+func TestDedupeInboxCollapsesCrossSourceDuplicates(t *testing.T) {
+	list := []workbench.InboxItem{
+		{BizType: "ONBOARDING_NODE", Title: "CONFIG", State: "TODO", BizObject: "企业10", BizID: 1},
+		{BizType: "SUBMISSION_HANDLING", Title: "供应资源接入", State: "TODO", BizObject: "企业10 · S00000056", BizID: 2},
+		{BizType: "ONBOARDING_NODE", Title: "CONFIG", State: "DONE", BizObject: "企业11", BizID: 3},
+		{BizType: "PLAN", Title: "PRICE_CHANGE", State: "TODO", BizObject: "模型A · 供应商B", BizID: 4},
+	}
+	got := dedupeInbox(list)
+	if len(got) != 3 {
+		t.Fatalf("dedupe 后应剩 3 条（两行合并成 1 + 两条不相干），got %d: %+v", len(got), got)
+	}
+	if got[0].BizID != 2 || got[0].BizObject != "企业10 · S00000056" {
+		t.Fatalf("应保留业务对象更具体的那行，got %+v", got[0])
+	}
+	if got[1].BizID != 3 || got[2].BizID != 4 {
+		t.Fatalf("不相干的行不能被吞掉，got %+v", got)
 	}
 }

@@ -35,9 +35,16 @@ type InboxItem struct {
 	// 责任人：原型工作台的「责任人」列（姓名 + 关系副标题）。
 	AssigneeID   int64  `json:"assignee_id"`
 	AssigneeName string `json:"assignee_name"`
+	// AssigneeRole 是**责任角色码**（如 PLATFORM_ADMIN），只有审批类待办才有：
+	// 产品口径里审批的责任是角色、不是具体人。前端经 labels.ts 译成中文。
 	AssigneeRole string `json:"assignee_role"`
-	Deeplink     string `json:"deeplink,omitempty"`
-	Readable     bool   `json:"readable"` // 只有本人、且是待阅，才可标记已读
+	// AssigneeIdentity 是「这个人在这一行里是什么身份」的中文副标题
+	// （审批人 / 办理人 / 处理人 / 发起人 / 阅读接收人），纯展示，由 biz_type 推出。
+	// 与 AssigneeRole 分两个字段：混用会互相覆盖（原先领域层把 Role 覆盖成中文，
+	// 仓储填的角色码走不到接口）。
+	AssigneeIdentity string `json:"assignee_identity"`
+	Deeplink         string `json:"deeplink,omitempty"`
+	Readable         bool   `json:"readable"` // 只有本人、且是待阅，才可标记已读
 	// FlowKind / FlowOwnerID 只在 ONBOARDING_NODE 行上填充，**仅用于拼 deeplink**：
 	// v_work_item 只给 biz_id（= onboarding_flow.id），没有 kind/owner_id，
 	// 而客户节点的跳转目标需要 owner_id（customer_profile.id）。
@@ -173,7 +180,8 @@ func (s *InboxService) Inbox(ctx context.Context, q InboxQuery, viewerID int64) 
 		return nil, fmt.Errorf("attach flow owners: %w", err)
 	}
 	for i := range list {
-		list[i].AssigneeRole = inboxAssigneeRole(list[i])
+		// 身份副标题单独一列；角色码由仓储给出（审批类 = PLATFORM_ADMIN），这里不再覆盖。
+		list[i].AssigneeIdentity = inboxAssigneeRole(list[i])
 		list[i].Title = inboxTitle(list[i])
 		list[i].Deeplink = inboxItemDeeplink(list[i])
 		list[i].Readable = list[i].BizType == "NOTICE" && list[i].State == "READ" && q.AssigneeID == viewerID
@@ -243,6 +251,9 @@ func (s *InboxService) attachFlowOwners(ctx context.Context, list []InboxItem) e
 }
 
 // inboxAssigneeRole 原型「责任人」列的副标题：这个人在这一行里是什么身份。
+//
+// 注意：它产出的是**中文身份**，不是角色码。角色码（PLATFORM_ADMIN）由仓储投影，
+// 两者分别落在 AssigneeIdentity / AssigneeRole，别合并。
 func inboxAssigneeRole(item InboxItem) string {
 	switch item.BizType {
 	case "NOTICE":

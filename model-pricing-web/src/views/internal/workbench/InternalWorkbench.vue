@@ -13,7 +13,7 @@ import {
   type OperationOptionsDTO,
   type WorkbenchPersonDTO,
 } from "../../../modules/workbench/api/workbench";
-import { OPERATION_ACTION_LABELS, OPERATION_ENTITY_LABELS, OPERATION_ENTITY_CATEGORY, OPERATION_ENTITY_CATEGORY_ORDER } from "../../../domain/labels";
+import { OPERATION_ACTION_LABELS, OPERATION_ENTITY_LABELS, OPERATION_ENTITY_CATEGORY, OPERATION_ENTITY_CATEGORY_ORDER, ROLE_LABELS } from "../../../domain/labels";
 import NoticeDetailDialog from "../resources/NoticeDetailDialog.vue";
 import SubmissionFlowDialog from "./SubmissionFlowDialog.vue";
 import { submissionFlowsApi } from "../../../api/submissionFlows";
@@ -32,6 +32,10 @@ watch(
   },
   { immediate: true },
 );
+
+// 角色码一律走 labels.ts；映射表里没有的角色不透英文码到界面，
+// 统一落成「其他角色」，需要时再回 labels 补译名。
+const roleText = (role: string) => ROLE_LABELS[role] ?? "其他角色";
 
 const activeTab = ref<"todo" | "operations">("todo");
 const selectedStates = ref<InboxState[]>(["TODO", "READ"]);
@@ -485,10 +489,18 @@ onBeforeUnmount(() => { ++inboxGeneration; ++operationsGeneration; });
             <template #default="{ row }">{{ displayTitle(row) }}</template>
           </el-table-column>
           <el-table-column prop="biz_object" label="业务对象" min-width="220" sortable="custom" />
+          <!-- 责任人：审批类待办的责任是**角色**（产品 §4.4「不绑人」），其余仍是具体人。
+               排序键保持 assignee_name（人名），换成显示角色后不改成按角色排。 -->
           <el-table-column prop="assignee_name" label="责任人" width="140" sortable="custom">
             <template #default="{ row }">
-              <div>{{ row.assignee_name || "—" }}</div>
-              <div class="wb-sub">{{ row.assignee_role }}</div>
+              <template v-if="row.assignee_role">
+                <div>{{ roleText(row.assignee_role) }}</div>
+                <div v-if="row.assignee_name" class="wb-sub">{{ row.assignee_name }}</div>
+              </template>
+              <template v-else>
+                <div>{{ row.assignee_name || "—" }}</div>
+                <div v-if="row.assignee_identity" class="wb-sub">{{ row.assignee_identity }}</div>
+              </template>
             </template>
           </el-table-column>
           <el-table-column prop="occurred_at" label="时间" width="200" sortable="custom">

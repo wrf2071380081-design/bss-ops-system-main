@@ -89,7 +89,10 @@ export interface InboxItemDTO {
   assignee_id: number;
   assignee_name: string;
   /** 阅读接收人 / 审批人 / 办理人 / 发起人 / 处理人 */
+  /** 责任角色码（审批类才有，如 PLATFORM_ADMIN）；经 labels.ts 译中文后再显示。 */
   assignee_role: string;
+  /** 责任人身份副标题（审批人 / 办理人 / 处理人…），纯展示，与 assignee_role 不是一回事。 */
+  assignee_identity?: string;
   deeplink?: string;
   readable: boolean;
 }

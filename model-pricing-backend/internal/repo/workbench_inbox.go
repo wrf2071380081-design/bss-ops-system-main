@@ -42,6 +42,9 @@ type inboxRow struct {
 	PlanID       int64     `gorm:"column:plan_id"`
 	AssigneeID   int64     `gorm:"column:assignee_id"`
 	AssigneeName *string   `gorm:"column:assignee_name"`
+	// AssigneeRole 是「责任角色」：审批类待办在产品口径里责任是角色（超级管理员），
+	// 落库的人只是「当前有审批权的某个人」。NULL = 没有角色，按人名显示。
+	AssigneeRole *string `gorm:"column:assignee_role"`
 }
 
 // workbenchInboxSource keeps the shared view as the source of non-plan items,
@@ -52,7 +55,11 @@ type inboxRow struct {
 // migration/view contract.
 const workbenchInboxSource = `(
 SELECT assignee_id, item_type, state, biz_type, biz_id, title, biz_object, region, priority, occurred_at,
-       NULL::bigint AS plan_id
+       NULL::bigint AS plan_id,
+       -- 其他类型「能取到就取」：TODO_TASK 行回查 todo_task.assignee_role，取不到保持 NULL。
+       CASE WHEN biz_type = 'TODO_TASK'
+            THEN (SELECT t.assignee_role FROM todo_task t WHERE t.id = v_work_item.biz_id)
+            ELSE NULL END::varchar(32) AS assignee_role
 FROM v_work_item
 WHERE biz_type <> 'PLAN'
   -- 2026-11-18：只排除 CONTRACT（商务在档案页办），CONFIG（技术接入）必须留在收件箱，
@@ -135,7 +142,8 @@ SELECT t.assignee_id,
        cp.region AS region,
        t.priority::varchar(8) AS priority,
        t.created_at AS occurred_at,
-       NULL::bigint AS plan_id
+       NULL::bigint AS plan_id,
+       t.assignee_role::varchar(32) AS assignee_role
 FROM todo_task t
 JOIN customer_profile cp ON cp.id = t.biz_id
 LEFT JOIN legal_subject ls ON ls.id = cp.subject_id
@@ -158,7 +166,9 @@ SELECT DISTINCT
        'MID'::varchar(8) AS priority,
        CASE WHEN a.status = 'PENDING' THEN a.submitted_at
             ELSE COALESCE(a.decided_at, a.submitted_at) END AS occurred_at,
-       NULL::bigint AS plan_id
+       NULL::bigint AS plan_id,
+       -- 审批类：责任是**角色**，不是具体人（产品 §4.4）。落库的 st 只是当前有审批权的人。
+       'PLATFORM_ADMIN'::varchar(32) AS assignee_role
   FROM customer_quote_approval a
   JOIN customer_quote q ON q.id = a.customer_quote_id
   JOIN customer_profile cp ON cp.id = q.customer_id
@@ -177,7 +187,8 @@ SELECT st.id AS assignee_id,
        NULL::varchar(16) AS region,
        'MID'::varchar(8) AS priority,
        COALESCE(qs.submitted_at, qs.created_at) AS occurred_at,
-       NULL::bigint AS plan_id
+       NULL::bigint AS plan_id,
+       'PLATFORM_ADMIN'::varchar(32) AS assignee_role
 FROM quote_sheet qs
 JOIN supplier_profile sp ON sp.id = qs.supplier_id
 JOIN legal_subject ls ON ls.id = sp.subject_id
@@ -185,7 +196,7 @@ JOIN internal_staff st ON st.status = 'ACTIVE' AND st.can_approve_supplier = tru
 WHERE qs.status = 'APPROVING'
 UNION ALL
 SELECT st.id,'TODO'::varchar(8),CASE WHEN s.status='PENDING_APPROVAL' THEN 'TODO' ELSE 'DONE' END::varchar(16),
- 'SUBMISSION_APPROVAL'::varchar(32),s.id,'供应商模型申报审批'::varchar(256),sp.name || ' · ' || s.submission_no,s.region,'MID'::varchar(8),coalesce(s.submitted_at,s.created_at),NULL::bigint
+ 'SUBMISSION_APPROVAL'::varchar(32),s.id,'供应商模型申报审批'::varchar(256),sp.name || ' · ' || s.submission_no,s.region,'MID'::varchar(8),coalesce(s.submitted_at,s.created_at),NULL::bigint,'PLATFORM_ADMIN'::varchar(32)
  FROM submission s JOIN supplier sp ON sp.id=s.supplier_id JOIN internal_staff st ON st.status='ACTIVE' AND st.can_approve_supplier
  LEFT JOIN LATERAL(SELECT operator_id FROM operation_log WHERE entity_type='submission' AND entity_id=s.id AND (action='REJECT' OR (action='APPROVE' AND "after"->>'contract'='supply.handling_approval')) ORDER BY id DESC LIMIT 1) decided ON TRUE
  WHERE (s.status='PENDING_APPROVAL'
@@ -198,14 +209,14 @@ UNION ALL
 -- 终态同时认 'COMPLETED' 与历史遗留的 'DONE'：000051 在视图层做过同样的兼容，
 -- 这里若只认 'COMPLETED'，历史节点办完了仍会挂在待办里（或整行消失、不进已办）。
 SELECT n.assignee_id,'TODO'::varchar(8),CASE WHEN n.status IN('COMPLETED','DONE') THEN 'DONE' ELSE 'TODO' END::varchar(16),
- 'SUBMISSION_HANDLING'::varchar(32),n.id,'供应资源接入'::varchar(256),sp.name || ' · ' || s.submission_no,s.region,'MID'::varchar(8),coalesce(n.completed_at,f.created_at),NULL::bigint
+ 'SUBMISSION_HANDLING'::varchar(32),n.id,'供应资源接入'::varchar(256),sp.name || ' · ' || s.submission_no,s.region,'MID'::varchar(8),coalesce(n.completed_at,f.created_at),NULL::bigint,NULL::varchar(32)
  FROM onboarding_node n JOIN onboarding_flow f ON f.id=n.flow_id
  JOIN operation_log l ON l.entity_type='submission' AND l.action='APPROVE' AND l."after"->>'contract'='supply.handling_approval' AND l."after"->>'node_id'=n.id::text
  JOIN submission s ON s.id=l.entity_id JOIN supplier sp ON sp.id=s.supplier_id
  WHERE n.node_key='CONFIG' AND n.enabled AND n.assignee_id IS NOT NULL AND n.status IN('IN_PROGRESS','COMPLETED','DONE')
 UNION ALL
 SELECT n.assignee_id,'TODO'::varchar(8),CASE WHEN n.status IN('COMPLETED','DONE') THEN 'DONE' ELSE 'TODO' END::varchar(16),
- 'SUBMISSION_CONTRACT'::varchar(32),n.id,'合同与授信办理'::varchar(256),sp.name || ' · ' || s.submission_no,s.region,'MID'::varchar(8),coalesce(n.completed_at,f.created_at),NULL::bigint
+ 'SUBMISSION_CONTRACT'::varchar(32),n.id,'合同与授信办理'::varchar(256),sp.name || ' · ' || s.submission_no,s.region,'MID'::varchar(8),coalesce(n.completed_at,f.created_at),NULL::bigint,NULL::varchar(32)
  FROM onboarding_node n JOIN onboarding_flow f ON f.id=n.flow_id
  JOIN operation_log l ON l.entity_type='submission' AND l.action='APPROVE' AND l."after"->>'contract'='supply.handling_approval' AND l."after"->>'flow_id'=n.flow_id::text
  JOIN submission s ON s.id=l.entity_id JOIN supplier sp ON sp.id=s.supplier_id
@@ -221,7 +232,8 @@ SELECT CASE WHEN p.kind='PRICE_CHANGE' THEN NULLIF(p."after"->'plan'->>'assignee
        r.region AS region,
        'MID'::varchar(8) AS priority,
        p.created_at AS occurred_at,
-       p.id AS plan_id
+       p.id AS plan_id,
+       NULL::varchar(32) AS assignee_role
 FROM plan p
 JOIN resource r ON r.id = p.resource_id
 JOIN standard_model sm ON sm.id = r.standard_model_id
@@ -256,17 +268,18 @@ func (r *WorkbenchInboxRepo) ListInbox(ctx context.Context, q workbench.InboxQue
 		return tx.Table(workbenchInboxSource).Joins("LEFT JOIN internal_staff st ON st.id = v_work_item.assignee_id")
 	}
 
-	var total int64
-	if err := apply(source(r.txOf(ctx))).Count(&total).Error; err != nil {
-		return nil, 0, err
-	}
-
+	// 口径（v2 任务 05 §3.3）：**先去重再计数**，total 与可见条数同源。
+	//
+	// 同一件事可能被视图从两个来源各产一行（流程节点 CONFIG + todo_task「供应资源接入」），
+	// 去重规则依赖「业务对象互为前缀」，SQL 里难以等价表达（试过 row_number 分区，
+	// 会把标题/对象都不同的行误并成一条——通知类会整批消失）。
+	// 所以按人一次性取回，用同一份 Go 规则去重后再分页：单个员工的收件箱是有限集合
+	// （待办 + 通知），不做 LIMIT 是可接受的代价，换来 total 与列表严格一致，
+	// 不再出现「最后一页空页」。
 	var rows []inboxRow
 	err := apply(source(r.txOf(ctx))).
-		Select("v_work_item.biz_type, v_work_item.biz_id, v_work_item.item_type, v_work_item.state, v_work_item.title, v_work_item.biz_object, v_work_item.region, v_work_item.priority, v_work_item.occurred_at, v_work_item.plan_id, v_work_item.assignee_id, st.name AS assignee_name").
+		Select("v_work_item.biz_type, v_work_item.biz_id, v_work_item.item_type, v_work_item.state, v_work_item.title, v_work_item.biz_object, v_work_item.region, v_work_item.priority, v_work_item.occurred_at, v_work_item.plan_id, v_work_item.assignee_id, v_work_item.assignee_role, st.name AS assignee_name").
 		Order("v_work_item.occurred_at DESC, v_work_item.biz_id DESC, v_work_item.plan_id DESC NULLS LAST").
-		Offset((q.Page - 1) * q.Size).
-		Limit(q.Size).
 		Scan(&rows).Error
 	if err != nil {
 		return nil, 0, err
@@ -287,6 +300,9 @@ func (r *WorkbenchInboxRepo) ListInbox(ctx context.Context, q workbench.InboxQue
 		if row.AssigneeName != nil {
 			item.AssigneeName = *row.AssigneeName
 		}
+		if row.AssigneeRole != nil {
+			item.AssigneeRole = *row.AssigneeRole
+		}
 		if row.BizObject != nil {
 			item.BizObject = *row.BizObject
 		}
@@ -298,16 +314,18 @@ func (r *WorkbenchInboxRepo) ListInbox(ctx context.Context, q workbench.InboxQue
 		}
 		list = append(list, item)
 	}
-	// 同一件事可能被视图从两个来源各产出一行（例如「供应资源接入」同时来自
-	// 流程节点与 todo_task）：业务对象一个带申报编号、一个只带企业名。
-	// 按「标题 + 业务类型 + 业务 id + 状态」去重，保留业务对象更完整（更长）的那行。
-	removed := int64(len(rows) - len(list))
 	list = dedupeInbox(list)
-	removed = int64(len(rows) - len(list))
-	if removed > 0 {
-		total -= removed
+	total := int64(len(list))
+
+	start := (q.Page - 1) * q.Size
+	if start >= len(list) {
+		return []workbench.InboxItem{}, total, nil
 	}
-	return list, total, nil
+	end := start + q.Size
+	if end > len(list) {
+		end = len(list)
+	}
+	return list[start:end], total, nil
 }
 
 func dedupeInbox(list []workbench.InboxItem) []workbench.InboxItem {
