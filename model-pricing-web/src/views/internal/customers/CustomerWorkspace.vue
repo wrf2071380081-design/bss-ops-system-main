@@ -659,6 +659,9 @@ async function ensureCustomer(): Promise<string> {
   const profile = await customerDetailApi.createCustomer({
     legal_name: form.customerName.trim(),
     subject_type: "COMPANY",
+    // 报价单里没有单独的「主体属性」选择：业务区域即平台区域，按它派生属性（国内→DOMESTIC）。
+    // 需要精确区分主体属性时到客户档案维护（v2 任务 01 的属性编辑口）。
+    subject_attribute: form.region === "OVERSEAS" ? "OVERSEAS" : "DOMESTIC",
     region: form.region,
     settlement_currency: form.currency,
     owner_sales_operator_id: operatorId,
@@ -1136,6 +1139,12 @@ onMounted(async () => {
         </el-table-column>
         <el-table-column label="销售" width="110">
           <template #default="{ row }">{{ row.owner_name || "未分配" }}</template>
+        </el-table-column>
+        <el-table-column label="主体属性" width="110">
+          <template #default="{ row }">
+            <el-tag v-if="row.subject_attribute" size="small" :type="row.subject_attribute === 'OVERSEAS' ? 'warning' : 'success'">{{ row.subject_attribute === 'OVERSEAS' ? '海外主体' : '国内主体' }}</el-tag>
+            <el-tag v-else size="small" type="info" effect="plain">待核对</el-tag>
+          </template>
         </el-table-column>
         <el-table-column label="国内/海外" width="100">
           <template #default="{ row }">{{ regionText(row.region) }}</template>

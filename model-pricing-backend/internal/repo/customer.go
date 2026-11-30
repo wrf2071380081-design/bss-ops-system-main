@@ -17,6 +17,7 @@ package repo
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"strings"
@@ -60,32 +61,32 @@ type customerQuoteRow struct {
 	OriginOwnerID        *int64     `gorm:"column:origin_owner_id"`
 	QuoteType            string     `gorm:"column:quote_type"`
 	// OurCompany 是我方签约主体（销售在「报价信息」里手填），老单为空串。
-	OurCompany           string     `gorm:"column:our_company"`
-	CreatedBy            int64      `gorm:"column:created_by"`
-	CreatedAt            time.Time  `gorm:"column:created_at"`
-	UpdatedAt            time.Time  `gorm:"column:updated_at"`
-	RequestID            *string    `gorm:"column:request_id"`
-	UpdatedBy            *int64     `gorm:"column:updated_by"`
+	OurCompany string    `gorm:"column:our_company"`
+	CreatedBy  int64     `gorm:"column:created_by"`
+	CreatedAt  time.Time `gorm:"column:created_at"`
+	UpdatedAt  time.Time `gorm:"column:updated_at"`
+	RequestID  *string   `gorm:"column:request_id"`
+	UpdatedBy  *int64    `gorm:"column:updated_by"`
 }
 
 func (customerQuoteRow) TableName() string { return "customer_quote" }
 
 type customerQuoteItemRow struct {
-	ID              int64     `gorm:"primaryKey"`
-	CustomerQuoteID int64     `gorm:"column:customer_quote_id"`
-	SkuID           *int64    `gorm:"column:sku_id"`
-	ResourceID      *int64    `gorm:"column:resource_id"`
-	PriceItemKey    *string   `gorm:"column:price_item_key"`
-	Currency        string    `gorm:"column:currency"`
-	UnitPrice       string    `gorm:"column:unit_price"`
-	FloorPrice      string    `gorm:"column:floor_price"`
+	ID              int64   `gorm:"primaryKey"`
+	CustomerQuoteID int64   `gorm:"column:customer_quote_id"`
+	SkuID           *int64  `gorm:"column:sku_id"`
+	ResourceID      *int64  `gorm:"column:resource_id"`
+	PriceItemKey    *string `gorm:"column:price_item_key"`
+	Currency        string  `gorm:"column:currency"`
+	UnitPrice       string  `gorm:"column:unit_price"`
+	FloorPrice      string  `gorm:"column:floor_price"`
 	// QuotationCoefficient 对外报价系数（迁移 000068）。历史单据为 NULL。
 	QuotationCoefficient *string   `gorm:"column:quotation_coefficient"`
 	CreatedAt            time.Time `gorm:"column:created_at"`
-	UpdatedAt       time.Time `gorm:"column:updated_at"`
-	RequestID       *string   `gorm:"column:request_id"`
-	CreatedBy       *int64    `gorm:"column:created_by"`
-	UpdatedBy       *int64    `gorm:"column:updated_by"`
+	UpdatedAt            time.Time `gorm:"column:updated_at"`
+	RequestID            *string   `gorm:"column:request_id"`
+	CreatedBy            *int64    `gorm:"column:created_by"`
+	UpdatedBy            *int64    `gorm:"column:updated_by"`
 }
 
 func (customerQuoteItemRow) TableName() string { return "customer_quote_item" }
@@ -835,7 +836,55 @@ func (r *CustomerRepo) LoadSKUCode(ctx context.Context, skuID int64) (string, er
 
 // ============================================================
 // 生成报价 - 写
-// ============================================================
+// ============================================================// writeCustomerQuoteSnapshot 写报价单的商务口径快照（迁移 000084 的 customer_quote.snapshot）。
+//
+// 三个值都只是留痕：
+//   - subject_currency：主体结算币种（customer_profile.settlement_currency，由主体属性派生）
+//   - model_currency  ：模型计价币种，由业务平台决定（国内平台 CNY / 海外平台 USD）
+//   - tax_rate        ：主体税率，NULL 与 0 严格区分（null=未填写，0.0000=明确零税率）
+//
+// 金额链路完全不读这个 JSON，改它不会影响任何报价结果。
+func writeCustomerQuoteSnapshot(tx *gorm.DB, quoteID, customerID int64) error {
+	var subjectAttribute, settlementCurrency, taxRate, region string
+	if err := tx.Raw(`SELECT COALESCE(subject_attribute, ''), COALESCE(settlement_currency, ''),
+       COALESCE(tax_rate::text, ''), COALESCE(region, '')
+  FROM customer_profile WHERE id = ?`, customerID).
+		Row().Scan(&subjectAttribute, &settlementCurrency, &taxRate, &region); err != nil {
+		return fmt.Errorf("load customer subject snapshot: %w", err)
+	}
+	snapshot := map[string]any{
+		"subject_currency":  settlementCurrency,
+		"model_currency":    modelCurrencyOfPlatform(region),
+		"subject_attribute": subjectAttribute,
+	}
+	if taxRate == "" {
+		snapshot["tax_rate"] = nil // 未填写：与 0 区分，不补造
+	} else {
+		snapshot["tax_rate"] = taxRate
+	}
+	payload, err := json.Marshal(snapshot)
+	if err != nil {
+		return fmt.Errorf("marshal customer quote snapshot: %w", err)
+	}
+	if err := tx.Exec(`UPDATE customer_quote SET snapshot = ?::jsonb WHERE id = ?`, string(payload), quoteID).Error; err != nil {
+		return fmt.Errorf("write customer quote snapshot: %w", err)
+	}
+	return nil
+}
+
+// modelCurrencyOfPlatform 是「业务平台 → 模型计价币种」的唯一映射：
+// 国内平台 CNY、海外平台 USD。入参是区域标记（CN / OVERSEAS）。
+// 不认识的值返回空串，由调用方决定是否留空，绝不猜。
+func modelCurrencyOfPlatform(region string) string {
+	switch strings.ToUpper(strings.TrimSpace(region)) {
+	case "CN":
+		return "CNY"
+	case "OVERSEAS":
+		return "USD"
+	default:
+		return ""
+	}
+}
 
 // GenerateQuoteTx 实现 customer.Store.GenerateQuoteTx。
 //
@@ -886,6 +935,14 @@ func (r *CustomerRepo) GenerateQuoteTx(ctx context.Context, in customer.Generate
 			return fmt.Errorf("insert customer_quote: %w", err)
 		}
 		quoteID = quote.ID
+
+		// 2b. 商务口径快照（v2 任务 01，迁移 000084）：
+		//     主体币种 / 模型计价币种 / 税率。**只留痕，不参与任何金额计算**。
+		//     主体币种读客户档案的 settlement_currency（由 subject_attribute 派生）；
+		//     模型计价币种由业务平台决定：国内平台 CNY、海外平台 USD（按客户区域取）。
+		if err := writeCustomerQuoteSnapshot(tx, quoteID, in.CustomerID); err != nil {
+			return err
+		}
 
 		// 3. INSERT customer_quote_item（SKU 口径与资源口径二选一，见迁移 000048）。
 		for _, it := range in.Items {

@@ -228,7 +228,7 @@ func TestNativeHandlingDaily42Success(t *testing.T) {
 		f.Submissions = append(f.Submissions, id)
 		fp := tp.TargetFingerprint(mustInt(f.Model), "qa-native-model", "https://supplier.example/api", "QA fixture")
 		must(db.QueryRowContext(ctx, `INSERT INTO submission_row(submission_id,standard_model_id,supplier_model_name,coefficient,test_fingerprint) VALUES($1,$2,'qa-native-model',0.33,$3) RETURNING id::text`, id, f.Model, fp).Scan(&row))
-		must(api.NewSupplyChainRuntime(db, nil).Approve(ctx, mustInt(id), mustInt(f.Leader), 1, 1, f.Run))
+		must(api.NewSupplyChainRuntime(db, nil).Approve(ctx, mustInt(id), mustInt(f.Leader), 1, 1, f.Run, nil))
 		f.PriceRow = row
 		raw, _ = json.Marshal(f)
 		must(os.WriteFile(os.Getenv("BSS_NATIVE_MANIFEST"), raw, 0600))
@@ -300,7 +300,7 @@ func TestNativeHandlingDaily42Success(t *testing.T) {
 		if os.Getenv("BSS_NATIVE_MODE") == "leadership" {
 			return row
 		}
-		must(approve.Approve(ctx, mustInt(id), mustInt(f.Leader), 1, 1, f.Run))
+		must(approve.Approve(ctx, mustInt(id), mustInt(f.Leader), 1, 1, f.Run, nil))
 		must(db.QueryRowContext(ctx, `SELECT resource_id::text FROM submission_row WHERE id=$1`, row).Scan(&f.Resource))
 		return row
 	}

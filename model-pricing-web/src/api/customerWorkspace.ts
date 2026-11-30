@@ -12,7 +12,11 @@ export interface CustomerWorkspaceRow {
   owner_name: string;
   owner_sales_operator_id: number;
   region: "CN" | "OVERSEAS" | string;
+  /** 商务主体属性；历史 NULL 时后端已按 region 回退，两者都空才是空串（前端显示「待核对」）。 */
+  subject_attribute: "" | "DOMESTIC" | "OVERSEAS" | string;
   settlement_currency: "CNY" | "USD" | string;
+  /** settlement_currency 的同值别名（v2 契约名）。 */
+  settle_currency?: string;
   /** NULL 时后端返回空串，前端显示「未填写」 */
   tax_rate: string;
   /** 000037 落库：待记录 / 办理中 / 已归档 */

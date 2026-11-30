@@ -8,8 +8,8 @@ import (
 	"math"
 	"model_bss/internal/api/middleware"
 	"model_bss/internal/domain/supply"
-	"model_bss/internal/infra/supplypg"
 	infra "model_bss/internal/infra/middleware"
+	"model_bss/internal/infra/supplypg"
 	"model_bss/pkg/apperr"
 	"model_bss/pkg/perm"
 	"model_bss/pkg/response"
@@ -20,12 +20,12 @@ import (
 )
 
 type supplyModelHandler struct {
-	reader       *supply.ModelReader
+	reader *supply.ModelReader
 	// manualResources 用于「零货源模型手工登记一条资源」（运营兜底，落 PENDING_TEST）。
 	manualResources *supplypg.ManualResourceStore
-	writer       SupplyModelWriter
-	manualWriter SupplyManualModelWriter
-	operations   *supply.SourceOperationReader
+	writer          SupplyModelWriter
+	manualWriter    SupplyManualModelWriter
+	operations      *supply.SourceOperationReader
 }
 type supplyModelPermissions struct {
 	CanEdit   bool `json:"can_edit"`
@@ -105,6 +105,9 @@ func supplyHTTPError(c *gin.Context, err error) {
 		response.Error(c, apperr.New(apperr.ErrInvalidParams.Code, "字段校验失败："+field.Path, 400))
 	case errors.Is(err, supply.ErrIncomplete):
 		response.Error(c, apperr.New(apperr.ErrInvalidParams.Code, "官方资料尚未补齐，无法核验", 400))
+	case errors.Is(err, supply.ErrSubjectAttributeRequired), errors.Is(err, supply.ErrSubjectCurrencyMismatch):
+		// v2 任务 01：主体属性/币种的口径错误要给中文人话，不能落到「字段校验失败：xxx」。
+		response.Error(c, apperr.New(apperr.ErrInvalidParams.Code, err.Error(), 400))
 	case errors.Is(err, supply.ErrQualificationMetadataRequired):
 		response.Error(c, apperr.New(apperr.ErrInvalidParams.Code, "当前资质结构要求提交资质类型，请刷新表单后重试", 400))
 	case errors.Is(err, supply.ErrForbidden):

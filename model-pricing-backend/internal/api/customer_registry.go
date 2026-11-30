@@ -54,6 +54,9 @@ func customerRegistryErrToAppErr(err error) apperr.Error {
 		errors.Is(err, customer.ErrCustomerUSCCInvalid),
 		errors.Is(err, customer.ErrCustomerRegionInvalid),
 		errors.Is(err, customer.ErrCustomerCurrencyInvalid),
+		errors.Is(err, customer.ErrCustomerSubjectAttributeRequired),
+		errors.Is(err, customer.ErrCustomerSubjectAttributeInvalid),
+		errors.Is(err, customer.ErrCustomerCurrencyMismatch),
 		errors.Is(err, customer.ErrCustomerTaxRateInvalid),
 		errors.Is(err, customer.ErrCustomerReasonRequired),
 		errors.Is(err, customer.ErrCustomerContactTooLong),
@@ -74,10 +77,12 @@ func customerRegistryErrToAppErr(err error) apperr.Error {
 // 指针用于区分「没传」与「传了零值」：tax_rate 传空串与不传都算未填写；
 // billing_cycle 不传走默认 30，传 0 则视为非法（0 天账期没有业务含义）。
 type createCustomerBody struct {
-	LegalName            string `json:"legal_name"`
-	SubjectType          string `json:"subject_type"`
-	USCC                 string `json:"uscc"`
-	Region               string `json:"region"`
+	LegalName   string `json:"legal_name"`
+	SubjectType string `json:"subject_type"`
+	USCC        string `json:"uscc"`
+	Region      string `json:"region"`
+	// SubjectAttribute 新建必填（DOMESTIC/OVERSEAS）；region / settlement_currency 由后端派生。
+	SubjectAttribute     string `json:"subject_attribute"`
 	SettlementCurrency   string `json:"settlement_currency"`
 	TaxRate              string `json:"tax_rate"`
 	OwnerSalesOperatorID int64  `json:"owner_sales_operator_id"`
@@ -119,6 +124,7 @@ func (h *CustomerRegistryHandler) CreateCustomer(c *gin.Context) {
 		SubjectType:          body.SubjectType,
 		USCC:                 body.USCC,
 		Region:               body.Region,
+		SubjectAttribute:     body.SubjectAttribute,
 		SettlementCurrency:   body.SettlementCurrency,
 		TaxRate:              body.TaxRate,
 		OwnerSalesOperatorID: body.OwnerSalesOperatorID,
@@ -131,7 +137,7 @@ func (h *CustomerRegistryHandler) CreateCustomer(c *gin.Context) {
 		return
 	}
 	middleware.SetIdempotencyResult(c, profile)
-	response.Success(c, profile)
+	response.Success(c, customerProfileView(profile))
 }
 
 // updateCustomerProfileBody 主体资料维护请求体（原型「档案与办理 → 主体资料」）。
@@ -140,7 +146,9 @@ type updateCustomerProfileBody struct {
 	TaxRate         string `json:"tax_rate"`
 	GatewayUsername string `json:"gateway_username"`
 	Remark          string `json:"remark"`
-	Reason          string `json:"reason"`
+	// SubjectAttribute 可选：内部员工改属性时上送，币种/区域随之后端派生；空串 = 不改。
+	SubjectAttribute string `json:"subject_attribute"`
+	Reason           string `json:"reason"`
 }
 
 // UpdateCustomerProfile 维护客户主体资料（M8:E + 幂等）。
@@ -177,18 +185,19 @@ func (h *CustomerRegistryHandler) UpdateCustomerProfile(c *gin.Context) {
 		return
 	}
 	profile, err := h.svc.UpdateProfile(c.Request.Context(), id, customer.UpdateCustomerProfileInput{
-		ContactName:     body.ContactName,
-		TaxRate:         body.TaxRate,
-		GatewayUsername: body.GatewayUsername,
-		Remark:          body.Remark,
-		Reason:          body.Reason,
+		ContactName:      body.ContactName,
+		TaxRate:          body.TaxRate,
+		GatewayUsername:  body.GatewayUsername,
+		Remark:           body.Remark,
+		SubjectAttribute: body.SubjectAttribute,
+		Reason:           body.Reason,
 	}, scopeOf(op), op.StaffID, requestIDOf(c))
 	if err != nil {
 		response.Error(c, customerRegistryErrToAppErr(err))
 		return
 	}
 	middleware.SetIdempotencyResult(c, profile)
-	response.Success(c, profile)
+	response.Success(c, customerProfileView(profile))
 }
 
 // GetCustomerProfile 客户基础档案（M8:V）。
@@ -221,5 +230,9 @@ func (h *CustomerRegistryHandler) GetCustomerProfile(c *gin.Context) {
 		response.Error(c, customerRegistryErrToAppErr(err))
 		return
 	}
+	// 主体属性展示回退：库里 NULL（000084 之前建档、不回填）时按 region 推断，
+	// 两者都空才是空串，前端显示灰色「待核对」。
+	profile.SubjectAttribute = effectiveSubjectAttribute(profile.SubjectAttribute, profile.Region)
+	profile.SettleCurrency = profile.SettlementCurrency
 	response.Success(c, profile)
 }

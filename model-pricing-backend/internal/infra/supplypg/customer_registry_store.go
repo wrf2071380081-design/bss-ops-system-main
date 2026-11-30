@@ -65,7 +65,11 @@ func mapCustomerRegistryError(err error) error {
 			}
 			return err
 		case "23514":
-			// CHECK 约束（region / contract_status 枚举）：说明上层校验漏了，按参数非法上报。
+			// CHECK 约束（region / subject_attribute / contract_status 枚举）：说明上层校验漏了，
+			// 按参数非法上报，文案指向真正违规的那一列。
+			if pgErr.ConstraintName == "ck_customer_subject_attribute" {
+				return customer.ErrCustomerSubjectAttributeInvalid
+			}
 			return customer.ErrCustomerRegionInvalid
 		case "42703", "42P01", "42804", "42846", "42883":
 			return customer.ErrCustomerCreateUnavailable
@@ -122,10 +126,11 @@ RETURNING id`, s.table("legal_subject"))
 	}
 
 	// 3) 客户档案。
+	//    subject_attribute 由上层校验并派生好区域/币种，这里只落库，不再做业务判断。
 	profileQuery := fmt.Sprintf(`
-INSERT INTO %s (subject_id, region, settlement_currency, tax_rate, owner_sales_operator_id,
+INSERT INTO %s (subject_id, region, subject_attribute, settlement_currency, tax_rate, owner_sales_operator_id,
                 payment_type, billing_cycle, request_id, created_by, updated_by)
-VALUES ($1, $2, $3, $4::numeric, $5, $6, $7, NULLIF($8, ''), $9, $9)
+VALUES ($1, $2, $3, $4, $5::numeric, $6, $7, $8, NULLIF($9, ''), $10, $10)
 RETURNING id, credit_limit::text, credit_used::text, status, contract_status, created_at, updated_at`,
 		s.table("customer_profile"))
 	profile := customer.CustomerProfile{
@@ -133,7 +138,9 @@ RETURNING id, credit_limit::text, credit_used::text, status, contract_status, cr
 		LegalName:            in.LegalName,
 		SubjectType:          in.SubjectType,
 		Region:               in.Region,
+		SubjectAttribute:     in.SubjectAttribute,
 		SettlementCurrency:   in.SettlementCurrency,
+		SettleCurrency:       in.SettlementCurrency,
 		OwnerSalesOperatorID: in.OwnerSalesOperatorID,
 		PaymentType:          in.PaymentType,
 		BillingCycle:         in.BillingCycle,
@@ -145,7 +152,7 @@ RETURNING id, credit_limit::text, credit_used::text, status, contract_status, cr
 		profile.TaxRate = *in.TaxRate
 	}
 	if err := tx.QueryRowContext(ctx, profileQuery,
-		subjectID, in.Region, in.SettlementCurrency, nullableRegistryText(in.TaxRate),
+		subjectID, in.Region, in.SubjectAttribute, in.SettlementCurrency, nullableRegistryText(in.TaxRate),
 		in.OwnerSalesOperatorID, in.PaymentType, in.BillingCycle, in.RequestID, in.OperatorID,
 	).Scan(&profile.ID, &profile.CreditLimit, &profile.CreditUsed, &profile.Status,
 		&profile.ContractStatus, &profile.CreatedAt, &profile.UpdatedAt); err != nil {
@@ -159,6 +166,7 @@ RETURNING id, credit_limit::text, credit_used::text, status, contract_status, cr
 		"subject_type":            profile.SubjectType,
 		"uscc":                    profile.USCC,
 		"region":                  profile.Region,
+		"subject_attribute":       profile.SubjectAttribute,
 		"settlement_currency":     profile.SettlementCurrency,
 		"tax_rate":                profile.TaxRate,
 		"owner_sales_operator_id": profile.OwnerSalesOperatorID,
@@ -200,7 +208,7 @@ VALUES ('customer_profile', $1, 'CREATE', $2,
 func (s *CustomerRegistryStore) GetCustomerProfile(ctx context.Context, customerID int64, scope customer.OwnerScope) (*customer.CustomerProfile, bool, bool, error) {
 	query := fmt.Sprintf(`
 SELECT cp.id, cp.subject_id, ls.legal_name, COALESCE(ls.uscc, ''), ls.subject_type,
-       cp.region, cp.settlement_currency, COALESCE(cp.tax_rate::text, ''),
+       cp.region, COALESCE(cp.subject_attribute, ''), cp.settlement_currency, COALESCE(cp.tax_rate::text, ''),
        -- 与客户列表同一口径：按 CONTRACT 节点推导，而不是读静态列。
        COALESCE((
          SELECT CASE
@@ -223,7 +231,7 @@ SELECT cp.id, cp.subject_id, ls.legal_name, COALESCE(ls.uscc, ''), ls.subject_ty
 	var profile customer.CustomerProfile
 	err := s.db.QueryRowContext(ctx, query, customerID).Scan(
 		&profile.ID, &profile.SubjectID, &profile.LegalName, &profile.USCC, &profile.SubjectType,
-		&profile.Region, &profile.SettlementCurrency, &profile.TaxRate, &profile.ContractStatus,
+		&profile.Region, &profile.SubjectAttribute, &profile.SettlementCurrency, &profile.TaxRate, &profile.ContractStatus,
 		&profile.OwnerSalesOperatorID, &profile.OwnerSalesName, &profile.PaymentType, &profile.BillingCycle,
 		&profile.CreditLimit, &profile.CreditUsed, &profile.Status, &profile.CreatedAt, &profile.UpdatedAt,
 		&profile.ContactName, &profile.GatewayUsername, &profile.Remark,
@@ -235,6 +243,8 @@ SELECT cp.id, cp.subject_id, ls.legal_name, COALESCE(ls.uscc, ''), ls.subject_ty
 		return nil, false, false, mapCustomerRegistryError(err)
 	}
 	inScope := scope.AllowsOwner(profile.OwnerSalesOperatorID)
+	// v2 契约名别名：库里叫 settlement_currency，对外同时给 settle_currency。
+	profile.SettleCurrency = profile.SettlementCurrency
 	return &profile, true, inScope, nil
 }
 
@@ -247,19 +257,26 @@ func (s *CustomerRegistryStore) UpdateCustomerProfile(ctx context.Context, in cu
 	if in.CustomerID <= 0 {
 		return customer.ErrCustomerProfileNotFound
 	}
+	// 主体属性是权威字段：一旦本次上送了新属性，结算币种与 region 同步派生，
+	// 不允许只改币种不改属性（调用方也拿不到独立改币种的口子）。
 	query := fmt.Sprintf(`UPDATE %s
    SET contact_name=$2, tax_rate=$3::numeric, gateway_username=$4, remark=$5,
-       updated_at=now(), updated_by=$6, request_id=$7
+       updated_at=now(), updated_by=$6, request_id=$7,
+       subject_attribute   = COALESCE($8::text, subject_attribute),
+       settlement_currency = CASE WHEN $8::text IS NULL THEN settlement_currency
+                                  WHEN $8 = 'DOMESTIC' THEN 'CNY' ELSE 'USD' END,
+       region              = CASE WHEN $8::text IS NULL THEN region
+                                  WHEN $8 = 'DOMESTIC' THEN 'CN' ELSE 'OVERSEAS' END
  WHERE id=$1`, s.table("customer_profile"))
-	result, err := s.db.ExecContext(ctx, query, in.CustomerID, in.ContactName, in.TaxRate, in.GatewayUsername, in.Remark, in.OperatorID, in.RequestID)
+	result, err := s.db.ExecContext(ctx, query, in.CustomerID, in.ContactName, in.TaxRate, in.GatewayUsername, in.Remark, in.OperatorID, in.RequestID, in.SubjectAttribute)
 	if err != nil {
 		return mapCustomerRegistryError(err)
 	}
 	if affected, err := result.RowsAffected(); err == nil && affected == 0 {
 		return customer.ErrCustomerProfileNotFound
 	}
-	after := fmt.Sprintf(`{"contact_name":%s,"gateway_username":%s,"remark":%s,"tax_rate":%s}`,
-		jsonText(in.ContactName), jsonText(in.GatewayUsername), jsonText(in.Remark), jsonText(in.TaxRate))
+	after := fmt.Sprintf(`{"contact_name":%s,"gateway_username":%s,"remark":%s,"tax_rate":%s,"subject_attribute":%s}`,
+		jsonText(in.ContactName), jsonText(in.GatewayUsername), jsonText(in.Remark), jsonText(in.TaxRate), jsonText(in.SubjectAttribute))
 	logQuery := fmt.Sprintf(`INSERT INTO %s (entity_type, entity_id, action, operator_id, operator_name_snapshot, reason, after, request_id)
 SELECT 'customer_profile', $1, 'UPDATE', $2, COALESCE(st.name, ''), $3, $4::jsonb, $5
   FROM (SELECT 1) seed LEFT JOIN %s st ON st.id = $2`, s.table("operation_log"), s.table("internal_staff"))

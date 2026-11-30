@@ -3,6 +3,8 @@ import { assertContractId } from "../domain/contractId.ts";
 
 export interface SupplierEntityForm {
   name: string;
+  /** 商务主体属性（v2）：必选、不预选。它决定区域与结算币种，后两者不再由表单独立决定。 */
+  subject_attribute: "" | "DOMESTIC" | "OVERSEAS";
   region: "CN" | "OVERSEAS";
   registration_no: string;
   contact: string;
@@ -26,11 +28,13 @@ export interface SupplierEntityForm {
 
 export interface SupplierEntitySaveBody {
   name: string;
+  subject_attribute: "DOMESTIC" | "OVERSEAS";
   region: "CN" | "OVERSEAS";
   registration_no: string;
   contact: string;
   phone: string;
   tax_rate: string | null;
+  /** 结算币种由后端按主体属性派生；这里始终送派生值，不会出现与属性冲突的组合。 */
   settlement_currency: "CNY" | "USD";
   remark: string;
   contact_title: string;
@@ -59,6 +63,10 @@ export interface SupplierEntityDTO {
   phone: string;
   tax_rate: string | null;
   settlement_currency: "CNY" | "USD";
+  /** settlement_currency 的同值别名（v2 契约名）。 */
+  settle_currency: "CNY" | "USD";
+  /** 商务主体属性；空串表示历史未登记（展示为「待核对」）。 */
+  subject_attribute: "" | "DOMESTIC" | "OVERSEAS";
   remark: string;
   contact_title: string;
   contact_email: string;
@@ -159,8 +167,10 @@ function freeText(value: string | undefined, max: number, label: string): string
 export function buildSupplierEntitySave(form: SupplierEntityForm, reason: string, revision?: string): SupplierEntitySaveBody {
   const name = form.name.trim();
   if (!name) throw new Error("请填写供应商名称。");
-  if (!["CN", "OVERSEAS"].includes(form.region)) throw new Error("请选择国内或海外主体。");
-  if (!["CNY", "USD"].includes(form.settlement_currency)) throw new Error("请选择支持的结算币种。");
+  // 商务主体属性必选且不预选；区域与结算币种由它派生，不再单独校验前端选择。
+  if (form.subject_attribute !== "DOMESTIC" && form.subject_attribute !== "OVERSEAS") throw new Error("请选择商务主体属性（国内/海外）。");
+  const region: "CN" | "OVERSEAS" = form.subject_attribute === "OVERSEAS" ? "OVERSEAS" : "CN";
+  const currency: "CNY" | "USD" = form.subject_attribute === "OVERSEAS" ? "USD" : "CNY";
   if (!reason.trim()) throw new Error("请填写操作说明。");
   const taxInput = form.tax_rate_percent.trim();
   let taxRate: string | null = null;
@@ -172,8 +182,8 @@ export function buildSupplierEntitySave(form: SupplierEntityForm, reason: string
     taxRate = percent.div(100).toFixed(8);
   }
   const body: SupplierEntitySaveBody = {
-    name, region: form.region, registration_no: form.registration_no.trim(), contact: form.contact.trim(), phone: form.phone.trim(),
-    tax_rate: taxRate, settlement_currency: form.settlement_currency, remark: form.remark.trim(), reason: reason.trim(),
+    name, subject_attribute: form.subject_attribute, region, registration_no: form.registration_no.trim(), contact: form.contact.trim(), phone: form.phone.trim(),
+    tax_rate: taxRate, settlement_currency: currency, remark: form.remark.trim(), reason: reason.trim(),
     contact_title: freeText(form.contact_title, 64, "联系人职务"),
     contact_email: freeText(form.contact_email, 128, "联系人邮箱"),
     default_settlement: freeText(form.default_settlement, 128, "默认账期"),
@@ -201,6 +211,9 @@ export function normalizeSupplierEntity(value: unknown): SupplierEntityDTO {
   const revision = String(row.revision) === "0" ? "0" : positiveBigint(row.revision);
   const auditStatus = row.audit_status === undefined ? "" : row.audit_status;
   const aliases = row.aliases === undefined ? [] : row.aliases;
+  // 老响应/老 mock 可能没有 subject_attribute（历史档案），按「未登记」处理，前端显示「待核对」。
+  const subjectAttribute = row.subject_attribute === undefined ? "" : row.subject_attribute;
+  if (subjectAttribute !== "" && subjectAttribute !== "DOMESTIC" && subjectAttribute !== "OVERSEAS") throw new Error("供应商主体响应 subject_attribute 格式不正确。");
   if (typeof row.name !== "string" || !row.name.trim() || (row.region !== "CN" && row.region !== "OVERSEAS") ||
       typeof row.aliases_supported !== "boolean" ||
       (row.settlement_currency !== "CNY" && row.settlement_currency !== "USD") ||
@@ -223,7 +236,9 @@ export function normalizeSupplierEntity(value: unknown): SupplierEntityDTO {
   };
   return { id, buyer_id: buyerID, name: row.name, aliases: [...aliases], aliases_supported: row.aliases_supported, region: row.region, registration_no: row.registration_no,
     contact: row.contact, phone: row.phone, tax_rate: row.tax_rate === null ? null : new Decimal(row.tax_rate).toFixed(8),
-    settlement_currency: row.settlement_currency, remark: row.remark,
+    settlement_currency: row.settlement_currency,
+    settle_currency: (typeof row.settle_currency === "string" ? row.settle_currency : row.settlement_currency) as "CNY" | "USD",
+    subject_attribute: subjectAttribute, remark: row.remark,
     contact_title: optionalText("contact_title"), contact_email: optionalText("contact_email"),
     default_settlement: optionalText("default_settlement"), default_payment: optionalText("default_payment"),
     invoice_preference: optionalText("invoice_preference"), min_consumption: optionalText("min_consumption"),

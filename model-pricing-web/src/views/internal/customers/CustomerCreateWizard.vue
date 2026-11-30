@@ -44,6 +44,8 @@ const created = ref<CustomerProfileDTO>();
 const form = reactive({
   legalName: "",
   ownerSalesOperatorId: "",
+  /** 商务主体属性：新建必选、不预选。 */
+  subjectAttribute: "" as "" | "DOMESTIC" | "OVERSEAS",
   region: "CN",
   settlementCurrency: "CNY",
   taxRate: "",
@@ -60,7 +62,8 @@ function reset() {
   error.value = "";
   created.value = undefined;
   Object.assign(form, {
-    legalName: "", ownerSalesOperatorId: "", region: "CN", settlementCurrency: "CNY",
+    // 主体属性必选且**不预选**（不能默认国内）；区域/币种由它派生。
+    legalName: "", ownerSalesOperatorId: "", subjectAttribute: "", region: "CN", settlementCurrency: "CNY",
     taxRate: "", billingCycle: "", paymentType: "PREPAID", uscc: "",
   });
 }
@@ -94,8 +97,7 @@ function validateStep1() {
   if (!name) return "请填写客户名称。";
   if ([...name].length > 128) return "客户名称不能超过 128 个字符。";
   if (!positiveId(form.ownerSalesOperatorId)) return "请选择销售归属。";
-  if (!["CN", "OVERSEAS"].includes(form.region)) return "请选择国内或海外主体。";
-  if (!["CNY", "USD"].includes(form.settlementCurrency)) return "结算币种仅支持 CNY 或 USD。";
+  if (form.subjectAttribute !== "DOMESTIC" && form.subjectAttribute !== "OVERSEAS") return "请选择商务主体属性（国内/海外）。";
   if (form.taxRate.trim() && !TAX_RATE.test(form.taxRate.trim())) return "税率必须是 0 到 1 之间、最多 4 位小数的数字（如 0.06）。";
   if (form.billingCycle.trim()) {
     const cycle = Number(form.billingCycle.trim());
@@ -118,8 +120,10 @@ async function submitStep1() {
       legal_name: form.legalName.trim(),
       subject_type: "COMPANY", // v1 只支持企业主体（个人主体后端直接 400）
       uscc: form.uscc.trim() || undefined,
-      region: form.region,
-      settlement_currency: form.settlementCurrency,
+      subject_attribute: form.subjectAttribute as "DOMESTIC" | "OVERSEAS",
+      region: form.subjectAttribute === "OVERSEAS" ? "OVERSEAS" : "CN",
+      settlement_currency: form.subjectAttribute === "OVERSEAS" ? "USD" : "CNY",
+      // 留空 = 不传，由后端按属性给缺省税率（国内 6% / 海外 0%）。
       tax_rate: form.taxRate.trim() || undefined,
       owner_sales_operator_id: Number(form.ownerSalesOperatorId),
       payment_type: form.paymentType,
@@ -197,20 +201,18 @@ onMounted(() => { void loadPeople(); });
               <el-option v-for="person in people" :key="person.id" :label="person.name" :value="String(person.id)" />
             </el-select>
           </el-form-item>
-          <el-form-item label="国内 / 海外 *">
-            <el-radio-group v-model="form.region">
-              <el-radio value="CN">国内</el-radio>
-              <el-radio value="OVERSEAS">海外</el-radio>
+          <el-form-item label="商务主体属性 *">
+            <el-radio-group v-model="form.subjectAttribute">
+              <el-radio value="DOMESTIC">国内主体</el-radio>
+              <el-radio value="OVERSEAS">海外主体</el-radio>
             </el-radio-group>
           </el-form-item>
-          <el-form-item label="结算币种 *">
-            <el-select v-model="form.settlementCurrency" class="full">
-              <el-option label="人民币 CNY" value="CNY" />
-              <el-option label="美元 USD" value="USD" />
-            </el-select>
+          <el-form-item label="结算币种">
+            <el-input :model-value="form.subjectAttribute === 'OVERSEAS' ? '美元 USD' : '人民币 CNY'" disabled />
+            <div class="hint">由主体属性派生，不可单独选择。</div>
           </el-form-item>
           <el-form-item label="税率">
-            <el-input v-model="form.taxRate" placeholder="如 0.06（0~1，最多 4 位小数）" />
+            <el-input v-model="form.taxRate" placeholder="留空按属性取默认（国内 6% / 海外 0%）；填 0.06 表示 6%" />
           </el-form-item>
           <el-form-item label="账期天数">
             <el-input v-model="form.billingCycle" inputmode="numeric" placeholder="不填默认 30（1~365）" />

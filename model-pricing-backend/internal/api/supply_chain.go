@@ -223,10 +223,14 @@ type SupplierWorkspaceRow struct {
 	CreditAmount       string   `json:"credit_amount"`
 	CreditStatus       string   `json:"credit_status"`
 	SettlementCurrency string   `json:"settlement_currency"`
-	TaxRate            string   `json:"tax_rate"`
-	ContractStatus     string   `json:"contract_status"`
-	CooperationStage   string   `json:"cooperation_stage"`
-	HandlingStatus     string   `json:"handling_status"`
+	// SettleCurrency 是 settlement_currency 的同值别名（v2 契约名），不新增库列。
+	SettleCurrency string `json:"settle_currency"`
+	// SubjectAttribute 是商务主体属性；历史数据为 NULL 时回退到 region（仍空才是「待核对」）。
+	SubjectAttribute string `json:"subject_attribute"`
+	TaxRate          string `json:"tax_rate"`
+	ContractStatus   string `json:"contract_status"`
+	CooperationStage string `json:"cooperation_stage"`
+	HandlingStatus   string `json:"handling_status"`
 	// PlatformCoverage 是「平台／资源覆盖」（2026-11）：一个主体可同时挂国内/海外平台，
 	// 由 supplier_platform_service 的人工登记记录聚合；未登记为空串（前端显示「未登记」）。
 	PlatformCoverage string `json:"platform_coverage"`
@@ -259,7 +263,7 @@ func (r *SupplyChainRuntime) ListSuppliers(ctx context.Context) ([]SupplierWorks
 	for rows.Next() {
 		var item SupplierWorkspaceRow
 		var aliasesJSON string
-		if err := rows.Scan(&item.ID, &item.Name, &aliasesJSON, &item.Region, &item.Phone, &item.ResourceCount, &item.CreditAmount, &item.CreditStatus, &item.SettlementCurrency, &item.TaxRate, &item.ContractStatus, &item.CooperationStage, &item.HandlingStatus); err != nil {
+		if err := rows.Scan(&item.ID, &item.Name, &aliasesJSON, &item.Region, &item.Phone, &item.ResourceCount, &item.CreditAmount, &item.CreditStatus, &item.SettlementCurrency, &item.SubjectAttribute, &item.TaxRate, &item.ContractStatus, &item.CooperationStage, &item.HandlingStatus); err != nil {
 			return nil, err
 		}
 		if err := json.Unmarshal([]byte(aliasesJSON), &item.Aliases); err != nil || item.Aliases == nil {
@@ -268,6 +272,9 @@ func (r *SupplyChainRuntime) ListSuppliers(ctx context.Context) ([]SupplierWorks
 			}
 			item.Aliases = []string{}
 		}
+		// 币种别名 + 主体属性回退（只影响展示，不改库）。
+		item.SettleCurrency = item.SettlementCurrency
+		item.SubjectAttribute = effectiveSubjectAttribute(item.SubjectAttribute, item.Region)
 		list = append(list, item)
 	}
 	return list, rows.Err()
@@ -307,7 +314,7 @@ func (r *SupplyChainRuntime) ListSuppliersPage(ctx context.Context, query Suppli
 	for rows.Next() {
 		var item SupplierWorkspaceRow
 		var aliasesJSON string
-		if err := rows.Scan(&item.ID, &item.Name, &aliasesJSON, &item.Region, &item.Phone, &item.ResourceCount, &item.CreditAmount, &item.CreditStatus, &item.SettlementCurrency, &item.TaxRate, &item.ContractStatus, &item.CooperationStage, &item.HandlingStatus); err != nil {
+		if err := rows.Scan(&item.ID, &item.Name, &aliasesJSON, &item.Region, &item.Phone, &item.ResourceCount, &item.CreditAmount, &item.CreditStatus, &item.SettlementCurrency, &item.SubjectAttribute, &item.TaxRate, &item.ContractStatus, &item.CooperationStage, &item.HandlingStatus); err != nil {
 			_ = rows.Close()
 			return nil, err
 		}
@@ -318,6 +325,9 @@ func (r *SupplyChainRuntime) ListSuppliersPage(ctx context.Context, query Suppli
 			}
 			item.Aliases = []string{}
 		}
+		// 币种别名 + 主体属性回退（只影响展示，不改库）。
+		item.SettleCurrency = item.SettlementCurrency
+		item.SubjectAttribute = effectiveSubjectAttribute(item.SubjectAttribute, item.Region)
 		list = append(list, item)
 	}
 	if err := rows.Err(); err != nil {
@@ -396,7 +406,7 @@ func supplierWorkspaceListQuery(aliasTableAvailable bool) string {
 	}
 	return `SELECT s.id,s.name,` + aliases + `,s.region,COALESCE(s.phone,''),
        (SELECT count(*) FROM public.resource res WHERE res.supplier_id=s.id),
-       COALESCE(current_credit.amount,''),current_credit.status,COALESCE(s.settlement_currency,''),COALESCE(s.tax_rate::text,''),
+       COALESCE(current_credit.amount,''),current_credit.status,COALESCE(s.settlement_currency,''),COALESCE(s.subject_attribute,''),COALESCE(s.tax_rate::text,''),
        -- 合同状态三档优先级（从高到低，不要随意调换）：
        --   1) 「办理中」：存在 enabled 且未完成的 CONTRACT 节点（IN_PROGRESS / WAITING_PREDECESSOR），
        --      或 contract 表里有 PROCESSING 记录
@@ -474,10 +484,10 @@ func supplierWorkspacePageQueries(aliasTableAvailable bool, query SupplierWorksp
  AND ($3='' OR p.contract_status=$3)
  AND ($4='' OR p.cooperation_stage=$4)
  AND ($5='' OR p.handling_status=$5)`
-	cte := `WITH projected(id,name,aliases,region,phone,resource_count,credit_amount,credit_status,settlement_currency,tax_rate,contract_status,cooperation_stage,handling_status) AS (` + projection + `) `
+	cte := `WITH projected(id,name,aliases,region,phone,resource_count,credit_amount,credit_status,settlement_currency,subject_attribute,tax_rate,contract_status,cooperation_stage,handling_status) AS (` + projection + `) `
 	countSQL := cte + `SELECT count(*) FROM projected p WHERE ` + where
 	offset := (query.Page - 1) * query.Size
-	pageSQL := cte + `SELECT p.id,p.name,p.aliases,p.region,p.phone,p.resource_count,p.credit_amount,p.credit_status,p.settlement_currency,p.tax_rate,p.contract_status,p.cooperation_stage,p.handling_status
+	pageSQL := cte + `SELECT p.id,p.name,p.aliases,p.region,p.phone,p.resource_count,p.credit_amount,p.credit_status,p.settlement_currency,p.subject_attribute,p.tax_rate,p.contract_status,p.cooperation_stage,p.handling_status
 FROM projected p WHERE ` + where + fmt.Sprintf(` ORDER BY %s %s,p.id ASC LIMIT $6 OFFSET $7`, sortColumn, sortOrder)
 	countArgs := []any{query.Keyword, query.Region, query.ContractStatus, query.CooperationStage, query.HandlingStatus}
 	pageArgs := append(append([]any{}, countArgs...), query.Size, offset)

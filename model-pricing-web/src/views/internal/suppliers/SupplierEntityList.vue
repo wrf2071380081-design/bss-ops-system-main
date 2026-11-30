@@ -10,6 +10,7 @@ import SupplierMergePreviewDialog from "./SupplierMergePreviewDialog.vue";
 import F12SubjectPanel from "../subjects/F12SubjectPanel.vue";
 
 const regionLabels = { CN: "国内", OVERSEAS: "海外" } as const;
+const subjectAttributeLabels = { DOMESTIC: "国内主体", OVERSEAS: "海外主体" } as const;
 const currencyLabels = { CNY: "人民币 CNY", USD: "美元 USD" } as const;
 const route = useRoute(), router = useRouter();
 const routeValue = (value: unknown) => typeof value === "string" ? value : Array.isArray(value) && typeof value[0] === "string" ? value[0] : "";
@@ -84,6 +85,8 @@ async function reloadConflictProfile() {
 }
 function formatTax(rate: string | null) { return rate === null ? "未填写" : `${new Decimal(rate).mul(100).toFixed(2)}%`; }
 function regionLabel(value: SupplierEntityDTO["region"]) { return regionLabels[value]; }
+/** 主体属性缺失（历史档案未登记）返回空串，模板据此显示灰色「待核对」，不阻断其它操作。 */
+function subjectAttributeLabel(value: SupplierEntityDTO["subject_attribute"]) { return value ? subjectAttributeLabels[value] : ""; }
 function currencyLabel(value: SupplierEntityDTO["settlement_currency"]) { return currencyLabels[value]; }
 function formatDate(value: string) { return new Date(value).toLocaleString("zh-CN", { hour12: false }); }
 function changePage(value: number) { page.value = value; void load(); }
@@ -123,6 +126,7 @@ onBeforeUnmount(() => { active = false; listRequest?.abort(); });
       <el-empty v-if="!rows.length && !loading && !error" description="暂无供应商主体" />
       <el-table v-else :data="rows" row-key="id">
         <el-table-column label="供应商主体" min-width="210"><template #default="{ row }"><strong>{{ row.name }}</strong><div v-if="row.aliases.length" class="muted">曾用名：{{ row.aliases.join("、") }}</div><div class="muted mono">ID {{ row.id }} · 修订 {{ row.revision }}</div></template></el-table-column>
+        <el-table-column label="主体属性" width="110"><template #default="{ row }"><el-tag v-if="row.subject_attribute" size="small" :type="row.subject_attribute === 'OVERSEAS' ? 'warning' : 'success'">{{ subjectAttributeLabel(row.subject_attribute) }}</el-tag><el-tag v-else size="small" type="info" effect="plain">待核对</el-tag></template></el-table-column>
         <el-table-column label="区域" width="100"><template #default="{ row }">{{ regionLabel(row.region) }}</template></el-table-column>
         <el-table-column label="税率 / 结算币种" min-width="170"><template #default="{ row }">{{ formatTax(row.tax_rate) }}<div class="muted">{{ currencyLabel(row.settlement_currency) }}</div></template></el-table-column>
         <el-table-column label="联系人" min-width="170"><template #default="{ row }">{{ row.contact || "未填写" }}<div class="muted">{{ row.phone || "未填写电话" }}</div></template></el-table-column>

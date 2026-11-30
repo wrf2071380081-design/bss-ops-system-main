@@ -60,6 +60,7 @@ func validCreateInput() CreateCustomerInput {
 	return CreateCustomerInput{
 		LegalName:            "蓝海电商",
 		Region:               "CN",
+		SubjectAttribute:     SubjectAttributeDomestic,
 		SettlementCurrency:   "CNY",
 		OwnerSalesOperatorID: 7,
 	}
@@ -74,6 +75,7 @@ func TestRegistryCreateNormalizesInput(t *testing.T) {
 		LegalName:            "  蓝海电商  ",
 		USCC:                 " 91310000test001xyz ", // 小写 + 首尾空格，应被归一化
 		Region:               " cn ",
+		SubjectAttribute:     " domestic ",
 		SettlementCurrency:   "cny",
 		TaxRate:              "0.06",
 		OwnerSalesOperatorID: 7,
@@ -131,8 +133,11 @@ func TestRegistryCreateValidationMatrix(t *testing.T) {
 		{"个人主体 v1 不支持", func(in *CreateCustomerInput) { in.SubjectType = "INDIVIDUAL" }, ErrCustomerIndividualUnsupported},
 		{"USCC 17 位", func(in *CreateCustomerInput) { in.USCC = "91310000TEST001XY" }, ErrCustomerUSCCInvalid},
 		{"USCC 含小写以外的非法字符", func(in *CreateCustomerInput) { in.USCC = "91310000TEST001-X" }, ErrCustomerUSCCInvalid},
-		{"区域缺失", func(in *CreateCustomerInput) { in.Region = "" }, ErrCustomerRegionInvalid},
+		{"主体属性缺失", func(in *CreateCustomerInput) { in.SubjectAttribute = "" }, ErrCustomerSubjectAttributeRequired},
+		{"主体属性非法", func(in *CreateCustomerInput) { in.SubjectAttribute = "MARS" }, ErrCustomerSubjectAttributeInvalid},
 		{"区域非法", func(in *CreateCustomerInput) { in.Region = "APAC" }, ErrCustomerRegionInvalid},
+		{"区域与属性不一致", func(in *CreateCustomerInput) { in.Region = "OVERSEAS" }, ErrCustomerRegionInvalid},
+		{"币种与属性不一致", func(in *CreateCustomerInput) { in.SettlementCurrency = "USD" }, ErrCustomerCurrencyMismatch},
 		{"币种非法", func(in *CreateCustomerInput) { in.SettlementCurrency = "EUR" }, ErrCustomerCurrencyInvalid},
 		{"币种位数不对", func(in *CreateCustomerInput) { in.SettlementCurrency = "CN" }, ErrCustomerCurrencyInvalid},
 		{"税率为负", func(in *CreateCustomerInput) { in.TaxRate = "-0.1" }, ErrCustomerTaxRateInvalid},
@@ -266,6 +271,41 @@ func TestRegistryWithoutStoreFailsLoudly(t *testing.T) {
 	}
 	if _, err := NewRegistryService(nil).Profile(context.Background(), 1, OwnerScope{}); !errors.Is(err, ErrCustomerCreateUnavailable) {
 		t.Fatalf("got %v", err)
+	}
+}
+
+// TestRegistryCreateTaxRateByAttribute 新建时税率缺省值按主体属性给：
+// 国内 6%、海外 0%；「显式传 0」必须落 0 而不是 NULL（明确零税率 ≠ 未填写）。
+func TestRegistryCreateTaxRateByAttribute(t *testing.T) {
+	cases := []struct {
+		name     string
+		attr     string
+		region   string
+		currency string
+		taxInput string
+		want     string
+	}{
+		{"国内未填 → 6%", SubjectAttributeDomestic, "CN", "CNY", "", "0.0600"},
+		{"海外未填 → 0%", SubjectAttributeOverseas, "OVERSEAS", "USD", "", "0.0000"},
+		{"国内显式传 0 → 保留 0", SubjectAttributeDomestic, "CN", "CNY", "0", "0.0000"},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			store := &fakeRegistryStore{}
+			svc := NewRegistryService(store)
+			in := validCreateInput()
+			in.SubjectAttribute, in.Region, in.SettlementCurrency, in.TaxRate = c.attr, c.region, c.currency, c.taxInput
+			if _, err := svc.Create(context.Background(), in, 42, "req"); err != nil {
+				t.Fatalf("unexpected: %v", err)
+			}
+			got := store.created[0].TaxRate
+			if got == nil || *got != c.want {
+				t.Fatalf("税率期望 %s，got %v", c.want, got)
+			}
+			if store.created[0].SubjectAttribute != c.attr {
+				t.Fatalf("主体属性未透传：got %q", store.created[0].SubjectAttribute)
+			}
+		})
 	}
 }
 

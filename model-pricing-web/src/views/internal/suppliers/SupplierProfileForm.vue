@@ -21,7 +21,8 @@ const emit = defineEmits<{
 }>();
 
 const emptyForm = (): SupplierEntityForm => ({
-  name: "", region: "CN", registration_no: "", contact: "", phone: "", tax_rate_percent: "", settlement_currency: "CNY", remark: "",
+  // 新建时主体属性**不预选**（不能默认国内）；region/币种由它派生，这里的默认值不参与提交。
+  name: "", subject_attribute: "", region: "CN", registration_no: "", contact: "", phone: "", tax_rate_percent: "", settlement_currency: "CNY", remark: "",
   contact_title: "", contact_email: "", default_settlement: "", default_payment: "", invoice_preference: "",
   min_consumption: "", data_training_policy: "", log_retention_policy: "", default_sla: "",
 });
@@ -32,6 +33,7 @@ const validationError = ref("");
 function reset() {
   Object.assign(form, props.profile ? {
     name: props.profile.name,
+    subject_attribute: props.profile.subject_attribute,
     region: props.profile.region,
     registration_no: props.profile.registration_no,
     contact: props.profile.contact,
@@ -98,6 +100,13 @@ function validateInternalIntake() {
         <el-form-item label="企业注册编号" required><el-input v-model="form.registration_no" maxlength="64" /></el-form-item>
         <el-form-item label="联系人" required><el-input v-model="form.contact" maxlength="64" /></el-form-item>
         <el-form-item label="联系电话"><el-input v-model="form.phone" maxlength="32" /></el-form-item>
+        <el-form-item label="商务主体属性" required>
+          <el-radio-group v-model="form.subject_attribute" aria-label="商务主体属性">
+            <el-radio value="DOMESTIC">国内主体</el-radio>
+            <el-radio value="OVERSEAS">海外主体</el-radio>
+          </el-radio-group>
+          <div class="muted">决定结算币种（国内 CNY / 海外 USD）与初始税率（国内 6% / 海外 0%）。</div>
+        </el-form-item>
       </div>
     </el-form>
 
@@ -109,8 +118,17 @@ function validateInternalIntake() {
         <el-form-item label="联系人职务"><el-input v-model="form.contact_title" maxlength="64" /></el-form-item>
         <el-form-item label="联系人邮箱"><el-input v-model="form.contact_email" maxlength="128" /></el-form-item>
         <el-form-item label="联系电话"><el-input v-model="form.phone" maxlength="32" /></el-form-item>
-        <el-form-item label="税率（百分比）"><el-input v-model="form.tax_rate_percent" inputmode="decimal" placeholder="可留空；例如 6 或 6.25" /></el-form-item>
-        <el-form-item label="结算币种" required><el-select v-model="form.settlement_currency"><el-option label="人民币 CNY" value="CNY" /><el-option label="美元 USD" value="USD" /></el-select></el-form-item>
+        <el-form-item label="商务主体属性" required>
+          <el-select v-model="form.subject_attribute" aria-label="商务主体属性">
+            <el-option label="国内主体" value="DOMESTIC" />
+            <el-option label="海外主体" value="OVERSEAS" />
+          </el-select>
+        </el-form-item>
+        <el-form-item label="税率（百分比）"><el-input v-model="form.tax_rate_percent" inputmode="decimal" placeholder="留空表示未填写；例如 6 或 6.25" /></el-form-item>
+        <el-form-item label="结算币种">
+          <el-input :model-value="form.subject_attribute === 'OVERSEAS' ? '美元 USD' : '人民币 CNY'" disabled />
+          <div class="muted">由主体属性派生，不可单独修改。</div>
+        </el-form-item>
         <el-form-item label="备注" class="span-2"><el-input v-model="form.remark" type="textarea" :rows="2" maxlength="500" placeholder="选填，例如合作背景或特殊约定" /></el-form-item>
       </div>
 

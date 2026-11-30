@@ -33,6 +33,10 @@ export interface SupplierWorkspaceRow {
   credit_amount: string;
   credit_status: "AVAILABLE" | "NOT_RECORDED" | "AMBIGUOUS_VERSION" | "INVALID_LEGACY_AMOUNT";
   settlement_currency: string;
+  /** settlement_currency 的同值别名（v2 契约名）。 */
+  settle_currency?: string;
+  /** 商务主体属性；空串表示历史未登记（前端显示「待核对」）。 */
+  subject_attribute?: "" | "DOMESTIC" | "OVERSEAS";
   tax_rate: string;
   contract_status: "办理中" | "已归档" | "未登记";
   cooperation_stage: string;

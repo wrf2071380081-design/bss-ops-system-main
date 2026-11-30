@@ -35,7 +35,11 @@ export interface CustomerProfileDTO {
   uscc: string;
   subject_type: string;
   region: string;
+  /** 商务主体属性；历史数据后端已按 region 回退，两者都空才是空串（前端显示「待核对」）。 */
+  subject_attribute: "" | "DOMESTIC" | "OVERSEAS";
   settlement_currency: string;
+  /** settlement_currency 的同值别名（v2 契约名）。 */
+  settle_currency?: string;
   /** 未填写时后端返回空串（不是 null）。税率是比率（0.06 = 6%）。 */
   tax_rate: string;
   /** 原型「主体资料」：联系人 / 网关用户名 / 备注，空串表示未填写。 */
@@ -224,6 +228,8 @@ export interface CreateCustomerPayload {
   legal_name: string;
   subject_type?: string;
   uscc?: string;
+  /** 商务主体属性：必选。region / settlement_currency 由后端派生，前端送一致值即可。 */
+  subject_attribute: "DOMESTIC" | "OVERSEAS";
   region: string;
   settlement_currency: string;
   /** 字符串小数（如 "0.06"）；不要传 number。 */
@@ -270,7 +276,7 @@ export const customerDetailApi = {
     apiRequest<CustomerProfileDTO>({ url: `${basePath}/${customerIdParam(customerId)}`, method: "GET" }),
 
   /** 主体资料维护（联系人 / 税率 / 网关用户名 / 备注）。税率可传 6 或 0.06，后端统一按比率存。 */
-  updateProfile: (customerId: string, body: { contact_name: string; tax_rate: string; gateway_username: string; remark: string; reason: string }, lifecycle: string) =>
+  updateProfile: (customerId: string, body: { contact_name: string; tax_rate: string; gateway_username: string; remark: string; reason: string; subject_attribute?: "DOMESTIC" | "OVERSEAS" }, lifecycle: string) =>
     apiRequest<CustomerProfileDTO>({
       url: `${basePath}/${customerIdParam(customerId)}/profile`, method: "PUT", data: body,
       idempotency: { scope: `customer:profile:${customerId}`, payload: body, lifecycle },

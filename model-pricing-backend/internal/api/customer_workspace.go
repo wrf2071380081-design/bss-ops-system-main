@@ -43,17 +43,21 @@ type CustomerWorkspaceRow struct {
 	OwnerName          string `json:"owner_name"`
 	OwnerSalesOperator int64  `json:"owner_sales_operator_id"`
 	Region             string `json:"region"`
+	// SubjectAttribute 商务主体属性；历史 NULL 时回退到 region（都空才是空串 → 前端「待核对」）。
+	SubjectAttribute   string `json:"subject_attribute"`
 	SettlementCurrency string `json:"settlement_currency"`
-	TaxRate            string `json:"tax_rate"`
-	ContractStatus     string `json:"contract_status"`
-	ServiceStatus      string `json:"service_status"`
-	CooperationStage   string `json:"cooperation_stage"`
-	HandlingStatus     string `json:"handling_status"`
-	Status             string `json:"status"`
-	CreditLimit        string `json:"credit_limit"`
-	CreditUsed         string `json:"credit_used"`
-	ActiveQuotes       int    `json:"active_quotes"`
-	PendingQuotes      int    `json:"pending_quotes"`
+	// SettleCurrency 是 settlement_currency 的同值别名（v2 契约名），不新增库列。
+	SettleCurrency   string `json:"settle_currency"`
+	TaxRate          string `json:"tax_rate"`
+	ContractStatus   string `json:"contract_status"`
+	ServiceStatus    string `json:"service_status"`
+	CooperationStage string `json:"cooperation_stage"`
+	HandlingStatus   string `json:"handling_status"`
+	Status           string `json:"status"`
+	CreditLimit      string `json:"credit_limit"`
+	CreditUsed       string `json:"credit_used"`
+	ActiveQuotes     int    `json:"active_quotes"`
+	PendingQuotes    int    `json:"pending_quotes"`
 	// OpenedModelCount 已开通模型数：按 standard_model_id 去重，只算当前生效（ACTIVE）的绑定。
 	// 与原型一致（proto-app.js 的「已开通模型数」= 未归档且 state='已开通' 的模型去重计数）；
 	// 禁用/禁用待确认/恢复待确认/来源待处理/停供**都不计入**——「已开通」表示"现在能用"，
@@ -137,7 +141,7 @@ func (rt *CustomerWorkspaceRuntime) ListCustomers(ctx context.Context, op *middl
 	rows, err := rt.raw.QueryContext(ctx, `
 		SELECT cp.id, ls.legal_name, cp.level_code, st.name, cp.owner_sales_operator_id, cp.status,
 		       cp.credit_limit::text, cp.credit_used::text,
-		       cp.region, cp.settlement_currency, COALESCE(cp.tax_rate::text, ''),
+		       cp.region, COALESCE(cp.subject_attribute, ''), cp.settlement_currency, COALESCE(cp.tax_rate::text, ''),
 		       -- 合同状态按 CONTRACT 节点推导（与供应商列表同一套口径），不再读 cp.contract_status：
 		       -- 那个字段只在建客户时写入默认值、全库没有任何更新路径，导致列表永远"待记录"，
 		       -- 与档案里已经登记的合同完全脱节。
@@ -191,10 +195,13 @@ func (rt *CustomerWorkspaceRuntime) ListCustomers(ctx context.Context, op *middl
 		var row CustomerWorkspaceRow
 		if err := rows.Scan(&row.ID, &row.Name, &row.LevelCode, &row.OwnerName, &row.OwnerSalesOperator,
 			&row.Status, &row.CreditLimit, &row.CreditUsed,
-			&row.Region, &row.SettlementCurrency, &row.TaxRate, &row.ContractStatus,
+			&row.Region, &row.SubjectAttribute, &row.SettlementCurrency, &row.TaxRate, &row.ContractStatus,
 			&row.ActiveQuotes, &row.PendingQuotes, &row.OpenedModelCount); err != nil {
 			return nil, 0, err
 		}
+		// 币种别名 + 主体属性展示回退（只影响展示，不改库）。
+		row.SettleCurrency = row.SettlementCurrency
+		row.SubjectAttribute = effectiveSubjectAttribute(row.SubjectAttribute, row.Region)
 		row.Source = ""
 		// 服务状态口径（A1，2026-11-03）：**在原口径上加 OR，不推翻**。
 		// 原口径只有「有生效报价才服务中」，导致客户开通全流程走完、绑定已 ACTIVE

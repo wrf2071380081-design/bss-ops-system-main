@@ -52,18 +52,23 @@ var (
 	ErrCustomerUSCCDuplicate         = errors.New("该统一社会信用代码已被其他主体占用")
 	ErrCustomerRegionInvalid         = errors.New("请选择国内或海外主体")
 	ErrCustomerCurrencyInvalid       = errors.New("结算币种仅支持 CNY 或 USD")
-	ErrCustomerTaxRateInvalid        = errors.New("税率必须是 0 到 1 之间、最多 4 位小数的数字")
-	ErrCustomerOwnerRequired         = errors.New("请选择归属销售")
-	ErrCustomerOwnerNotFound         = errors.New("指定的归属销售不存在")
-	ErrCustomerPaymentType           = errors.New("结算方式只能是 PREPAID / MONTHLY / PAYG")
-	ErrCustomerBillingCycle          = errors.New("账期天数必须在 1 到 365 之间")
-	ErrCustomerNameDuplicate         = errors.New("该客户名称已存在")
+	// v2 任务 01：商务主体属性（DOMESTIC/OVERSEAS）是权威字段，决定结算币种与初始税率。
+	// 币种不再独立编辑：前端硬传一个与属性不一致的币种直接拒绝，不静默覆盖。
+	ErrCustomerSubjectAttributeRequired = errors.New("请选择商务主体属性（国内/海外）")
+	ErrCustomerSubjectAttributeInvalid  = errors.New("商务主体属性只能是 DOMESTIC 或 OVERSEAS")
+	ErrCustomerCurrencyMismatch         = errors.New("结算币种与主体属性不一致：国内主体只能是 CNY，海外主体只能是 USD")
+	ErrCustomerTaxRateInvalid           = errors.New("税率必须是 0 到 1 之间、最多 4 位小数的数字")
+	ErrCustomerOwnerRequired            = errors.New("请选择归属销售")
+	ErrCustomerOwnerNotFound            = errors.New("指定的归属销售不存在")
+	ErrCustomerPaymentType              = errors.New("结算方式只能是 PREPAID / MONTHLY / PAYG")
+	ErrCustomerBillingCycle             = errors.New("账期天数必须在 1 到 365 之间")
+	ErrCustomerNameDuplicate            = errors.New("该客户名称已存在")
 	// 主体资料维护（原型「档案与办理 → 主体资料」）的字段级错误。
-	ErrCustomerReasonRequired = errors.New("请填写操作说明")
-	ErrCustomerContactTooLong = errors.New("联系人不能超过 64 个字符")
-	ErrCustomerGatewayTooLong = errors.New("网关用户名不能超过 128 个字符")
-	ErrCustomerRemarkTooLong  = errors.New("备注不能超过 500 个字符")
-	ErrCustomerProfileNotFound       = errors.New("客户不存在")
+	ErrCustomerReasonRequired  = errors.New("请填写操作说明")
+	ErrCustomerContactTooLong  = errors.New("联系人不能超过 64 个字符")
+	ErrCustomerGatewayTooLong  = errors.New("网关用户名不能超过 128 个字符")
+	ErrCustomerRemarkTooLong   = errors.New("备注不能超过 500 个字符")
+	ErrCustomerProfileNotFound = errors.New("客户不存在")
 )
 
 const (
@@ -75,6 +80,9 @@ const (
 	defaultSubjectType   = SubjectTypeCompany
 	supportedCurrencyCNY = "CNY"
 	supportedCurrencyUSD = "USD"
+	// 商务主体属性（迁移 000084）。一个主体只有一个属性，决定结算币种与初始税率。
+	SubjectAttributeDomestic = "DOMESTIC"
+	SubjectAttributeOverseas = "OVERSEAS"
 )
 
 var (
@@ -93,10 +101,13 @@ var customerRegions = map[string]bool{"CN": true, "OVERSEAS": true}
 // TaxRate 用字符串而不是 float：与本仓库「金额/比例一律字符串传输」的口径一致，
 // 也避免 0.06 被 JSON float 转成 0.059999999999999998。
 type CreateCustomerInput struct {
-	LegalName            string `json:"legal_name"`
-	SubjectType          string `json:"subject_type"`
-	USCC                 string `json:"uscc"`
-	Region               string `json:"region"`
+	LegalName   string `json:"legal_name"`
+	SubjectType string `json:"subject_type"`
+	USCC        string `json:"uscc"`
+	Region      string `json:"region"`
+	// SubjectAttribute 新建必填（DOMESTIC/OVERSEAS）。它决定 SettlementCurrency 与 Region，
+	// 后两者由后端派生，前端传了不一致的值按参数错误拒绝。
+	SubjectAttribute     string `json:"subject_attribute"`
 	SettlementCurrency   string `json:"settlement_currency"`
 	TaxRate              string `json:"tax_rate"`
 	OwnerSalesOperatorID int64  `json:"owner_sales_operator_id"`
@@ -109,10 +120,13 @@ type CreateCustomerInput struct {
 
 // CreateCustomerRecord 是校验并归一化后的落库参数（仓储不再做业务判断）。
 type CreateCustomerRecord struct {
-	LegalName            string
-	SubjectType          string
-	USCC                 *string // nil = 不填
-	Region               string
+	LegalName   string
+	SubjectType string
+	USCC        *string // nil = 不填
+	Region      string
+	// SubjectAttribute 写入 customer_profile.subject_attribute（DOMESTIC/OVERSEAS）。
+	// 新客户必有值（入口强制）；保留 string 而非指针是因为创建路径不接受「未登记」。
+	SubjectAttribute     string
 	SettlementCurrency   string
 	TaxRate              *string // nil = 未填写；否则已归一化到 4 位小数
 	OwnerSalesOperatorID int64
@@ -126,13 +140,17 @@ type CreateCustomerRecord struct {
 
 // CustomerProfile 是客户基础档案（客户详情页用）。
 type CustomerProfile struct {
-	ID                   int64     `json:"id"`
-	SubjectID            int64     `json:"subject_id"`
-	LegalName            string    `json:"legal_name"`
-	USCC                 string    `json:"uscc"`
-	SubjectType          string    `json:"subject_type"`
-	Region               string    `json:"region"`
-	SettlementCurrency   string    `json:"settlement_currency"`
+	ID          int64  `json:"id"`
+	SubjectID   int64  `json:"subject_id"`
+	LegalName   string `json:"legal_name"`
+	USCC        string `json:"uscc"`
+	SubjectType string `json:"subject_type"`
+	Region      string `json:"region"`
+	// SubjectAttribute 是商务主体属性；历史数据为 NULL 时 API 层会回退到 region 再展示。
+	SubjectAttribute   string `json:"subject_attribute"`
+	SettlementCurrency string `json:"settlement_currency"`
+	// SettleCurrency 是 settlement_currency 的同值别名（v2 契约名），不新增库列。
+	SettleCurrency       string    `json:"settle_currency"`
 	TaxRate              string    `json:"tax_rate"`
 	ContactName          string    `json:"contact_name"`
 	GatewayUsername      string    `json:"gateway_username"`
@@ -179,7 +197,10 @@ type UpdateCustomerProfileInput struct {
 	TaxRate         string `json:"tax_rate"`
 	GatewayUsername string `json:"gateway_username"`
 	Remark          string `json:"remark"`
-	Reason          string `json:"reason"`
+	// SubjectAttribute 只有内部员工能改（本接口本身就挂在内部门户 + M8:E）。
+	// 空串 = 本次不改；一旦改动，结算币种与 region 由后端同步派生。
+	SubjectAttribute string `json:"subject_attribute"`
+	Reason           string `json:"reason"`
 }
 
 // UpdateCustomerProfileRecord 是校验后的落库参数。
@@ -189,9 +210,11 @@ type UpdateCustomerProfileRecord struct {
 	TaxRate         *string // nil = 未填写；否则归一化到 4 位小数
 	GatewayUsername *string
 	Remark          *string
-	OperatorID      int64
-	RequestID       string
-	Reason          string
+	// SubjectAttribute nil = 本次不改属性；非 nil 时库同时重算 settlement_currency / region。
+	SubjectAttribute *string
+	OperatorID       int64
+	RequestID        string
+	Reason           string
 }
 
 // RegistryService 客户创建与基础档案服务。
@@ -269,15 +292,24 @@ func normalizeProfileUpdate(customerID int64, in UpdateCustomerProfileInput, ope
 	if err != nil {
 		return nil, err
 	}
+	// 主体属性：空串 = 本次不改（老前端/未上送不误清空历史值）；一旦上送必须合法。
+	var subjectAttribute *string
+	if trimmed := strings.ToUpper(strings.TrimSpace(in.SubjectAttribute)); trimmed != "" {
+		if trimmed != SubjectAttributeDomestic && trimmed != SubjectAttributeOverseas {
+			return nil, ErrCustomerSubjectAttributeInvalid
+		}
+		subjectAttribute = &trimmed
+	}
 	return &UpdateCustomerProfileRecord{
-		CustomerID:      customerID,
-		ContactName:     emptyToNil(contact),
-		GatewayUsername: emptyToNil(gateway),
-		Remark:          emptyToNil(remark),
-		TaxRate:         taxRate,
-		OperatorID:      operatorID,
-		RequestID:       requestID,
-		Reason:          strings.TrimSpace(in.Reason),
+		CustomerID:       customerID,
+		ContactName:      emptyToNil(contact),
+		GatewayUsername:  emptyToNil(gateway),
+		Remark:           emptyToNil(remark),
+		TaxRate:          taxRate,
+		SubjectAttribute: subjectAttribute,
+		OperatorID:       operatorID,
+		RequestID:        requestID,
+		Reason:           strings.TrimSpace(in.Reason),
 	}, nil
 }
 
@@ -362,14 +394,41 @@ func normalizeCreateInput(in CreateCustomerInput, operatorID int64, requestID st
 		uscc = &trimmed
 	}
 
+	// 商务主体属性：新建必填（前端不预选），它决定区域与结算币种。
+	subjectAttribute := strings.ToUpper(strings.TrimSpace(in.SubjectAttribute))
+	if subjectAttribute == "" {
+		return nil, ErrCustomerSubjectAttributeRequired
+	}
+	if subjectAttribute != SubjectAttributeDomestic && subjectAttribute != SubjectAttributeOverseas {
+		return nil, ErrCustomerSubjectAttributeInvalid
+	}
+	wantRegion, wantCurrency := "CN", supportedCurrencyCNY
+	if subjectAttribute == SubjectAttributeOverseas {
+		wantRegion, wantCurrency = "OVERSEAS", supportedCurrencyUSD
+	}
+
 	region := strings.ToUpper(strings.TrimSpace(in.Region))
+	if region == "" {
+		region = wantRegion
+	}
 	if !customerRegions[region] {
+		return nil, ErrCustomerRegionInvalid
+	}
+	if region != wantRegion {
+		// 区域与属性必须自洽（业务平台由区域表达，主体属性由属性表达）。
 		return nil, ErrCustomerRegionInvalid
 	}
 
 	currency := strings.ToUpper(strings.TrimSpace(in.SettlementCurrency))
+	if currency == "" {
+		currency = wantCurrency
+	}
 	if !currencyPattern.MatchString(currency) || (currency != supportedCurrencyCNY && currency != supportedCurrencyUSD) {
 		return nil, ErrCustomerCurrencyInvalid
+	}
+	if currency != wantCurrency {
+		// 币种只由属性派生；前端硬传不一致的值是调用方 bug，明确拒绝。
+		return nil, ErrCustomerCurrencyMismatch
 	}
 
 	var taxRate *string
@@ -381,6 +440,14 @@ func normalizeCreateInput(in CreateCustomerInput, operatorID int64, requestID st
 		// 归一化到 numeric(6,4) 口径，避免 "0.06" 与 "0.0600" 两种写法在库里表现不一致。
 		normalized := parsed.StringFixed(4)
 		taxRate = &normalized
+	} else {
+		// 新建时未显式填写 → 按属性给缺省税率：国内 6%、海外 0%。
+		// 「显式传 0」走上面的分支落 0.0000，与「未填写」(NULL) 严格区分。
+		defaultRate := "0.0600"
+		if subjectAttribute == SubjectAttributeOverseas {
+			defaultRate = "0.0000"
+		}
+		taxRate = &defaultRate
 	}
 
 	if in.OwnerSalesOperatorID <= 0 {
@@ -408,6 +475,7 @@ func normalizeCreateInput(in CreateCustomerInput, operatorID int64, requestID st
 		SubjectType:          subjectType,
 		USCC:                 uscc,
 		Region:               region,
+		SubjectAttribute:     subjectAttribute,
 		SettlementCurrency:   currency,
 		TaxRate:              taxRate,
 		OwnerSalesOperatorID: in.OwnerSalesOperatorID,

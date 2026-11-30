@@ -59,6 +59,8 @@ const contractStatusText = (status: string) => status === "未登记" ? "暂无"
 const contractStatusType = (status: SupplierWorkspaceRow["contract_status"]) => status === "已归档" ? "info" : status === "办理中" ? "primary" : "info";
 // 原型：结算币种显示「人民币 CNY / 美元 USD」。
 const currencyText = (code: string) => code === "USD" ? "美元 USD" : code === "CNY" ? "人民币 CNY" : code || "—";
+/** 商务主体属性：空串 = 历史未登记，显示灰色「待核对」，不阻断其它操作。 */
+const subjectAttributeText = (value?: string) => value === "DOMESTIC" ? "国内主体" : value === "OVERSEAS" ? "海外主体" : "";
 const contractStatusPlain = (status: string) => status === "未登记";
 const currencyAmount = (row: SupplierWorkspaceRow) => {
   if (row.credit_status === "AMBIGUOUS_VERSION") return "版本冲突，待核对";
@@ -195,6 +197,12 @@ onBeforeUnmount(() => { supplierLoadRevision += 1; });
         <el-table v-loading="supplierLoading" :data="filteredSuppliers" :default-sort="{ prop: supplierSortBy, order: supplierSortOrder === 'desc' ? 'descending' : 'ascending' }" style="width: 100%" @sort-change="supplierSortChanged">
           <el-table-column prop="name" label="供应商名称" min-width="160" sortable="custom" />
           <el-table-column prop="resource_count" label="资源数" width="80" sortable="custom" />
+          <el-table-column label="主体属性" width="110">
+            <template #default="{ row }">
+              <el-tag v-if="row.subject_attribute" size="small" :type="row.subject_attribute === 'OVERSEAS' ? 'warning' : 'success'">{{ subjectAttributeText(row.subject_attribute) }}</el-tag>
+              <el-tag v-else size="small" type="info" effect="plain">待核对</el-tag>
+            </template>
+          </el-table-column>
           <el-table-column prop="region" label="平台／资源覆盖" width="130" sortable="custom">
             <template #default="{ row }">
               <span v-if="row.platform_coverage">{{ row.platform_coverage }}</span>

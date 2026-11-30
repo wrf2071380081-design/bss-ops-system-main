@@ -54,6 +54,16 @@ func (s *SupplierService) Create(ctx context.Context, meta WriteMeta, data Suppl
 	if err := s.checkWrite(meta); err != nil {
 		return nil, err
 	}
+	// 新建主体必须选商务主体属性（前端不预选，这里兜底）。
+	// 历史数据（000084 之前）允许为空，所以只有「新建」这一个入口强制。
+	if SubjectAttributeOf(data.SubjectAttribute) == "" {
+		return nil, ErrSubjectAttributeRequired
+	}
+	// 未显式填写税率时按属性给缺省值：国内 6%、海外 0%。
+	// 显式传 0 与不传是两件事：传 0 保留 0（明确零税率），不传才落默认。
+	if data.TaxRate == nil {
+		data.TaxRate = DefaultTaxRateForAttribute(SubjectAttributeOf(data.SubjectAttribute))
+	}
 	var result *Supplier
 	err := s.work.Within(ctx, func(tx SupplierTransaction) error {
 		if tx == nil {

@@ -57,7 +57,13 @@ type supplySupplierDTO struct {
 	Phone              string   `json:"phone"`
 	TaxRate            *string  `json:"tax_rate"`
 	SettlementCurrency string   `json:"settlement_currency"`
-	Remark             string   `json:"remark"`
+	// SettleCurrency 是 settlement_currency 的同值别名：v2 契约里这个字段叫 settle_currency，
+	// 但库里 000028 起就叫 settlement_currency（不新增同义列），所以两个键都返回。
+	SettleCurrency string `json:"settle_currency"`
+	// SubjectAttribute 是商务主体属性（DOMESTIC/OVERSEAS）。
+	// 历史数据库里为 NULL，这里回退成 region 的映射；两者都空才是空串（前端显示「待核对」）。
+	SubjectAttribute string `json:"subject_attribute"`
+	Remark           string `json:"remark"`
 	// 9 个可选自由文本字段（迁移 000083）：联系人职务/邮箱 + 主体默认商务与合规条款。
 	// 空串表示「未填写」，前端按 placeholder 提示，不写默认值。
 	ContactTitle       string    `json:"contact_title"`
@@ -97,18 +103,21 @@ type supplySupplierRequest struct {
 	Phone              string  `json:"phone"`
 	TaxRate            *string `json:"tax_rate"`
 	SettlementCurrency string  `json:"settlement_currency"`
-	Remark             string  `json:"remark"`
-	ContactTitle       string  `json:"contact_title"`
-	ContactEmail       string  `json:"contact_email"`
-	DefaultSettlement  string  `json:"default_settlement"`
-	DefaultPayment     string  `json:"default_payment"`
-	InvoicePreference  string  `json:"invoice_preference"`
-	MinConsumption     string  `json:"min_consumption"`
-	DataTrainingPolicy string  `json:"data_training_policy"`
-	LogRetentionPolicy string  `json:"log_retention_policy"`
-	DefaultSLA         string  `json:"default_sla"`
-	ExpectedRevision   string  `json:"expected_revision"`
-	Reason             string  `json:"reason"`
+	// SubjectAttribute：新建必填；更新时仅内部员工可改（本接口本来就只在内部门户挂载）。
+	// settlement_currency 由后端按属性派生，前端传了不一致的值会被 400 拒掉。
+	SubjectAttribute   string `json:"subject_attribute"`
+	Remark             string `json:"remark"`
+	ContactTitle       string `json:"contact_title"`
+	ContactEmail       string `json:"contact_email"`
+	DefaultSettlement  string `json:"default_settlement"`
+	DefaultPayment     string `json:"default_payment"`
+	InvoicePreference  string `json:"invoice_preference"`
+	MinConsumption     string `json:"min_consumption"`
+	DataTrainingPolicy string `json:"data_training_policy"`
+	LogRetentionPolicy string `json:"log_retention_policy"`
+	DefaultSLA         string `json:"default_sla"`
+	ExpectedRevision   string `json:"expected_revision"`
+	Reason             string `json:"reason"`
 }
 
 // supplyCanEditSupplier 判定"除归属采购人之外是否另有维护授权"：
@@ -135,6 +144,8 @@ func supplierDTO(profile *supply.Supplier, actor string, canMaintain bool, alias
 		Region: profile.Data.Region, RegistrationNo: profile.Data.RegistrationNo,
 		Contact: profile.Data.Contact, Phone: profile.Data.Phone,
 		TaxRate: profile.Data.TaxRate, SettlementCurrency: profile.Data.SettlementCurrency,
+		SettleCurrency:     profile.Data.SettlementCurrency,
+		SubjectAttribute:   effectiveSubjectAttribute(profile.Data.SubjectAttribute, profile.Data.Region),
 		Remark:             profile.Data.Remark,
 		ContactTitle:       profile.Data.ContactTitle,
 		ContactEmail:       profile.Data.ContactEmail,
@@ -450,6 +461,11 @@ func (h *supplySupplierHandler) create(c *gin.Context) {
 		return
 	}
 	var req supplySupplierRequest
+	// 新建必须显式给商务主体属性（v2 任务 01）：它决定结算币种与区域。
+	// 注意 subject_attribute 故意**不放进 required 列表**：那里缺失只会返回
+	// 「字段校验失败：subject_attribute」这种机械文案；交给领域层校验才能给出
+	// 「请选择商务主体属性（国内/海外）」这句给用户看的话（单一校验点）。
+	// region / settlement_currency 仍要求出现以保持原契约，但值会被属性派生覆盖。
 	if err := decodeSupplyRequest(c, &req, []string{"name", "region", "tax_rate", "settlement_currency", "reason"}); err != nil {
 		supplyHTTPError(c, err)
 		return
@@ -525,7 +541,7 @@ func planRevisionToken(value string) (uint64, error) {
 }
 
 func supplierData(req supplySupplierRequest) supply.SupplierData {
-	return supply.SupplierData{Name: req.Name, Region: req.Region, RegistrationNo: req.RegistrationNo, Contact: req.Contact, Phone: req.Phone, TaxRate: req.TaxRate, SettlementCurrency: req.SettlementCurrency, Remark: req.Remark,
+	return supply.SupplierData{Name: req.Name, Region: req.Region, SubjectAttribute: req.SubjectAttribute, RegistrationNo: req.RegistrationNo, Contact: req.Contact, Phone: req.Phone, TaxRate: req.TaxRate, SettlementCurrency: req.SettlementCurrency, Remark: req.Remark,
 		ContactTitle: req.ContactTitle, ContactEmail: req.ContactEmail, DefaultSettlement: req.DefaultSettlement, DefaultPayment: req.DefaultPayment, InvoicePreference: req.InvoicePreference, MinConsumption: req.MinConsumption, DataTrainingPolicy: req.DataTrainingPolicy, LogRetentionPolicy: req.LogRetentionPolicy, DefaultSLA: req.DefaultSLA}
 }
 

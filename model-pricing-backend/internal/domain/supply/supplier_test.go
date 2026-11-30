@@ -9,7 +9,7 @@ import (
 )
 
 func supplierProfileData() SupplierData {
-	return SupplierData{Name: "示例供应商", Region: "CN", TaxRate: supplierTaxRate("0.06"), SettlementCurrency: "CNY"}
+	return SupplierData{Name: "示例供应商", Region: "CN", SubjectAttribute: SubjectAttributeDomestic, TaxRate: supplierTaxRate("0.06"), SettlementCurrency: "CNY"}
 }
 
 func supplierTaxRate(value string) *string { return &value }
@@ -73,8 +73,8 @@ func TestSupplierRejectsInvalidSuppliedDataWithoutRounding(t *testing.T) {
 		{"over precision", func(d *SupplierData) { d.TaxRate = supplierTaxRate("0.060000001") }},
 		{"over one", func(d *SupplierData) { d.TaxRate = supplierTaxRate("1.00000001") }},
 		{"empty name", func(d *SupplierData) { d.Name = " " }},
-		{"invalid region", func(d *SupplierData) { d.Region = "DOMESTIC" }},
-		{"missing currency", func(d *SupplierData) { d.SettlementCurrency = "" }},
+		{"invalid subject attribute", func(d *SupplierData) { d.SubjectAttribute = "MARS" }},
+		{"missing currency", func(d *SupplierData) { d.SubjectAttribute = ""; d.SettlementCurrency = "" }},
 		{"currency case", func(d *SupplierData) { d.SettlementCurrency = "cny" }},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -87,7 +87,7 @@ func TestSupplierRejectsInvalidSuppliedDataWithoutRounding(t *testing.T) {
 		})
 	}
 	data := supplierProfileData()
-	data.Region = "OVERSEAS"
+	data.SubjectAttribute = "OVERSEAS"
 	data.SettlementCurrency = "USD"
 	data.Phone = "+44 20 1234 5678"
 	if _, err := NewSupplier("11", "7", data, modelNow); err != nil {
@@ -197,6 +197,7 @@ func TestSupplierUpdatePreservesBindingAndDerivedFacts(t *testing.T) {
 	data := old.Data
 	data.Name = "新主体名称"
 	data.Contact = "新联系人"
+	data.SubjectAttribute = "OVERSEAS"
 	data.SettlementCurrency = "USD"
 	updated, err := svc.Update(context.Background(), writeMeta("7"), "11", 1, data)
 	if err != nil || updated.Revision != 2 || updated.BuyerID != "7" || !updated.Established || updated.Data.TaxRate == nil || *updated.Data.TaxRate != "0.06000000" || updated.Data.SettlementCurrency != "USD" || !updated.UpdatedAt.Equal(modelNow.Add(time.Hour)) {
@@ -255,7 +256,8 @@ func TestSupplierRegionLocksOnAnyHistoricalUse(t *testing.T) {
 			old := existingSupplier(t, db)
 			db.usage = tc.usage
 			data := old.Data
-			data.Region = "OVERSEAS"
+			data.SubjectAttribute = "OVERSEAS"
+			data.SettlementCurrency = "USD"
 			result, err := supplierService(db).Update(context.Background(), writeMeta("7"), "11", 1, data)
 			if result != nil || !errors.Is(err, ErrSupplierRegionLocked) || db.profiles["11"].Data.Region != "CN" || len(db.operations) != 0 {
 				t.Fatalf("used supplier region changed: %+v %v", result, err)
@@ -265,7 +267,8 @@ func TestSupplierRegionLocksOnAnyHistoricalUse(t *testing.T) {
 	db := newSupplierMemory()
 	old := existingSupplier(t, db)
 	data := old.Data
-	data.Region = "OVERSEAS"
+	data.SubjectAttribute = "OVERSEAS"
+	data.SettlementCurrency = "USD"
 	updated, err := supplierService(db).Update(context.Background(), writeMeta("7"), "11", 1, data)
 	if err != nil || updated.Data.Region != "OVERSEAS" || updated.Revision != 2 {
 		t.Fatalf("unused supplier region change rejected: %+v %v", updated, err)
@@ -318,7 +321,8 @@ func TestSupplierWriteFailuresLeaveNoPartialState(t *testing.T) {
 				data = old.Data
 			case "usage unavailable":
 				db.usageErr = ErrDependencyUnavailable
-				data.Region = "OVERSEAS"
+				data.SubjectAttribute = "OVERSEAS"
+				data.SettlementCurrency = "USD"
 				want = ErrDependencyUnavailable
 			case "currency unavailable":
 				db.currencies = nil

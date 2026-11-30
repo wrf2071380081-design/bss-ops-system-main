@@ -118,7 +118,7 @@ func TestPortalDraftResourceDaily44(t *testing.T) {
 	var status string
 	must(db.QueryRow(`SELECT status FROM submission WHERE id=$1`, f.PortalDraft).Scan(&status))
 	if status == "PENDING_APPROVAL" {
-		must(runtime.Approve(ctx, mustInt(f.PortalDraft), mustInt(f.Leader), 1, 1, f.Run))
+		must(runtime.Approve(ctx, mustInt(f.PortalDraft), mustInt(f.Leader), 1, 1, f.Run, nil))
 	} else if status != "PROCESSING" {
 		t.Fatal("expected actual approval or processing state")
 	}
@@ -132,7 +132,7 @@ func TestPortalDraftResourceDaily44(t *testing.T) {
 	if listing.Total != 1 {
 		t.Fatalf("formal resource count=%d", listing.Total)
 	}
-	if err = runtime.Approve(ctx, mustInt(f.PortalDraft), mustInt(f.Leader), 1, 1, f.Run); err == nil {
+	if err = runtime.Approve(ctx, mustInt(f.PortalDraft), mustInt(f.Leader), 1, 1, f.Run, nil); err == nil {
 		t.Fatal("duplicate decision accepted")
 	}
 	var count int

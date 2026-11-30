@@ -687,11 +687,12 @@ const nodeKeyText = (key: string) => ({ CONTRACT: "合同与授信", CONFIG: "�
 
 // 原型「档案与办理 → 主体资料」的维护表单。
 const profileFormOpen = ref(false), profileSaving = ref(false), profileFormError = ref("");
-const profileForm = reactive({ contact: "", taxRate: "", gateway: "", remark: "", reason: "" });
+const profileForm = reactive({ contact: "", taxRate: "", gateway: "", remark: "", subjectAttribute: "" as "" | "DOMESTIC" | "OVERSEAS", reason: "" });
 function openProfileForm() {
   profileFormOpen.value = true;
   profileFormError.value = "";
   profileForm.contact = profile.value?.contact_name || "";
+  profileForm.subjectAttribute = profile.value?.subject_attribute || "";
   profileForm.taxRate = profile.value?.tax_rate ? String(Number(profile.value.tax_rate) * 100) : "";
   profileForm.gateway = profile.value?.gateway_username || "";
   profileForm.remark = profile.value?.remark || "";
@@ -707,6 +708,8 @@ async function saveProfile() {
       tax_rate: profileForm.taxRate.trim(),
       gateway_username: profileForm.gateway.trim(),
       remark: profileForm.remark.trim(),
+      // 空串 = 本次不改属性（后端 COALESCE 保持原值）。
+      subject_attribute: profileForm.subjectAttribute || undefined,
       reason: profileForm.reason.trim(),
     }, crypto.randomUUID());
     profileFormOpen.value = false;
@@ -1340,7 +1343,11 @@ function backToList() {
         <el-descriptions v-if="profile" :column="3" border size="small">
           <el-descriptions-item label="客户名称">{{ profile.legal_name }}</el-descriptions-item>
           <el-descriptions-item label="联系人">{{ profile.contact_name || "未填写" }}</el-descriptions-item>
-          <el-descriptions-item label="国内／海外">{{ profile.region === "OVERSEAS" ? "海外" : "国内" }}</el-descriptions-item>
+          <el-descriptions-item label="商务主体属性">
+            <el-tag v-if="profile.subject_attribute" size="small" :type="profile.subject_attribute === 'OVERSEAS' ? 'warning' : 'success'">{{ profile.subject_attribute === 'OVERSEAS' ? '海外主体' : '国内主体' }}</el-tag>
+            <el-tag v-else size="small" type="info" effect="plain">待核对</el-tag>
+          </el-descriptions-item>
+          <el-descriptions-item label="结算币种">{{ profile.settlement_currency }}</el-descriptions-item>
           <el-descriptions-item label="税率">{{ formatSupplierTaxRate(profile.tax_rate) }}</el-descriptions-item>
           <el-descriptions-item label="网关用户名">{{ profile.gateway_username || "未填写" }}</el-descriptions-item>
           <el-descriptions-item label="备注">{{ profile.remark || "未填写" }}</el-descriptions-item>
@@ -1665,6 +1672,13 @@ function backToList() {
     <el-dialog v-model="profileFormOpen" title="维护主体资料" width="min(620px, 94vw)" :close-on-click-modal="false">
       <el-form label-position="top" :disabled="profileSaving">
         <el-form-item label="联系人"><el-input v-model="profileForm.contact" maxlength="64" aria-label="联系人" placeholder="客户侧对接人" /></el-form-item>
+        <el-form-item label="商务主体属性">
+          <el-select v-model="profileForm.subjectAttribute" aria-label="商务主体属性" placeholder="未登记（保持原值）" clearable>
+            <el-option label="国内主体" value="DOMESTIC" />
+            <el-option label="海外主体" value="OVERSEAS" />
+          </el-select>
+          <div class="hint">改动后结算币种与区域由后端同步派生（国内 CNY / 海外 USD），税率不会自动重算。</div>
+        </el-form-item>
         <el-form-item label="税率 %"><el-input v-model="profileForm.taxRate" inputmode="decimal" aria-label="税率" placeholder="例如 6 或 6.25；留空表示未填写" /></el-form-item>
         <el-form-item label="网关用户名"><el-input v-model="profileForm.gateway" maxlength="128" aria-label="网关用户名" placeholder="客户调用侧账号" /></el-form-item>
         <el-form-item label="备注"><el-input v-model="profileForm.remark" type="textarea" :rows="3" maxlength="500" show-word-limit aria-label="备注" /></el-form-item>

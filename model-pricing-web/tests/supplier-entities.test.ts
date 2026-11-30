@@ -10,7 +10,7 @@ const freeTextDefaults = {
 
 test("supplier entity save converts percent to ratio and omits buyer assignment", () => {
   const body = buildSupplierEntitySave({
-    name: "示例供应商", region: "CN", registration_no: "", contact: "联系人", phone: "",
+    name: "示例供应商", subject_attribute: "DOMESTIC" as const, region: "CN", registration_no: "", contact: "联系人", phone: "",
     tax_rate_percent: "6.25", settlement_currency: "CNY", remark: "", ...freeTextDefaults,
   }, "供应商建档");
   assert.equal(body.tax_rate, "0.06250000");
@@ -21,7 +21,7 @@ test("supplier entity save converts percent to ratio and omits buyer assignment"
 
 test("supplier entity response preserves canonical bigint strings and edit authority", () => {
   const profile = normalizeSupplierEntity({
-    id: "9007199254740993", buyer_id: "7", name: "示例供应商", region: "CN", registration_no: "",
+    id: "9007199254740993", buyer_id: "7", name: "示例供应商", subject_attribute: "DOMESTIC" as const, region: "CN", registration_no: "",
     aliases_supported: true, contact: "", phone: "", tax_rate: "0.06000000", settlement_currency: "CNY", remark: "", established: false,
     status: "ACTIVE", revision: "1", created_at: "2026-10-22T00:00:00Z", updated_at: "2026-10-22T00:00:00Z", can_edit: true,
   });
@@ -32,14 +32,14 @@ test("supplier entity response preserves canonical bigint strings and edit autho
 
 test("supplier tax percent refuses precision lost by the v36 native column", () => {
   assert.throws(() => buildSupplierEntitySave({
-    name: "示例供应商", region: "CN", registration_no: "", contact: "", phone: "",
+    name: "示例供应商", subject_attribute: "DOMESTIC" as const, region: "CN", registration_no: "", contact: "", phone: "",
     tax_rate_percent: "6.251", settlement_currency: "CNY", remark: "", ...freeTextDefaults,
   }, "建档"), /0.01/);
 });
 
 test("supplier tax rate may be left blank without becoming zero", () => {
   const body = buildSupplierEntitySave({
-    name: "税率待补供应商", region: "CN", registration_no: "", contact: "", phone: "",
+    name: "税率待补供应商", subject_attribute: "DOMESTIC" as const, region: "CN", registration_no: "", contact: "", phone: "",
     tax_rate_percent: "", settlement_currency: "CNY", remark: "", ...freeTextDefaults,
   }, "资料待补");
   assert.equal(body.tax_rate, null);
@@ -47,7 +47,7 @@ test("supplier tax rate may be left blank without becoming zero", () => {
 
 test("supplier zero tax rate remains distinct from a missing rate", () => {
   const body = buildSupplierEntitySave({
-    name: "零税率供应商", region: "CN", registration_no: "", contact: "", phone: "",
+    name: "零税率供应商", subject_attribute: "DOMESTIC" as const, region: "CN", registration_no: "", contact: "", phone: "",
     tax_rate_percent: "0", settlement_currency: "CNY", remark: "", ...freeTextDefaults,
   }, "确认零税率");
   assert.equal(body.tax_rate, "0.00000000");
@@ -123,7 +123,7 @@ test("supplier qualification write response is a single row and does not require
 
 test("commercial defaults and contact text are trimmed free text, never validated as enums", () => {
   const body = buildSupplierEntitySave({
-    name: "示例供应商", region: "CN", registration_no: "", contact: "", phone: "",
+    name: "示例供应商", subject_attribute: "DOMESTIC" as const, region: "CN", registration_no: "", contact: "", phone: "",
     tax_rate_percent: "", settlement_currency: "CNY", remark: "",
     contact_title: " 商务负责人 ", contact_email: " not-an-email ",
     default_settlement: " 月结 30 天 ", default_payment: " 银行转账 ", invoice_preference: " 专用发票 ",
@@ -144,7 +144,7 @@ test("commercial defaults and contact text are trimmed free text, never validate
 
 test("commercial defaults reject values longer than the column width", () => {
   const base = {
-    name: "示例供应商", region: "CN" as const, registration_no: "", contact: "", phone: "",
+    name: "示例供应商", subject_attribute: "DOMESTIC" as const, region: "CN" as const, registration_no: "", contact: "", phone: "",
     tax_rate_percent: "", settlement_currency: "CNY" as const, remark: "", ...freeTextDefaults,
   };
   assert.throws(() => buildSupplierEntitySave({ ...base, contact_title: "职".repeat(65) }, "超长"), /联系人职务不能超过 64/);

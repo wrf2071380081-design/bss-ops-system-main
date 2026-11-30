@@ -92,7 +92,7 @@ const profile = ref<SupplierEntityDTO>();
 const profileFormOpen = ref(false), profileSaving = ref(false), reloadingProfileConflict = ref(false), profileSaveError = ref(""), profileSaveConflict = ref(false), profileReloadKey = ref(0);
 // 档案改成页面内表单（原型样式）：编辑内容先落在草稿里，点「保存修改」才入库并写审计。
 const profileDraft = ref<SupplierEntityForm>({
-  name: "", region: "CN", registration_no: "", contact: "", phone: "", tax_rate_percent: "", settlement_currency: "CNY", remark: "",
+  name: "", subject_attribute: "", region: "CN", registration_no: "", contact: "", phone: "", tax_rate_percent: "", settlement_currency: "CNY", remark: "",
   contact_title: "", contact_email: "", default_settlement: "", default_payment: "", invoice_preference: "",
   min_consumption: "", data_training_policy: "", log_retention_policy: "", default_sla: "",
 });
@@ -100,6 +100,7 @@ watch(() => profile.value, (value) => {
   if (!value) return;
   profileDraft.value = {
     name: value.name,
+    subject_attribute: value.subject_attribute,
     // 区域已从档案里摘掉（原型如此）：仍然回填原值，保存时原样带回，保证 supplier.region 不被改动。
     region: value.region,
     registration_no: value.registration_no,
@@ -830,8 +831,16 @@ onBeforeUnmount(() => { active = false; stopMetricsPoll(); request?.abort(); pro
                 <el-form-item label="联系电话"><el-input v-model="profileDraft.phone" maxlength="32" /></el-form-item>
                 <el-form-item label="联系人职务"><el-input v-model="profileDraft.contact_title" maxlength="64" /></el-form-item>
                 <el-form-item label="联系人邮箱"><el-input v-model="profileDraft.contact_email" maxlength="128" /></el-form-item>
+                <el-form-item label="商务主体属性">
+                  <el-select v-model="profileDraft.subject_attribute">
+                    <el-option label="国内主体" value="DOMESTIC" />
+                    <el-option label="海外主体" value="OVERSEAS" />
+                  </el-select>
+                </el-form-item>
                 <el-form-item label="税率 %"><el-input v-model="profileDraft.tax_rate_percent" inputmode="decimal" placeholder="可留空，例如 6 或 6.25" /></el-form-item>
-                <el-form-item label="结算币种"><el-select v-model="profileDraft.settlement_currency"><el-option label="人民币 CNY" value="CNY" /><el-option label="美元 USD" value="USD" /></el-select></el-form-item>
+                <el-form-item label="结算币种">
+                  <el-input :model-value="profileDraft.subject_attribute === 'OVERSEAS' ? '美元 USD' : '人民币 CNY'" disabled />
+                </el-form-item>
                 <el-form-item label="备注" class="span-2"><el-input v-model="profileDraft.remark" type="textarea" :rows="2" maxlength="500" placeholder="选填，例如合作背景或特殊约定" /></el-form-item>
               </el-form>
 

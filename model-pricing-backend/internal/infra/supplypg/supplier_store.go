@@ -227,10 +227,10 @@ func (t *supplierTransaction) CreateSupplier(ctx context.Context, input *supply.
 	if err != nil {
 		return err
 	}
-	_, err = t.tx.ExecContext(ctx, `INSERT INTO `+t.store.table("supplier")+` (id,name,region,registration_no,contact,phone,established,tax_rate,settlement_currency,remark,contact_title,contact_email,default_settlement,default_payment,invoice_preference,min_consumption,data_training_policy,log_retention_policy,default_sla,status,created_at,updated_at,created_by,updated_by) OVERRIDING SYSTEM VALUE VALUES($1,$2,$3,$4,$5,$6,false,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,'ACTIVE',$19,$19,$20,$20)`,
+	_, err = t.tx.ExecContext(ctx, `INSERT INTO `+t.store.table("supplier")+` (id,name,region,registration_no,contact,phone,established,tax_rate,settlement_currency,remark,contact_title,contact_email,default_settlement,default_payment,invoice_preference,min_consumption,data_training_policy,log_retention_policy,default_sla,status,created_at,updated_at,created_by,updated_by,subject_attribute) OVERRIDING SYSTEM VALUE VALUES($1,$2,$3,$4,$5,$6,false,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,'ACTIVE',$19,$19,$20,$20,NULLIF($21,''))`,
 		profile.ID, profile.Data.Name, profile.Data.Region, nullableSupplierText(profile.Data.RegistrationNo), nullableSupplierText(profile.Data.Contact), nullableSupplierText(profile.Data.Phone), taxRate, profile.Data.SettlementCurrency, nullableSupplierText(profile.Data.Remark),
 		nullableSupplierText(profile.Data.ContactTitle), nullableSupplierText(profile.Data.ContactEmail), nullableSupplierText(profile.Data.DefaultSettlement), nullableSupplierText(profile.Data.DefaultPayment), nullableSupplierText(profile.Data.InvoicePreference), nullableSupplierText(profile.Data.MinConsumption), nullableSupplierText(profile.Data.DataTrainingPolicy), nullableSupplierText(profile.Data.LogRetentionPolicy), nullableSupplierText(profile.Data.DefaultSLA),
-		profile.CreatedAt, profile.BuyerID)
+		profile.CreatedAt, profile.BuyerID, profile.Data.SubjectAttribute)
 	if err != nil {
 		return supplierUniqueError(err)
 	}
@@ -298,10 +298,10 @@ func (t *supplierTransaction) UpdateSupplier(ctx context.Context, input *supply.
 	}
 	result, err := t.tx.ExecContext(ctx, `UPDATE `+t.store.table("supplier")+` SET name=$2,region=$3,registration_no=$4,contact=$5,phone=$6,tax_rate=$7,settlement_currency=$8,remark=$9,`+
 		`contact_title=$10,contact_email=$11,default_settlement=$12,default_payment=$13,invoice_preference=$14,min_consumption=$15,data_training_policy=$16,log_retention_policy=$17,default_sla=$18,`+
-		`updated_at=$19,updated_by=$20 WHERE id=$1 AND updated_at=$21`,
+		`updated_at=$19,updated_by=$20,subject_attribute=NULLIF($22,'') WHERE id=$1 AND updated_at=$21`,
 		input.ID, input.Data.Name, input.Data.Region, nullableSupplierText(input.Data.RegistrationNo), nullableSupplierText(input.Data.Contact), nullableSupplierText(input.Data.Phone), taxRate, input.Data.SettlementCurrency, nullableSupplierText(input.Data.Remark),
 		nullableSupplierText(input.Data.ContactTitle), nullableSupplierText(input.Data.ContactEmail), nullableSupplierText(input.Data.DefaultSettlement), nullableSupplierText(input.Data.DefaultPayment), nullableSupplierText(input.Data.InvoicePreference), nullableSupplierText(input.Data.MinConsumption), nullableSupplierText(input.Data.DataTrainingPolicy), nullableSupplierText(input.Data.LogRetentionPolicy), nullableSupplierText(input.Data.DefaultSLA),
-		input.UpdatedAt, nullableSupplierText(input.BuyerID), t.current.UpdatedAt)
+		input.UpdatedAt, nullableSupplierText(input.BuyerID), t.current.UpdatedAt, input.Data.SubjectAttribute)
 	if err != nil {
 		return supplierUniqueError(err)
 	}
@@ -552,7 +552,7 @@ func (s *SupplierStore) loadSupplier(ctx context.Context, tx *sql.Tx, id string,
 	}
 	query := `SELECT id::text,name,region,registration_no,contact,phone,established,tax_rate::text,settlement_currency,remark,` +
 		`contact_title,contact_email,default_settlement,default_payment,invoice_preference,min_consumption,data_training_policy,log_retention_policy,default_sla,` +
-		`status,created_at,updated_at FROM ` + s.table("supplier") + ` WHERE id=$1`
+		`status,created_at,updated_at,subject_attribute FROM ` + s.table("supplier") + ` WHERE id=$1`
 	if lock {
 		query += ` FOR UPDATE`
 	}
@@ -560,10 +560,11 @@ func (s *SupplierStore) loadSupplier(ctx context.Context, tx *sql.Tx, id string,
 	var registration, contact, phone, taxRate, currency, remark sql.NullString
 	var contactTitle, contactEmail, defaultSettlement, defaultPayment, invoicePreference sql.NullString
 	var minConsumption, dataTrainingPolicy, logRetentionPolicy, defaultSLA sql.NullString
+	var subjectAttribute sql.NullString
 	var createdAt, updatedAt time.Time
 	err := tx.QueryRowContext(ctx, query, id).Scan(&profile.ID, &profile.Data.Name, &profile.Data.Region, &registration, &contact, &phone, &profile.Established, &taxRate, &currency, &remark,
 		&contactTitle, &contactEmail, &defaultSettlement, &defaultPayment, &invoicePreference, &minConsumption, &dataTrainingPolicy, &logRetentionPolicy, &defaultSLA,
-		&profile.Status, &createdAt, &updatedAt)
+		&profile.Status, &createdAt, &updatedAt, &subjectAttribute)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, supply.ErrNotFound
 	}
@@ -594,6 +595,11 @@ func (s *SupplierStore) loadSupplier(ctx context.Context, tx *sql.Tx, id string,
 		}
 	}
 	profile.Data.SettlementCurrency = currency.String
+	// 主体属性原样读（NULL → 空串）：**不要**在这里回退到 region。
+	// Data 会参与 operation_log 快照逐字段比对，一旦把「读取回退值」塞进 Data，
+	// 老档案（快照里没有这个键）就会被判成 audit_status=INCOMPLETE、整页只读。
+	// 「待核对」的回退展示放在 API 的 DTO 层做。
+	profile.Data.SubjectAttribute = subjectAttribute.String
 	profile.Aliases, err = s.supplierAliases(ctx, tx, id, profile.Data.Name)
 	if err != nil {
 		return nil, err

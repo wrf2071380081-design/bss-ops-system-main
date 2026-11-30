@@ -3,6 +3,7 @@ package supplypg
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"strconv"
@@ -366,6 +367,51 @@ func cleanFilterValues(values []string) []string {
 	return cleaned
 }
 
+// writeSubmissionSnapshot 写申报的商务口径快照（迁移 000084 的 submission.snapshot）。
+//
+// 只留痕，不参与任何金额/门禁判断：
+//   - subject_currency：供应商主体结算币种（supplier.settlement_currency）
+//   - model_currency  ：模型计价币种，由本次申报的平台区域决定（CN→CNY / OVERSEAS→USD）
+//   - tax_rate        ：供应商主体税率；库里 NULL 与 0 严格区分（null 表示未登记）
+func writeSubmissionSnapshot(ctx context.Context, tx *sql.Tx, table, supplierTable string, submissionID, supplierID int64, region string) error {
+	var subjectAttribute, settlementCurrency, taxRate string
+	err := tx.QueryRowContext(ctx, `SELECT COALESCE(subject_attribute, ''), COALESCE(settlement_currency, ''),
+       COALESCE(tax_rate::text, '')
+  FROM `+supplierTable+` WHERE id = $1`, supplierID).Scan(&subjectAttribute, &settlementCurrency, &taxRate)
+	if errors.Is(err, sql.ErrNoRows) {
+		// 供应商不存在属于调用方参数问题，按依赖不可用上报（上层有对应 404/400 文案）。
+		return supply.ErrNotFound
+	}
+	if err != nil {
+		return err
+	}
+	modelCurrency := ""
+	switch strings.ToUpper(strings.TrimSpace(region)) {
+	case "CN":
+		modelCurrency = "CNY"
+	case "OVERSEAS":
+		modelCurrency = "USD"
+	}
+	snapshot := map[string]any{
+		"subject_currency":  settlementCurrency,
+		"model_currency":    modelCurrency,
+		"subject_attribute": subjectAttribute,
+	}
+	if taxRate == "" {
+		snapshot["tax_rate"] = nil
+	} else {
+		snapshot["tax_rate"] = taxRate
+	}
+	payload, err := json.Marshal(snapshot)
+	if err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, `UPDATE `+table+` SET snapshot = $2::jsonb WHERE id = $1`, submissionID, string(payload)); err != nil {
+		return err
+	}
+	return nil
+}
+
 // CreateDraft 新建草稿（含行）。region 由调用方按供应商主体取。
 func (s *SubmissionStore) CreateDraft(ctx context.Context, supplierID int64, kind, region, reason string, rows []SubmissionRowInput) (int64, error) {
 	tx, err := s.db.BeginTx(ctx, nil)
@@ -377,6 +423,11 @@ func (s *SubmissionStore) CreateDraft(ctx context.Context, supplierID int64, kin
 	if err := tx.QueryRowContext(ctx, `INSERT INTO `+s.table("submission")+`
 (supplier_id, kind, region, status, reason, revision, created_at, updated_at)
 VALUES ($1,$2,$3,'DRAFT',$4,1,now(),now()) RETURNING id`, supplierID, kind, region, reason).Scan(&id); err != nil {
+		return 0, err
+	}
+	// 商务口径快照（迁移 000084）：主体币种 / 模型计价币种 / 税率，只留痕不参与计算。
+	// 主体口径从 supplier 主行取；模型计价币种由本次申报的平台区域决定。
+	if err := writeSubmissionSnapshot(ctx, tx, s.table("submission"), s.table("supplier"), id, supplierID, region); err != nil {
 		return 0, err
 	}
 	if err := insertRows(ctx, tx, s.table("submission_row"), id, rows); err != nil {

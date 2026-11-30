@@ -11,6 +11,75 @@ import (
 
 var ErrSupplierRegionLocked = errors.New("supplier region is locked by historical business use")
 
+// 商务主体属性（迁移 000084，产品 v0.2.3 R5/R6/R24）。
+//
+// 一个主体只有一个属性，它决定结算币种与初始税率：
+//
+//	DOMESTIC 国内主体 → settlement_currency=CNY，税率缺省 6%
+//	OVERSEAS 海外主体 → settlement_currency=USD，税率缺省 0%
+//
+// 属性 ≠ 业务平台 ≠ 资源部署节点：主体只有一个属性，但可关联国内+海外两个平台。
+// 历史数据（000084 之前建档）为 NULL，读取时回退到 region；不用它做业务判定。
+const (
+	SubjectAttributeDomestic = "DOMESTIC"
+	SubjectAttributeOverseas = "OVERSEAS"
+)
+
+var (
+	// ErrSubjectAttributeRequired：新建主体必须选属性（前端不预选，后端兜底）。
+	ErrSubjectAttributeRequired = errors.New("请选择商务主体属性（国内/海外）")
+	// ErrSubjectCurrencyMismatch：币种不再独立编辑，只由属性派生；
+	// 前端硬传一个不一致的币种属于调用方 bug，直接拒绝而不是静默覆盖。
+	ErrSubjectCurrencyMismatch = errors.New("结算币种与主体属性不一致：国内主体只能是 CNY，海外主体只能是 USD")
+)
+
+// SubjectAttributeOf 归一化主体属性入参（大写去空格）。空串表示「未登记」。
+func SubjectAttributeOf(raw string) string {
+	return strings.ToUpper(strings.TrimSpace(raw))
+}
+
+// SettleCurrencyForAttribute 是属性 → 结算币种的唯一映射。
+// 非枚举值返回空串，由调用方决定报错文案。
+func SettleCurrencyForAttribute(attribute string) string {
+	switch attribute {
+	case SubjectAttributeDomestic:
+		return "CNY"
+	case SubjectAttributeOverseas:
+		return "USD"
+	default:
+		return ""
+	}
+}
+
+// RegionForAttribute 是属性 → 历史 region 标记的映射（region 已 DEPRECATED）。
+// 之所以继续写 region：uk_supplier_name_region、资源同区域校验等既有逻辑仍在读它，
+// 双写保证两者不漂移；但新逻辑不得再用 region 做判定。
+func RegionForAttribute(attribute string) string {
+	switch attribute {
+	case SubjectAttributeDomestic:
+		return "CN"
+	case SubjectAttributeOverseas:
+		return "OVERSEAS"
+	default:
+		return ""
+	}
+}
+
+// DefaultTaxRateForAttribute 是新建主体的税率缺省值（ratio 口径，8 位小数）：
+// 国内 6%，海外 0%。返回 nil 表示「不该给默认值」（属性为空或不属于枚举）。
+func DefaultTaxRateForAttribute(attribute string) *string {
+	var rate string
+	switch attribute {
+	case SubjectAttributeDomestic:
+		rate = "0.06000000"
+	case SubjectAttributeOverseas:
+		rate = "0.00000000"
+	default:
+		return nil
+	}
+	return &rate
+}
+
 // 审计状态：读取时由存储层计算，不落库、不参与快照比对。
 //
 // 历史原因：供应商自助注册（auth.CreateSupplierWithAccount）只写 supplier 与
@@ -26,12 +95,16 @@ const (
 // website credentials, credit and contract records have separate write paths.
 type SupplierData struct {
 	Name               string  `json:"name"`
-	Region             string  `json:"region"`
+	Region             string  `json:"region"` // DEPRECATED（000084）：仅历史/展示回退，新逻辑用 SubjectAttribute
 	RegistrationNo     string  `json:"registration_no"`
 	Contact            string  `json:"contact"`
 	Phone              string  `json:"phone"`
 	TaxRate            *string `json:"tax_rate"`
 	SettlementCurrency string  `json:"settlement_currency"`
+	// SubjectAttribute 是商务主体属性（DOMESTIC / OVERSEAS）。空串 = 历史未登记。
+	// 写入时由它派生 SettlementCurrency 与 Region；读取时原样返回数据库值，
+	// 「待核对」的回退展示放在 API 层做（不能进 Data，否则会破坏 operation_log 快照比对）。
+	SubjectAttribute string `json:"subject_attribute,omitempty"`
 	// Remark 是主体档案的自述备注（原型「基础资料」最后一行），与合同/授信的备注无关。
 	Remark string `json:"remark"`
 
@@ -121,6 +194,23 @@ func canonicalSupplierData(data SupplierData) (SupplierData, error) {
 	data.DefaultSLA = strings.TrimSpace(data.DefaultSLA)
 	if data.Name == "" {
 		return data, invalid("name", "supplier name is required")
+	}
+	// 商务主体属性：可空（历史数据），一旦填写必须是枚举值。
+	// 它决定结算币种与 region，所以先归一化属性、再派生这两个字段，最后才校验一致性。
+	data.SubjectAttribute = SubjectAttributeOf(data.SubjectAttribute)
+	if data.SubjectAttribute != "" && SettleCurrencyForAttribute(data.SubjectAttribute) == "" {
+		return data, invalid("subject_attribute", "expected DOMESTIC or OVERSEAS")
+	}
+	if data.SubjectAttribute != "" {
+		wantCurrency := SettleCurrencyForAttribute(data.SubjectAttribute)
+		wantRegion := RegionForAttribute(data.SubjectAttribute)
+		// 币种不再独立编辑：前端传了就必须与属性一致（不一致是调用方 bug，明确拒绝）。
+		if data.SettlementCurrency != "" && data.SettlementCurrency != wantCurrency {
+			return data, ErrSubjectCurrencyMismatch
+		}
+		data.SettlementCurrency = wantCurrency
+		// region 已弃用，但仍与属性双写，避免列表筛选/同区域校验读到另一个值。
+		data.Region = wantRegion
 	}
 	if data.Region != "CN" && data.Region != "OVERSEAS" {
 		return data, invalid("region", "expected CN or OVERSEAS")
