@@ -69,6 +69,12 @@ func (s *ManualTestStore) Record(ctx context.Context, in ManualTestInput) (int64
 		}
 		return 0, err
 	}
+	// UAT-003（任务 11）：原来只把列扫进 resourceIDNull，从来没有赋给 resourceID，
+	// 于是每次登记都当成「还没有资源」去新建一条 → 第二次必然撞
+	// uk_resource_supplier_model_region（同一个供应商+模型+区域只能有一条资源）。
+	if resourceIDNull.Valid {
+		resourceID = resourceIDNull.Int64
+	}
 	now := time.Now().UTC()
 
 	// 申报提交时不一定会分配物理资源，而测试报告必须挂在资源上。
@@ -148,6 +154,19 @@ RETURNING id`, jobID, resourceID, connectionMS, passed, passed, rps, tps, in.Ver
 		}
 		if _, err := tx.ExecContext(ctx, `UPDATE `+s.table("submission_row")+` SET `+column+` = $1 WHERE id = $2`, jobID, in.RowID); err != nil {
 			return 0, fmt.Errorf("attach test job: %w", err)
+		}
+		// UAT-002（任务 11）：提交门禁读的是 submission_row.connectivity_status，
+		// 而这里原来只写 test_job_id → 手工登记的结论永远进不了门禁，
+		// 申报单会被"未通过连通性测试"永久拦住。连通性类别按 verdict 回写状态与报告 id。
+		if category == "CONNECTIVITY" {
+			status := "FAIL"
+			if passed {
+				status = "PASS"
+			}
+			if _, err := tx.ExecContext(ctx, `UPDATE `+s.table("submission_row")+` SET connectivity_status = $1, test_report_id = $2 WHERE id = $3`,
+				status, lastReportID, in.RowID); err != nil {
+				return 0, fmt.Errorf("update connectivity status: %w", err)
+			}
 		}
 	}
 
