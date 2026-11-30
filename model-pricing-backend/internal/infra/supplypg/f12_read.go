@@ -3,6 +3,7 @@ package supplypg
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"fmt"
 	"strings"
 
@@ -136,7 +137,7 @@ func (s *F12ReadStore) ListF12Contracts(ctx context.Context, q supply.F12Contrac
 		if columns["contract_key"] {
 			isLatest = `(c.contract_key IS NOT NULL AND c.version=(SELECT max(latest.version) FROM ` + s.table("contract") + ` latest WHERE latest.subject_type=c.subject_type AND latest.subject_id=c.subject_id AND latest.contract_key=c.contract_key))`
 		}
-		rows, err := tx.QueryContext(ctx, `SELECT c.id::text,`+contractKey+`,c.subject_type,c.subject_id::text,c.status,`+f12TextProjection(columns, "c", "document_name")+`,`+f12TextProjection(columns, "c", "document_no")+`,`+f12TextProjection(columns, "c", "file_id")+`,`+f12TextProjection(columns, "c", "source_flow_id")+`,`+f12TextProjection(columns, "c", "source_module_key")+`,`+f12RevisionProjection(columns, "c")+`,`+f12TextProjection(columns, "c", "reason")+`,`+f12TextProjection(columns, "c", "created_by")+`,`+isLatest+`,c.version,
+		rows, err := tx.QueryContext(ctx, `SELECT c.id::text,`+contractKey+`,c.subject_type,c.subject_id::text,c.status,`+f12TextProjection(columns, "c", "document_name")+`,`+f12TextProjection(columns, "c", "document_no")+`,`+f12TextProjection(columns, "c", "file_id")+`,`+f12TextProjection(columns, "c", "source_flow_id")+`,`+f12TextProjection(columns, "c", "source_module_key")+`,`+f12RevisionProjection(columns, "c")+`,`+f12TextProjection(columns, "c", "reason")+`,`+f12TextProjection(columns, "c", "created_by")+`,`+f12TextProjection(columns, "c", "applies_to_platforms")+`,`+isLatest+`,c.version,
 `+attachment+`,c.signed_at,c.created_at,c.updated_at
 FROM `+s.table("contract")+` c WHERE `+where+fmt.Sprintf(` ORDER BY c.created_at DESC,c.id DESC LIMIT $%d OFFSET $%d`, len(args)+1, len(args)+2), queryArgs...)
 		if err != nil {
@@ -149,8 +150,14 @@ FROM `+s.table("contract")+` c WHERE `+where+fmt.Sprintf(` ORDER BY c.created_at
 			var version, sourceFlowRevision int64
 			var isLatest bool
 			var signed sql.NullTime
-			if err := rows.Scan(&row.ID, &row.ContractKey, &row.SubjectType, &row.SubjectID, &row.Status, &row.DocumentName, &row.DocumentNo, &row.FileID, &row.SourceFlowID, &row.SourceModuleKey, &sourceFlowRevision, &row.Reason, &row.CreatedBy, &isLatest, &version, &row.HasAttachment, &signed, &row.CreatedAt, &row.UpdatedAt); err != nil {
+			var platformsJSON string
+			if err := rows.Scan(&row.ID, &row.ContractKey, &row.SubjectType, &row.SubjectID, &row.Status, &row.DocumentName, &row.DocumentNo, &row.FileID, &row.SourceFlowID, &row.SourceModuleKey, &sourceFlowRevision, &row.Reason, &row.CreatedBy, &platformsJSON, &isLatest, &version, &row.HasAttachment, &signed, &row.CreatedAt, &row.UpdatedAt); err != nil {
 				return err
+			}
+			if platformsJSON != "" {
+				if err := json.Unmarshal([]byte(platformsJSON), &row.AppliesToPlatforms); err != nil {
+					return supply.ErrReadContract
+				}
 			}
 			if version < 1 || sourceFlowRevision < 0 {
 				return supply.ErrReadContract
@@ -209,7 +216,7 @@ func f12CreditProjection(columns map[string]bool) string {
 	if columns["file_id"] {
 		attachment = `(c.file_id IS NOT NULL AND btrim(c.file_id::text) <> '')`
 	}
-	return `,` + f12TextProjection(columns, "c", "document_name") + `,` + f12TextProjection(columns, "c", "document_no") + `,` + f12TextProjection(columns, "c", "file_id") + `,` + f12TextProjection(columns, "c", "source_flow_id") + `,` + f12TextProjection(columns, "c", "source_module_key") + `,` + f12RevisionProjection(columns, "c") + `,` + attachment + `,` + f12TextProjection(columns, "c", "reason") + `,` + f12TextProjection(columns, "c", "created_by")
+	return `,` + f12TextProjection(columns, "c", "platform") + `,` + f12TextProjection(columns, "c", "document_name") + `,` + f12TextProjection(columns, "c", "document_no") + `,` + f12TextProjection(columns, "c", "file_id") + `,` + f12TextProjection(columns, "c", "source_flow_id") + `,` + f12TextProjection(columns, "c", "source_module_key") + `,` + f12RevisionProjection(columns, "c") + `,` + attachment + `,` + f12TextProjection(columns, "c", "reason") + `,` + f12TextProjection(columns, "c", "created_by")
 }
 
 func f12LatestCreditQuery(table, where string, args []any, metadata string) (string, []any) {
@@ -227,7 +234,7 @@ func scanF12Credit(scanner interface{ Scan(...any) error }) (*supply.F12CreditRe
 	var row supply.F12CreditRecord
 	var version, sourceFlowRevision int64
 	var effective sql.NullTime
-	if err := scanner.Scan(&row.ID, &row.SubjectType, &row.SubjectID, &row.Direction, &row.Amount, &row.Currency, &version, &effective, &row.CreatedAt, &row.DocumentName, &row.DocumentNo, &row.FileID, &row.SourceFlowID, &row.SourceModuleKey, &sourceFlowRevision, &row.HasAttachment, &row.Reason, &row.CreatedBy); err != nil {
+	if err := scanner.Scan(&row.ID, &row.SubjectType, &row.SubjectID, &row.Direction, &row.Amount, &row.Currency, &version, &effective, &row.CreatedAt, &row.Platform, &row.DocumentName, &row.DocumentNo, &row.FileID, &row.SourceFlowID, &row.SourceModuleKey, &sourceFlowRevision, &row.HasAttachment, &row.Reason, &row.CreatedBy); err != nil {
 		return nil, err
 	}
 	if version < 1 || sourceFlowRevision < 0 {

@@ -10,6 +10,8 @@ import (
 	"github.com/jackc/pgx/v5/pgconn"
 
 	"model_bss/internal/domain/customer"
+	"model_bss/internal/domain/subject"
+	"model_bss/internal/infra/subjectpg"
 )
 
 // 客户创建与基础档案的仓储（G4-B1）。
@@ -23,6 +25,8 @@ import (
 type CustomerRegistryStore struct {
 	db     *sql.DB
 	schema string
+	// dedupe 是主体查重（v2 任务 02）：与供应商侧共用同一实现，两个池互不干扰。
+	dedupe *subjectpg.Checker
 }
 
 // 编译期断言。
@@ -33,7 +37,13 @@ func NewCustomerRegistryStore(db *sql.DB, schema string) (*CustomerRegistryStore
 	if db == nil || !modelSchemaName.MatchString(schema) {
 		return nil, mappingError("customer registry store")
 	}
-	return &CustomerRegistryStore{db: db, schema: schema}, nil
+	store := &CustomerRegistryStore{db: db, schema: schema}
+	store.dedupe = subjectpg.NewChecker(subjectpg.Tables{
+		Supplier:        store.table("supplier"),
+		CustomerProfile: store.table("customer_profile"),
+		LegalSubject:    store.table("legal_subject"),
+	})
+	return store, nil
 }
 
 func (s *CustomerRegistryStore) table(name string) string { return s.schema + "." + name }
@@ -86,29 +96,23 @@ func (s *CustomerRegistryStore) CreateCustomer(ctx context.Context, in customer.
 	}
 	defer func() { _ = tx.Rollback() }()
 
-	// 1) 重名判重（忽略大小写、忽略首尾空格）。
+	// 1) 池内查重（名称 + 企业注册编号），与供应商侧共用 subjectpg.CheckUnique。
 	//    只和「已经是客户」的主体比：同一家公司既做供应商又做客户是允许的，
-	//    拿 supplier 的 legal_subject 来挡会让合法客户建不出来，且提示文案也对不上。
+	//    拿 supplier 池来挡会让合法客户建不出来，提示文案也对不上。
 	//
-	//    【已知取舍，已与产品确认接受，不要"顺手修干净"】
-	//    这里是**查询判重**而不是唯一索引：并发下两个请求可能同时通过检查、各建一个同名客户。
-	//    不加表达式唯一索引（lower(btrim(legal_name))）的原因是不动既有表结构与既有数据——
-	//    库里已有种子/历史数据，加索引可能直接让迁移失败；而人工新建客户是低频操作，
-	//    偶发同名的代价（两个同名客户，可人工合并）远小于迁移失败的风险。
-	//    真要根治：新增独立迁移、先清洗历史重复数据、再建表达式唯一索引，属于独立需求。
-	duplicateQuery := fmt.Sprintf(`
-SELECT EXISTS (
-    SELECT 1
-      FROM %s ls
-      JOIN %s cp ON cp.subject_id = ls.id
-     WHERE lower(btrim(ls.legal_name)) = lower(btrim($1))
-)`, s.table("legal_subject"), s.table("customer_profile"))
-	var duplicate bool
-	if err := tx.QueryRowContext(ctx, duplicateQuery, in.LegalName).Scan(&duplicate); err != nil {
-		return nil, mapCustomerRegistryError(err)
+	//    【为什么是应用层而不是唯一索引】
+	//    库里已有历史重复数据，直接建表达式唯一索引会让迁移失败；产品口径是
+	//    「历史重复原样保留、不合并」。所以正确性靠：
+	//      a) 同事务内查重（本调用）；
+	//      b) 命中时对候选行 FOR UPDATE；
+	//      c) 对 (池, 归一化名称/编号) 取 xact advisory 锁，关掉「并发新建同名」的窗口。
+	//    冲突返回 *subject.DedupError（含候选），由 API 翻成 400 + candidates。
+	var regNo string
+	if in.USCC != nil {
+		regNo = *in.USCC
 	}
-	if duplicate {
-		return nil, customer.ErrCustomerNameDuplicate
+	if err := s.dedupe.CheckUnique(ctx, tx, subject.PoolCustomer, in.LegalName, regNo, ""); err != nil {
+		return nil, err
 	}
 
 	// 2) 主体。

@@ -17,7 +17,20 @@ import (
 	"gorm.io/gorm"
 
 	"model_bss/internal/domain/auth"
+	"model_bss/internal/domain/subject"
+	"model_bss/internal/infra/subjectpg"
 )
+
+// supplierDedupe 返回自助注册用的主体查重器。
+//
+// 表名不带 schema 前缀：repo 层统一走连接的 search_path（与其它 GORM 查询一致）。
+func supplierDedupe() *subjectpg.Checker {
+	return subjectpg.NewChecker(subjectpg.Tables{
+		Supplier:        "supplier",
+		CustomerProfile: "customer_profile",
+		LegalSubject:    "legal_subject",
+	})
+}
 
 // ---------------- GORM 行模型（最小列集） ----------------
 
@@ -406,6 +419,12 @@ func (r *AuthRepo) CreateSupplierWithAccount(ctx context.Context, in auth.Suppli
 		}
 		if n > 0 {
 			return auth.ErrSupplierExists
+		}
+		// 主体防重（v2 任务 02）：自助注册与内部新增共用同一套池内查重。
+		// 命中返回 *subject.DedupError（含候选），由注册接口翻成 400。
+		// 这里不建立关联——「用已有档案继续注册」是任务 04 的事。
+		if err := supplierDedupe().CheckUnique(ctx, tx.Statement.ConnPool, subject.PoolSupplier, in.CompanyName, in.CreditCode, ""); err != nil {
+			return err
 		}
 		// 时间戳在 Go 侧取一次并复用到行与流水：读取侧会逐微秒比对两者，
 		// 各写各的 now() 会立刻被判为不一致。

@@ -195,15 +195,17 @@ func (t *f12RecordTransaction) SubjectForUpdate(ctx context.Context, subjectType
 	if err != nil {
 		return nil, err
 	}
-	var id string
-	err = t.tx.QueryRowContext(ctx, `SELECT id::text FROM `+t.store.table(name)+` WHERE id=$1 FOR UPDATE`, subjectID).Scan(&id)
+	var id, currency string
+	// 锁住主体行（v2 任务 02）：合同/授信新建在同一主体上串行，
+	// 避免「两个请求同时查到没有有效记录」都通过。
+	err = t.tx.QueryRowContext(ctx, `SELECT id::text, COALESCE(settlement_currency,'') FROM `+t.store.table(name)+` WHERE id=$1 FOR UPDATE`, subjectID).Scan(&id, &currency)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, supply.ErrNotFound
 	}
 	if err != nil {
 		return nil, mapF12StorageError(err)
 	}
-	return &supply.F12RecordSubject{Type: subjectType, ID: id}, nil
+	return &supply.F12RecordSubject{Type: subjectType, ID: id, SettleCurrency: currency}, nil
 }
 
 func (t *f12RecordTransaction) AuthorizeF12Write(ctx context.Context, actorID, subjectType, subjectID, flowID, moduleKey string, expectedFlowRevision uint64) (uint64, error) {
@@ -400,7 +402,7 @@ func (t *f12RecordTransaction) ContractVersionsForUpdate(ctx context.Context, co
 	if t == nil || t.store == nil || t.tx == nil || !modelIdentity(contractKey) {
 		return nil, supply.ErrReadContract
 	}
-	rows, err := t.tx.QueryContext(ctx, `SELECT id::text,contract_key::text,subject_type,subject_id::text,status,COALESCE(document_name,''),COALESCE(document_no,''),COALESCE(file_id::text,''),COALESCE(source_flow_id::text,''),COALESCE(source_module_key,''),COALESCE(source_flow_revision,0)::bigint,COALESCE(reason,''),COALESCE(created_by::text,''),version,created_at FROM `+t.store.table("contract")+` WHERE contract_key=$1 ORDER BY version,id FOR UPDATE`, contractKey)
+	rows, err := t.tx.QueryContext(ctx, `SELECT id::text,contract_key::text,subject_type,subject_id::text,status,COALESCE(document_name,''),COALESCE(document_no,''),COALESCE(file_id::text,''),COALESCE(source_flow_id::text,''),COALESCE(source_module_key,''),COALESCE(source_flow_revision,0)::bigint,COALESCE(reason,''),COALESCE(created_by::text,''),version,created_at,COALESCE(applies_to_platforms::text,'[]') FROM `+t.store.table("contract")+` WHERE contract_key=$1 ORDER BY version,id FOR UPDATE`, contractKey)
 	if err != nil {
 		return nil, mapF12StorageError(err)
 	}
@@ -409,8 +411,12 @@ func (t *f12RecordTransaction) ContractVersionsForUpdate(ctx context.Context, co
 	for rows.Next() {
 		var row supply.F12ContractVersion
 		var version, sourceFlowRevision int64
-		if err := rows.Scan(&row.ID, &row.ContractKey, &row.SubjectType, &row.SubjectID, &row.Status, &row.DocumentName, &row.DocumentNo, &row.FileID, &row.SourceFlowID, &row.SourceModuleKey, &sourceFlowRevision, &row.Reason, &row.CreatedBy, &version, &row.CreatedAt); err != nil {
+		var platformsJSON string
+		if err := rows.Scan(&row.ID, &row.ContractKey, &row.SubjectType, &row.SubjectID, &row.Status, &row.DocumentName, &row.DocumentNo, &row.FileID, &row.SourceFlowID, &row.SourceModuleKey, &sourceFlowRevision, &row.Reason, &row.CreatedBy, &version, &row.CreatedAt, &platformsJSON); err != nil {
 			return nil, mapF12StorageError(err)
+		}
+		if err := json.Unmarshal([]byte(platformsJSON), &row.AppliesToPlatforms); err != nil {
+			return nil, supply.ErrReadContract
 		}
 		if version < 1 || sourceFlowRevision < 0 {
 			return nil, supply.ErrReadContract
@@ -426,11 +432,11 @@ func (t *f12RecordTransaction) ContractVersionsForUpdate(ctx context.Context, co
 	return result, nil
 }
 
-func (t *f12RecordTransaction) CreditVersionsForUpdate(ctx context.Context, subjectType, subjectID, direction, currency string) ([]*supply.F12CreditVersion, error) {
+func (t *f12RecordTransaction) CreditVersionsForUpdate(ctx context.Context, subjectType, subjectID, direction, currency, platform string) ([]*supply.F12CreditVersion, error) {
 	if t == nil || t.store == nil || t.tx == nil || !modelIdentity(subjectID) {
 		return nil, supply.ErrReadContract
 	}
-	rows, err := t.tx.QueryContext(ctx, `SELECT id::text,subject_type,subject_id::text,direction,amount::text,currency,COALESCE(document_name,''),COALESCE(document_no,''),COALESCE(file_id::text,''),COALESCE(source_flow_id::text,''),COALESCE(source_module_key,''),COALESCE(source_flow_revision,0)::bigint,COALESCE(reason,''),COALESCE(created_by::text,''),version,created_at FROM `+t.store.table("credit_line")+` WHERE subject_type=$1 AND subject_id=$2 AND direction=$3 AND currency=$4 ORDER BY version,id FOR UPDATE`, subjectType, subjectID, direction, currency)
+	rows, err := t.tx.QueryContext(ctx, `SELECT id::text,subject_type,subject_id::text,direction,amount::text,currency,COALESCE(platform,''),COALESCE(document_name,''),COALESCE(document_no,''),COALESCE(file_id::text,''),COALESCE(source_flow_id::text,''),COALESCE(source_module_key,''),COALESCE(source_flow_revision,0)::bigint,COALESCE(reason,''),COALESCE(created_by::text,''),version,created_at FROM `+t.store.table("credit_line")+` WHERE subject_type=$1 AND subject_id=$2 AND direction=$3 AND currency=$4 AND COALESCE(platform,'')=$5 ORDER BY version,id FOR UPDATE`, subjectType, subjectID, direction, currency, platform)
 	if err != nil {
 		return nil, mapF12StorageError(err)
 	}
@@ -439,7 +445,7 @@ func (t *f12RecordTransaction) CreditVersionsForUpdate(ctx context.Context, subj
 	for rows.Next() {
 		var row supply.F12CreditVersion
 		var version, sourceFlowRevision int64
-		if err := rows.Scan(&row.ID, &row.SubjectType, &row.SubjectID, &row.Direction, &row.Amount, &row.Currency, &row.DocumentName, &row.DocumentNo, &row.FileID, &row.SourceFlowID, &row.SourceModuleKey, &sourceFlowRevision, &row.Reason, &row.CreatedBy, &version, &row.CreatedAt); err != nil {
+		if err := rows.Scan(&row.ID, &row.SubjectType, &row.SubjectID, &row.Direction, &row.Amount, &row.Currency, &row.Platform, &row.DocumentName, &row.DocumentNo, &row.FileID, &row.SourceFlowID, &row.SourceModuleKey, &sourceFlowRevision, &row.Reason, &row.CreatedBy, &version, &row.CreatedAt); err != nil {
 			return nil, mapF12StorageError(err)
 		}
 		if version < 1 || sourceFlowRevision < 0 {
@@ -460,7 +466,11 @@ func (t *f12RecordTransaction) AppendF12ContractVersion(ctx context.Context, row
 	if t == nil || t.store == nil || t.tx == nil || row == nil || !modelIdentity(row.ID) || !modelIdentity(row.ContractKey) || !modelIdentity(row.SubjectID) || !modelIdentity(row.CreatedBy) || row.Version == 0 || row.Version > math.MaxInt32 || row.CreatedAt.IsZero() || !validF12SourceStorage(row.SourceFlowID, row.SourceModuleKey, row.SourceFlowRevision) {
 		return supply.ErrReadContract
 	}
-	_, err := t.tx.ExecContext(ctx, `INSERT INTO `+t.store.table("contract")+` (id,contract_key,subject_type,subject_id,status,version,document_name,document_no,file_id,source_flow_id,source_module_key,source_flow_revision,reason,created_by,created_at,updated_at) OVERRIDING SYSTEM VALUE VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,NULLIF($12,0),$13,$14,$15,$15)`, row.ID, row.ContractKey, row.SubjectType, row.SubjectID, row.Status, row.Version, nullableF12Text(row.DocumentName), nullableF12Text(row.DocumentNo), nullableF12Text(row.FileID), nullableF12Text(row.SourceFlowID), nullableF12Text(row.SourceModuleKey), int64(row.SourceFlowRevision), nullableF12Text(row.Reason), row.CreatedBy, row.CreatedAt.UTC())
+	platforms, err := f12PlatformsJSON(row.AppliesToPlatforms)
+	if err != nil {
+		return supply.ErrReadContract
+	}
+	_, err = t.tx.ExecContext(ctx, `INSERT INTO `+t.store.table("contract")+` (id,contract_key,subject_type,subject_id,status,version,document_name,document_no,file_id,source_flow_id,source_module_key,source_flow_revision,reason,created_by,created_at,updated_at,applies_to_platforms) OVERRIDING SYSTEM VALUE VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,NULLIF($12,0),$13,$14,$15,$15,NULLIF($16,'')::jsonb)`, row.ID, row.ContractKey, row.SubjectType, row.SubjectID, row.Status, row.Version, nullableF12Text(row.DocumentName), nullableF12Text(row.DocumentNo), nullableF12Text(row.FileID), nullableF12Text(row.SourceFlowID), nullableF12Text(row.SourceModuleKey), int64(row.SourceFlowRevision), nullableF12Text(row.Reason), row.CreatedBy, row.CreatedAt.UTC(), platforms)
 	return mapF12StorageError(err)
 }
 
@@ -468,7 +478,7 @@ func (t *f12RecordTransaction) AppendF12CreditVersion(ctx context.Context, row *
 	if t == nil || t.store == nil || t.tx == nil || row == nil || !modelIdentity(row.ID) || !modelIdentity(row.SubjectID) || !modelIdentity(row.CreatedBy) || row.Version == 0 || row.Version > math.MaxInt32 || row.CreatedAt.IsZero() || !validF12SourceStorage(row.SourceFlowID, row.SourceModuleKey, row.SourceFlowRevision) {
 		return supply.ErrReadContract
 	}
-	_, err := t.tx.ExecContext(ctx, `INSERT INTO `+t.store.table("credit_line")+` (id,subject_type,subject_id,direction,amount,currency,version,document_name,document_no,file_id,source_flow_id,source_module_key,source_flow_revision,reason,created_by,created_at) OVERRIDING SYSTEM VALUE VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,NULLIF($13,0),$14,$15,$16)`, row.ID, row.SubjectType, row.SubjectID, row.Direction, row.Amount, row.Currency, row.Version, nullableF12Text(row.DocumentName), nullableF12Text(row.DocumentNo), nullableF12Text(row.FileID), nullableF12Text(row.SourceFlowID), nullableF12Text(row.SourceModuleKey), int64(row.SourceFlowRevision), nullableF12Text(row.Reason), row.CreatedBy, row.CreatedAt.UTC())
+	_, err := t.tx.ExecContext(ctx, `INSERT INTO `+t.store.table("credit_line")+` (id,subject_type,subject_id,direction,amount,currency,version,document_name,document_no,file_id,source_flow_id,source_module_key,source_flow_revision,reason,created_by,created_at,platform) OVERRIDING SYSTEM VALUE VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,NULLIF($13,0),$14,$15,$16,NULLIF($17,''))`, row.ID, row.SubjectType, row.SubjectID, row.Direction, row.Amount, row.Currency, row.Version, nullableF12Text(row.DocumentName), nullableF12Text(row.DocumentNo), nullableF12Text(row.FileID), nullableF12Text(row.SourceFlowID), nullableF12Text(row.SourceModuleKey), int64(row.SourceFlowRevision), nullableF12Text(row.Reason), row.CreatedBy, row.CreatedAt.UTC(), row.Platform)
 	return mapF12StorageError(err)
 }
 
@@ -477,6 +487,35 @@ func validF12SourceStorage(flowID, moduleKey string, revision uint64) bool {
 		return revision == 0
 	}
 	return modelIdentity(flowID) && strings.TrimSpace(moduleKey) != "" && revision > 0 && revision <= math.MaxInt32
+}
+
+// ActiveContractExists 判断同主体是否已有未归档合同（v2 任务 02：一个主体一份有效合同）。
+//
+// 口径：status <> 'ARCHIVED'。合同字典只有 PROCESSING/ARCHIVED 两个值（000033），
+// 没有 ACTIVE；不擅自新增枚举值，「有效」= 未归档。
+func (t *f12RecordTransaction) ActiveContractExists(ctx context.Context, subjectType, subjectID string) (bool, error) {
+	if t == nil || t.store == nil || t.tx == nil || !modelIdentity(subjectID) {
+		return false, supply.ErrReadContract
+	}
+	var exists bool
+	if err := t.tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM `+t.store.table("contract")+` WHERE subject_type=$1 AND subject_id=$2 AND status<>'ARCHIVED')`, subjectType, subjectID).Scan(&exists); err != nil {
+		return false, mapF12StorageError(err)
+	}
+	return exists, nil
+}
+
+// CreditPlatformTaken 判断同主体同平台是否已有首次登记（version=1）的授信。
+//
+// 续版是 version>1，不参与判定；与 uk_credit_subject_platform_v1 的条件一致。
+func (t *f12RecordTransaction) CreditPlatformTaken(ctx context.Context, subjectType, subjectID, platform string) (bool, error) {
+	if t == nil || t.store == nil || t.tx == nil || !modelIdentity(subjectID) || platform == "" {
+		return false, supply.ErrReadContract
+	}
+	var exists bool
+	if err := t.tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM `+t.store.table("credit_line")+` WHERE subject_type=$1 AND subject_id=$2 AND platform=$3 AND version=1)`, subjectType, subjectID, platform).Scan(&exists); err != nil {
+		return false, mapF12StorageError(err)
+	}
+	return exists, nil
 }
 
 func (t *f12RecordTransaction) AppendF12Operation(ctx context.Context, op supply.F12RecordOperation) error {
@@ -547,4 +586,18 @@ func mapF12StorageError(err error) error {
 		}
 	}
 	return err
+}
+
+// f12PlatformsJSON 把适用平台序列化成 jsonb 文本；空切片返回 ""（落库为 NULL）。
+//
+// 空 = 历史未登记适用范围，不补造默认值。
+func f12PlatformsJSON(values []string) (string, error) {
+	if len(values) == 0 {
+		return "", nil
+	}
+	raw, err := json.Marshal(values)
+	if err != nil {
+		return "", err
+	}
+	return string(raw), nil
 }

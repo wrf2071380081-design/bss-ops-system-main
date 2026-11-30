@@ -13,8 +13,8 @@ import (
 
 type F12ContractQuery struct {
 	SubjectType, SubjectID, Status string
-	ContractKey                   string
-	LatestOnly                    bool
+	ContractKey                    string
+	LatestOnly                     bool
 	Page, Size                     int
 }
 
@@ -44,6 +44,8 @@ type F12ContractRecord struct {
 	SignedAt           *time.Time `json:"signed_at"`
 	CreatedAt          time.Time  `json:"created_at"`
 	UpdatedAt          time.Time  `json:"updated_at"`
+	// AppliesToPlatforms 适用业务平台（v2 任务 02）；空 = 未登记适用范围。
+	AppliesToPlatforms []string `json:"applies_to_platforms"`
 }
 
 type F12CreditRecord struct {
@@ -65,6 +67,8 @@ type F12CreditRecord struct {
 	Version            uint64     `json:"version"`
 	EffectiveAt        *time.Time `json:"effective_at"`
 	CreatedAt          time.Time  `json:"created_at"`
+	// Platform 适用业务平台（v2 任务 02）；空串 = 历史未登记。
+	Platform string `json:"platform,omitempty"`
 }
 
 type F12CurrentCredit struct {

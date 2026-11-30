@@ -158,6 +158,10 @@ func SupplierRegisterHandler(svc *auth.Service) gin.HandlerFunc {
 			LicenseName: req.LicenseName,
 		})
 		if err != nil {
+			// 主体查重命中（v2 任务 02）：自助注册与内部新增同一套校验，返回 400 + 候选。
+			if writeSubjectDedupError(c, err) {
+				return
+			}
 			response.Error(c, auth.ToAppErr(err))
 			return
 		}

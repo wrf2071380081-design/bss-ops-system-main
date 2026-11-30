@@ -133,6 +133,10 @@ func (h *CustomerRegistryHandler) CreateCustomer(c *gin.Context) {
 		Reason:               body.Reason,
 	}, op.StaffID, requestIDOf(c))
 	if err != nil {
+		// 客户池查重命中（v2 任务 02）：400 + 候选，与供应商侧同一响应形状。
+		if writeSubjectDedupError(c, err) {
+			return
+		}
 		response.Error(c, customerRegistryErrToAppErr(err))
 		return
 	}

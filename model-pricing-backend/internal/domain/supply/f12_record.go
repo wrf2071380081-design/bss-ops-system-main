@@ -9,22 +9,35 @@ import (
 
 var ErrF12ContractArchived = errors.New("F12 contract is archived")
 
+// v2 任务 02 的三条约束错误（中文可直接给用户看）。
+var (
+	// ErrContractActiveExists：一个主体只能有一份有效合同。
+	ErrContractActiveExists = errors.New("该主体已有未归档合同，请先归档旧合同再新建")
+	// ErrCreditPlatformExists：同一主体同一业务平台只能有一条授信。
+	ErrCreditPlatformExists = errors.New("该主体在该业务平台已有授信，请走续版而不是新建")
+	// ErrCreditCurrencyMismatch：授信金额币种必须等于主体结算币种（不自动换汇）。
+	ErrCreditCurrencyMismatch = errors.New("授信币种必须与主体结算币种一致，系统不自动换汇")
+)
+
 type F12ContractVersion struct {
-	ID              string    `json:"id"`
-	ContractKey     string    `json:"contract_key"`
-	SubjectType     string    `json:"subject_type"`
-	SubjectID       string    `json:"subject_id"`
-	Status          string    `json:"status"`
-	DocumentName    string    `json:"document_name"`
-	DocumentNo      string    `json:"document_no"`
-	FileID          string    `json:"file_id"`
-	SourceFlowID    string    `json:"source_flow_id,omitempty"`
-	SourceModuleKey string    `json:"source_module_key,omitempty"`
-	SourceFlowRevision uint64 `json:"source_flow_revision,string,omitempty"`
-	Reason          string    `json:"reason"`
-	CreatedBy       string    `json:"created_by"`
-	Version         uint64    `json:"version,string"`
-	CreatedAt       time.Time `json:"created_at"`
+	ID                 string    `json:"id"`
+	ContractKey        string    `json:"contract_key"`
+	SubjectType        string    `json:"subject_type"`
+	SubjectID          string    `json:"subject_id"`
+	Status             string    `json:"status"`
+	DocumentName       string    `json:"document_name"`
+	DocumentNo         string    `json:"document_no"`
+	FileID             string    `json:"file_id"`
+	SourceFlowID       string    `json:"source_flow_id,omitempty"`
+	SourceModuleKey    string    `json:"source_module_key,omitempty"`
+	SourceFlowRevision uint64    `json:"source_flow_revision,string,omitempty"`
+	Reason             string    `json:"reason"`
+	CreatedBy          string    `json:"created_by"`
+	Version            uint64    `json:"version,string"`
+	CreatedAt          time.Time `json:"created_at"`
+	// AppliesToPlatforms 是适用业务平台（CN / OVERSEAS），v2 任务 02。
+	// 空切片 = 未登记适用范围（历史数据），不补造。
+	AppliesToPlatforms []string `json:"applies_to_platforms"`
 }
 
 type F12ContractArchiveCommand struct {
@@ -126,7 +139,8 @@ func AppendF12ContractVersion(existing []*F12ContractVersion, expectedLatest uin
 		Status: status, DocumentName: canonical.DocumentName, DocumentNo: canonical.DocumentNo, FileID: canonical.FileID,
 		SourceFlowID: canonical.SourceFlowID, SourceModuleKey: canonical.SourceModuleKey, SourceFlowRevision: canonical.SourceFlowRevision, Reason: canonical.Reason,
 		CreatedBy: actorID, Version: maxVersion + 1,
-		CreatedAt: createdAt.UTC().Truncate(time.Microsecond),
+		CreatedAt:          createdAt.UTC().Truncate(time.Microsecond),
+		AppliesToPlatforms: canonical.AppliesToPlatforms,
 	}, nil
 }
 
@@ -170,22 +184,24 @@ func f12ContractHistory(existing []*F12ContractVersion, contractKey, subjectType
 }
 
 type F12CreditVersion struct {
-	ID              string    `json:"id"`
-	SubjectType     string    `json:"subject_type"`
-	SubjectID       string    `json:"subject_id"`
-	Direction       string    `json:"direction"`
-	Amount          string    `json:"amount"`
-	Currency        string    `json:"currency"`
-	DocumentName    string    `json:"document_name"`
-	DocumentNo      string    `json:"document_no"`
-	FileID          string    `json:"file_id"`
-	SourceFlowID    string    `json:"source_flow_id,omitempty"`
-	SourceModuleKey string    `json:"source_module_key,omitempty"`
-	SourceFlowRevision uint64 `json:"source_flow_revision,string,omitempty"`
-	Reason          string    `json:"reason"`
-	CreatedBy       string    `json:"created_by"`
-	Version         uint64    `json:"version,string"`
-	CreatedAt       time.Time `json:"created_at"`
+	ID                 string    `json:"id"`
+	SubjectType        string    `json:"subject_type"`
+	SubjectID          string    `json:"subject_id"`
+	Direction          string    `json:"direction"`
+	Amount             string    `json:"amount"`
+	Currency           string    `json:"currency"`
+	DocumentName       string    `json:"document_name"`
+	DocumentNo         string    `json:"document_no"`
+	FileID             string    `json:"file_id"`
+	SourceFlowID       string    `json:"source_flow_id,omitempty"`
+	SourceModuleKey    string    `json:"source_module_key,omitempty"`
+	SourceFlowRevision uint64    `json:"source_flow_revision,string,omitempty"`
+	Reason             string    `json:"reason"`
+	CreatedBy          string    `json:"created_by"`
+	Version            uint64    `json:"version,string"`
+	CreatedAt          time.Time `json:"created_at"`
+	// Platform 是适用业务平台（CN / OVERSEAS），v2 任务 02。空串 = 历史未登记。
+	Platform string `json:"platform,omitempty"`
 }
 
 func AppendF12CreditVersion(existing []*F12CreditVersion, expectedLatest uint64, id, actorID string, input F12CreditWriteCommand, createdAt time.Time) (*F12CreditVersion, error) {
@@ -249,5 +265,6 @@ func AppendF12CreditVersion(existing []*F12CreditVersion, expectedLatest uint64,
 		SourceFlowID: canonical.SourceFlowID, SourceModuleKey: canonical.SourceModuleKey, SourceFlowRevision: canonical.SourceFlowRevision, Reason: canonical.Reason,
 		CreatedBy: actorID, Version: maxVersion + 1,
 		CreatedAt: createdAt.UTC().Truncate(time.Microsecond),
+		Platform:  canonical.Platform,
 	}, nil
 }

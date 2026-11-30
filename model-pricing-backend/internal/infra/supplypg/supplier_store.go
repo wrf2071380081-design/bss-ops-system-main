@@ -15,7 +15,9 @@ import (
 
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/shopspring/decimal"
+	"model_bss/internal/domain/subject"
 	"model_bss/internal/domain/supply"
+	"model_bss/internal/infra/subjectpg"
 )
 
 type SupplierStore struct {
@@ -23,6 +25,8 @@ type SupplierStore struct {
 	schema  string
 	resolve ModelTxResolver
 	log     ResourceStateLogAppender
+	// dedupe 是主体查重（v2 任务 02）：内部新增/改名与自助注册共用同一实现。
+	dedupe *subjectpg.Checker
 }
 
 var _ supply.SupplierUnitOfWork = (*SupplierStore)(nil)
@@ -37,7 +41,13 @@ func NewSupplierStore(schema string, db *sql.DB, resolve ModelTxResolver, log Re
 	if db == nil || resolve == nil || log == nil {
 		return nil, supply.ErrDependencyUnavailable
 	}
-	return &SupplierStore{db: db, schema: schema, resolve: resolve, log: log}, nil
+	store := &SupplierStore{db: db, schema: schema, resolve: resolve, log: log}
+	store.dedupe = subjectpg.NewChecker(subjectpg.Tables{
+		Supplier:        store.table("supplier"),
+		CustomerProfile: store.table("customer_profile"),
+		LegalSubject:    store.table("legal_subject"),
+	})
+	return store, nil
 }
 
 func supplierTaxRateToDB(ratio *string) (any, error) {
@@ -227,6 +237,11 @@ func (t *supplierTransaction) CreateSupplier(ctx context.Context, input *supply.
 	if err != nil {
 		return err
 	}
+	// 主体防重（v2 任务 02）：同一事务内查重 + 候选行锁 + 同键 advisory 锁。
+	// 命中返回 *subject.DedupError（含候选），由上层翻成 400。
+	if err := t.store.dedupe.CheckUnique(ctx, t.tx, subject.PoolSupplier, profile.Data.Name, profile.Data.RegistrationNo, ""); err != nil {
+		return err
+	}
 	_, err = t.tx.ExecContext(ctx, `INSERT INTO `+t.store.table("supplier")+` (id,name,region,registration_no,contact,phone,established,tax_rate,settlement_currency,remark,contact_title,contact_email,default_settlement,default_payment,invoice_preference,min_consumption,data_training_policy,log_retention_policy,default_sla,status,created_at,updated_at,created_by,updated_by,subject_attribute) OVERRIDING SYSTEM VALUE VALUES($1,$2,$3,$4,$5,$6,false,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,'ACTIVE',$19,$19,$20,$20,NULLIF($21,''))`,
 		profile.ID, profile.Data.Name, profile.Data.Region, nullableSupplierText(profile.Data.RegistrationNo), nullableSupplierText(profile.Data.Contact), nullableSupplierText(profile.Data.Phone), taxRate, profile.Data.SettlementCurrency, nullableSupplierText(profile.Data.Remark),
 		nullableSupplierText(profile.Data.ContactTitle), nullableSupplierText(profile.Data.ContactEmail), nullableSupplierText(profile.Data.DefaultSettlement), nullableSupplierText(profile.Data.DefaultPayment), nullableSupplierText(profile.Data.InvoicePreference), nullableSupplierText(profile.Data.MinConsumption), nullableSupplierText(profile.Data.DataTrainingPolicy), nullableSupplierText(profile.Data.LogRetentionPolicy), nullableSupplierText(profile.Data.DefaultSLA),
@@ -291,6 +306,13 @@ func (t *supplierTransaction) UpdateSupplier(ctx context.Context, input *supply.
 	wantAliases := supply.SupplierAliasesAfterRename(t.current.Aliases, t.current.Data.Name, input.Data.Name)
 	if !reflect.DeepEqual(input.Aliases, wantAliases) {
 		return supply.ErrReadContract
+	}
+	// 改名/换编号要和新建走同一套池内查重（v2 任务 02），排除自身行。
+	if subject.NormalizeName(input.Data.Name) != subject.NormalizeName(t.current.Data.Name) ||
+		subject.NormalizeRegistrationNo(input.Data.RegistrationNo) != subject.NormalizeRegistrationNo(t.current.Data.RegistrationNo) {
+		if err := t.store.dedupe.CheckUnique(ctx, t.tx, subject.PoolSupplier, input.Data.Name, input.Data.RegistrationNo, input.ID); err != nil {
+			return err
+		}
 	}
 	taxRate, err := supplierTaxRateToDB(input.Data.TaxRate)
 	if err != nil {

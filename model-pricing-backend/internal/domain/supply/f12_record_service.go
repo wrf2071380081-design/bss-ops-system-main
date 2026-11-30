@@ -8,6 +8,8 @@ import (
 type F12RecordSubject struct {
 	Type string
 	ID   string
+	// SettleCurrency 是主体结算币种（v2 任务 02）：授信金额币种必须与它一致，不自动换汇。
+	SettleCurrency string
 }
 
 type F12RecordOperation struct {
@@ -47,7 +49,11 @@ type F12RecordTransaction interface {
 	VerifyF12Attachment(context.Context, string, string, string, string, string, F12AttachmentChain) error
 	NextID(context.Context, F12RecordIDKind) (string, error)
 	ContractVersionsForUpdate(context.Context, string) ([]*F12ContractVersion, error)
-	CreditVersionsForUpdate(context.Context, string, string, string, string) ([]*F12CreditVersion, error)
+	CreditVersionsForUpdate(context.Context, string, string, string, string, string) ([]*F12CreditVersion, error)
+	// ActiveContractExists 判断同主体是否已有未归档合同（一份有效合同的落实）。
+	ActiveContractExists(context.Context, string, string) (bool, error)
+	// CreditPlatformTaken 判断同主体同平台是否已有首次登记（version=1）的授信。
+	CreditPlatformTaken(context.Context, string, string, string) (bool, error)
 	AppendF12ContractVersion(context.Context, *F12ContractVersion) error
 	AppendF12CreditVersion(context.Context, *F12CreditVersion) error
 	AppendF12Operation(context.Context, F12RecordOperation) error
@@ -127,6 +133,19 @@ func (s *F12RecordService) CreateContract(ctx context.Context, meta WriteMeta, i
 			return err
 		}
 		canonical.SourceFlowRevision = flowRevision
+		// v2 任务 02：先锁主体行，再判「是否已有未归档合同」。
+		// 历史重复（服务器 SUPPLIER/1008 两条 version=1）导致唯一索引建不上，
+		// 唯一性只能在这里 + 行锁上落实；并发两个新建会被这把锁串行化。
+		if _, err := tx.SubjectForUpdate(ctx, canonical.SubjectType, canonical.SubjectID); err != nil {
+			return err
+		}
+		exists, err := tx.ActiveContractExists(ctx, canonical.SubjectType, canonical.SubjectID)
+		if err != nil {
+			return err
+		}
+		if exists {
+			return ErrContractActiveExists
+		}
 		if err := tx.VerifyF12Attachment(ctx, meta.ActorID, canonical.SubjectType, canonical.SubjectID, canonical.FileID, "CONTRACT", F12AttachmentChain{Kind: "CONTRACT"}); err != nil {
 			return err
 		}
@@ -322,7 +341,28 @@ func (s *F12RecordService) AddCreditVersion(ctx context.Context, meta WriteMeta,
 			return err
 		}
 		canonical.SourceFlowRevision = flowRevision
-		existing, err := tx.CreditVersionsForUpdate(ctx, canonical.SubjectType, canonical.SubjectID, canonical.Direction, canonical.Currency)
+		// v2 任务 02：锁主体行后做两条硬约束。
+		//   1) 授信币种必须等于主体结算币种（不自动换汇）；
+		//   2) 同主体同平台只允许一条首次登记（续版 version>1 不受限）。
+		subject, err := tx.SubjectForUpdate(ctx, canonical.SubjectType, canonical.SubjectID)
+		if err != nil {
+			return err
+		}
+		if subject.SettleCurrency != "" && canonical.Currency != subject.SettleCurrency {
+			return ErrCreditCurrencyMismatch
+		}
+		if canonical.Platform != "" {
+			taken, err := tx.CreditPlatformTaken(ctx, canonical.SubjectType, canonical.SubjectID, canonical.Platform)
+			if err != nil {
+				return err
+			}
+			// expectedLatest==0 表示「首次登记」：该平台已有授信就不能再建。
+			// expectedLatest>0 是续版（沿用同一份授信），不受这条限制。
+			if taken && expectedLatest == 0 {
+				return ErrCreditPlatformExists
+			}
+		}
+		existing, err := tx.CreditVersionsForUpdate(ctx, canonical.SubjectType, canonical.SubjectID, canonical.Direction, canonical.Currency, canonical.Platform)
 		if err != nil {
 			return err
 		}
