@@ -57,6 +57,8 @@ gofmt_check() {
 
 # ---------- 2. Go 构建 / vet / 测试 ----------
 go_build() { step "go build ./..."; ( cd "$BACKEND" && go build ./... ); mark $?; }
+# 注意：go vet ./... 在受限沙箱里可能报 0xc0000409（编译期崩溃，非代码问题）；
+# 遇到时分包跑或用不受限环境执行。
 go_vet() {
   step "go vet（受影响包${FULL:+/全量}）"
   if [ "$FULL" = "1" ]; then ( cd "$BACKEND" && go vet ./... ); mark $?
@@ -98,7 +100,7 @@ vue_tsc() {
 }
 web_test() { step "node tests/run.mjs"; ( cd "$FRONTEND" && node tests/run.mjs > /tmp/webtest-$$.log 2>&1 ); local rc=$?
   tail -8 /tmp/webtest-$$.log | grep -E "^# (tests|pass|fail)" || true
-  if [ $rc -ne 0 ]; then echo "   完整日志：/tmp/webtest-$$.log"; fi; mark $rc; rm -f /tmp/webtest-$$.log; }
+  if [ $rc -ne 0 ]; then echo "   完整日志：/tmp/webtest-$$.log"; else rm -f /tmp/webtest-$$.log; fi; mark $rc; }
 
 # ---------- 4. 本地接口冒烟 ----------
 probe() {
