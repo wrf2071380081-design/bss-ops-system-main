@@ -102,3 +102,24 @@
 产品权威文档在 GitHub `token-operations-demo-c29c1b39` 的 `v0.2.3` 提交下：`domain-rules.md`、`07-permission-and-responsibility-matrix.md`、`12-page-and-interaction-contracts.md`、`token-ops-commercial-billing-contract-v1.md`。
 
 **冲突时以规则编号为准**，不要用 Demo 的默认值替代业务规则。
+
+## 8. 执行环境与 agent 无关性
+
+本文与具体 agent / 模型无关，任何能读写文件并执行命令的助手都可接手。环境要求：
+
+| 依赖 | 要求 | 用途 |
+|---|---|---|
+| Shell | Windows + Git Bash（POSIX sh） | `scripts/deploy.sh` 是 bash 脚本，cmd/PS 跑不了 |
+| Go | 1.26（`GOTOOLCHAIN=auto`） | 后端构建 |
+| Node | LTS + npm | 前端构建、`vue-tsc` |
+| ssh/scp | `~/.ssh/id_rsa` 且免密 | 发布与服务器排查 |
+| psql | 本地不需要，走 `ssh dapp@10.19.218.33 'sudo -u postgres psql ...'` | 迁移与数据核查 |
+
+对 agent 的硬性要求：
+
+1. **不要执行 `git pull`**：允许 `git fetch`（只读）和 `git rebase origin/main`，前提是工作区干净。
+   原因：本地凭据在用户手上，非交互 pull 可能卡在认证或冲突；`deploy.sh` 已内置 fetch + behind 检查，发布不需要人工 pull。
+2. **只提交、不推送**：交付给 commit hash，由用户决定何时 push（网络不稳时推送会反复失败）。
+3. 禁止 `git push --force`、`reset --hard`、`checkout --`。
+4. 不改 `configs/config.yaml`，不把密钥写进仓库或日志。
+5. 交付前自跑并贴输出：`gofmt -s -l`、`go build ./...`、`go vet ./...`、`vue-tsc --noEmit`。
