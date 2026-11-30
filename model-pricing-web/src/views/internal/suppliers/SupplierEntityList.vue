@@ -104,6 +104,11 @@ function resetForm(profile?: SupplierEntityDTO) {
   saveError.value = ""; saveConflict.value = false; dialogOpen.value = true;
 }
 function openMergePreview(profile: SupplierEntityDTO) { mergePreviewSource.value = profile; mergePreviewOpen.value = true; }
+/** ⋯ 下拉的分发：低频操作都从这儿进，命令值见模板里的 command。 */
+function onRowCommand(command: string, row: SupplierEntityDTO) {
+  if (command === "buyer") { openBuyerDialog(row); return; }
+  if (command === "merge") { openMergePreview(row); }
+}
 /** 打开候选档案：落到该主体的「档案与办理」（F12 合同授信面板所在页签）。 */
 function openDuplicateArchive(candidate: SubjectConflict) {
   duplicateOpen.value = false;
@@ -204,7 +209,22 @@ onBeforeUnmount(() => { active = false; listRequest?.abort(); });
           <div class="muted">{{ row.can_edit ? "当前账号可维护" : "只读" }}</div>
         </template></el-table-column>
         <el-table-column label="更新时间" min-width="160"><template #default="{ row }">{{ formatDate(row.updated_at) }}</template></el-table-column>
-        <el-table-column label="操作" width="330"><template #default="{ row }"><el-button link type="primary" @click="openF12(row)">合同 / 授信</el-button><el-button link type="primary" :disabled="!canChangeBuyer" @click="openBuyerDialog(row)">变更归属</el-button><el-button link type="primary" @click="openMergePreview(row)">合并预览</el-button><el-button link type="primary" :disabled="!row.can_edit" @click="resetForm(row)">维护</el-button></template></el-table-column>
+        <!-- 操作列收口（v2 任务 07）：高频入口留成文字按钮，低频收进 ⋯。
+             上个版本 4 个按钮要 330px，整表超出容器、必须横向滚动才看得见。 -->
+        <el-table-column label="操作" width="220"><template #default="{ row }">
+          <el-button link type="primary" size="small" @click="openF12(row)">合同 / 授信</el-button>
+          <el-button link type="primary" size="small" :disabled="!row.can_edit" @click="resetForm(row)">维护</el-button>
+          <el-dropdown trigger="click" @command="(command: string) => onRowCommand(command, row)">
+            <el-button link type="primary" size="small" aria-label="更多操作">⋯</el-button>
+            <template #dropdown>
+              <el-dropdown-menu>
+                <!-- 「变更归属」只有 PLATFORM_ADMIN 能用；收进下拉也要保留权限判断，别把 403 提前变成可点。 -->
+                <el-dropdown-item command="buyer" :disabled="!canChangeBuyer">变更归属采购人</el-dropdown-item>
+                <el-dropdown-item command="merge">合并预览</el-dropdown-item>
+              </el-dropdown-menu>
+            </template>
+          </el-dropdown>
+        </template></el-table-column>
       </el-table>
     </div>
     <div class="catalog-pagination"><el-pagination :current-page="page" :page-size="size" :total="total" layout="total, prev, pager, next" @current-change="changePage" /></div>
