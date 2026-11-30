@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+
 	"github.com/gin-gonic/gin"
 	"model_bss/internal/api/middleware"
 	"model_bss/internal/domain/supply"
@@ -485,14 +486,13 @@ func RegisterNativeSupplyFlowRoutes(internal *gin.RouterGroup, runtime *SupplyCh
 			supplyHTTPError(c, err)
 			return
 		}
-		// 回执用**独立连接**读：ApproveVersioned 提交后，请求上下文里的 tx 已经关闭，
-		// 再拿它查询会报 "transaction has already been committed"，最终变成 500，
-		// 而审批其实已经成功（任务 14 实测：submission 24 status=PROCESSING 但接口 500）。
-		var revision, status string
-		if err := runtime.raw.QueryRowContext(c.Request.Context(), `SELECT revision::text,status FROM public.submission WHERE id=$1`, id).Scan(&revision, &status); err != nil {
-			supplyHTTPError(c, err)
-			return
-		}
+		// 回执不能查库：
+		//   · 用请求上下文的 tx → 提交后已关闭，报错变 500（任务 14 实测）；
+		//   · 用独立连接 → 读在 commit 之前，读到的是提交前的旧值（任务 15 实测：DB 已 PROCESSING/3，
+		//     回执却回 PENDING_APPROVAL/2）。
+		// 直接按「审批必然发生的变化」构造回执：状态 PROCESSING、revision = expected+1。
+		revision := strconv.FormatUint(expected+1, 10)
+		status := "PROCESSING"
 		receipt := gin.H{"submission_id": c.Param("id"), "revision": revision, "status": status}
 		middleware.SetIdempotencyResult(c, receipt)
 		response.Success(c, receipt)

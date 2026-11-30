@@ -713,13 +713,26 @@ VALUES ('submission', $1, 'REJECT', $2::jsonb, $3, $4, now(), $5, (SELECT name F
 		return err
 	}
 	var flowID int64
+	// 任务 15 §3.1：复用条件必须排除「CONFIG 节点已完成」的流程。
+	// 否则新申报沿用一条 CONFIG 已 COMPLETED 的旧流程，RecordNativeApproval 里
+	// `WHERE node_key='CONFIG' AND status='IN_PROGRESS'` 查不到行 →
+	// ErrNoRows 冒成 500，而中间件仍提交事务 → 出现「状态 PROCESSING、却没有 APPROVE 审计」的半截数据
+	//（submission 24/25/26 就是这样产生的）。
 	if err := tx.QueryRowContext(ctx, `INSERT INTO public.onboarding_flow(kind,owner_id,status,current_node)
 SELECT 'SUPPLIER',$1,'PROCESSING','CONFIG'
-WHERE NOT EXISTS (SELECT 1 FROM public.onboarding_flow WHERE kind='SUPPLIER' AND owner_id=$1 AND status='PROCESSING')
+WHERE NOT EXISTS (
+  SELECT 1 FROM public.onboarding_flow f
+   JOIN public.onboarding_node n ON n.flow_id=f.id
+  WHERE f.kind='SUPPLIER' AND f.owner_id=$1 AND f.status='PROCESSING'
+    AND n.node_key='CONFIG' AND n.status<>'COMPLETED')
 RETURNING id`, supplierID).Scan(&flowID); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
-			// 已有进行中的流程：复用它，不再新建（历史脏数据就是重复建出来的）
-			if err := tx.QueryRowContext(ctx, `SELECT id FROM public.onboarding_flow WHERE kind='SUPPLIER' AND owner_id=$1 AND status='PROCESSING' ORDER BY id DESC LIMIT 1`, supplierID).Scan(&flowID); err != nil {
+			// 已有「CONFIG 仍在办」的流程：复用它，不再新建（历史脏数据就是重复建出来的）
+			if err := tx.QueryRowContext(ctx, `SELECT f.id FROM public.onboarding_flow f
+  JOIN public.onboarding_node n ON n.flow_id=f.id
+ WHERE f.kind='SUPPLIER' AND f.owner_id=$1 AND f.status='PROCESSING'
+   AND n.node_key='CONFIG' AND n.status<>'COMPLETED'
+ ORDER BY f.id DESC LIMIT 1`, supplierID).Scan(&flowID); err != nil {
 				return err
 			}
 		} else {
