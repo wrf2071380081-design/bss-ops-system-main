@@ -17,6 +17,10 @@ var (
 	ErrCreditPlatformExists = errors.New("该主体在该业务平台已有授信，请走续版而不是新建")
 	// ErrCreditCurrencyMismatch：授信金额币种必须等于主体结算币种（不自动换汇）。
 	ErrCreditCurrencyMismatch = errors.New("授信币种必须与主体结算币种一致，系统不自动换汇")
+	// ErrSubjectOwnerMissing：主体没有采购人/责任人分配链，合同授信的写入口无法判定归属。
+	// 单独成型是为了给出可操作的文案——此前落到 ErrReadContract 再被 default 吞成
+	// 「系统错误」，用户既不知道为什么也修不了（与 2026-11-26 那次事故同类）。
+	ErrSubjectOwnerMissing = errors.New("该供应商尚未分配采购人，请先到供应商管理补分配后再维护合同/授信")
 )
 
 type F12ContractVersion struct {

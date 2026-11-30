@@ -107,6 +107,8 @@ func supplyHTTPError(c *gin.Context, err error) {
 		response.Error(c, apperr.New(apperr.ErrInvalidParams.Code, "官方资料尚未补齐，无法核验", 400))
 	case writeSubjectDedupError(c, err):
 		// 主体查重命中（v2 任务 02）：400 + 候选，前端据此引导「选择已有档案」。
+	case errors.Is(err, supply.ErrSubjectOwnerMissing):
+		response.Error(c, apperr.New(apperr.ErrConflict.Code, err.Error(), 409))
 	case errors.Is(err, supply.ErrContractActiveExists), errors.Is(err, supply.ErrCreditPlatformExists), errors.Is(err, supply.ErrCreditCurrencyMismatch):
 		// v2 任务 02：合同/授信的商务约束，文案可直接给用户看。
 		response.Error(c, apperr.New(apperr.ErrConflict.Code, err.Error(), 409))

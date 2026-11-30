@@ -33,6 +33,9 @@ var f12WriteColumns = []f12ColumnRequirement{
 	{table: "contract", column: "source_flow_revision", kind: "revision"},
 	{table: "contract", column: "reason", kind: "text"},
 	{table: "contract", column: "created_by", kind: "bigint"},
+	// 迁移 000085 新增：适用业务平台。插入语句会写这一列，缺列必须给出干净的 503
+	// 而不是让 INSERT 直接报 SQL 错。
+	{table: "contract", column: "applies_to_platforms", kind: "jsonb"},
 	{table: "credit_line", column: "document_name", kind: "text"},
 	{table: "credit_line", column: "document_no", kind: "text"},
 	{table: "credit_line", column: "file_id", kind: "text"},
@@ -41,11 +44,23 @@ var f12WriteColumns = []f12ColumnRequirement{
 	{table: "credit_line", column: "source_flow_revision", kind: "revision"},
 	{table: "credit_line", column: "reason", kind: "text"},
 	{table: "credit_line", column: "created_by", kind: "bigint"},
+	// 迁移 000085 新增：授信适用业务平台（NULL=历史未登记）。
+	{table: "credit_line", column: "platform", kind: "text"},
 }
 
+// f12VersionUniqueIndexKeys 是「换版唯一性」必须存在的唯一索引（列名按字母序拼）。
+//
+// 迁移 000085 起，授信的唯一性拆成两条**部分**索引：
+//
+//	· platform IS NULL     → 历史行（列同旧索引）
+//	· platform IS NOT NULL → 新行，键里带 platform，同主体国内/海外各成一条链
+//
+// 两条都必须在位：只认旧的那一条会让「双平台授信」写不进去，
+// 只认新的一条会让历史行失去版本唯一性保护。
 var f12VersionUniqueIndexKeys = []string{
 	"contract.contract_key,version",
 	"credit_line.currency,direction,subject_id,subject_type,version",
+	"credit_line.currency,direction,platform,subject_id,subject_type,version",
 }
 
 func f12RecordSchemaReady(ctx context.Context, queryer f12SchemaQueryer, schema string) (bool, error) {
@@ -97,7 +112,9 @@ func f12VersionUniqueIndexes(ctx context.Context, queryer f12SchemaQueryer, sche
 		  AND (
 		    (table_rel.relname='contract' AND (index_info.indpred IS NULL OR
 		      lower(replace(replace(replace(replace(pg_get_expr(index_info.indpred,index_info.indrelid),' ',''),'"',''),'(',''),')',''))='contract_keyisnotnull'))
-		    OR (table_rel.relname='credit_line' AND index_info.indpred IS NULL)
+		    -- 授信：允许全表索引（旧库）与 000085 之后的两条 platform 部分索引。
+		    OR (table_rel.relname='credit_line' AND (index_info.indpred IS NULL OR
+		      lower(replace(replace(replace(replace(pg_get_expr(index_info.indpred,index_info.indrelid),' ',''),'"',''),'(',''),')','')) IN ('platformisnull','platformisnotnull')))
 		  )
 		  AND key_column.ordinality<=index_info.indnkeyatts
 		GROUP BY table_rel.relname,index_info.indexrelid,index_info.indnkeyatts
@@ -149,6 +166,8 @@ func f12ColumnTypeCompatible(kind string, column f12ColumnType) bool {
 			(column.dataType == "bigint" && column.udtName == "int8")
 	case "bigint":
 		return column.dataType == "bigint" && column.udtName == "int8"
+	case "jsonb":
+		return column.dataType == "jsonb" && column.udtName == "jsonb"
 	default:
 		return false
 	}

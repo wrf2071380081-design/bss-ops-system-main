@@ -51,6 +51,8 @@ func TestF12WriteSchemaCapabilityRejectsMissingOrIncompatibleColumns(t *testing.
 			columns[requirement.table+"."+requirement.column] = f12ColumnType{dataType: "integer", udtName: "int4", nullable: true}
 		case "bigint":
 			columns[requirement.table+"."+requirement.column] = f12ColumnType{dataType: "bigint", udtName: "int8", nullable: true}
+		case "jsonb":
+			columns[requirement.table+"."+requirement.column] = f12ColumnType{dataType: "jsonb", udtName: "jsonb", nullable: true}
 		}
 	}
 	if !f12WriteSchemaCompatible(columns) {
@@ -74,9 +76,11 @@ func TestF12WriteSchemaCapabilityRejectsMissingOrIncompatibleColumns(t *testing.
 }
 
 func TestF12VersionIndexCapabilityRequiresBothExactUniqueKeys(t *testing.T) {
+	// 迁移 000085 起授信是两条部分唯一索引：无平台（历史行）+ 带平台（新行）。
 	indexes := map[string]struct{}{
-		"contract.contract_key,version": {},
-		"credit_line.currency,direction,subject_id,subject_type,version": {},
+		"contract.contract_key,version":                                           {},
+		"credit_line.currency,direction,subject_id,subject_type,version":          {},
+		"credit_line.currency,direction,platform,subject_id,subject_type,version": {},
 	}
 	if !f12VersionUniqueIndexesCompatible(indexes) {
 		t.Fatal("both unique business-version keys must enable F12 writes")
@@ -97,5 +101,12 @@ func TestF12VersionIndexCapabilityRequiresBothExactUniqueKeys(t *testing.T) {
 	delete(indexes, "credit_line.currency,direction,subject_id,subject_type,version")
 	if f12VersionUniqueIndexesCompatible(indexes) {
 		t.Fatal("missing credit version uniqueness must disable F12 writes")
+	}
+
+	// 只有带平台的那条、丢了历史行那条 → 仍然不可用（历史行会失去版本唯一性保护）。
+	delete(indexes, "credit_line.currency,direction,platform,subject_id,subject_type,version")
+	indexes["credit_line.currency,direction,platform,subject_id,subject_type,version"] = struct{}{}
+	if f12VersionUniqueIndexesCompatible(indexes) {
+		t.Fatal("platform-only credit uniqueness must not enable F12 writes")
 	}
 }

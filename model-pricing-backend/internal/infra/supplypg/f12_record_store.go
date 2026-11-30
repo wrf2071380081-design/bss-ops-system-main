@@ -346,7 +346,8 @@ func f12CurrentSupplierBuyer(ctx context.Context, tx *sql.Tx, assignmentTable, i
 		return "", mapF12StorageError(err)
 	}
 	if current == "" {
-		return "", supply.ErrReadContract
+		// 没有任何采购人分配记录：这是可修复的数据缺口，不是系统故障。
+		return "", supply.ErrSubjectOwnerMissing
 	}
 	return current, nil
 }
