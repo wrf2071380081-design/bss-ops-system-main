@@ -1,24 +1,38 @@
 -- 000085：主体防重（配套字段）+ 合同/授信适用业务平台（v2 任务 02）。
 --
--- 本迁移只做**结构**改动：合同加适用平台、授信加平台，并尝试建「只约束首次新建」的唯一索引。
--- 主体名称/编号查重走应用层（见 internal/domain/subject + internal/infra/subjectpg），
--- 因为库里已有历史重复数据，硬唯一索引会把存量数据挡在迁移之外。
+-- 本迁移只做**结构**改动：合同加适用平台、授信加平台，并建授信的部分唯一索引。
+-- 主体名称/编号查重走应用层（见 internal/domain/subject + internal/infra/subjectpg）。
 --
--- ⚠️ 合同唯一索引**本迁移不建**（2026-11-30 核查，服务器库 model_bss）：
---     SELECT subject_type, subject_id, count(*) FROM contract
---      WHERE version=1 AND status<>'ARCHIVED' GROUP BY 1,2 HAVING count(*)>1;
---     → SUPPLIER / 1008 命中 2 行，id = 1,2（都是 PROCESSING、version=1）
---    按「历史重复原样保留、不合并」的产品口径，索引建不上；
---    唯一性改由应用层 + 主体行锁保证（F12RecordService.CreateContract），
---    迁移注释里的这段就是「为什么没建索引」的凭据。
---    待数据治理把 SUPPLIER/1008 的两条合同归档其一后，再单独出一个迁移补索引：
---      CREATE UNIQUE INDEX uk_contract_subject_v1
---        ON contract(subject_type, subject_id)
---        WHERE version = 1 AND status <> 'ARCHIVED';
+-- ⚠️ 合同唯一索引**本迁移不建，而且以后也不该按这个形状建**。原因分两条，别混：
+--
+--   (1) 语义原因（决定性）：合同归档是「插新行」——ArchiveContract 写入
+--       version=max+1、status='ARCHIVED' 的新行，旧版本行仍然是 PROCESSING。
+--       于是任何形如
+--           UNIQUE(subject_type, subject_id) WHERE status <> 'ARCHIVED'
+--       或
+--           UNIQUE(subject_type, subject_id) WHERE version = 1 AND status <> 'ARCHIVED'
+--       的部分唯一索引，都会把「已归档的旧行」当成占用：
+--         · 前者：同主体的 v1(PROCESSING) 与 v2(ARCHIVED) 两行同时满足条件 → 建索引直接失败；
+--         · 后者：v1 永远留在 PROCESSING，同一主体归档后重新签约时，
+--           新建的 v1 会与旧的 v1 撞键 → 归档后重建被永久拒绝。
+--       部分唯一索引只能看到「行级谓词」，表达不了「每个 contract_key 的最新版本状态」，
+--       这层判定只能落在应用层。
+--
+--   (2) 数据原因（附带，独立事实）：服务器库 model_bss 还存在历史重复——
+--         SELECT subject_type, subject_id, count(*) FROM contract
+--          WHERE version=1 AND status<>'ARCHIVED' GROUP BY 1,2 HAVING count(*)>1;
+--         → SUPPLIER / 1008 组 2 行（id 1、2，均 PROCESSING、version=1）。
+--       按「历史重复原样保留、不合并」的口径，即使退回到 version=1 的形状也建不上。
+--       这条是数据问题，需要数据治理单独处理，不是「不建索引」的主要理由。
+--
+--   结论：合同「一个主体一份有效合同」由应用层 + 主体行锁落实
+--   （F12RecordService.CreateContract：SubjectForUpdate → ActiveContractExists），
+--   ActiveContractExists 只判「每个 contract_key 的最新版本是否未归档」。
 --
 -- 授信唯一索引**可以建**：platform 是本次新增列，存量行全是 NULL，
 --     WHERE version = 1 AND platform IS NOT NULL 在迁移时为空集，
 --     且「换版插新行」的续版是 version>1，不会被误杀。
+--     已知语义边界（产品待确认）：同平台「作废/失效后重新登记」做不到，只能续版。
 
 -- ---------------------------------------------------------------
 -- 1) 合同：适用业务平台（多选，jsonb 数组）

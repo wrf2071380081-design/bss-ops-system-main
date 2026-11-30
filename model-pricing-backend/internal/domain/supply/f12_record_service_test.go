@@ -46,10 +46,21 @@ type f12RecordServiceTx struct {
 	pendingOps       []F12RecordOperation
 }
 
-// ActiveContractExists 用 fixture 里的合同快照模拟「是否已有未归档合同」。
+// ActiveContractExists 与 store 同口径：只看「每个 contract_key 的最新版本」是否未归档。
+// 归档是插新行（version+1、ARCHIVED），旧行仍是 PROCESSING，扫全表会把已归档当成有效。
 func (tx *f12RecordServiceTx) ActiveContractExists(_ context.Context, subjectType, subjectID string) (bool, error) {
+	latest := map[string]*F12ContractVersion{}
 	for _, row := range append(append([]*F12ContractVersion{}, tx.fixture.contracts...), tx.pendingContracts...) {
-		if row != nil && row.SubjectType == subjectType && row.SubjectID == subjectID && row.Status != "ARCHIVED" {
+		if row == nil || row.SubjectType != subjectType || row.SubjectID != subjectID {
+			continue
+		}
+		current := latest[row.ContractKey]
+		if current == nil || row.Version >= current.Version {
+			latest[row.ContractKey] = row
+		}
+	}
+	for _, row := range latest {
+		if row.Status != "ARCHIVED" {
 			return true, nil
 		}
 	}
@@ -166,6 +177,49 @@ func (tx *f12RecordServiceTx) AppendF12Operation(_ context.Context, operation F1
 	}
 	tx.pendingOps = append(tx.pendingOps, operation)
 	return nil
+}
+
+// TestF12ContractAllowsRenewAfterArchive 是 2026-11-30 验收 P0 的回归测试。
+//
+// 归档语义是「插新行」：同一 contract_key 下 v1=PROCESSING、v2=ARCHIVED。
+// 若按「存在任意 status<>'ARCHIVED' 的行」判断，这个主体永远被当成有有效合同，
+// 归档后重新签约会被 400 永久挡住。正确口径是只看每个 contract_key 的最新版本。
+func TestF12ContractAllowsRenewAfterArchive(t *testing.T) {
+	archivedV1 := &F12ContractVersion{
+		ID: "801", ContractKey: "800", SubjectType: "SUPPLIER", SubjectID: "10", Status: "PROCESSING",
+		DocumentName: "旧合同", DocumentNo: "S-10", FileID: "file-801", CreatedBy: "7", Version: 1,
+		CreatedAt: time.Date(2026, 10, 20, 0, 0, 0, 0, time.UTC),
+	}
+	archivedV2 := &F12ContractVersion{
+		ID: "802", ContractKey: "800", SubjectType: "SUPPLIER", SubjectID: "10", Status: "ARCHIVED",
+		DocumentName: "旧合同", DocumentNo: "S-10", FileID: "file-801", CreatedBy: "7", Version: 2,
+		CreatedAt: time.Date(2026, 10, 21, 0, 0, 0, 0, time.UTC),
+	}
+	command := F12ContractWriteCommand{
+		SubjectType: "SUPPLIER", SubjectID: "10", DocumentName: "新合同", DocumentNo: "S-10-NEW",
+		FileID: "file-900", Reason: "归档后重签",
+	}
+	meta := WriteMeta{ActorID: "7", Reason: "合同登记", RequestID: "f12-contract-renew"}
+
+	// 最新版本已归档 → 允许新签。
+	fixture := &f12RecordServiceFixture{
+		subject: &F12RecordSubject{Type: "SUPPLIER", ID: "10"}, authorized: true, fileOwned: true, nextID: "900",
+		contracts: []*F12ContractVersion{archivedV1, archivedV2},
+	}
+	service := NewF12RecordService(f12RecordServiceUOW{fixture: fixture}, nil)
+	if _, err := service.CreateContract(context.Background(), meta, command); err != nil {
+		t.Fatalf("归档后重新签约应允许，got %v", err)
+	}
+
+	// 最新版本仍在办理中 → 拒绝。
+	activeFixture := &f12RecordServiceFixture{
+		subject: &F12RecordSubject{Type: "SUPPLIER", ID: "10"}, authorized: true, fileOwned: true, nextID: "900",
+		contracts: []*F12ContractVersion{archivedV1},
+	}
+	activeService := NewF12RecordService(f12RecordServiceUOW{fixture: activeFixture}, nil)
+	if _, err := activeService.CreateContract(context.Background(), meta, command); err != ErrContractActiveExists {
+		t.Fatalf("已有未归档合同应拒绝，got %v", err)
+	}
 }
 
 func TestF12RecordServiceCreatesContractWithAuthorizedSubjectAndFile(t *testing.T) {

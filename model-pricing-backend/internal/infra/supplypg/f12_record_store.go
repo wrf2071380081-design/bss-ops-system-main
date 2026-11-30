@@ -489,16 +489,35 @@ func validF12SourceStorage(flowID, moduleKey string, revision uint64) bool {
 	return modelIdentity(flowID) && strings.TrimSpace(moduleKey) != "" && revision > 0 && revision <= math.MaxInt32
 }
 
-// ActiveContractExists 判断同主体是否已有未归档合同（v2 任务 02：一个主体一份有效合同）。
+// ActiveContractExists 判断同主体当前是否有一份「有效」（未归档）合同。
 //
-// 口径：status <> 'ARCHIVED'。合同字典只有 PROCESSING/ARCHIVED 两个值（000033），
-// 没有 ACTIVE；不擅自新增枚举值，「有效」= 未归档。
+// ⚠️ 判定必须**只看每个 contract_key 的最新版本**，不能扫全表 status：
+// 归档是「插新行」语义（ArchiveContract 生成 version=max+1、status=ARCHIVED 的新行），
+// 旧版本行仍是 PROCESSING。按 `status <> 'ARCHIVED'` 扫全表，一个主体只要建过合同，
+// 归档之后该条件依然恒为真 → 归档后重新签约会被永久挡住（2026-11-30 验收发现的 P0）。
+//
+// contract_key 为 NULL 的是 000044 之前的老合同（单合同模型，没有 key），
+// 这里把同主体的 NULL key 行当作「同一份合同」比较版本，避免老数据被判成没有合同。
+//
+// 「有效」= 最新版本未归档。合同字典只有 PROCESSING/ARCHIVED（000033），不新造 ACTIVE。
 func (t *f12RecordTransaction) ActiveContractExists(ctx context.Context, subjectType, subjectID string) (bool, error) {
 	if t == nil || t.store == nil || t.tx == nil || !modelIdentity(subjectID) {
 		return false, supply.ErrReadContract
 	}
+	query := `SELECT EXISTS (
+  SELECT 1 FROM ` + t.store.table("contract") + ` c
+   WHERE c.subject_type = $1 AND c.subject_id = $2
+     AND c.version = (
+       SELECT max(x.version) FROM ` + t.store.table("contract") + ` x
+        WHERE x.subject_type = c.subject_type
+          AND x.subject_id = c.subject_id
+          AND (x.contract_key = c.contract_key
+               OR (x.contract_key IS NULL AND c.contract_key IS NULL))
+     )
+     AND c.status <> 'ARCHIVED'
+)`
 	var exists bool
-	if err := t.tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM `+t.store.table("contract")+` WHERE subject_type=$1 AND subject_id=$2 AND status<>'ARCHIVED')`, subjectType, subjectID).Scan(&exists); err != nil {
+	if err := t.tx.QueryRowContext(ctx, query, subjectType, subjectID).Scan(&exists); err != nil {
 		return false, mapF12StorageError(err)
 	}
 	return exists, nil
