@@ -123,3 +123,24 @@
 3. 禁止 `git push --force`、`reset --hard`、`checkout --`。
 4. 不改 `configs/config.yaml`，不把密钥写进仓库或日志。
 5. 交付前自跑并贴输出：`gofmt -s -l`、`go build ./...`、`go vet ./...`、`vue-tsc --noEmit`。
+
+## 9. 技术办理的顺序（先挂证据，再完成办理）
+
+内部补测与「完成技术办理」有固定顺序，写在这里是为了不再靠口口相传：
+
+1. 审批通过后资源进入 `PENDING_TEST`，此时 CONFIG 节点 `IN_PROGRESS`，**只有该节点办理人**能发测试、能挂证据；
+2. 先跑**连通 + 压测**（两者都要，成对才有效），再调
+   `POST /api/internal/resources/:id/refresh-test-evidence`（`expected_revision` + `reason`）；
+3. 证据挂上之后，再调 `POST /api/internal/resources/:id/admit` 完成技术办理（CONFIG 置 `COMPLETED`）。
+
+**顺序反了会怎样**：`admit` 把 CONFIG 置 `COMPLETED` 后，`RefreshEvidence` 的严格口径（办理人 + 节点在办）
+不再满足，办理人自己也会拿到 403。
+
+**已经反了怎么办（合规出口）**：资源 `ever_admitted=true` 且**尚无有效证据**时，持 `M1:E`（平台管理员）
+可以对同一资源补挂**一次**，操作会写一条 `ATTACH_TEST_EVIDENCE_POST_ADMISSION` 审计（谁、何时、为什么）。
+证据内容不接受客户端指定，仍由服务端按申报行上的一对 job 配对；证据已存在后该出口自动关闭。
+
+> 内部补测打的**是供应商申报时提供的那套 URL/Key**（申报行快照，其次配置组当前值）。
+> `test_platform.internal_base_url/internal_api_key` 是规则 11 第三阶段的**运营测试**账号，
+> 只在没有供应商目标时兜底；用它会得到 `target_source=OPERATOR_FALLBACK`，
+> 指纹与申报行不同源，成对证据判不成 valid —— 不能用来满足准入/报价。

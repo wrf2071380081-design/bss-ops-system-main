@@ -7,6 +7,7 @@ import (
 	"errors"
 	"model_bss/internal/domain/supply"
 	"strconv"
+	"strings"
 	"time"
 )
 
@@ -111,12 +112,26 @@ func (n *NativeHandling) RefreshEvidence(ctx context.Context, meta supply.WriteM
 	if r.Revision != expected {
 		return nil, supply.ErrRevisionConflict
 	}
-	proof, err := n.Proof(ctx, tx, r)
-	if err != nil {
-		return nil, err
+	// 严格口径：必须是该单 CONFIG 节点的办理人，且节点仍在办。
+	// 但「先完成技术办理、再补测」是真实操作顺序（admit 会把 CONFIG 置 COMPLETED），
+	// 所以给一个**合规出口**（任务 21 §2.3）：资源已接入、且尚无有效证据时，
+	// 允许持 M1:E 的超管补挂一次；每次都会写审计（谁/何时/为什么），证据内容仍由服务端配对决定。
+	postAdmission := false
+	proof, proofErr := n.Proof(ctx, tx, r)
+	if proofErr != nil || proof.AssigneeID != meta.ActorID {
+		allowed := meta.CanMaintain && r.EverAdmitted && strings.TrimSpace(r.LatestReportID) == "" &&
+			(proofErr == nil || errors.Is(proofErr, supply.ErrForbidden))
+		if !allowed {
+			if proofErr != nil && !errors.Is(proofErr, supply.ErrForbidden) {
+				return nil, proofErr
+			}
+			return nil, supply.ErrForbidden
+		}
+		postAdmission = true
 	}
-	if proof.AssigneeID != meta.ActorID {
-		return nil, supply.ErrForbidden
+	action := "ATTACH_TEST_EVIDENCE"
+	if postAdmission {
+		action = "ATTACH_TEST_EVIDENCE_POST_ADMISSION"
 	}
 	p, valid, err := n.pair(ctx, tx, r)
 	if err != nil {
@@ -140,7 +155,7 @@ func (n *NativeHandling) RefreshEvidence(ctx context.Context, meta supply.WriteM
 	}
 	write := resourceWriteContext{TestEvidence: &resourceTestEvidenceData{ReportID: report.ID, Sequence: report.Sequence, OriginRowVersion: report.OriginRowVersion, TargetVersion: report.TargetVersion, Outcome: change.Outcome, Valid: report.Valid}}
 	if change.Changed {
-		return n.State.updateWithContext(ctx, tx, change.Resource, r.Revision, meta, "ATTACH_TEST_EVIDENCE", write)
+		return n.State.updateWithContext(ctx, tx, change.Resource, r.Revision, meta, action, write)
 	}
 	if err := n.State.appendUnchangedContext(ctx, tx, r, meta, "TEST_NOOP", time.Now().UTC(), write); err != nil {
 		return nil, err

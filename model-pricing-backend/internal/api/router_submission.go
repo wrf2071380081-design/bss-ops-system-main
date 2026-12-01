@@ -26,6 +26,9 @@ type TestJobStarter interface {
 type ResourceTestTarget struct {
 	Model, BaseURL, SealedAPIKey, SupplierID, SupplierName string
 	TargetFingerprint                                      string
+	// TargetSource 标明目标取自哪一档（ROW_SNAPSHOT / CONFIG_GROUP / OPERATOR_FALLBACK）。
+	// 只有前两档与申报行指纹同源，成对证据才判得成 valid（任务 21 §2.1）。
+	TargetSource string
 }
 
 // ResourceTestTargetLoader verifies the authenticated current handler, then
@@ -236,6 +239,9 @@ func (h *submissionTestHandler) start(c *gin.Context) {
 		"job_id":          result.LocalJobID,
 		"external_job_id": result.ExternalID,
 		"status":          result.Status,
+		// 目标来源要能被看见：OPERATOR_FALLBACK 表示这次打的是我方平台账号，
+		// 指纹与申报行不同源，结果不能用来挂成对证据（任务 21 §2.1 第三档）。
+		"target_source": target.TargetSource,
 	})
 }
 

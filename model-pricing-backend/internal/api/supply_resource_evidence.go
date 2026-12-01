@@ -35,6 +35,10 @@ func refreshResourceEvidenceHandler(writer SupplyResourceEvidenceWriter) gin.Han
 			supplyHTTPError(c, err)
 			return
 		}
+		// 任务 21 §2.3：完成技术办理之后再补测是真实顺序（admit 会置 CONFIG=COMPLETED）。
+		// 这里把「调用方是否另有维护授权（M1:E）」交给领域层，由它决定能否补挂一次证据；
+		// 权限字符串不进领域层，领域层只接收结论。
+		meta.CanMaintain = supplyCanMaintain(c)
 		r, err := writer.RefreshEvidence(c.Request.Context(), meta, c.Param("id"), expected)
 		if err != nil {
 			supplyHTTPError(c, err)

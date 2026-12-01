@@ -54,10 +54,27 @@ func (r resourceTestTargets) TestTarget(ctx context.Context, actorID, resourceID
 	if modelName == "" {
 		modelName = strings.TrimSpace(r.model)
 	}
+	// 目标凭据按三档取（任务 21 §2.1）：申报行快照 → 配置组当前值 → 平台自有账号。
+	// 前两档由存储层解析（需要读库），这里只做「取到了就用」；
+	// **internal_* 只作第三档兜底**：它是规则 11 第三阶段的「运营测试」账号，
+	// 用它算出的指纹与申报行不同源，成对证据会被判 invalid（这是任务 19 第 6 步卡住的真根因）。
+	baseURL := strings.TrimSpace(target.BaseURL)
+	apiKey := strings.TrimSpace(target.SealedAPIKey)
+	source := target.TargetSource
+	if baseURL == "" || apiKey == "" {
+		baseURL, apiKey, source = strings.TrimSpace(r.baseURL), r.apiKey, supplypg.TargetSourceOperatorFallback
+	}
+	fingerprintModel := strings.TrimSpace(target.Model)
+	if fingerprintModel == "" {
+		fingerprintModel = modelName
+	}
 	return &api.ResourceTestTarget{
-		Model: modelName, BaseURL: r.baseURL, SealedAPIKey: r.apiKey,
-		TargetFingerprint: testplatform.TargetFingerprint(modelID, target.Model, r.baseURL, r.apiKey),
+		Model: modelName, BaseURL: baseURL, SealedAPIKey: apiKey,
+		// 指纹入参与供应商侧（supplier_submission.go 的 startRowTest）逐字一致：
+		// (standard_model_id, 供应商接口模型名, base_url, api_key)。差一个字符，pair() 就判 invalid。
+		TargetFingerprint: testplatform.TargetFingerprint(modelID, fingerprintModel, baseURL, apiKey),
 		SupplierID:        target.SupplierID, SupplierName: target.SupplierName,
+		TargetSource: source,
 	}, nil
 }
 
@@ -105,6 +122,14 @@ func newTestPlatformRuntime(cfg *config.Config, db *gorm.DB, log *zap.Logger) (*
 	store, err := supplypg.NewTestPlatformStore(raw, "public", cfg.TestPlatform.ReportDir)
 	if err != nil {
 		return nil, err
+	}
+	// 任务 21：测试通过后资源要从 PENDING_TEST 进 PENDING_ACCESS，这个状态变更必须由
+	// A 线控制快照承载（直接 UPDATE 列会让读侧判「资源与控制快照不一致」整条 409）。
+	// 这里注入与 A 线同一个日志写入器，保证快照格式一致。
+	if state, stateErr := supplypg.NewResourceStateStore("public", appendSupplyResourceLog); stateErr != nil {
+		log.Warn("test platform: resource state store unavailable, state transitions disabled", zap.Error(stateErr))
+	} else {
+		store = store.WithResourceState(state)
 	}
 	runtime := &testPlatformRuntime{Reader: reader, Store: store, InternalBaseURL: strings.TrimSpace(cfg.TestPlatform.InternalBaseURL), InternalAPIKey: cfg.TestPlatform.InternalAPIKey, InternalModel: strings.TrimSpace(cfg.TestPlatform.InternalModel)}
 	if !cfg.TestPlatform.Enable {

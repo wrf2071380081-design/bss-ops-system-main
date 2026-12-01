@@ -144,6 +144,11 @@ func supplyHTTPError(c *gin.Context, err error) {
 		// 单条资源/模型数据不完整：这是"去补数据"的指引，不是系统故障。
 		// 以前落到 default 回 10000「系统错误」，用户既看不到原因也无从修（2026-11-26 事故）。
 		response.Error(c, apperr.New(apperr.ErrIdempotency.Code, "该资源数据不完整："+dataErr.Message+"，请联系运营补齐后重试", 409))
+	case errors.Is(err, supply.ErrReadContract):
+		// 任务 21：读契约错误（资源/档案数据与控制快照不一致等）不是服务端故障，
+		// 落到 default 会显示「系统错误」，把真正原因全盖住（任务 16/17/19 都因此多花时间）。
+		response.Error(c, apperr.New(apperr.ErrIdempotency.Code,
+			"资源或档案数据不满足一致性契约，请联系运营核对后重试", 409))
 	default:
 		response.Error(c, apperr.ErrSystem)
 	}

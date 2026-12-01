@@ -444,7 +444,10 @@ func (s *ResourceStateStore) appendContext(ctx context.Context, tx *sql.Tx, befo
 	if err != nil {
 		return err
 	}
-	if *h.resource != *after || h.envelope.Operation != operation || h.meta != meta {
+	// meta 只比对**落库的**三个字段：CanMaintain 是请求级能力（API 层按 M1:E 判定后传下来），
+	// 不写进审计、读回来必然是 false —— 直接用结构体比较会把「有维护授权的调用」全判成
+	// ErrReadContract（2026-12-01 实测：挂证据 500，数据其实已写进去）。
+	if *h.resource != *after || h.envelope.Operation != operation || !sameWriteMeta(h.meta, meta) {
 		return supply.ErrReadContract
 	}
 	if (e.Proof == nil) != (h.envelope.Proof == nil) || (e.Proof != nil && *e.Proof != *h.envelope.Proof) {
@@ -659,4 +662,10 @@ func (s *ResourceStateStore) FactsLoader(report ResourceReportRefLoader, config 
 		}
 		return f, nil
 	}
+}
+
+// sameWriteMeta 只比较会落库的审计字段（actor/reason/request_id）。
+// CanMaintain 是调用方的能力标记，不属于审计内容。
+func sameWriteMeta(a, b supply.WriteMeta) bool {
+	return a.ActorID == b.ActorID && a.Reason == b.Reason && a.RequestID == b.RequestID
 }

@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"math"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -24,6 +25,9 @@ type TestPlatformStore struct {
 	db        *sql.DB
 	schema    string
 	reportDir string
+	// state 是 A 线资源状态存储；只有它能把 resource.state 的变更写成控制快照。
+	// 为 nil 时不做状态迁移（宁可少一次迁移，也不绕过快照改列）。
+	state *ResourceStateStore
 }
 
 var _ tpdomain.Store = (*TestPlatformStore)(nil)
@@ -311,12 +315,11 @@ RETURNING id`,
 	// 于是出现"测完了还显示待测试、一接入就直接已接入"。
 	// 判据改成"这个任务产出的报告里 connection_passed 为真"：
 	// 平台回调的 verdict 可能为空（只有轮询才带），之前用它判就把 82/83 漏掉了。
+	// 状态迁移必须走 A 线控制快照（见 markTested 注释）：**绝不直接 UPDATE resource.state**，
+	// 否则列与 operation_log 里的快照不一致，读侧 `resource_read` 会判 409「资源与控制快照不一致」
+	// （2026-12-01 实测：内部补测一通过，资源详情就打不开了）。
 	if done.FinalStatus == "SUCCEEDED" {
-		if _, err := tx.ExecContext(ctx, `UPDATE `+s.table("resource")+`
-SET state='PENDING_ACCESS', updated_at=now()
-WHERE id=$1 AND state='PENDING_TEST' AND NOT ever_admitted
-  AND EXISTS (SELECT 1 FROM `+s.table("test_job")+` j
-              WHERE j.id = $2 AND lower(coalesce(j.verdict,'')) = 'pass')`, resourceID, jobID); err != nil {
+		if err := s.markTested(ctx, tx, resourceID, jobID); err != nil {
 			return "", err
 		}
 	}
@@ -453,7 +456,22 @@ type ResourceTestTarget struct {
 	SealedAPIKey    string
 	SupplierID      string
 	SupplierName    string
+	// OriginRowID 是资源对应的申报行（手工登记的资源为 0）。
+	OriginRowID int64
+	// TargetSource 标明这次测试目标取自哪一档（任务 21 §2.1）：
+	//   ROW_SNAPSHOT       申报行快照 —— 与申报行 test_fingerprint 同源，成对证据可用
+	//   CONFIG_GROUP       配置组当前值 —— 已同步回行，指纹与行一致
+	//   OPERATOR_FALLBACK  平台自有账号（test_platform.internal_*）—— 规则 11 第三阶段「运营测试」，
+	//                      指纹与申报行不同源，**成对证据会被判 invalid**，只能用于连通性判断
+	TargetSource string
 }
+
+// 目标来源常量（见 ResourceTestTarget.TargetSource）。
+const (
+	TargetSourceRowSnapshot      = "ROW_SNAPSHOT"
+	TargetSourceConfigGroup      = "CONFIG_GROUP"
+	TargetSourceOperatorFallback = "OPERATOR_FALLBACK"
+)
 
 // ResourceTestConfig 读取资源上登记的测试目标；内部复测不要求人工再填一遍。
 func (s *TestPlatformStore) ResourceTestConfig(ctx context.Context, resourceID string) (*ResourceTestTarget, error) {
@@ -476,4 +494,89 @@ WHERE r.id = $1`, id).
 		return nil, err
 	}
 	return &target, nil
+}
+
+// syncRowTargetSnapshot 把「配置组当前值」写回申报行快照与连通性指纹。
+//
+// 只在行快照缺失时调用（任务 21 §2.2）：否则这次发单用的凭据与行上的指纹不同源，
+// pair() 的三方相等永远不成立，成对证据会被判 invalid。
+// 只写 connectivity_fingerprint / test_fingerprint（连通性同源口径），不动 stress 槽位。
+func (s *TestPlatformStore) syncRowTargetSnapshot(ctx context.Context, tx *sql.Tx, rowID int64, baseURL, apiKey, fingerprint string) error {
+	if rowID <= 0 || tx == nil {
+		return nil
+	}
+	// 必须走**调用方同一个事务**：独立连接会在读路径已持有 FOR SHARE 行锁时自我阻塞
+	// （2026-12-01 集成测试实测 30s 超时）。调用方负责在本地事务上提交（见 InternalRetestResource）。
+	_, err := tx.ExecContext(ctx, `UPDATE `+s.table("submission_row")+`
+SET test_base_url = NULLIF($2,''), test_api_key_enc = NULLIF($3,''),
+    connectivity_fingerprint = NULLIF($4,''), test_fingerprint = NULLIF($4,'')
+WHERE id = $1`, rowID, strings.TrimSpace(baseURL), apiKey, fingerprint)
+	return err
+}
+
+// atoi64 解析数字 id；解析失败返回 0（调用方按「没有 id」处理，不抛错）。
+func atoi64(raw string) int64 {
+	value, err := strconv.ParseInt(strings.TrimSpace(raw), 10, 64)
+	if err != nil {
+		return 0
+	}
+	return value
+}
+
+// WithResourceState 注入 A 线资源状态存储（控制快照的唯一写入口）。
+// 未注入时不做任何状态迁移 —— 宁可少一次迁移，也不能绕过快照去改列。
+func (s *TestPlatformStore) WithResourceState(state *ResourceStateStore) *TestPlatformStore {
+	if s == nil {
+		return nil
+	}
+	s.state = state
+	return s
+}
+
+// markTested 把「连通性测试通过」的资源从 PENDING_TEST 推到 PENDING_ACCESS。
+//
+// 为什么必须走 state.updateWithContext：resource.state 是控制快照的投影，
+// 只改列不写快照（2026-11-23 那版就是这么做的）会让 `resource_read` 判
+// 「列 vs 快照不一致」并整条资源 409，用户看到「资源数据不完整」。
+// 这里由测试任务的发起人（test_job.created_by）作为 actor，写一条 MARK_TESTED 审计。
+//
+// 失败策略：资源没有控制快照（如旧测试临时资源）时不阻断任务收口，跳过迁移即可。
+func (s *TestPlatformStore) markTested(ctx context.Context, tx *sql.Tx, resourceID, jobID int64) error {
+	if s.state == nil || resourceID <= 0 || jobID <= 0 {
+		return nil
+	}
+	var verdict string
+	var actor sql.NullInt64
+	if err := tx.QueryRowContext(ctx, `SELECT lower(coalesce(verdict,'')), created_by
+FROM `+s.table("test_job")+` WHERE id=$1`, jobID).Scan(&verdict, &actor); err != nil {
+		return nil
+	}
+	if verdict != "pass" || !actor.Valid || actor.Int64 <= 0 {
+		return nil
+	}
+	resourceKey := strconv.FormatInt(resourceID, 10)
+	r, err := s.state.ForUpdate(ctx, tx, resourceKey)
+	if errors.Is(err, supply.ErrReadContract) {
+		return nil // 没有控制快照：不是本路径该管的资源（例如申报期临时资源）
+	}
+	if err != nil {
+		return err
+	}
+	if r.State != "PENDING_TEST" || r.EverAdmitted {
+		return nil
+	}
+	after := *r
+	after.State = "PENDING_ACCESS"
+	if after.Revision == math.MaxInt64 {
+		return nil
+	}
+	after.Revision++
+	after.UpdatedAt = time.Now().UTC().Truncate(time.Microsecond)
+	meta := supply.WriteMeta{
+		ActorID:   strconv.FormatInt(actor.Int64, 10),
+		Reason:    "测试平台连通性通过，资源进入已测试状态",
+		RequestID: "test-job-" + strconv.FormatInt(jobID, 10),
+	}
+	_, err = s.state.updateWithContext(ctx, tx, &after, r.Revision, meta, "MARK_TESTED", resourceWriteContext{})
+	return err
 }
