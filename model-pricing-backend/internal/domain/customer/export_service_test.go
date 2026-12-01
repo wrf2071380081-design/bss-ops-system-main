@@ -148,6 +148,23 @@ func TestExport_TwoSheetsModelAndCoefficient(t *testing.T) {
 	}
 }
 
+func TestExport_DomesticOnlyOpensDomesticSheet(t *testing.T) {
+	f := &fakeExportStore{quote: baseExportQuote(), items: baseExportItems()[1:]}
+	svc := NewExportService(f, fixedNow, nil)
+	buf, err := svc.GenerateXLSX(context.Background(), selfScope(7), 1, "xlsx")
+	if err != nil {
+		t.Fatal(err)
+	}
+	xls := openXLSX(t, buf)
+	defer xls.Close()
+	if got := xls.GetSheetName(xls.GetActiveSheetIndex()); got != SheetDomestic {
+		t.Fatalf("active sheet = %q, want %q", got, SheetDomestic)
+	}
+	if got, err := xls.GetCellValue(SheetDomestic, "B2"); err != nil || got != "0.61" {
+		t.Fatalf("domestic quote = %q, err = %v", got, err)
+	}
+}
+
 // TestExport_NoInternalFields 守住"内部数据不外泄"：底价、破线、SKU、币种、
 // 单价、报价类型、水印文案都不得出现在文件里。任何人把这些加回模板都会红。
 func TestExport_NoInternalFields(t *testing.T) {

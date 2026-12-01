@@ -107,7 +107,7 @@ func (h *supplyF12AttachmentHandler) download(c *gin.Context) {
 		return
 	}
 	switch file.ContentType {
-	case "application/pdf", "image/png", "image/jpeg":
+	case "application/pdf", "image/png", "image/jpeg", "application/msword", "application/vnd.openxmlformats-officedocument.wordprocessingml.document":
 	default:
 		supplyHTTPError(c, supply.ErrReadContract)
 		return

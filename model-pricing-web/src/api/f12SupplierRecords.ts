@@ -32,7 +32,7 @@ function normalizeAttachment(value: unknown, type: F12SubjectType, subjectID: st
   const row = value as Record<string, unknown>;
   if (typeof row.file_id !== "string" || !/^f12:v1:[a-f0-9]{32}$/.test(row.file_id) || row.subject_type !== type || row.subject_id !== subjectID || row.purpose !== purpose ||
       typeof row.file_name !== "string" || !row.file_name || typeof row.uploaded_by !== "string" || !/^[1-9]\d*$/.test(row.uploaded_by) ||
-      !["application/pdf", "image/png", "image/jpeg"].includes(String(row.content_type)) || !Number.isSafeInteger(row.size) || Number(row.size) < 1 || Number(row.size) > 2 * 1024 * 1024) {
+      !["application/pdf", "image/png", "image/jpeg", "application/msword", "application/vnd.openxmlformats-officedocument.wordprocessingml.document"].includes(String(row.content_type)) || !Number.isSafeInteger(row.size) || Number(row.size) < 1 || Number(row.size) > 2 * 1024 * 1024) {
     throw new Error("附件响应与当前主体或文件类型不匹配。");
   }
   return { id: row.file_id, name: row.file_name };

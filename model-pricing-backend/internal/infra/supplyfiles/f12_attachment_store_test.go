@@ -1,6 +1,8 @@
 package supplyfiles
 
 import (
+	"archive/zip"
+	"bytes"
 	"context"
 	"errors"
 	"os"
@@ -10,6 +12,50 @@ import (
 
 	"model_bss/internal/domain/supply"
 )
+
+func TestF12AttachmentFileStoreWordRoundTrip(t *testing.T) {
+	makePackage := func(mainPart string) []byte {
+		t.Helper()
+		var buf bytes.Buffer
+		w := zip.NewWriter(&buf)
+		for _, name := range []string{"[Content_Types].xml", mainPart} {
+			part, err := w.Create(name)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := part.Write([]byte("<test/>")); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := w.Close(); err != nil {
+			t.Fatal(err)
+		}
+		return buf.Bytes()
+	}
+	store, err := NewF12AttachmentFileStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+	content := makePackage("word/document.xml")
+	file, err := store.Save(ctx, "CUSTOMER", "11", "CREDIT", "7", "授信.DOCX", content)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := store.Open(ctx, file.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Name != "授信.DOCX" || got.ContentType != "application/vnd.openxmlformats-officedocument.wordprocessingml.document" || !bytes.Equal(got.Content, content) {
+		t.Fatal("Word attachment contents or metadata changed on read")
+	}
+	if _, err := store.Save(ctx, "SUPPLIER", "10", "CONTRACT", "7", "renamed.docx", makePackage("xl/workbook.xml")); err == nil {
+		t.Fatal("accepted a spreadsheet renamed to .docx")
+	}
+	if _, err := store.Save(ctx, "SUPPLIER", "10", "CONTRACT", "7", "renamed.doc", content); err == nil {
+		t.Fatal("accepted a DOCX renamed to .doc")
+	}
+}
 
 func TestF12AttachmentFileStoreVerifyChecksUploaderWhenRequired(t *testing.T) {
 	store, err := NewF12AttachmentFileStore(t.TempDir())

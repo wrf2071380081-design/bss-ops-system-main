@@ -173,10 +173,10 @@ function onContractFileChange(event: Event) {
     contractError.value = "附件必须在 1 字节到 2 MiB 之间。";
     return;
   }
-  if (!/\.(pdf|png|jpe?g)$/i.test(file.name)) {
+  if (!/\.(docx?|pdf|png|jpe?g)$/i.test(file.name)) {
     contractFile.value = null;
     input.value = "";
-    contractError.value = "仅支持 PDF、PNG 或 JPEG 附件。";
+    contractError.value = "仅支持 Word（.doc、.docx）、PDF、PNG 或 JPEG 附件。";
     return;
   }
   contractError.value = "";
@@ -255,10 +255,10 @@ function onCreditFileChange(event: Event) {
     creditError.value = "附件必须在 1 字节到 2 MiB 之间。";
     return;
   }
-  if (!/\.(pdf|png|jpe?g)$/i.test(file.name)) {
+  if (!/\.(docx?|pdf|png|jpe?g)$/i.test(file.name)) {
     creditFile.value = null;
     input.value = "";
-    creditError.value = "仅支持 PDF、PNG 或 JPEG 附件。";
+    creditError.value = "仅支持 Word（.doc、.docx）、PDF、PNG 或 JPEG 附件。";
     return;
   }
   creditError.value = "";
@@ -410,7 +410,7 @@ async function submit() {
             <el-input v-model="contractForm.amount" inputmode="decimal" :disabled="contractSaving" aria-label="授信额度" />
           </el-form-item>
           <el-form-item label="附件上传">
-            <input class="f12-file" type="file" accept=".pdf,.png,.jpg,.jpeg" :disabled="contractSaving" @change="onContractFileChange">
+            <input class="f12-file" type="file" accept=".doc,.docx,.pdf,.png,.jpg,.jpeg" :disabled="contractSaving" @change="onContractFileChange">
             <small>2 MB 以内；{{ contractFile?.name || "首次登记必须上传附件" }}</small>
           </el-form-item>
           <el-form-item label="备注" class="full">
@@ -448,7 +448,7 @@ async function submit() {
             <el-input v-model="creditForm.amount" inputmode="decimal" placeholder="正数，最多两位小数" :disabled="creditSaving" aria-label="授信额度" />
           </el-form-item>
           <el-form-item label="附件上传">
-            <input class="f12-file" type="file" accept=".pdf,.png,.jpg,.jpeg" :disabled="creditSaving" @change="onCreditFileChange">
+            <input class="f12-file" type="file" accept=".doc,.docx,.pdf,.png,.jpg,.jpeg" :disabled="creditSaving" @change="onCreditFileChange">
             <small>2 MB 以内；{{ creditFile?.name || "每个授信版本都需提供对应依据附件" }}</small>
           </el-form-item>
           <el-form-item label="备注" class="full">

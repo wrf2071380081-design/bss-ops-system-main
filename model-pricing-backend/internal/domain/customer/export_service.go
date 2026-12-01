@@ -144,6 +144,15 @@ func (s *ExportService) renderXLSX(items []QuoteItemDetail) ([]byte, error) {
 		}
 	}
 
+	// 国内单独有报价时直接打开国内页，保留模板要求的页签顺序。
+	if len(lines[SheetOverseas]) == 0 && len(lines[SheetDomestic]) > 0 {
+		index, err := f.GetSheetIndex(SheetDomestic)
+		if err != nil {
+			return nil, fmt.Errorf("select domestic sheet: %w", err)
+		}
+		f.SetActiveSheet(index)
+	}
+
 	var buf bytes.Buffer
 	if err := f.Write(&buf); err != nil {
 		return nil, fmt.Errorf("write xlsx: %w", err)

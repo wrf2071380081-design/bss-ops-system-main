@@ -203,9 +203,9 @@ function onContractFileChange(event: Event) {
     contractFile.value = null;
     (event.target as HTMLInputElement).value = "";
     contractError.value = "附件必须在 1 字节到 2 MiB 之间。";
-  } else if (file && !/\.(pdf|png|jpe?g)$/i.test(file.name)) {
+  } else if (file && !/\.(docx?|pdf|png|jpe?g)$/i.test(file.name)) {
     contractFile.value = null; (event.target as HTMLInputElement).value = "";
-    contractError.value = "仅支持 PDF、PNG 或 JPEG 附件。";
+    contractError.value = "仅支持 Word（.doc、.docx）、PDF、PNG 或 JPEG 附件。";
   } else {
     contractError.value = "";
   }
@@ -219,9 +219,9 @@ function onCreditFileChange(event: Event) {
     creditFile.value = null;
     (event.target as HTMLInputElement).value = "";
     creditError.value = "附件必须在 1 字节到 2 MiB 之间。";
-  } else if (file && !/\.(pdf|png|jpe?g)$/i.test(file.name)) {
+  } else if (file && !/\.(docx?|pdf|png|jpe?g)$/i.test(file.name)) {
     creditFile.value = null; (event.target as HTMLInputElement).value = "";
-    creditError.value = "仅支持 PDF、PNG 或 JPEG 附件。";
+    creditError.value = "仅支持 Word（.doc、.docx）、PDF、PNG 或 JPEG 附件。";
   } else {
     creditError.value = "";
   }
@@ -709,7 +709,7 @@ onBeforeUnmount(() => { ++sequence; ++subjectEpoch; request?.abort(); });
             <small>与主体属性、资源部署节点是三个概念：一个主体可同时适用两个平台。</small>
           </el-form-item>
           <el-form-item label="附件上传">
-            <input class="f12-file" type="file" accept=".pdf,.png,.jpg,.jpeg" :disabled="saving || loading" @change="onContractFileChange">
+            <input class="f12-file" type="file" accept=".doc,.docx,.pdf,.png,.jpg,.jpeg" :disabled="saving || loading" @change="onContractFileChange">
             <small>2 MB 以内；{{ uploadedContractFile?.name || contractFile?.name || (editingContract?.file_id ? '不选新文件则沿用本版本附件' : '首次登记必须上传附件') }}</small>
           </el-form-item>
           <el-form-item label="备注" class="full"><el-input v-model="contractForm.reason" type="textarea" :rows="2" maxlength="500" :disabled="saving" aria-label="备注" /></el-form-item>
@@ -734,7 +734,7 @@ onBeforeUnmount(() => { ++sequence; ++subjectEpoch; request?.abort(); });
             <small>同一平台只有一份授信；已有额度请走续版，换平台请新建。</small>
           </el-form-item>
           <el-form-item label="附件上传">
-            <input class="f12-file" type="file" accept=".pdf,.png,.jpg,.jpeg" :disabled="saving || loading" @change="onCreditFileChange">
+            <input class="f12-file" type="file" accept=".doc,.docx,.pdf,.png,.jpg,.jpeg" :disabled="saving || loading" @change="onCreditFileChange">
             <small>2 MB 以内；{{ uploadedCreditFile?.name || creditFile?.name || '每个授信版本都需提供对应依据附件' }}</small>
           </el-form-item>
           <el-form-item label="备注" class="full"><el-input v-model="creditForm.reason" type="textarea" :rows="2" maxlength="500" :disabled="saving" aria-label="备注" /></el-form-item>

@@ -1,6 +1,8 @@
 package supplyfiles
 
 import (
+	"archive/zip"
+	"bytes"
 	"context"
 	"crypto/rand"
 	"encoding/hex"
@@ -15,6 +17,8 @@ import (
 	"strings"
 	"time"
 	"unicode"
+
+	"github.com/richardlehane/mscfb"
 
 	"model_bss/internal/domain/supply"
 )
@@ -259,8 +263,18 @@ func validateF12AttachmentFile(name string, content []byte) (string, string, err
 		expected = "image/png"
 	case ".jpg", ".jpeg":
 		expected = "image/jpeg"
+	case ".doc":
+		if isLegacyWordDocument(content) {
+			return name, "application/msword", nil
+		}
+		return "", "", &supply.FieldError{Path: "file", Reason: "file content does not match its extension"}
+	case ".docx":
+		if isWordDocumentPackage(content) {
+			return name, "application/vnd.openxmlformats-officedocument.wordprocessingml.document", nil
+		}
+		return "", "", &supply.FieldError{Path: "file", Reason: "file content does not match its extension"}
 	default:
-		return "", "", &supply.FieldError{Path: "file", Reason: "only PDF, PNG and JPEG are accepted"}
+		return "", "", &supply.FieldError{Path: "file", Reason: "only DOC, DOCX, PDF, PNG and JPEG are accepted"}
 	}
 	if len(content) < 8 {
 		return "", "", &supply.FieldError{Path: "file", Reason: "invalid attachment content"}
@@ -270,4 +284,40 @@ func validateF12AttachmentFile(name string, content []byte) (string, string, err
 		return "", "", &supply.FieldError{Path: "file", Reason: "file content does not match its extension"}
 	}
 	return name, expected, nil
+}
+
+func isLegacyWordDocument(content []byte) bool {
+	doc, err := mscfb.New(bytes.NewReader(content))
+	if err != nil {
+		return false
+	}
+	for entry, err := doc.Next(); err == nil; entry, err = doc.Next() {
+		if len(entry.Path) == 0 && entry.Name == "WordDocument" {
+			// Word 97–2003 的 FIB 以 0xA5EC 开头，用来区分其他 OLE 文件。
+			var signature [2]byte
+			_, err := io.ReadFull(entry, signature[:])
+			return err == nil && signature == [2]byte{0xec, 0xa5}
+		}
+	}
+	return false
+}
+
+func isWordDocumentPackage(content []byte) bool {
+	pkg, err := zip.NewReader(bytes.NewReader(content), int64(len(content)))
+	if err != nil {
+		return false
+	}
+	var hasContentTypes, hasDocument bool
+	for _, entry := range pkg.File {
+		if entry.UncompressedSize64 == 0 || entry.FileInfo().IsDir() {
+			continue
+		}
+		switch entry.Name {
+		case "[Content_Types].xml":
+			hasContentTypes = true
+		case "word/document.xml":
+			hasDocument = true
+		}
+	}
+	return hasContentTypes && hasDocument
 }
