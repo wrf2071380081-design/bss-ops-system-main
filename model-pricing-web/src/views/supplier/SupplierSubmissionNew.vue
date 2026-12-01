@@ -391,7 +391,16 @@ const gateError = computed(() => {
   // 2026-11-25 业务裁决：必须先跑连通性测试，全部通过才允许申报。
   const notPassed = rows.value.filter(row => !connPassed(row));
   if (notPassed.length > 0) {
-    return `还有 ${notPassed.length} 个模型未通过连通性测试（${notPassed.map(r => r.interface_model_id || r.standard_model_name).join("、")}），请先点「连通性测试」。`;
+    const names = notPassed.map(r => r.interface_model_id || r.standard_model_name).join("、");
+    // 2026-12-01：失败常常不是模型不通，而是**组没选协议**（默认探测打到了上游不支持的协议）。
+    // 这时补一句可执行的提示，别让人只看到「未通过」就去反复重测。
+    const noProtocol = groups.value.some(
+      (group) => group.enabled && !(group.protocols && group.protocols.length),
+    );
+    const hint = noProtocol
+      ? "；若失败原因里有「无法判定」，多半是配置组没选接口协议（默认会探测 Anthropic Messages），请先在配置组里选实际支持的协议"
+      : "";
+    return `还有 ${notPassed.length} 个模型未通过连通性测试（${names}），请先点「连通性测试」。${hint}`;
   }
   return "";
 });
@@ -454,6 +463,18 @@ async function ensureDraftSavedBeforeTest(): Promise<boolean> {
 async function runConnectivity(groupID?: string) {
   if (testing.value) return;
   if (!(await ensureDraftSavedBeforeTest())) return;
+  // 2026-12-01：有组没选协议时**不拦**，但必须把后果说出来。
+  // 真实卡死：组未选协议 → 平台默认探含 Anthropic Messages → 上游 403 →
+  // 结论「无法判定」→ 该行永远不通过 → 提交被拦，供应商以为系统坏了。
+  const groupsWithoutProtocols = groups.value.filter(
+    (group) => group.enabled && !(group.protocols && group.protocols.length),
+  );
+  if (groupsWithoutProtocols.length) {
+    ElMessage.warning(
+      `第 ${groupsWithoutProtocols.map((group) => group.name).join("、")} 组还没选接口协议，` +
+      "本次会按平台默认探测（含 Anthropic Messages）；上游不支持时会判「无法判定」，提交会被拦",
+    );
+  }
   const id = submissionID.value;
   testing.value = true;
   try {
@@ -1067,12 +1088,21 @@ onBeforeUnmount(() => { active = false; stopPolling(); optionRequest?.abort(); d
             <el-tag v-if="!group.enabled" size="small" type="info">已停用</el-tag>
           </div>
           <div class="group-url" :title="group.base_url">{{ group.base_url }}</div>
-          <!-- 协议回显：空数组 = 未选择（走平台默认），不要显示成"全选"。 -->
+          <!-- 协议回显：空数组 = 未选择（走平台默认），不要显示成"全选"。
+               2026-12-01：这里原来只是一句灰字「未选择协议（按平台默认探测）」，
+               供应商找不到在哪选 → 该组默认探到 Anthropic Messages 被上游 403，
+               结论「无法判定」→ 永远提交不了（真实卡死）。改成**可点的入口**，
+               并把后果写在旁边，让人知道为什么要选。 -->
           <div class="group-protocols">
             <template v-if="group.protocols && group.protocols.length">
               <el-tag v-for="p in group.protocols" :key="p.id" size="small" effect="plain">{{ p.id }}<template v-if="p.path"> · {{ p.path }}</template></el-tag>
             </template>
-            <span v-else class="muted">未选择协议（按平台默认探测）</span>
+            <template v-else>
+              <el-button text size="small" type="warning" :disabled="locked || groupSaving" @click="openEditGroup(group)">
+                未选择协议 · 点此选择
+              </el-button>
+              <div class="muted">未选＝按平台默认探测（含 Anthropic Messages）；上游不支持该协议时会被判「无法判定」，提交会被拦</div>
+            </template>
           </div>
           <div class="group-card-foot">
             <el-tag size="small" :type="group.has_api_key ? 'success' : 'warning'">
@@ -1232,7 +1262,7 @@ onBeforeUnmount(() => { active = false; stopPolling(); optionRequest?.abort(); d
             <el-alert v-if="protocolStale && !protocolLoadError" title="协议清单为内置兜底，可能不是最新" type="warning" :closable="false" show-icon class="protocol-alert" />
             <p v-if="protocolEditLocked" class="warn-text">测试进行中，稍后再改。</p>
             <div class="protocol-head">
-              <span v-if="!selectedProtocolCount" class="muted">未选择协议（将按平台默认探测常用协议：chat / responses / anthropic）</span>
+              <span v-if="!selectedProtocolCount" class="muted">未选择协议 → 连通性测试会按平台默认探测（含 Anthropic Messages）。上游不支持该协议时会判「无法判定」，这一行就提交不了。</span>
               <span v-else class="muted">已选 {{ selectedProtocolCount }} 条；连通性测试只探这几条。</span>
               <span class="protocol-actions">
                 <el-button text size="small" :disabled="protocolEditLocked || !protocolCatalog.length" @click="selectAllProtocols">全选</el-button>
