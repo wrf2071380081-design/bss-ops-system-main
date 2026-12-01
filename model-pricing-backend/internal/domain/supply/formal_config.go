@@ -22,6 +22,10 @@ type FormalConfigInput struct {
 	BaseURL           string  `json:"base_url"`
 	APIKey            *string `json:"-"`
 	ExternalConfirmed bool    `json:"external_confirmed"`
+	// Note 是「说明」（任务 19 / D8-a）：给运营/商务留一句人话，
+	// 例如「已在供应商自建网关注册，需商务确认计费口径」。表里早就有 note 列，
+	// 之前只是没贯通到 API/表单，所以一直是 NULL。
+	Note string `json:"note,omitempty"`
 	// ConfigGroupID 是所属准入配置组：同组模型共用一条正式配置（2026-11-20）。
 	ConfigGroupID *int64 `json:"config_group_id,omitempty"`
 }
@@ -36,6 +40,7 @@ type FormalConfig struct {
 	Scope             string
 	BaseURL           string
 	ConfigGroupID     *int64
+	Note              string
 	APIKey            string `json:"-"`
 	LegacyEncrypted   bool   `json:"-"`
 	Status            string
@@ -63,6 +68,7 @@ type FormalConfigView struct {
 	Region            string    `json:"region"`
 	Scope             string    `json:"scope"`
 	BaseURL           string    `json:"base_url"`
+	Note              string    `json:"note,omitempty"`
 	ConfigGroupID     string    `json:"config_group_id,omitempty"`
 	HasAPIKey         bool      `json:"has_api_key"`
 	APIKeyMask        string    `json:"api_key_mask"`
@@ -91,6 +97,7 @@ func (c *FormalConfig) View() *FormalConfigView {
 		groupID = fmt.Sprintf("%d", *c.ConfigGroupID)
 	}
 	return &FormalConfigView{ID: c.ID, SupplierID: c.SupplierID, Region: c.Region, Scope: c.Scope, BaseURL: c.BaseURL,
+		Note:          c.Note,
 		ConfigGroupID: groupID,
 		HasAPIKey:     hasKey, APIKeyMask: mask, Status: c.Status, Revision: c.Revision,
 		CreatedBy: c.CreatedBy, UpdatedBy: c.UpdatedBy, CreatedAt: c.CreatedAt, UpdatedAt: c.UpdatedAt,

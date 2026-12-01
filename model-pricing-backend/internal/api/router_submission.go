@@ -126,8 +126,13 @@ func registerSubmissionRoutes(g *gin.RouterGroup, protected *gin.RouterGroup, po
 				recorder.record,
 			)
 		}
+		// 发起/补测是「每次点击都是一次新命令」：body 固定只有 category，
+		// 用 DefaultBizKey（body + operator + path）会在第一次 DONE 之后把每次点击都回放成旧响应，
+		// 页面表现为「再点一次测试没反应」，而库里根本不会产生新任务（任务 19 实测：
+		// 同一资源第二次点连通性，返回的仍是几十分钟前那条 external_job_id）。
+		// 改用 ClientKeyBizKey：同键重试仍重放，换键即视为新命令。
 		protected.POST("/resources/:id/tests",
-			middleware.Idempotency(deps.IdemStore, middleware.DefaultBizKey),
+			middleware.Idempotency(deps.IdemStore, middleware.ClientKeyBizKey),
 			handler.start,
 		)
 	}

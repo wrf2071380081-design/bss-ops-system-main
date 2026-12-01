@@ -21,7 +21,9 @@ type createFormalConfigRequest struct {
 	APIKey            *string `json:"api_key"`
 	ExternalConfirmed bool    `json:"external_confirmed"`
 	ConfigGroupID     *int64  `json:"config_group_id"`
-	Reason            string  `json:"reason"`
+	// Note 是「说明」（任务 19 / D8-a），可选；只落 note 列，不参与任何校验。
+	Note   string `json:"note"`
+	Reason string `json:"reason"`
 }
 
 type updateFormalConfigRequest struct {
@@ -31,6 +33,7 @@ type updateFormalConfigRequest struct {
 	APIKey            *string `json:"api_key"`
 	ExternalConfirmed bool    `json:"external_confirmed"`
 	ConfigGroupID     *int64  `json:"config_group_id"`
+	Note              string  `json:"note"`
 	Reason            string  `json:"reason"`
 }
 
@@ -106,7 +109,7 @@ func (h *supplyFormalConfigHandler) create(c *gin.Context) {
 	}
 	view, err := h.writer.Create(c.Request.Context(), meta, supplierID, supply.FormalConfigInput{
 		Scope: req.Scope, BaseURL: req.BaseURL, APIKey: req.APIKey, ExternalConfirmed: req.ExternalConfirmed,
-		ConfigGroupID: req.ConfigGroupID,
+		ConfigGroupID: req.ConfigGroupID, Note: req.Note,
 	})
 	if err != nil {
 		supplyHTTPError(c, err)
@@ -153,7 +156,7 @@ func (h *supplyFormalConfigHandler) update(c *gin.Context) {
 	}
 	view, err := h.writer.Update(c.Request.Context(), meta, supplierID, configID, expected, supply.FormalConfigInput{
 		Scope: req.Scope, BaseURL: req.BaseURL, APIKey: req.APIKey, ExternalConfirmed: req.ExternalConfirmed,
-		ConfigGroupID: req.ConfigGroupID,
+		ConfigGroupID: req.ConfigGroupID, Note: req.Note,
 	})
 	if err != nil {
 		supplyHTTPError(c, err)

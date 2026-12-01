@@ -122,7 +122,7 @@ func (s *FormalConfigService) Create(ctx context.Context, meta WriteMeta, suppli
 			return ErrReadContract
 		}
 		now := s.now().UTC().Truncate(time.Microsecond)
-		config := &FormalConfig{ID: id, SupplierID: supplierID, Region: supplier.Region, Scope: input.Scope, BaseURL: input.BaseURL, APIKey: *input.APIKey, Status: "ACTIVE", Revision: 1,
+		config := &FormalConfig{ID: id, SupplierID: supplierID, Region: supplier.Region, Scope: input.Scope, BaseURL: input.BaseURL, Note: strings.TrimSpace(input.Note), APIKey: *input.APIKey, Status: "ACTIVE", Revision: 1,
 			CreatedBy: meta.ActorID, UpdatedBy: meta.ActorID, CreatedAt: now, UpdatedAt: now, ConfirmedBy: meta.ActorID, ConfirmedAt: now, ConfirmedRevision: 1}
 		if err := tx.CreateConfig(ctx, config.Clone()); err != nil {
 			return err
@@ -184,7 +184,10 @@ func (s *FormalConfigService) Update(ctx context.Context, meta WriteMeta, suppli
 		next := current.Clone()
 		now := s.now().UTC().Truncate(time.Microsecond)
 		action := "UPDATE_NOOP"
-		if input.Scope != current.Scope || input.BaseURL != current.BaseURL || input.APIKey != nil {
+		// 说明（note）也参与"是否真的有变化"的判断：只改说明不应无意义地推版本，
+		// 但改了就必须落库（之前 note 完全没进这个判断，等于永远写不进去）。
+		note := strings.TrimSpace(input.Note)
+		if input.Scope != current.Scope || input.BaseURL != current.BaseURL || input.APIKey != nil || note != current.Note {
 			if current.Revision == math.MaxInt64 {
 				return ErrRevisionConflict
 			}
@@ -194,6 +197,7 @@ func (s *FormalConfigService) Update(ctx context.Context, meta WriteMeta, suppli
 			}
 			next.Scope = input.Scope
 			next.BaseURL = input.BaseURL
+			next.Note = note
 			next.Revision++
 			next.UpdatedAt = now
 			next.UpdatedBy = meta.ActorID

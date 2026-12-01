@@ -92,6 +92,14 @@ type Features struct {
 	SpecialPrice          bool `mapstructure:"special_price"`           // 客户特价审批/刷新
 	FinanceLegacy         bool `mapstructure:"finance_legacy"`          // 汇率/账户/汇率锁
 	CustomerPortal        bool `mapstructure:"customer_portal"`         // 客户自助门户（登录保留）
+
+	// TechnicalAdmissionBusinessPrecondition 是「技术办理的商务前置」（规则 14）行为开关，
+	// **不属于路由拦截**（不进 featureRules，也不会让任何接口 404）：
+	//   false（默认）= 完成技术办理不校验合同/授信，与任务 13 之前的行为一致；
+	//   true         = 要求该供应商存在 ACTIVE 合同或有当前有效版本的授信，否则 409。
+	// 默认关闭的原因见 config.example.yaml：演示环境 0 条 ACTIVE 合同，默认打开会把
+	// 「登记正式配置 → 绑定 → 完成技术办理」整条链路卡死在演示现场。
+	TechnicalAdmissionBusinessPrecondition bool `mapstructure:"technical_admission_business_precondition"`
 }
 
 // IsEnabled 按模块名取开关；未知模块默认 true（宁可不误关）。
@@ -115,6 +123,8 @@ func (f Features) IsEnabled(name string) bool {
 		return f.FinanceLegacy
 	case "customer_portal":
 		return f.CustomerPortal
+	case "technical_admission_business_precondition":
+		return f.TechnicalAdmissionBusinessPrecondition
 	default:
 		return true
 	}

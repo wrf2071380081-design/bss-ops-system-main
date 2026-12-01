@@ -44,7 +44,7 @@ func (s *TestPlatformStore) table(name string) string { return s.schema + "." + 
 // CreateJob 建本地任务行，created=false 表示「同一受测目标已经有活跃任务」。
 //
 // 去重靠库上的部分唯一索引 uk_test_job_active_target
-// (resource_id, category, NULLIF(target_fingerprint,'')) WHERE status IN ('QUEUED','RUNNING')：
+// (resource_id, category, NULLIF(target_fingerprint,”)) WHERE status IN ('QUEUED','RUNNING')：
 // 插入撞上就回查那一条，交给调用方复用。这样并发发起只会有一单真正落库。
 //
 // 为什么不再只靠幂等键：批量发起时键里带纳秒，永远唯一；而按键去重又会把
@@ -229,7 +229,7 @@ func (s *TestPlatformStore) CompleteJob(ctx context.Context, done tpdomain.Compl
 	failureReason := ""
 	if done.FinalStatus != "SUCCEEDED" {
 		var probe struct {
-			Error   any `json:"error"`
+			Error   any    `json:"error"`
 			Message string `json:"message"`
 		}
 		if json.Unmarshal([]byte(summary), &probe) == nil {
@@ -290,8 +290,12 @@ WHERE j.id = $1 AND r.id = (SELECT id FROM `+s.table("submission_row")+`
 INSERT INTO `+s.table("test_report")+`(
   test_job_id, resource_id, connection_ms, connection_passed, stress_passed, rps, tps,
   verdict, report_format, report_file, scene, tested_by, tested_at, created_at,
-  cache_hit_tokens, cache_input_tokens, cache_hit_ratio, cache_ratio_available)
-VALUES ($1,$2,$3::numeric,$4,$5,$6::numeric,$7::numeric,$8,$9,$10,$11,$12,$13,$13,$14,$15,$16::numeric,$17)
+  cache_hit_tokens, cache_input_tokens, cache_hit_ratio, cache_ratio_available, source)
+VALUES ($1,$2,$3::numeric,$4,$5,$6::numeric,$7::numeric,$8,$9,$10,$11,$12,$13,$13,$14,$15,$16::numeric,$17,
+        -- 证据来源（任务 19 §2.4）：平台任务里带着"谁发起的"（INTERNAL 内部补测 / SUPPLIER 供应商自测），
+        -- 必须落到 test_report.source 上。之前这一列没写，平台跑回来的报告 source 是空串，
+        -- 报告页无法区分"真跑"与"模拟"，也就无法证明没拿 SIMULATED 冒充通过。
+        COALESCE(NULLIF((SELECT NULLIF(request_payload->>'source','') FROM `+s.table("test_job")+` WHERE id=$1), ''), 'INTERNAL'))
 RETURNING id`,
 			jobID, resourceID, outcomeValue(outcome.ConnectionMS), outcome.ConnectivityPassed, outcome.PressurePassed,
 			outcomeValue(outcome.RPS), outcomeValue(outcome.TPS), done.Verdict, "json", "", outcome.Scene,
@@ -444,11 +448,11 @@ func parseID(raw string) (int64, error) {
 // ResourceTestTarget 是资源自身的测试目标配置（内部复测用，T-10）。
 type ResourceTestTarget struct {
 	StandardModelID string
-	Model        string
-	BaseURL      string
-	SealedAPIKey string
-	SupplierID   string
-	SupplierName string
+	Model           string
+	BaseURL         string
+	SealedAPIKey    string
+	SupplierID      string
+	SupplierName    string
 }
 
 // ResourceTestConfig 读取资源上登记的测试目标；内部复测不要求人工再填一遍。

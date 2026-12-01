@@ -86,6 +86,10 @@ func main() {
 	if !cfg.Features.AnyEnabled() {
 		log.Warn("features 全部关闭：审批/成本/价格同步/定价策略/涨价传导/供应商报价审批/特价/财务/客户门户共 46 条路由会返回 404；请检查配置文件是否有 features 段")
 	}
+	// 任务 19 §2.3：商务前置不是路由拦截（不产生 404），单独打一条，避免"开了没开"靠猜。
+	log.Info("technical admission business precondition",
+		zap.Bool("enabled", cfg.Features.TechnicalAdmissionBusinessPrecondition),
+		zap.String("note", "true 时完成技术办理要求 ACTIVE 合同或有效授信（规则 14）；false 为演示默认"))
 
 	dbClient, err := db.New(cfg.Database)
 	if err != nil {
@@ -232,6 +236,8 @@ func main() {
 	// D8-b：演示域名白名单（只跳过「公网可解析」一项）。演示环境由配置显式打开，
 	// **生产必须把 formal_config.demo_allowed_hosts 清空**。
 	supplysecurity.SetDemoAllowedHosts(cfg.FormalConfig.DemoAllowedHosts)
+	// 任务 19 §2.3：商务前置是 feature gate，默认关（演示环境 0 条 ACTIVE 合同）。
+	setAdmissionBusinessGate(cfg.Features.TechnicalAdmissionBusinessPrecondition)
 	supplyRoutes, err := newSupplyRuntimeDeps(dbClient.DB, idemStore)
 	if err != nil {
 		log.Fatal("initialize A supply routes", zap.Error(err))

@@ -26,6 +26,10 @@ type ResourceAdmissionHooks struct {
 	Report      ResourceReportRefLoader
 	CompleteRow func(context.Context, *sql.Tx, supply.ResourceAdmissionEffect) error
 	Outbox      AdmissionOutboxWriter
+	// BusinessBasisGate 打开「完成技术办理前必须有现行合同或有效授信」（规则 14）。
+	// 默认 false：演示环境 0 条 ACTIVE 合同，默认打开会把整条接入链路卡死
+	// （见 config.Features.TechnicalAdmissionBusinessPrecondition 的说明）。
+	BusinessBasisGate bool
 }
 type ResourceAdmissionWork struct {
 	state   *ResourceStateStore
@@ -156,22 +160,28 @@ func (t *resourceAdmissionTransaction) AppendAdmissionEffect(ctx context.Context
 	// D11-c / 规则 14：接入前必须有**有效**商务依据（现行合同 ACTIVE，或有可用授信）。
 	// 资料缺失/无效时不得自动接入，交给上层产出「必要商务事项 + 办理人」。
 	// 注意：这里只读，不写任何状态；不合格时整笔事务回滚。
-	var validContract int
-	if err := t.tx.QueryRowContext(ctx, activeContractCountSQL(t.work.state.table("contract")),
-		t.staged.SupplierID).Scan(&validContract); err != nil {
-		// 任务 14 §2.2：**fail loud**。查询出错就是查询出错，绝不吞成「按无授信处理」——
-		// 上一版把列名写错（credit_line 根本没有 supplier_id/status）却被 catch 成 0，
-		// 结果授信分支永远不生效，持有有效授信的主体被误拦 409，且没有任何报错痕迹。
-		return err
-	}
-	if validContract == 0 {
-		var validCredit int
-		if err := t.tx.QueryRowContext(ctx, validCreditCountSQL(t.work.state.table("credit_line")),
-			t.staged.SupplierID).Scan(&validCredit); err != nil {
+	//
+	// 任务 19 §2.3：改成 **feature gate（默认关）**。原因是线上 0 条 ACTIVE 合同，
+	// 默认打开会把演示环境的「绑定 → 完成技术办理」整条链路卡死。
+	// 关闭时连查询都不发（连 SQL 都不执行），行为与任务 13 之前完全一致。
+	if t.work.hooks.BusinessBasisGate {
+		var validContract int
+		if err := t.tx.QueryRowContext(ctx, activeContractCountSQL(t.work.state.table("contract")),
+			t.staged.SupplierID).Scan(&validContract); err != nil {
+			// 任务 14 §2.2：**fail loud**。查询出错就是查询出错，绝不吞成「按无授信处理」——
+			// 上一版把列名写错（credit_line 根本没有 supplier_id/status）却被 catch 成 0，
+			// 结果授信分支永远不生效，持有有效授信的主体被误拦 409，且没有任何报错痕迹。
 			return err
 		}
-		if err := requireBusinessBasis(validContract, validCredit); err != nil {
-			return err
+		if validContract == 0 {
+			var validCredit int
+			if err := t.tx.QueryRowContext(ctx, validCreditCountSQL(t.work.state.table("credit_line")),
+				t.staged.SupplierID).Scan(&validCredit); err != nil {
+				return err
+			}
+			if err := requireBusinessBasis(validContract, validCredit); err != nil {
+				return err
+			}
 		}
 	}
 	meta := supply.WriteMeta{ActorID: e.ActorID, Reason: e.Reason, RequestID: e.RequestID}

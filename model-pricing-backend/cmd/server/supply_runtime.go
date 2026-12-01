@@ -22,6 +22,16 @@ import (
 // newSupplyRuntimeDeps wires the A routes whose facts and persistence already
 // live in schema v36. B-owned submission/report transitions remain behind their
 // existing trusted providers; no HTTP input is promoted to test evidence.
+// admissionBusinessGate 是「技术办理的商务前置」行为开关（规则 14），
+// 由 main 在解析配置后调用 setAdmissionBusinessGate 注入，**默认 false**。
+//
+// 为什么用包级变量而不是参数：newSupplyRuntimeDeps 已经有一个可变参数（workflow 注入），
+// 再改动签名会牵动 5 个测试调用点；而这个开关是进程级策略，不是每调用一处都不同。
+var admissionBusinessGate bool
+
+// setAdmissionBusinessGate 注入商务前置开关（只应由 main 在启动时调用一次）。
+func setAdmissionBusinessGate(on bool) { admissionBusinessGate = on }
+
 func newSupplyRuntimeDeps(db *gorm.DB, idem middleware.IdempotencyStore, workflow ...api.SupplyResourceWorkflowProviders) (api.SupplyDeps, error) {
 	if len(workflow) > 1 {
 		return api.SupplyDeps{}, supply.ErrReadContract
@@ -224,6 +234,8 @@ func newSupplyRuntimeDeps(db *gorm.DB, idem middleware.IdempotencyStore, workflo
 	if len(workflow) == 1 {
 		providers = workflow[0]
 	}
+	// 任务 19 §2.3：商务前置按开关决定（关=不校验合同/授信，与任务 13 之前一致）。
+	providers.Admission.BusinessBasisGate = admissionBusinessGate
 	// The transaction work validates selected, version-matched report evidence;
 	// no standalone read outside that transaction can authorize admission.
 	api.WireSupplyResourceWorkflow(&deps, state, configs, supplypg.GORMModelTxFromContext, report, appendSupplyOutbox, providers)
