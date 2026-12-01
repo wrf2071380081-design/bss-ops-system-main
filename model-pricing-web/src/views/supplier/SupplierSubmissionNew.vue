@@ -294,16 +294,29 @@ const rowGroups = computed(() => {
   }
   return [...map.values()];
 });
+/**
+ * 发测试前必须先把表单落库。
+ *
+ * 后端 batchTest 是从库里读行（store.TestRow）再发单的，模型名取 row.SupplierModelName；
+ * 只在「还没有 submission id」时保存，会让「改了模型名/配置组再点测试」继续打旧值
+ * （2026-12-01 实测：模型从 z-ai/glm-5.3-flash 改成 openai/gpt-6.2-sol，测试任务里仍是旧模型）。
+ * 而且提交申请受门禁约束，供应商会卡在「测不了也提交不了」。
+ *
+ * 2026-12-01 起：只要表单有未保存改动（dirty）就先保存，保证「改完立刻测试就按新值发单」。
+ * 注意 runBatch()（已无模板引用）里那套同样的判断是历史遗留，别再往那边加逻辑。
+ */
+async function ensureDraftSavedBeforeTest(): Promise<boolean> {
+  if (submissionID.value && !dirty.value) return true;
+  const saved = await saveDraft();
+  if (!saved || !submissionID.value) {
+    ElMessage.warning("请先补齐模型与准入配置组，保存草稿后再测试");
+    return false;
+  }
+  return true;
+}
 async function runConnectivity(groupID?: string) {
   if (testing.value) return;
-  // 新开的申报还没有 submission id，测试接口无从发起——先自动保存草稿。
-  if (!submissionID.value) {
-    const saved = await saveDraft();
-    if (!saved || !submissionID.value) {
-      ElMessage.warning("请先补齐模型与准入配置组，保存草稿后再测试");
-      return;
-    }
-  }
+  if (!(await ensureDraftSavedBeforeTest())) return;
   const id = submissionID.value;
   testing.value = true;
   try {
@@ -332,6 +345,9 @@ function blankRow(): EditableRow {
 }
 function snapshot() {
   // 凭据不参与脏检查：它是主体资源，改了也不影响「这份申报还没保存」的判断。
+  // standard_model_id / interface_model_id 必须参与：它们是发测试时算目标指纹的入参
+  // （后端 TargetFingerprint(standardModelID, supplierModelName, baseUrl, key)），
+  // 漏判就会出现「改了模型 → 判为未改动 → 不保存 → 测试仍打旧模型」。
   return JSON.stringify({ reason: reason.value, rows: rows.value.map(row => ({ id: row.id, interface_model_id: row.interface_model_id, standard_model_id: row.standard_model_id, coefficient: row.coefficient, participate_test: !!row.participate_test, test_config_group_id: row.test_config_group_id })) });
 }
 function rememberSaved() { savedBaseline.value = snapshot(); lifecycle.value = crypto.randomUUID(); }
