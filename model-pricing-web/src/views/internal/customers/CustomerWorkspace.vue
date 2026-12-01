@@ -651,6 +651,75 @@ function validateBeforeSubmit() {
 
 const submitting = ref(false);
 /**
+ * 新增客户（v0.2.3 原型「新增潜在客户」；规则 38/48 要求它与「新增供应商」同式同排，
+ * 置于客户列表页签行的右侧）。
+ *
+ * 2026-12-01：之前按走查手册 3.9a 的旧口径没做这个入口，客户管理页只能靠
+ * 「客户报价单 → 关联客户 → + 新建客户」顺带建档，与产品规则冲突。
+ * 权限与建档命令沿用原口径：同一个 POST /api/internal/customers。
+ */
+const customerDialog = ref(false);
+const creatingCustomer = ref(false);
+const customerFormError = ref("");
+const customerForm = reactive({
+  legalName: "",
+  subjectAttribute: "" as "" | "DOMESTIC" | "OVERSEAS",
+  contactName: "",
+  remark: "",
+});
+
+function openCreateCustomerDialog() {
+  customerForm.legalName = "";
+  customerForm.subjectAttribute = "";
+  customerForm.contactName = "";
+  customerForm.remark = "";
+  customerFormError.value = "";
+  customerDialog.value = true;
+}
+
+async function submitCreateCustomer() {
+  if (creatingCustomer.value) return;
+  customerFormError.value = "";
+  const legalName = customerForm.legalName.trim();
+  if (!legalName) { customerFormError.value = "请填写客户名称。"; return; }
+  if (!customerForm.subjectAttribute) {
+    customerFormError.value = "请选择商务主体属性（国内主体 / 海外主体）。"; return;
+  }
+  const operatorId = session.user?.staffId;
+  if (!operatorId) {
+    customerFormError.value = "当前登录身份缺少销售归属，无法新建客户；请改用正式内部账号。";
+    return;
+  }
+  creatingCustomer.value = true;
+  try {
+    const attribute = customerForm.subjectAttribute;
+    const profile = await customerDetailApi.createCustomer({
+      legal_name: legalName,
+      subject_type: "COMPANY",
+      subject_attribute: attribute,
+      region: attribute === "OVERSEAS" ? "OVERSEAS" : "CN",
+      settlement_currency: attribute === "OVERSEAS" ? "USD" : "CNY",
+      owner_sales_operator_id: Number(operatorId),
+      contact_name: customerForm.contactName.trim() || undefined,
+      remark: customerForm.remark.trim() || undefined,
+      reason: "新增潜在客户",
+    });
+    customerDialog.value = false;
+    ElMessage.success("客户已创建");
+    await router.push(`/internal/customers/${profile.id}`);
+  } catch (value) {
+    const candidates = subjectConflictsFrom(value);
+    if (candidates.length) {
+      const names = candidates.map(item => item.name || `#${item.id}`).join("、");
+      customerFormError.value = `已存在同名或同证件的客户档案（${names}），请到客户列表里直接使用。`;
+    } else {
+      customerFormError.value = message(value) || "客户创建失败，请重试。";
+    }
+  } finally {
+    creatingCustomer.value = false;
+  }
+}
+/**
  * 新客户先落档案再出报价：客户档案要销售归属（owner_sales_operator_id），取当前登录人。
  * 查重命中时后端回 400 + data.candidates，本函数打开候选出口并返回 null（不当失败处理）。
  */
@@ -1122,6 +1191,10 @@ onMounted(async () => {
       <div class="tabbar-left">
         <button class="tab" :class="{ active: activeTab === 'list' }" @click="activeTab = 'list'">客户列表</button>
         <button class="tab" :class="{ active: activeTab === 'quote' }" @click="activeTab = 'quote'">客户报价单</button>
+      <!-- 2026-12-01：按规则 38/48 补回「新增客户」，与「新增供应商」同式同排。 -->
+      <div class="tabbar-actions">
+        <el-button type="primary" :loading="creatingCustomer" @click="openCreateCustomerDialog">新增客户</el-button>
+      </div>
       </div>
       <!-- 2026-11-19：列表页顶部的「新建报价」已下线。报价统一从「客户报价单」页签发起，
            避免同一件事有两个入口、且这里的入口不带对应客户上下文容易建错。 -->
@@ -1648,6 +1721,32 @@ onMounted(async () => {
 
     <!-- 客户池查重命中：候选由后端给，选一条去它的客户档案继续办理 -->
     <SubjectDuplicateDialog v-model="duplicateOpen" pool="CUSTOMER" :message="duplicateMessage" :candidates="duplicateCandidates" @open="openDuplicateArchive" />
+    <!-- 新增客户（原型「新增潜在客户」）：客户名称 / 首次业务区域 / 商务主体属性 / 联系人 / 备注 -->
+    <el-dialog v-model="customerDialog" title="新增潜在客户" width="min(560px, 94vw)" :close-on-click-modal="false">
+      <el-alert v-if="customerFormError" :title="customerFormError" type="error" :closable="false" show-icon />
+      <el-form label-position="top" :disabled="creatingCustomer">
+        <el-form-item label="客户名称" required>
+          <el-input v-model="customerForm.legalName" maxlength="128" placeholder="填写客户名称" />
+        </el-form-item>
+        <el-form-item label="商务主体属性" required>
+          <el-select v-model="customerForm.subjectAttribute" placeholder="请选择（不预选）" style="width: 100%">
+            <el-option value="DOMESTIC" label="国内主体" />
+            <el-option value="OVERSEAS" label="海外主体" />
+          </el-select>
+          <small class="muted">首次业务区域与结算币种由主体属性派生：国内主体＝国内 / CNY，海外主体＝海外 / USD。</small>
+        </el-form-item>
+        <el-form-item label="联系人">
+          <el-input v-model="customerForm.contactName" maxlength="64" placeholder="选填" />
+        </el-form-item>
+        <el-form-item label="备注">
+          <el-input v-model="customerForm.remark" type="textarea" :rows="2" maxlength="500" show-word-limit placeholder="选填" />
+        </el-form-item>
+      </el-form>
+      <template #footer>
+        <el-button :disabled="creatingCustomer" @click="customerDialog = false">取消</el-button>
+        <el-button type="primary" :loading="creatingCustomer" @click="submitCreateCustomer">保存并查看</el-button>
+      </template>
+    </el-dialog>
   </section>
 </template>
 

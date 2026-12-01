@@ -86,7 +86,10 @@ type createCustomerBody struct {
 	SettlementCurrency   string `json:"settlement_currency"`
 	TaxRate              string `json:"tax_rate"`
 	OwnerSalesOperatorID int64  `json:"owner_sales_operator_id"`
-	PaymentType          string `json:"payment_type"`
+	// ContactName / Remark：原型「新增潜在客户」表单的联系人与备注（规则 38/48 的新增客户入口）。
+	ContactName string `json:"contact_name"`
+	Remark      string `json:"remark"`
+	PaymentType string `json:"payment_type"`
 	// 指针：区分「不传（默认 30）」与「传 0（非法）」。
 	BillingCycle *int   `json:"billing_cycle"`
 	Reason       string `json:"reason"`
@@ -128,6 +131,8 @@ func (h *CustomerRegistryHandler) CreateCustomer(c *gin.Context) {
 		SettlementCurrency:   body.SettlementCurrency,
 		TaxRate:              body.TaxRate,
 		OwnerSalesOperatorID: body.OwnerSalesOperatorID,
+		ContactName:          body.ContactName,
+		Remark:               body.Remark,
 		PaymentType:          body.PaymentType,
 		BillingCycle:         body.BillingCycle,
 		Reason:               body.Reason,

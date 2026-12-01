@@ -111,7 +111,11 @@ type CreateCustomerInput struct {
 	SettlementCurrency   string `json:"settlement_currency"`
 	TaxRate              string `json:"tax_rate"`
 	OwnerSalesOperatorID int64  `json:"owner_sales_operator_id"`
-	PaymentType          string `json:"payment_type"`
+	// ContactName / Remark 对应原型「新增潜在客户」表单的联系人与备注。
+	// 2026-12-01：客户管理页补「新增客户」入口（规则 38/48 要求），这两个字段随之可用。
+	ContactName string `json:"contact_name"`
+	Remark      string `json:"remark"`
+	PaymentType string `json:"payment_type"`
 	// BillingCycle 用指针：不传 → 默认 30；传 0 必须报错（0 天账期没有业务含义），
 	// 普通 int 无法区分「没传」与「传了 0」。
 	BillingCycle *int   `json:"billing_cycle"`
@@ -130,6 +134,9 @@ type CreateCustomerRecord struct {
 	SettlementCurrency   string
 	TaxRate              *string // nil = 未填写；否则已归一化到 4 位小数
 	OwnerSalesOperatorID int64
+	// ContactName / Remark 写入 customer_profile.contact_name / remark。
+	ContactName string
+	Remark      string
 	PaymentType          string
 	BillingCycle         int
 	VerificationStatus   string
@@ -479,6 +486,8 @@ func normalizeCreateInput(in CreateCustomerInput, operatorID int64, requestID st
 		SettlementCurrency:   currency,
 		TaxRate:              taxRate,
 		OwnerSalesOperatorID: in.OwnerSalesOperatorID,
+		ContactName:          strings.TrimSpace(in.ContactName),
+		Remark:              strings.TrimSpace(in.Remark),
 		PaymentType:          paymentType,
 		BillingCycle:         cycle,
 		VerificationStatus:   verificationVerified,

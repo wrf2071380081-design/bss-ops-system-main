@@ -133,8 +133,8 @@ RETURNING id`, s.table("legal_subject"))
 	//    subject_attribute 由上层校验并派生好区域/币种，这里只落库，不再做业务判断。
 	profileQuery := fmt.Sprintf(`
 INSERT INTO %s (subject_id, region, subject_attribute, settlement_currency, tax_rate, owner_sales_operator_id,
-                payment_type, billing_cycle, request_id, created_by, updated_by)
-VALUES ($1, $2, $3, $4, $5::numeric, $6, $7, $8, NULLIF($9, ''), $10, $10)
+                payment_type, billing_cycle, request_id, created_by, updated_by, contact_name, remark)
+VALUES ($1, $2, $3, $4, $5::numeric, $6, $7, $8, NULLIF($9, ''), $10, $10, NULLIF($11, ''), NULLIF($12, ''))
 RETURNING id, credit_limit::text, credit_used::text, status, contract_status, created_at, updated_at`,
 		s.table("customer_profile"))
 	profile := customer.CustomerProfile{
@@ -158,6 +158,7 @@ RETURNING id, credit_limit::text, credit_used::text, status, contract_status, cr
 	if err := tx.QueryRowContext(ctx, profileQuery,
 		subjectID, in.Region, in.SubjectAttribute, in.SettlementCurrency, nullableRegistryText(in.TaxRate),
 		in.OwnerSalesOperatorID, in.PaymentType, in.BillingCycle, in.RequestID, in.OperatorID,
+		in.ContactName, in.Remark,
 	).Scan(&profile.ID, &profile.CreditLimit, &profile.CreditUsed, &profile.Status,
 		&profile.ContractStatus, &profile.CreatedAt, &profile.UpdatedAt); err != nil {
 		return nil, mapCustomerRegistryError(err)

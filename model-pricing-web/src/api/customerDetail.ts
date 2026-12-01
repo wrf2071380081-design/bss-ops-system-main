@@ -235,6 +235,9 @@ export interface CreateCustomerPayload {
   /** 字符串小数（如 "0.06"）；不要传 number。 */
   tax_rate?: string;
   owner_sales_operator_id: number;
+  /** 联系人 / 备注：原型「新增潜在客户」表单字段（规则 38/48 的新增客户入口）。 */
+  contact_name?: string;
+  remark?: string;
   payment_type?: string;
   /** 不填就不传（传 0 会被后端判 400）。 */
   billing_cycle?: number;
