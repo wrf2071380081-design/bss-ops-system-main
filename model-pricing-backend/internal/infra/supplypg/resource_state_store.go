@@ -38,7 +38,11 @@ func NewResourceStateStore(schema string, log ResourceStateLogAppender) (*Resour
 
 const resourceRevisionAction = "RESOURCE_REVISION"
 
-var resourceControlAction = regexp.MustCompile(`^[A-Z][A-Z0-9_]{0,31}$`)
+// resourceControlAction 约束的是**控制快照里的 operation 字段**（after->>'operation'），
+// 不是 operation_log.action 列（那一列永远写 RESOURCE_REVISION，varchar(32)）。
+// 2026-12-01：口径放宽到 64 —— 「接入后补挂证据」的动作名 ATTACH_TEST_EVIDENCE_POST_ADMISSION
+// 有 35 个字符，按旧上限会被判非法、整笔 ErrReadContract（UAT22 U7 实测）。
+var resourceControlAction = regexp.MustCompile(`^[A-Z][A-Z0-9_]{0,63}$`)
 var resourceStoredCoefficient = regexp.MustCompile(`^(0|1)(\.[0-9]{1,4})?$`)
 
 type resourceControlData struct {
