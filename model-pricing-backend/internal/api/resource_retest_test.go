@@ -67,7 +67,10 @@ func TestInternalRetestUsesServerPlatformTargetAndCurrentOperator(t *testing.T) 
 			c.Next()
 		})
 		router.POST("/resources/:id/tests", (&submissionTestHandler{starter: starter, targets: targets}).start)
-		req := httptest.NewRequest("POST", "/resources/11/tests", strings.NewReader(`{"category":"stress"}`))
+		// 用 connectivity 而不是 stress：压测分支要求进程里已加载压测模板
+		// （StressTemplateParams），单测环境没有 → 会先 503「压测模板参数未加载」，
+		// 根本走不到本用例要断言的目标来源与办理人校验（2026-12-01 修）。
+		req := httptest.NewRequest("POST", "/resources/11/tests", strings.NewReader(`{"category":"connectivity"}`))
 		req.Header.Set("Content-Type", "application/json")
 		rec := httptest.NewRecorder()
 		router.ServeHTTP(rec, req)

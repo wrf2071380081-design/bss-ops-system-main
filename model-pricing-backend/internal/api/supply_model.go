@@ -147,8 +147,10 @@ func supplyHTTPError(c *gin.Context, err error) {
 	case errors.Is(err, supply.ErrReadContract):
 		// 任务 21：读契约错误（资源/档案数据与控制快照不一致等）不是服务端故障，
 		// 落到 default 会显示「系统错误」，把真正原因全盖住（任务 16/17/19 都因此多花时间）。
+		// 2026-12-01：文案补上「刷新后重试」——原来只说「请联系运营核对」，
+		// 供应商填错方向/币种这类自己能改的问题也被推给运营，显得没有下一步。
 		response.Error(c, apperr.New(apperr.ErrIdempotency.Code,
-			"资源或档案数据不满足一致性契约，请联系运营核对后重试", 409))
+			"资源或档案数据不满足一致性契约，请刷新后重试；若持续出现请联系运营核对", 409))
 	default:
 		response.Error(c, apperr.ErrSystem)
 	}

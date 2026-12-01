@@ -214,7 +214,9 @@ func TestF12CreditHTTPRejectsWriterReceiptWithWrongDirectionOrCurrency(t *testin
 			r := f12WriteRouter(writer)
 			body := `{"subject_type":"CUSTOMER","subject_id":"10","direction":"US_TO_CUSTOMER","amount":"500.00","currency":"CNY","document_name":"授信函","document_no":"C-10","file_id":"d07-file-11","expected_latest_version":"0","reason":"首次授信"}`
 			rec := supplyHTTPCall(r, "POST", "/api/internal/credits", body, tc.key, "trace")
-			if rec.Code != 500 || writer.credits != 1 || strings.Contains(rec.Body.String(), `"code":0`) {
+			// 任务 21 起 ErrReadContract 映射为 409（数据与契约不符，不是服务端故障）；
+			// 本用例要断言的是「没有被当成成功放行」，具体码跟着映射走（2026-12-01 同步）。
+			if rec.Code != 409 || writer.credits != 1 || strings.Contains(rec.Body.String(), `"code":0`) {
 				t.Fatalf("credit writer receipt with mismatched %s was returned as success: status=%d body=%s calls=%d", tc.name, rec.Code, rec.Body, writer.credits)
 			}
 		})

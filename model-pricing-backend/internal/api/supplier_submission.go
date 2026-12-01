@@ -482,7 +482,18 @@ func (h *supplierSubmissionHandler) submit(c *gin.Context) {
 		// ③ 提交门禁（2026-11-25 业务裁决）：必须所有模型连通性 PASS 才能申报。
 		//    之前是"提交后再自动测"，供应商不知道结果就提交了，领导那边看到一堆未通过。
 		//    现在改为：先在申报页点「连通性测试」，全绿才允许提交。
-		if blocked, err := h.unpassedConnectivityRows(ctx, supplierID, submissionID); err == nil && len(blocked) > 0 {
+		// 门禁算不出来时必须**失败**，不能放行：原写法是
+		// `if blocked, err := ...; err == nil && len(blocked) > 0`，
+		// err 非 nil 时整段 if 为假 → 直接往下走 → 没测通的模型进了审批。
+		// 门禁本身从「一条 SQL」变成「两次查询 + 指纹重算」后出错概率更高，
+		// fail-open 的代价更大，所以这里显式报错（2026-12-01 修）。
+		blocked, err := h.unpassedConnectivityRows(ctx, supplierID, submissionID)
+		if err != nil {
+			response.Error(c, apperr.New(apperr.ErrSystem.Code,
+				"无法校验连通性结果，请稍后重试", apperr.ErrSystem.Status))
+			return
+		}
+		if len(blocked) > 0 {
 			response.Error(c, apperr.New(apperr.ErrIdempotency.Code,
 				fmt.Sprintf("还有 %d 个模型未通过连通性测试（%s），请先完成连通性测试再提交",
 					len(blocked), strings.Join(blocked, "、")), 409))

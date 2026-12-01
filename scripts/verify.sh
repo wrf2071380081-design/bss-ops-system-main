@@ -23,8 +23,12 @@ FRONTEND="$REPO_ROOT/model-pricing-web"
 TSBUILD="$FRONTEND/node_modules/.tmp/vue-tsc.tsbuildinfo"
 
 fail=0
-# 已知既有失败用例（本次改动前就是红的，不计入本批结论）
-KNOWN_FAIL="TestInternalRetestUsesServerPlatformTargetAndCurrentOperator"
+# 已知既有失败用例（本次改动前就是红的，不计入本批结论）。
+# 2026-12-01：最后一条（TestInternalRetestUsesServerPlatformTargetAndCurrentOperator）
+# 已修好——它用 category=stress，而单测进程里没有压测模板，handler 先返回 503，
+# 根本走不到它要断言的目标来源与办理人校验；改成 connectivity 后即通过。
+# 白名单因此清空：门禁重新变成「有任何失败就算红」。
+KNOWN_FAIL=""
 step() { echo; echo "== $1"; }
 mark() { if [ "$1" -ne 0 ]; then echo "   ✗ 失败（退出码 $1）"; fail=1; else echo "   ✓ 通过"; fi; }
 

@@ -69,6 +69,25 @@ func seedSKU(t *testing.T, tx *gorm.DB, tag string) int64 {
 	t.Helper()
 	now := time.Now().UTC()
 
+	// cost_baseline.primary_supplier_id 有外键指向 supplier_profile(id)，
+	// 而 supplier_profile.subject_id 又指向 legal_subject(id) —— 是一条两级的链。
+	// 任务 19 清演示数据后这条链断了 → 插入基线报 23503 外键失败，
+	// 失败原因与本用例要验的约束（uk_cost_current / ex_cost_no_overlap）无关。
+	// 这里在事务里补一条**专用**主体与档案：
+	//   - legal_subject 用专用 id 900001，避免撞已有主体与 uk_supplier_subject；
+	//   - supplier_profile 固定用 id=1，正好对上用例里写死的 primary_supplier_id=1。
+	// 事务末尾回滚，不留业务行（2026-12-01 修）。
+	require.NoError(t, tx.Exec(`INSERT INTO legal_subject (id, subject_type, legal_name, verification_status, created_at, updated_at)
+		OVERRIDING SYSTEM VALUE
+		VALUES (900001, 'COMPANY', ?, 'VERIFIED', ?, ?)
+		ON CONFLICT (id) DO NOTHING`,
+		"6B4-测试主体-"+tag, now, now).Error, "seed legal_subject")
+	require.NoError(t, tx.Exec(`INSERT INTO supplier_profile (id, subject_id, channel_type, owner_procurement_operator_id, created_at, updated_at)
+		OVERRIDING SYSTEM VALUE
+		VALUES (1, 900001, 'DIRECT', 1, ?, ?)
+		ON CONFLICT (id) DO NOTHING`,
+		now, now).Error, "seed supplier_profile")
+
 	// model_family：vendor_id=1 来自 000003 种子；name 全局唯一由 vendor_id 决定。
 	// 用 ON CONFLICT 让重复跑同测试也过（不污染真实名字空间）。
 	var famID int64

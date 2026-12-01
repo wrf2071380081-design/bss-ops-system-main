@@ -148,7 +148,9 @@ func TestResourceReportHTTPRejectsMissingProviderAndMismatchedResource(t *testin
 	row.ResourceID = "99"
 	fake := &resourceReportReaderHTTPFake{page: &supply.ResourceReportPage{List: []supply.ResourceReportView{row}, Total: 1}, wrongResource: true}
 	mismatch := supplyHTTPCall(resourceReportHTTPRouter(supplyHTTPStaff(), fake), http.MethodGet, "/api/internal/resources/11/test-reports", "", "", "report-mismatch")
-	if mismatch.Code != http.StatusInternalServerError {
+	// 报告与请求的资源对不上 = 数据不满足契约，映射 409（任务 21 起；
+	// 本用例断言的是「没有被当成成功」，2026-12-01 同步具体码）。
+	if mismatch.Code != http.StatusConflict {
 		t.Fatalf("mismatched report resource returned %d: %s", mismatch.Code, mismatch.Body.String())
 	}
 }

@@ -131,7 +131,9 @@ func TestPlanExecutionHTTPRejectsInvalidInputMissingDependencyAndInconsistentRes
 	} {
 		executor := &planExecutionHTTPExecutor{result: result}
 		r, _ := planExecutionHTTPRouter(executor)
-		if rec := supplyHTTPCall(r, "POST", "/api/internal/plans/81/execute", planExecutionBody, "inconsistent", "trace"); rec.Code != 500 {
+		// 执行结果与请求不一致 = 数据不满足契约，映射 409（任务 21 起；
+		// 本用例断言的是「没有被当成成功」，2026-12-01 同步具体码）。
+		if rec := supplyHTTPCall(r, "POST", "/api/internal/plans/81/execute", planExecutionBody, "inconsistent", "trace"); rec.Code != 409 {
 			t.Fatalf("inconsistent result %d %s", rec.Code, rec.Body)
 		}
 	}
