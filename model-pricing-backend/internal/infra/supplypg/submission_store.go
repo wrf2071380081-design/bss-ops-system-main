@@ -115,7 +115,11 @@ func (r *SubmissionRowRecord) ApplyConfigGroup(group *TestConfigGroupCredential)
 	if r == nil || strings.TrimSpace(baseURL) == "" {
 		return
 	}
-	current := tpdomain.TargetFingerprint(r.StandardModelID, r.SupplierModelName, baseURL, apiKey)
+	// 协议选择（000087）也参与指纹：改了勾选或路径，目标就变了，旧结果必须失效。
+	// 这里用**组当前值**算，而发单时用的是组当时的协议——两者不等即 stale，
+	// 与「改 URL/Key 就失效」同一套机制，不新造状态。
+	signature := tpdomain.ProtocolSignature(group.Protocols)
+	current := tpdomain.TargetFingerprint(r.StandardModelID, r.SupplierModelName, baseURL, apiKey, signature)
 	r.TestBaseURL = baseURL
 	staleAgainst := func(jobFingerprint string) bool {
 		// 老任务可能没记录指纹：只有两边都有值且不等才算失效，不做无依据的误判。
@@ -430,7 +434,7 @@ VALUES ($1,$2,$3,'DRAFT',$4,1,now(),now()) RETURNING id`, supplierID, kind, regi
 	if err := writeSubmissionSnapshot(ctx, tx, s.table("submission"), s.table("supplier"), id, supplierID, region); err != nil {
 		return 0, err
 	}
-	if err := insertRows(ctx, tx, s.table("submission_row"), id, rows); err != nil {
+	if err := insertRows(ctx, tx, s.table("submission_row"), s.table("supplier_test_config_group"), id, rows); err != nil {
 		return 0, err
 	}
 	if err := tx.Commit(); err != nil {
@@ -464,7 +468,7 @@ WHERE id=$2 AND supplier_id=$3 AND status = ANY($5) AND revision=$4 RETURNING re
 	if err := s.ensureTargetsStableWhileTesting(ctx, tx, s.table("submission_row"), id, rows); err != nil {
 		return 0, err
 	}
-	if err := syncRows(ctx, tx, s.table("submission_row"), id, rows); err != nil {
+	if err := syncRows(ctx, tx, s.table("submission_row"), s.table("supplier_test_config_group"), id, rows); err != nil {
 		return 0, err
 	}
 	if err := tx.Commit(); err != nil {
@@ -639,7 +643,7 @@ func (s *SubmissionStore) ModelOptions(ctx context.Context, keyword string, page
 // 为什么不能"删了重插"：test_job_id / resource_id 挂在行 id 上，
 // 删掉重插会让已完成的测试结果全部丢失（前端流程是"先测再提交"，中途还会保存草稿）。
 // 另外 test_api_key 传空表示"沿用原值"——接口从不回传密钥，前端拿不到旧值。
-func syncRows(ctx context.Context, tx *sql.Tx, table string, submissionID int64, rows []SubmissionRowInput) error {
+func syncRows(ctx context.Context, tx *sql.Tx, table, groupTable string, submissionID int64, rows []SubmissionRowInput) error {
 	kept := make([]int64, 0, len(rows))
 	for _, row := range rows {
 		if row.ID > 0 {
@@ -652,7 +656,11 @@ WHERE id=$1 AND submission_id=$2`, row.ID, submissionID).Scan(&existingKey); err
 			if strings.TrimSpace(effectiveKey) == "" {
 				effectiveKey = existingKey // 前端不回传密钥：留空表示沿用
 			}
-			fingerprint := tpdomain.TargetFingerprint(row.StandardModelID, row.SupplierModelName, row.TestBaseURL, effectiveKey)
+			signature, err := groupProtocolSignature(ctx, tx, groupTable, row.TestConfigGroupID)
+			if err != nil {
+				return err
+			}
+			fingerprint := tpdomain.TargetFingerprint(row.StandardModelID, row.SupplierModelName, row.TestBaseURL, effectiveKey, signature)
 			result, err := tx.ExecContext(ctx, `UPDATE `+table+`
 SET standard_model_id=$3, supplier_model_name=$4, coefficient=$5::numeric,
     test_base_url=NULLIF($6,''), test_api_key_enc=COALESCE(NULLIF($7,''), test_api_key_enc),
@@ -677,7 +685,8 @@ WHERE id=$1 AND submission_id=$2`,
 (submission_id, standard_model_id, supplier_model_name, coefficient, test_base_url, test_api_key_enc, participate_test, row_status, test_fingerprint, test_config_group_id)
 VALUES ($1,$2,$3,$4::numeric,NULLIF($5,''),NULLIF($6,''),$8,'PENDING',$7,$9) RETURNING id`,
 			submissionID, row.StandardModelID, row.SupplierModelName, row.Coefficient, row.TestBaseURL, row.SealedAPIKey,
-			tpdomain.TargetFingerprint(row.StandardModelID, row.SupplierModelName, row.TestBaseURL, row.SealedAPIKey),
+			tpdomain.TargetFingerprint(row.StandardModelID, row.SupplierModelName, row.TestBaseURL, row.SealedAPIKey,
+				groupProtocolSignatureOrEmpty(ctx, tx, groupTable, row.TestConfigGroupID)),
 			row.ParticipateTest, nullableTestConfigGroupID(row.TestConfigGroupID)).Scan(&newID); err != nil {
 			return err
 		}
@@ -697,7 +706,7 @@ VALUES ($1,$2,$3,$4::numeric,NULLIF($5,''),NULLIF($6,''),$8,'PENDING',$7,$9) RET
 	return err
 }
 
-func insertRows(ctx context.Context, tx *sql.Tx, table string, submissionID int64, rows []SubmissionRowInput) error {
+func insertRows(ctx context.Context, tx *sql.Tx, table, groupTable string, submissionID int64, rows []SubmissionRowInput) error {
 	for _, row := range rows {
 		if _, err := tx.ExecContext(ctx, `INSERT INTO `+table+`
 (submission_id, standard_model_id, supplier_model_name, coefficient, test_base_url, test_api_key_enc, participate_test, row_status, test_config_group_id)
@@ -708,6 +717,36 @@ VALUES ($1,$2,$3,$4::numeric,NULLIF($5,''),NULLIF($6,''),$7,'PENDING',$8)`,
 		}
 	}
 	return nil
+}
+
+// groupProtocolSignature 取配置组的协议签名，供指纹使用。
+//
+// groupID 为空或组已不存在时返回 "default"（= 没选协议，走平台默认），
+// 而不是空串——空串会让「组查不到」和「签名算出来是空」在哈希里撞在一起。
+func groupProtocolSignature(ctx context.Context, tx *sql.Tx, groupTable string, groupID int64) (string, error) {
+	if groupID <= 0 {
+		return tpdomain.ProtocolSignatureEmpty, nil
+	}
+	var raw []byte
+	err := tx.QueryRowContext(ctx, `SELECT protocols FROM `+groupTable+` WHERE id = $1`, groupID).Scan(&raw)
+	if errors.Is(err, sql.ErrNoRows) {
+		return tpdomain.ProtocolSignatureEmpty, nil
+	}
+	if err != nil {
+		return "", err
+	}
+	items, _ := decodeTestConfigProtocols(raw)
+	return tpdomain.ProtocolSignature(items), nil
+}
+
+// groupProtocolSignatureOrEmpty 是 groupProtocolSignature 的「吞错」版本，
+// 只给既有的 insertRows 用（那里本来就不返回错误给行级指纹，保持签名不变）。
+func groupProtocolSignatureOrEmpty(ctx context.Context, tx *sql.Tx, groupTable string, groupID int64) string {
+	signature, err := groupProtocolSignature(ctx, tx, groupTable, groupID)
+	if err != nil {
+		return tpdomain.ProtocolSignatureEmpty
+	}
+	return signature
 }
 
 func nullableString(value sql.NullString) *string {
@@ -751,14 +790,17 @@ type TestRow struct {
 	TestConfigGroupID      int64
 	TestConfigGroupName    string
 	TestConfigGroupEnabled bool
-	Coefficient            string
-	Region                 string
-	SupplierID             int64
-	SupplierName           string
-	TestFingerprint        string
-	ResourceID             *int64
-	TestJobID              *int64
-	StressJobID            *int64
+	// EffectiveProtocols 是该行所挂配置组选中的接口协议（000087）。
+	// 发单时按它拼 params.probes；空 = 不传 probes，沿用平台默认。
+	EffectiveProtocols []tpdomain.Protocol
+	Coefficient        string
+	Region             string
+	SupplierID         int64
+	SupplierName       string
+	TestFingerprint    string
+	ResourceID         *int64
+	TestJobID          *int64
+	StressJobID        *int64
 	// 下面几组用于判断「能否跳过重测」：状态 + 发单时指纹 + 有没有报告。
 	TestJobStatus        string
 	TestJobFingerprint   string
@@ -775,6 +817,7 @@ type TestRow struct {
 func (s *SubmissionStore) TestRow(ctx context.Context, supplierID, submissionID, rowID int64) (*TestRow, error) {
 	var item TestRow
 	var resourceID, jobID, stressJobID sql.NullInt64
+	var protocols []byte
 	err := s.db.QueryRowContext(ctx, `
 SELECT r.id, r.submission_id, r.standard_model_id, COALESCE(m.official_id,''), r.supplier_model_name, r.participate_test, COALESCE(r.test_base_url,''),
        COALESCE(r.test_api_key_enc,''), r.coefficient::text, sub.region, sub.supplier_id, sp.name,
@@ -784,7 +827,7 @@ SELECT r.id, r.submission_id, r.standard_model_id, COALESCE(m.official_id,''), r
 		COALESCE(sj.status,''), COALESCE(sj.target_fingerprint,''),
 		COALESCE((SELECT tr.verdict FROM `+s.table("test_report")+` tr WHERE tr.test_job_id = sj.id ORDER BY tr.id DESC LIMIT 1),''),
 		COALESCE(g.base_url,''), COALESCE(g.api_key_enc,''),
-		COALESCE(g.id,0), COALESCE(g.name,''), COALESCE(g.enabled,false),
+		COALESCE(g.id,0), COALESCE(g.name,''), COALESCE(g.enabled,false), COALESCE(g.protocols,'[]'::jsonb),
 		EXISTS(SELECT 1 FROM `+s.table("test_report")+` tr WHERE tr.test_job_id = cj.id),
 		EXISTS(SELECT 1 FROM `+s.table("test_report")+` tr WHERE tr.test_job_id = sj.id)
 FROM `+s.table("submission_row")+` r
@@ -801,7 +844,7 @@ WHERE r.id=$1 AND r.submission_id=$2 AND sub.supplier_id=$3`, rowID, submissionI
 			&item.TestJobStatus, &item.TestJobFingerprint, &item.TestJobVerdict,
 			&item.StressJobStatus, &item.StressJobFingerprint, &item.StressJobVerdict,
 			&item.EffectiveBaseURL, &item.EffectiveAPIKey,
-			&item.TestConfigGroupID, &item.TestConfigGroupName, &item.TestConfigGroupEnabled,
+			&item.TestConfigGroupID, &item.TestConfigGroupName, &item.TestConfigGroupEnabled, &protocols,
 			&item.TestJobHasReport, &item.StressJobHasReport)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, supply.ErrNotFound
@@ -817,6 +860,9 @@ WHERE r.id=$1 AND r.submission_id=$2 AND sub.supplier_id=$3`, rowID, submissionI
 	}
 	if stressJobID.Valid {
 		item.StressJobID = &stressJobID.Int64
+	}
+	if item.EffectiveProtocols, err = decodeTestConfigProtocols(protocols); err != nil {
+		return nil, err
 	}
 	return &item, nil
 }
@@ -1265,6 +1311,11 @@ WHERE id = $1 AND COALESCE(connectivity_status,'') <> 'PASS'`, rowID, strings.Tr
 }
 
 // RowsNotPassedConnectivity 返回本次申报中连通性尚未通过的模型名。
+//
+// ⚠️ 它只看 connectivity_status 列，**不知道测试目标是否已变更**（改协议/URL/Key/换组）。
+// 因此**不要再用它做提交门禁**：任务 23 V4 实测过，改协议后页面已显示「已失效」，
+// 这一列仍是 PASS，提交照样放行。提交门禁现在走 api 层的 unpassedConnectivityRows
+// （同一套指纹口径，页面判失效与门禁判能不能提交是同一个结论）。
 // 提交门禁用它：只有全部 PASS 才允许申报（2026-11-25 业务裁决）。
 func (s *SubmissionStore) RowsNotPassedConnectivity(ctx context.Context, submissionID int64) ([]string, error) {
 	rows, err := s.db.QueryContext(ctx, `SELECT supplier_model_name FROM `+s.table("submission_row")+`

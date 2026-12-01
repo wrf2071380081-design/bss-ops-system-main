@@ -35,12 +35,12 @@ import (
 // Deps 是路由装配所需的全部依赖。
 type Deps struct {
 	CatalogBusiness *CatalogBusinessStore
-	Config        *config.Config
-	Log           *zap.Logger
-	Health        Pinger
-	AuthService   *auth.Service
-	SessionReader auth.SessionReader
-	IdemStore     middleware.IdempotencyStore
+	Config          *config.Config
+	Log             *zap.Logger
+	Health          Pinger
+	AuthService     *auth.Service
+	SessionReader   auth.SessionReader
+	IdemStore       middleware.IdempotencyStore
 	// SupplyRoutes contains A-owned handlers assembled over the current schema.
 	// It stays nil in environments where the A module is not configured.
 	SupplyRoutes *SupplyDeps
@@ -66,21 +66,25 @@ type Deps struct {
 	SupplierModels *SupplierModelService
 	// ResourceTestTargets 供内部复测（T-10）读取资源自身测试目标。
 	ResourceTestTargets ResourceTestTargetLoader
-	ModelSvc            *model.Service
-	SupplierSvc         *supplier.Service
-	SupplierProfileSvc  *supplier.ProfileService
-	SupplierQuoteSvc    *supplier.QuoteService
-	SupplierImportSvc   *supplier.ImportService
-	QuoteApproveSvc     *supplier.ApproveService
-	QuoteLifecycleSvc   *supplier.LifecycleService
-	CostReadSvc         *cost.ReadService
-	CostParamSvc        *cost.ParamService
-	CostLockSvc         *cost.LockService
-	CostCompareSvc      *cost.CompareService
-	PriceSyncSvc        *price.SyncService
-	PriceConfirmSvc     *price.ConfirmService
-	PricingSvc          *pricing.PricingService
-	PricingPublishSvc   *pricing.PublishService
+	// ProtocolCatalog 是接口协议目录（000087，任务 23）：运行时从平台拉取 + 缓存，
+	// 平台不可达时降级成内置 12 项（stale=true），接口仍返回 200。
+	// nil 时协议目录路由不注册（同既有纪律：没接能力就不暴露）。
+	ProtocolCatalog    ProtocolCatalogPort
+	ModelSvc           *model.Service
+	SupplierSvc        *supplier.Service
+	SupplierProfileSvc *supplier.ProfileService
+	SupplierQuoteSvc   *supplier.QuoteService
+	SupplierImportSvc  *supplier.ImportService
+	QuoteApproveSvc    *supplier.ApproveService
+	QuoteLifecycleSvc  *supplier.LifecycleService
+	CostReadSvc        *cost.ReadService
+	CostParamSvc       *cost.ParamService
+	CostLockSvc        *cost.LockService
+	CostCompareSvc     *cost.CompareService
+	PriceSyncSvc       *price.SyncService
+	PriceConfirmSvc    *price.ConfirmService
+	PricingSvc         *pricing.PricingService
+	PricingPublishSvc  *pricing.PublishService
 	// 阶段 8b-2：涨价传导决策队列（08-pricing.md §5）。
 	PricingUpconductionSvc *pricing.UpconductionService
 	// 阶段 9a：客户域（09-customer-quote.md §1/§2）。

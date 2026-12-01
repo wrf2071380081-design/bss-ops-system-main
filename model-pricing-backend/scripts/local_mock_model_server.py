@@ -7,6 +7,11 @@
 
     GET  /v1/models            → 200 {"data":[{"id":"deepseek-v3",...}]}
     POST /v1/chat/completions  → 200 {"choices":[...],"usage":{"prompt_tokens":..,"completion_tokens":..}}
+    POST /v1/responses         → 200（OpenAI Responses 形状，供协议探测第 2 条用）
+    POST /v1/messages          → **403**（刻意模拟任务 23 报障里的中转站：
+                                  "This group does not allow /v1/messages dispatch"。
+                                  这样「只勾 anthropic-messages → 1 行、真实 403」
+                                  才是真跑出来的结论，不是被过滤出来的）
 
 它返回固定内容（echo），所以：
 - 连通性测试通过 = 「这个地址真的可达且按 OpenAI 协议应答」，**不是**「某个厂商的模型真的可用」；
@@ -50,7 +55,20 @@ class Handler(BaseHTTPRequestHandler):
             req = json.loads(raw or b"{}")
         except Exception:
             req = {}
-        if self.path.split("?")[0].rstrip("/") not in ("/v1/chat/completions", "/chat/completions"):
+        path = self.path.split("?")[0].rstrip("/")
+        if path in ("/v1/messages", "/messages"):
+            # 模拟纯 OpenAI 中转站：不给 /v1/messages 放行（任务 23 的真实报障形态）。
+            self._json({"type": "permission_error",
+                        "message": "This group does not allow /v1/messages dispatch"}, 403)
+            return
+        if path in ("/v1/responses", "/responses"):
+            self._json({"id": "resp-local-%d" % int(time.time() * 1000), "object": "response",
+                        "status": "completed", "model": req.get("model") or MODEL,
+                        "output": [{"type": "message", "role": "assistant",
+                                    "content": [{"type": "output_text", "text": "pong"}]}],
+                        "usage": {"input_tokens": 4, "output_tokens": 1}})
+            return
+        if path not in ("/v1/chat/completions", "/chat/completions"):
             self._json({"error": {"message": "not found"}}, 404)
             return
         prompt = ""

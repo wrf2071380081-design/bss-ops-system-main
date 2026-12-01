@@ -29,7 +29,10 @@ type testPlatformRuntime struct {
 	// Receiver 处理平台终态回调；未配置 webhook secret 时为空（只靠轮询）。
 	Receiver *tpinfra.Receiver
 	// Store 供内部复测读取资源测试目标（T-10）。
-	Store                           *supplypg.TestPlatformStore
+	Store *supplypg.TestPlatformStore
+	// Protocols 是接口协议目录（000087，任务 23）：运行时拉取 + 10 分钟缓存，
+	// 平台不可达时降级成内置 12 项。永远非 nil —— 路由据此注册。
+	Protocols                       *tpinfra.ProtocolCatalog
 	InternalBaseURL, InternalAPIKey string
 	// InternalModel 覆盖内部补测传给平台的模型名（平台要求 vendor/model）；空则用 official_id。
 	InternalModel string
@@ -71,10 +74,13 @@ func (r resourceTestTargets) TestTarget(ctx context.Context, actorID, resourceID
 	return &api.ResourceTestTarget{
 		Model: modelName, BaseURL: baseURL, SealedAPIKey: apiKey,
 		// 指纹入参与供应商侧（supplier_submission.go 的 startRowTest）逐字一致：
-		// (standard_model_id, 供应商接口模型名, base_url, api_key)。差一个字符，pair() 就判 invalid。
-		TargetFingerprint: testplatform.TargetFingerprint(modelID, fingerprintModel, baseURL, apiKey),
-		SupplierID:        target.SupplierID, SupplierName: target.SupplierName,
+		// (standard_model_id, 供应商接口模型名, base_url, api_key, 协议签名)。
+		// 差一个字符——包括协议签名少了一项——pair() 就判 invalid（任务 21 踩过一次）。
+		TargetFingerprint: testplatform.TargetFingerprint(modelID, fingerprintModel, baseURL, apiKey,
+			testplatform.ProtocolSignature(target.Protocols)),
+		SupplierID: target.SupplierID, SupplierName: target.SupplierName,
 		TargetSource: source,
+		Protocols:    target.Protocols,
 	}, nil
 }
 
@@ -131,7 +137,15 @@ func newTestPlatformRuntime(cfg *config.Config, db *gorm.DB, log *zap.Logger) (*
 	} else {
 		store = store.WithResourceState(state)
 	}
-	runtime := &testPlatformRuntime{Reader: reader, Store: store, InternalBaseURL: strings.TrimSpace(cfg.TestPlatform.InternalBaseURL), InternalAPIKey: cfg.TestPlatform.InternalAPIKey, InternalModel: strings.TrimSpace(cfg.TestPlatform.InternalModel)}
+	runtime := &testPlatformRuntime{
+		Reader: reader, Store: store,
+		// 默认就是"平台不可用"的形态：一直返回内置 12 项 + stale=true（接口仍 200）。
+		// 真的连上平台之后下面会换成一个带 client 的目录。
+		Protocols:       tpinfra.NewProtocolCatalog(nil, tpinfra.DefaultProtocolCacheTTL),
+		InternalBaseURL: strings.TrimSpace(cfg.TestPlatform.InternalBaseURL),
+		InternalAPIKey:  cfg.TestPlatform.InternalAPIKey,
+		InternalModel:   strings.TrimSpace(cfg.TestPlatform.InternalModel),
+	}
 	if !cfg.TestPlatform.Enable {
 		log.Info("test platform disabled by config, report reader only")
 		return runtime, nil
@@ -151,6 +165,14 @@ func newTestPlatformRuntime(cfg *config.Config, db *gorm.DB, log *zap.Logger) (*
 		return nil, err
 	}
 	runtime.Service = service
+	// 协议目录跟着出站一起启用：同一份 base_url/token，不额外配一套。
+	if catalogClient, catalogErr := tpinfra.New(tpinfra.Config{
+		BaseURL: cfg.TestPlatform.BaseURL,
+		Token:   cfg.TestPlatform.Token,
+		Timeout: cfg.TestPlatform.Timeout,
+	}); catalogErr == nil {
+		runtime.Protocols = tpinfra.NewProtocolCatalog(catalogClient, tpinfra.DefaultProtocolCacheTTL)
+	}
 	log.Info("test platform outbound enabled", zap.String("base_url", cfg.TestPlatform.BaseURL))
 	receiver, err := tpinfra.NewReceiver(cfg.TestPlatform.WebhookSecret, service, time.Now)
 	if err != nil {
@@ -160,6 +182,16 @@ func newTestPlatformRuntime(cfg *config.Config, db *gorm.DB, log *zap.Logger) (*
 	runtime.Receiver = receiver
 	log.Info("test platform callback enabled")
 	return runtime, nil
+}
+
+// protocolCatalog 把协议目录转成 api 侧端口（nil 安全）。
+//
+// 未装配测试平台时返回 nil，协议目录路由就不注册——与「没接能力就不暴露」一致。
+func protocolCatalog(runtime *testPlatformRuntime) api.ProtocolCatalogPort {
+	if runtime == nil || runtime.Protocols == nil {
+		return nil
+	}
+	return runtime.Protocols
 }
 
 // testTargets 把运行期对象转成接口值（nil 安全）。

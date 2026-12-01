@@ -131,37 +131,45 @@ WHERE r.id=$1`, resourceID).Scan(&result.Model, &result.SupplierName)
 	if err != nil {
 		return nil, err
 	}
-	// 目标凭据：优先申报行快照（与行指纹同源），其次配置组当前值。
-	var rowBase, rowKey, groupBase, groupKey string
-	var groupID int64
-	err = tx.QueryRowContext(ctx, `SELECT COALESCE(sr.test_base_url,''), COALESCE(sr.test_api_key_enc,''),
-       COALESCE(sr.test_config_group_id,0), COALESCE(g.base_url,''), COALESCE(g.api_key_enc,'')
-FROM `+s.table("submission_row")+` sr
-LEFT JOIN `+s.table("supplier_test_config_group")+` g ON g.id = sr.test_config_group_id
-WHERE sr.resource_id=$1 ORDER BY sr.id DESC LIMIT 1`, resourceID).
-		Scan(&rowBase, &rowKey, &groupID, &groupBase, &groupKey)
-	if err != nil && !errors.Is(err, sql.ErrNoRows) {
-		return nil, err
-	}
-	result.BaseURL, result.SealedAPIKey = CredentialForTest(&SupplierTestCredential{BaseURL: rowBase, APIKey: rowKey})
-	result.TargetSource = TargetSourceRowSnapshot
-	if strings.TrimSpace(result.BaseURL) == "" || strings.TrimSpace(result.SealedAPIKey) == "" {
-		// 行快照缺失（历史行 / 手工登记）：退回配置组当前值，并把结果同步回行，
-		// 否则这次跑的指纹与行上的不一致，成对证据又会判 invalid（任务 21 §2.2）。
-		base, key := CredentialForTest(&SupplierTestCredential{BaseURL: groupBase, APIKey: groupKey})
-		if strings.TrimSpace(base) != "" && strings.TrimSpace(key) != "" {
-			result.BaseURL, result.SealedAPIKey = base, key
-			result.TargetSource = TargetSourceConfigGroup
-			if groupID > 0 {
-				fp := tpdomain.TargetFingerprint(atoi64(standardModelID), result.Model, base, key)
-				if err := s.syncRowTargetSnapshot(ctx, tx, originRow.Int64, base, key, fp); err != nil {
-					return nil, err
-				}
-			}
-		} else {
-			result.TargetSource = TargetSourceOperatorFallback
-		}
-	}
+	// 目标凭据：优先申报行快照（与行指纹同源），其次配置组当前值。
+	var rowBase, rowKey, groupBase, groupKey string
+	var groupID int64
+	var groupProtocols []byte
+	err = tx.QueryRowContext(ctx, `SELECT COALESCE(sr.test_base_url,''), COALESCE(sr.test_api_key_enc,''),
+       COALESCE(sr.test_config_group_id,0), COALESCE(g.base_url,''), COALESCE(g.api_key_enc,''),
+       COALESCE(g.protocols,'[]'::jsonb)
+FROM `+s.table("submission_row")+` sr
+LEFT JOIN `+s.table("supplier_test_config_group")+` g ON g.id = sr.test_config_group_id
+WHERE sr.resource_id=$1 ORDER BY sr.id DESC LIMIT 1`, resourceID).
+		Scan(&rowBase, &rowKey, &groupID, &groupBase, &groupKey, &groupProtocols)
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return nil, err
+	}
+	// 协议选择（000087）必须与供应商侧同源，否则内部补测发出的 probes 与行指纹对不上，
+	// 成对证据又会被判 invalid（任务 21 踩过一次"目标不同源"）。三档口径见文件头。
+	if result.Protocols, err = decodeTestConfigProtocols(groupProtocols); err != nil {
+		return nil, err
+	}
+	result.BaseURL, result.SealedAPIKey = CredentialForTest(&SupplierTestCredential{BaseURL: rowBase, APIKey: rowKey})
+	result.TargetSource = TargetSourceRowSnapshot
+	if strings.TrimSpace(result.BaseURL) == "" || strings.TrimSpace(result.SealedAPIKey) == "" {
+		// 行快照缺失（历史行 / 手工登记）：退回配置组当前值，并把结果同步回行，
+		// 否则这次跑的指纹与行上的不一致，成对证据又会判 invalid（任务 21 §2.2）。
+		base, key := CredentialForTest(&SupplierTestCredential{BaseURL: groupBase, APIKey: groupKey})
+		if strings.TrimSpace(base) != "" && strings.TrimSpace(key) != "" {
+			result.BaseURL, result.SealedAPIKey = base, key
+			result.TargetSource = TargetSourceConfigGroup
+			if groupID > 0 {
+				fp := tpdomain.TargetFingerprint(atoi64(standardModelID), result.Model, base, key,
+					tpdomain.ProtocolSignature(result.Protocols))
+				if err := s.syncRowTargetSnapshot(ctx, tx, originRow.Int64, base, key, fp); err != nil {
+					return nil, err
+				}
+			}
+		} else {
+			result.TargetSource = TargetSourceOperatorFallback
+		}
+	}
 	if result.Model == "" {
 		return nil, supply.ErrDependencyUnavailable
 	}

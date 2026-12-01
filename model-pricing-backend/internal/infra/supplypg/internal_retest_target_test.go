@@ -71,7 +71,7 @@ func TestInternalRetestUsesSupplierTarget(t *testing.T) {
 	}
 
 	// 申报行快照 = 供应商申报时的 URL/Key；指纹用供应商侧同一套入参算。
-	want := tpdomain.TargetFingerprint(modelID, "deepseek-v3", baseURL, apiKey)
+	want := tpdomain.TargetFingerprint(modelID, "deepseek-v3", baseURL, apiKey, tpdomain.ProtocolSignatureEmpty)
 	if _, err := db.ExecContext(ctx, `INSERT INTO `+schema+`.submission_row
 (id,submission_id,standard_model_id,supplier_model_name,coefficient,row_status,resource_id,test_config_group_id,
  test_base_url,test_api_key_enc,test_fingerprint,connectivity_fingerprint)
@@ -95,7 +95,7 @@ func TestInternalRetestUsesSupplierTarget(t *testing.T) {
 	if target.BaseURL != baseURL || target.SealedAPIKey != apiKey {
 		t.Fatalf("目标凭据应取自申报行快照，实际 %q / %q", target.BaseURL, target.SealedAPIKey)
 	}
-	got := tpdomain.TargetFingerprint(modelID, target.Model, target.BaseURL, target.SealedAPIKey)
+	got := tpdomain.TargetFingerprint(modelID, target.Model, target.BaseURL, target.SealedAPIKey, tpdomain.ProtocolSignature(target.Protocols))
 	if got != want {
 		t.Fatalf("内部补测指纹必须与申报行同源：want %s got %s", want, got)
 	}
@@ -117,7 +117,7 @@ WHERE id=9911`); err != nil {
 	if err := db.QueryRowContext(ctx, `SELECT COALESCE(test_fingerprint,'') FROM `+schema+`.submission_row WHERE id=9911`).Scan(&synced); err != nil {
 		t.Fatal(err)
 	}
-	wantSynced := tpdomain.TargetFingerprint(modelID, fallback.Model, fallback.BaseURL, fallback.SealedAPIKey)
+	wantSynced := tpdomain.TargetFingerprint(modelID, fallback.Model, fallback.BaseURL, fallback.SealedAPIKey, tpdomain.ProtocolSignatureEmpty)
 	if synced != wantSynced {
 		t.Fatalf("配置组回退时必须同步行指纹：want %s got %s", wantSynced, synced)
 	}

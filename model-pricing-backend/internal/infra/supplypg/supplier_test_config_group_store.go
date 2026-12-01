@@ -3,6 +3,7 @@ package supplypg
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"strings"
 	"time"
@@ -44,6 +45,9 @@ type TestConfigGroup struct {
 	Enabled    bool
 	SortOrder  int
 	UpdatedAt  time.Time
+	// Protocols 是该组选中的接口协议（000087，任务 23）。
+	// 空 = 未选择 → 发单时不传 probes，沿用平台默认；**空不等于全选**。
+	Protocols []tpdomain.Protocol
 }
 
 // TestConfigGroupCredential 仅供内部发单/算指纹使用，**不要**把它序列化出去。
@@ -59,6 +63,8 @@ type TestConfigGroupPatch struct {
 	// APIKey 三态：nil = 不改；指针指向空串 = 显式清空；其它 = 覆盖。
 	APIKey  *string
 	Enabled *bool
+	// Protocols 三态：nil = 不改；指向空切片 = 显式清空（回到平台默认）；其它 = 覆盖。
+	Protocols *[]tpdomain.Protocol
 }
 
 // TestConfigGroupStore 配置组持久化。
@@ -77,18 +83,49 @@ func NewTestConfigGroupStore(db *sql.DB, schema string) (*TestConfigGroupStore, 
 
 func (s *TestConfigGroupStore) table(name string) string { return s.schema + "." + name }
 
-const testConfigGroupColumns = `id, supplier_id, name, base_url, api_key_enc IS NOT NULL, enabled, sort_order, updated_at`
+const testConfigGroupColumns = `id, supplier_id, name, base_url, api_key_enc IS NOT NULL, enabled, sort_order, updated_at, protocols`
 
 func scanTestConfigGroup(row interface{ Scan(...any) error }) (*TestConfigGroup, error) {
 	var group TestConfigGroup
+	var protocols []byte
 	if err := row.Scan(&group.ID, &group.SupplierID, &group.Name, &group.BaseURL,
-		&group.HasAPIKey, &group.Enabled, &group.SortOrder, &group.UpdatedAt); err != nil {
+		&group.HasAPIKey, &group.Enabled, &group.SortOrder, &group.UpdatedAt, &protocols); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return nil, ErrTestConfigGroupNotFound
 		}
 		return nil, err
 	}
+	items, err := decodeTestConfigProtocols(protocols)
+	if err != nil {
+		return nil, err
+	}
+	group.Protocols = items
 	return &group, nil
+}
+
+// decodeTestConfigProtocols 解析 protocols 列。
+//
+// 坏数据不让整条读路径失败：这一列只影响"探哪几条协议"，解析失败就等于没选
+// （回落平台默认），比让配置组列表整页 500 好得多。真正的写入校验在 API 层。
+func decodeTestConfigProtocols(raw []byte) ([]tpdomain.Protocol, error) {
+	if len(raw) == 0 {
+		return nil, nil
+	}
+	var items []tpdomain.Protocol
+	if err := json.Unmarshal(raw, &items); err != nil {
+		return nil, nil
+	}
+	return items, nil
+}
+
+// encodeTestConfigProtocols 把协议选择写成 jsonb 入参。
+// 归一化（去空白 + 按 id 排序）在这里做，保证入库顺序稳定、指纹可复现。
+func encodeTestConfigProtocols(protocols []tpdomain.Protocol) ([]byte, error) {
+	items := tpdomain.NormalizeProtocols(protocols)
+	if len(items) == 0 {
+		return []byte("[]"), nil
+	}
+	return json.Marshal(items)
 }
 
 // List 列出主体的全部组（含已停用，前端要能展示并重新启用）。
@@ -130,8 +167,12 @@ FROM `+s.table("supplier_test_config_group")+` WHERE supplier_id = $1 ORDER BY s
 	out := make(map[int64]TestConfigGroupCredential, 4)
 	for rows.Next() {
 		var item TestConfigGroupCredential
+		var protocols []byte
 		if err := rows.Scan(&item.ID, &item.SupplierID, &item.Name, &item.BaseURL, &item.HasAPIKey,
-			&item.Enabled, &item.SortOrder, &item.UpdatedAt, &item.APIKey); err != nil {
+			&item.Enabled, &item.SortOrder, &item.UpdatedAt, &protocols, &item.APIKey); err != nil {
+			return nil, err
+		}
+		if item.Protocols, err = decodeTestConfigProtocols(protocols); err != nil {
 			return nil, err
 		}
 		out[item.ID] = item
@@ -140,7 +181,7 @@ FROM `+s.table("supplier_test_config_group")+` WHERE supplier_id = $1 ORDER BY s
 }
 
 // Create 新建一组。名称重复返回 ErrTestConfigGroupNameTaken（API 映射 409）。
-func (s *TestConfigGroupStore) Create(ctx context.Context, supplierID int64, name, baseURL string, apiKey *string, updatedBy int64) (*TestConfigGroup, error) {
+func (s *TestConfigGroupStore) Create(ctx context.Context, supplierID int64, name, baseURL string, apiKey *string, protocols []tpdomain.Protocol, updatedBy int64) (*TestConfigGroup, error) {
 	if supplierID <= 0 {
 		return nil, ErrTestConfigGroupNotFound
 	}
@@ -151,11 +192,15 @@ func (s *TestConfigGroupStore) Create(ctx context.Context, supplierID int64, nam
 		supplierID).Scan(&next); err != nil {
 		return nil, err
 	}
+	encoded, err := encodeTestConfigProtocols(protocols)
+	if err != nil {
+		return nil, err
+	}
 	row := s.db.QueryRowContext(ctx, `INSERT INTO `+s.table("supplier_test_config_group")+`
-(supplier_id, name, base_url, api_key_enc, sort_order, updated_by)
-VALUES ($1,$2,$3,NULLIF($4,''),$5,$6)
+(supplier_id, name, base_url, api_key_enc, sort_order, updated_by, protocols)
+VALUES ($1,$2,$3,NULLIF($4,''),$5,$6,$7::jsonb)
 RETURNING `+testConfigGroupColumns,
-		supplierID, strings.TrimSpace(name), strings.TrimSpace(baseURL), strings.TrimSpace(stringOrEmpty(apiKey)), next, updatedBy)
+		supplierID, strings.TrimSpace(name), strings.TrimSpace(baseURL), strings.TrimSpace(stringOrEmpty(apiKey)), next, updatedBy, string(encoded))
 	group, err := scanTestConfigGroup(row)
 	if err != nil {
 		if isTestConfigGroupNameConflict(err) {
@@ -193,6 +238,17 @@ func (s *TestConfigGroupStore) Update(ctx context.Context, supplierID, id int64,
 	if patch.Enabled != nil {
 		add("enabled", *patch.Enabled)
 	}
+	if patch.Protocols != nil {
+		encoded, encodeErr := encodeTestConfigProtocols(*patch.Protocols)
+		if encodeErr != nil {
+			return nil, encodeErr
+		}
+		// 不用 add()：它会拼成 `protocols::jsonb = $n`，SET 左边不允许带类型转换。
+		// 也不能把 "::jsonb" 塞进值里——那会变成 $n = `[...]::jsonb`，
+		// PG 直接 22P02 invalid input syntax for type json（2026-12-01 实测 PATCH 500）。
+		args = append(args, string(encoded))
+		sets = append(sets, "protocols = $"+itoa(len(args))+"::jsonb")
+	}
 	query := `UPDATE ` + s.table("supplier_test_config_group") + ` SET ` + strings.Join(sets, ", ") +
 		` WHERE id = $1 AND supplier_id = $2 RETURNING ` + testConfigGroupColumns
 	group, err := scanTestConfigGroup(s.db.QueryRowContext(ctx, query, args...))
@@ -229,14 +285,18 @@ func (s *TestConfigGroupStore) GetForTest(ctx context.Context, supplierID, id in
 		return nil, ErrTestConfigGroupNotFound
 	}
 	var item TestConfigGroupCredential
+	var protocols []byte
 	err := s.db.QueryRowContext(ctx, `SELECT `+testConfigGroupColumns+`, COALESCE(api_key_enc,'')
 FROM `+s.table("supplier_test_config_group")+` WHERE id = $1 AND supplier_id = $2`, id, supplierID).
 		Scan(&item.ID, &item.SupplierID, &item.Name, &item.BaseURL, &item.HasAPIKey,
-			&item.Enabled, &item.SortOrder, &item.UpdatedAt, &item.APIKey)
+			&item.Enabled, &item.SortOrder, &item.UpdatedAt, &protocols, &item.APIKey)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, ErrTestConfigGroupNotFound
 	}
 	if err != nil {
+		return nil, err
+	}
+	if item.Protocols, err = decodeTestConfigProtocols(protocols); err != nil {
 		return nil, err
 	}
 	return &item, nil
@@ -261,6 +321,7 @@ func (s *TestConfigGroupStore) RefreshOpenRowSnapshotsByGroup(ctx context.Contex
 		return err
 	}
 	baseURL, apiKey := CredentialForTest(&SupplierTestCredential{BaseURL: group.BaseURL, APIKey: group.APIKey})
+	signature := tpdomain.ProtocolSignature(group.Protocols)
 	rows, err := s.db.QueryContext(ctx, `
 SELECT r.id, r.standard_model_id, r.supplier_model_name
 FROM `+s.table("submission_row")+` r
@@ -306,7 +367,7 @@ WHERE id = $1`)
 	}
 	defer func() { _ = stmt.Close() }()
 	for _, item := range targets {
-		fingerprint := tpdomain.TargetFingerprint(item.modelID, item.modelName, baseURL, apiKey)
+		fingerprint := tpdomain.TargetFingerprint(item.modelID, item.modelName, baseURL, apiKey, signature)
 		if _, err := stmt.ExecContext(ctx, item.id, baseURL, apiKey, fingerprint); err != nil {
 			return err
 		}

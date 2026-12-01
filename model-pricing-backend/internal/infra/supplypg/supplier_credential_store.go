@@ -141,10 +141,14 @@ func (s *SupplierCredentialStore) RefreshOpenRowSnapshots(ctx context.Context, s
 		return err
 	}
 	baseURL, apiKey := CredentialForTest(cred)
+	// 连配置组的 protocols 一起取：指纹现在多一个「协议签名」分量（000087）。
+	// 这条路径用的是主体级凭据（000046 遗留），但行上挂的组才决定探哪些协议，
+	// 所以签名必须按**行自己的组**取，否则这里刷出来的指纹与发单时算的对不上。
 	rows, err := s.db.QueryContext(ctx, `
-SELECT r.id, r.standard_model_id, r.supplier_model_name
+SELECT r.id, r.standard_model_id, r.supplier_model_name, COALESCE(g.protocols, '[]'::jsonb)
 FROM `+s.table("submission_row")+` r
 JOIN `+s.table("submission")+` s ON s.id = r.submission_id
+LEFT JOIN `+s.table("supplier_test_config_group")+` g ON g.id = r.test_config_group_id
 WHERE s.supplier_id = $1 AND s.status IN ('DRAFT','REJECTED','WITHDRAWN')`, supplierID)
 	if err != nil {
 		return err
@@ -153,14 +157,18 @@ WHERE s.supplier_id = $1 AND s.status IN ('DRAFT','REJECTED','WITHDRAWN')`, supp
 		id        int64
 		modelID   int64
 		modelName string
+		signature string
 	}
 	targets := make([]target, 0, 8)
 	for rows.Next() {
 		var item target
-		if err := rows.Scan(&item.id, &item.modelID, &item.modelName); err != nil {
+		var protocols []byte
+		if err := rows.Scan(&item.id, &item.modelID, &item.modelName, &protocols); err != nil {
 			_ = rows.Close()
 			return err
 		}
+		items, _ := decodeTestConfigProtocols(protocols)
+		item.signature = tpdomain.ProtocolSignature(items)
 		targets = append(targets, item)
 	}
 	if err := rows.Err(); err != nil {
@@ -185,7 +193,7 @@ WHERE id = $1`)
 	}
 	defer func() { _ = stmt.Close() }()
 	for _, item := range targets {
-		fingerprint := tpdomain.TargetFingerprint(item.modelID, item.modelName, baseURL, apiKey)
+		fingerprint := tpdomain.TargetFingerprint(item.modelID, item.modelName, baseURL, apiKey, item.signature)
 		if _, err := stmt.ExecContext(ctx, item.id, baseURL, apiKey, fingerprint); err != nil {
 			return err
 		}

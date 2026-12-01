@@ -87,7 +87,7 @@ func newSupplierCredentialService(db *gorm.DB) (*api.SupplierCredentialService, 
 //
 // 独立成函数：装配失败只让 /supplier/test-config-groups 不注册（同一条纪律：
 // 没接仓储就不暴露能力），不影响申报与其它门户能力。
-func newSupplierTestConfigGroupService(db *gorm.DB) (*api.SupplierTestConfigGroupService, error) {
+func newSupplierTestConfigGroupService(db *gorm.DB, catalog api.ProtocolCatalogPort) (*api.SupplierTestConfigGroupService, error) {
 	if db == nil {
 		return nil, nil
 	}
@@ -99,7 +99,9 @@ func newSupplierTestConfigGroupService(db *gorm.DB) (*api.SupplierTestConfigGrou
 	if err != nil {
 		return nil, err
 	}
-	return api.NewSupplierTestConfigGroupService(store), nil
+	// catalog 用于校验协议 id 是否在平台目录内（000087）。
+	// 为 nil 时服务层退回内置 12 项：配置组仍可读写，只是跟不上平台新增协议。
+	return api.NewSupplierTestConfigGroupService(store, catalog), nil
 }
 
 // newSupplierPlatformService 装配「供应商生产平台服务商」关联（000069）。

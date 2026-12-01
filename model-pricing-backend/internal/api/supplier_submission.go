@@ -482,7 +482,7 @@ func (h *supplierSubmissionHandler) submit(c *gin.Context) {
 		// ③ 提交门禁（2026-11-25 业务裁决）：必须所有模型连通性 PASS 才能申报。
 		//    之前是"提交后再自动测"，供应商不知道结果就提交了，领导那边看到一堆未通过。
 		//    现在改为：先在申报页点「连通性测试」，全绿才允许提交。
-		if blocked, err := h.svc.store.RowsNotPassedConnectivity(ctx, submissionID); err == nil && len(blocked) > 0 {
+		if blocked, err := h.unpassedConnectivityRows(ctx, supplierID, submissionID); err == nil && len(blocked) > 0 {
 			response.Error(c, apperr.New(apperr.ErrIdempotency.Code,
 				fmt.Sprintf("还有 %d 个模型未通过连通性测试（%s），请先完成连通性测试再提交",
 					len(blocked), strings.Join(blocked, "、")), 409))
@@ -610,7 +610,10 @@ func (h *supplierSubmissionHandler) startRowTest(ctx context.Context, supplierID
 		return "", actionFailed, errCredentialMissing
 	}
 	// 本次发单的指纹按当前主体凭据现算：改了凭据就该能重测，旧结果也随之失效。
-	fingerprint := tpdomain.TargetFingerprint(row.StandardModelID, row.SupplierModelName, baseURL, apiKey)
+	// 协议选择（000087）同样参与：改了勾选或路径 → 指纹变 → 旧证据自动 stale，
+	// 与原型 phase1Bump 的语义一致，不另造失效机制。
+	signature := tpdomain.ProtocolSignature(row.EffectiveProtocols)
+	fingerprint := tpdomain.TargetFingerprint(row.StandardModelID, row.SupplierModelName, baseURL, apiKey, signature)
 	if jobID, skip := shouldSkipRetest(row, platformCategory, fingerprint); skip {
 		return jobID, actionSkipped, nil
 	}
@@ -627,6 +630,14 @@ func (h *supplierSubmissionHandler) startRowTest(ctx context.Context, supplierID
 	if platformCategory == "protocolprobe" {
 		// 连通性改用平台专属门类（2026-11-21）：逐协议最小请求、按报文体判 PASS/FAIL。
 		params = map[string]any{"engine": "reference-protocolprobe-v1", "concurrency": 2}
+		// 供应商自己勾的协议（000087，任务 23）：不传 = 平台默认探 3 条
+		// （openai-chat / openai-responses / anthropic-messages）。
+		// 纯 OpenAI 通道碰到默认里的 /v1/messages 会被中转站 403，汇总结论变「无法判定」，
+		// 而 verdictOK 只认 pass —— 那一行就永远提交不了。这条就是为此加的。
+		// ⚠️ probes 必须是**对象数组**，传字符串数组平台直接 400。
+		if probes := tpdomain.Probes(row.EffectiveProtocols); len(probes) > 0 {
+			params["probes"] = probes
+		}
 	}
 	if platformCategory == "stress" {
 		// 压测参数只认平台模板；取不到就报错，绝不静默退回硬编码参数
@@ -1365,6 +1376,40 @@ func checkSubmissionCoverage(list []supplypg.SubmissionRowRecord, groups map[int
 			fmt.Sprintf("勾选的模型里还有 %d 个没有压力测试结果，请先发起测试", pendingStress), 409)
 	}
 	return nil
+}
+
+// unpassedConnectivityRows 返回「连通性不能算通过」的模型名，用于提交门禁（③）。
+//
+// 为什么不再用 store.RowsNotPassedConnectivity（只查 connectivity_status='PASS'）：
+// 那一列是**发单当时**的结论，改了配置组（协议 / URL / Key / 换组）之后它不会自己变。
+// 结果就是「改了协议，页面已经显示已失效，却仍然能提交」—— 任务 23 V4 实测复现。
+// 这里按与页面同一套口径重算：行快照 + 组当前值算指纹，与发单时记的指纹不等即为失效。
+// **同一份判定**既决定页面上的「已失效」，也决定能不能提交，不允许两处各判一套。
+func (h *supplierSubmissionHandler) unpassedConnectivityRows(ctx context.Context, supplierID, submissionID int64) ([]string, error) {
+	rows, err := h.svc.store.Rows(ctx, []int64{submissionID})
+	if err != nil {
+		return nil, err
+	}
+	groups, err := h.svc.groups.ListCredentials(ctx, supplierID)
+	if err != nil {
+		return nil, err
+	}
+	list := applyConfigGroups(rows[submissionID], groups)
+	blocked := make([]string, 0, len(list))
+	for _, row := range list {
+		// 与原来的 SQL 同口径：已取消的行不参与门禁。
+		if strings.EqualFold(strings.TrimSpace(row.RowStatus), "CANCELED") {
+			continue
+		}
+		if row.ConnectivityStale {
+			blocked = append(blocked, row.SupplierModelName)
+			continue
+		}
+		if row.ConnectivityStatus == nil || !isTerminalStatus(*row.ConnectivityStatus) || !verdictOK(row.ConnectivityVerdict) {
+			blocked = append(blocked, row.SupplierModelName)
+		}
+	}
+	return blocked, nil
 }
 
 // untestedRowCount 统计「还没有连通结果」的行数，提交放行时一并回给前端提示。

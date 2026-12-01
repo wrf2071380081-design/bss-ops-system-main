@@ -104,7 +104,7 @@ func TestUAT22AdmissionToQuoteCandidate(t *testing.T) {
 		baseURL  = "https://supplier.example/v1"
 		apiKey   = "sk-uat22-chain"
 	)
-	fingerprint := tpdomain.TargetFingerprint(modelID, "mock-model", baseURL, apiKey)
+	fingerprint := tpdomain.TargetFingerprint(modelID, "mock-model", baseURL, apiKey, tpdomain.ProtocolSignatureEmpty)
 	fixture := []string{
 		`INSERT INTO ` + schema + `.supplier(id,name,region,status) OVERRIDING SYSTEM VALUE VALUES(9301,'UAT22整链供应商','CN','ACTIVE')`,
 		`INSERT INTO ` + schema + `.standard_model(id,official_id,name,company,model_type,status)

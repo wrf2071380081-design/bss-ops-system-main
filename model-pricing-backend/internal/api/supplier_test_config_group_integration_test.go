@@ -34,11 +34,11 @@ func TestTestConfigGroupRefreshOnlyTouchesItsOwnRows(t *testing.T) {
 	stamp := time.Now().UnixNano()
 	nameA := fmt.Sprintf("集成A-%d", stamp)
 	nameB := fmt.Sprintf("集成B-%d", stamp)
-	groupA, err := store.Create(ctx, supplierID, nameA, "https://a.example/v1", ptrString("key-a"), 3)
+	groupA, err := store.Create(ctx, supplierID, nameA, "https://a.example/v1", ptrString("key-a"), nil, 3)
 	if err != nil {
 		t.Fatalf("create group A: %v", err)
 	}
-	groupB, err := store.Create(ctx, supplierID, nameB, "https://b.example/v1", ptrString("key-b"), 3)
+	groupB, err := store.Create(ctx, supplierID, nameB, "https://b.example/v1", ptrString("key-b"), nil, 3)
 	if err != nil {
 		t.Fatalf("create group B: %v", err)
 	}
@@ -153,7 +153,7 @@ func TestSubmissionDTOAlwaysCarriesConfigGroup(t *testing.T) {
 		t.Fatalf("submission store: %v", err)
 	}
 	const supplierID int64 = 3
-	group, err := store.Create(ctx, supplierID, fmt.Sprintf("DTO组-%d", time.Now().UnixNano()), "https://dto.example/v1", ptrString("k"), 3)
+	group, err := store.Create(ctx, supplierID, fmt.Sprintf("DTO组-%d", time.Now().UnixNano()), "https://dto.example/v1", ptrString("k"), nil, 3)
 	if err != nil {
 		t.Fatalf("create group: %v", err)
 	}
@@ -208,9 +208,10 @@ func TestTestConfigGroupPatchIsPartial(t *testing.T) {
 	if err != nil {
 		t.Fatalf("group store: %v", err)
 	}
-	service := NewSupplierTestConfigGroupService(store)
+	// catalog 传 nil：本用例只验 PATCH 的局部语义，用内置 12 项做协议校验即可。
+	service := NewSupplierTestConfigGroupService(store, nil)
 	const supplierID int64 = 3
-	group, err := store.Create(ctx, supplierID, fmt.Sprintf("PATCH组-%d", time.Now().UnixNano()), "https://patch.example/v1", ptrString("old-key"), 3)
+	group, err := store.Create(ctx, supplierID, fmt.Sprintf("PATCH组-%d", time.Now().UnixNano()), "https://patch.example/v1", ptrString("old-key"), nil, 3)
 	if err != nil {
 		t.Fatalf("create group: %v", err)
 	}

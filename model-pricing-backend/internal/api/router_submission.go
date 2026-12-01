@@ -12,6 +12,7 @@ import (
 	"model_bss/internal/domain/supply"
 	tpdomain "model_bss/internal/domain/testplatform"
 	"model_bss/pkg/apperr"
+	"model_bss/pkg/perm"
 	"model_bss/pkg/response"
 )
 
@@ -29,6 +30,10 @@ type ResourceTestTarget struct {
 	// TargetSource 标明目标取自哪一档（ROW_SNAPSHOT / CONFIG_GROUP / OPERATOR_FALLBACK）。
 	// 只有前两档与申报行指纹同源，成对证据才判得成 valid（任务 21 §2.1）。
 	TargetSource string
+	// Protocols 是该资源所挂配置组选中的接口协议（000087）。
+	// 空 = 不传 probes，沿用平台默认 —— 与供应商侧**同一条口径**，
+	// 否则内部补测会按平台默认探 3 条，而供应商只勾了 2 条，两边证据对不上。
+	Protocols []tpdomain.Protocol
 }
 
 // ResourceTestTargetLoader verifies the authenticated current handler, then
@@ -105,6 +110,20 @@ func registerSubmissionRoutes(g *gin.RouterGroup, protected *gin.RouterGroup, po
 	// 放在申报同一段：配置组是申报测试的前置条件，改组会刷新挂在该组上的未提交行快照。
 	if portal == "supplier" && deps.SupplierTestConfigGroups != nil && deps.IdemStore != nil {
 		registerSupplierTestConfigGroupRoutes(protected, deps, middleware.Idempotency(deps.IdemStore, middleware.DefaultBizKey))
+	}
+	// 接口协议目录（000087，任务 23）：供应商侧要它渲染配置组的勾选项，
+	// 内部侧要它核对「供应商到底能选什么」。同一份数据、同一条降级口径。
+	// 不依赖 SupplierTestConfigGroups：目录是只读元数据，即使配置组服务没装配，
+	// 也应当能读出来（否则页面连"能不能选协议"都判断不了）。
+	if deps.ProtocolCatalog != nil {
+		protocols := NewTestPlatformProtocolHandler(deps.ProtocolCatalog)
+		switch portal {
+		case "supplier":
+			protected.GET("/test-config-groups/protocols", protocols.listSupplier)
+		case "internal":
+			// 只读元数据，挂「模型管理·查看」：它不泄露供应商凭据、也不改任何状态。
+			protected.GET("/test-platform/protocols", middleware.RequirePerm(perm.M1View), protocols.listInternal)
+		}
 	}
 	// 供应商门户：主体级测试凭据（000046）。已被上面的多组取代，仅为兼容保留：
 	// 老页面/老调用方仍可读写，但**新代码不应再按 supplier_id 取凭据**。
@@ -208,6 +227,13 @@ func (h *submissionTestHandler) start(c *gin.Context) {
 	if err != nil {
 		supplyHTTPError(c, err)
 		return
+	}
+	// 协议选择按「该资源所挂配置组」发（000087，V7）。空选择不传 probes，
+	// 由平台按默认 3 条探——与供应商侧走同一段逻辑，别在这里另起一套。
+	if category == tpdomain.CategoryProtocolProbe {
+		if probes := tpdomain.Probes(target.Protocols); len(probes) > 0 {
+			params["probes"] = probes
+		}
 	}
 	if !h.retestReady(target) {
 		writeTestStartError(c, tpdomain.ErrNotConfigured)

@@ -9,7 +9,7 @@ import (
 )
 
 func fingerprintForTest(modelID int64, name, baseURL, apiKey string) string {
-	return tpdomain.TargetFingerprint(modelID, name, baseURL, apiKey)
+	return tpdomain.TargetFingerprint(modelID, name, baseURL, apiKey, tpdomain.ProtocolSignatureEmpty)
 }
 
 // 000052 起提交门槛按**配置组**校验（原型：每组至少一个连通成功 + 整批至少一次有效压测）。

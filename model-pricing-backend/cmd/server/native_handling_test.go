@@ -226,7 +226,7 @@ func TestNativeHandlingDaily42Success(t *testing.T) {
 		var id, row string
 		must(db.QueryRowContext(ctx, `INSERT INTO submission(supplier_id,kind,region,status,reason) VALUES($1,'PRICE_CHANGE','CN','PENDING_APPROVAL',$2) RETURNING id::text`, f.Supplier, f.Run).Scan(&id))
 		f.Submissions = append(f.Submissions, id)
-		fp := tp.TargetFingerprint(mustInt(f.Model), "qa-native-model", "https://supplier.example/api", "QA fixture")
+		fp := tp.TargetFingerprint(mustInt(f.Model), "qa-native-model", "https://supplier.example/api", "QA fixture", tp.ProtocolSignatureEmpty)
 		must(db.QueryRowContext(ctx, `INSERT INTO submission_row(submission_id,standard_model_id,supplier_model_name,coefficient,test_fingerprint) VALUES($1,$2,'qa-native-model',0.33,$3) RETURNING id::text`, id, f.Model, fp).Scan(&row))
 		must(api.NewSupplyChainRuntime(db, nil).Approve(ctx, mustInt(id), mustInt(f.Leader), 1, 1, f.Run, nil))
 		f.PriceRow = row
@@ -295,7 +295,7 @@ func TestNativeHandlingDaily42Success(t *testing.T) {
 		var id, row string
 		must(db.QueryRowContext(ctx, `INSERT INTO submission(supplier_id,kind,region,status,reason) VALUES($1,$2,'CN','PENDING_APPROVAL',$3) RETURNING id::text`, f.Supplier, kind, f.Run).Scan(&id))
 		f.Submissions = append(f.Submissions, id)
-		fingerprint := tp.TargetFingerprint(mustInt(f.Model), "qa-native-model", "https://supplier.example/api", "QA fixture")
+		fingerprint := tp.TargetFingerprint(mustInt(f.Model), "qa-native-model", "https://supplier.example/api", "QA fixture", tp.ProtocolSignatureEmpty)
 		must(db.QueryRowContext(ctx, `INSERT INTO submission_row(submission_id,standard_model_id,supplier_model_name,coefficient,test_fingerprint) VALUES($1,$2,'qa-native-model',$3,$4) RETURNING id::text`, id, f.Model, amount, fingerprint).Scan(&row))
 		if os.Getenv("BSS_NATIVE_MODE") == "leadership" {
 			return row
@@ -318,7 +318,7 @@ func TestNativeHandlingDaily42Success(t *testing.T) {
 					}
 					return err
 				}))
-				fp := tp.TargetFingerprint(mustInt(modelID), fmt.Sprintf("qa-extra-%d", i), "https://supplier.example/api", "QA fixture")
+				fp := tp.TargetFingerprint(mustInt(modelID), fmt.Sprintf("qa-extra-%d", i), "https://supplier.example/api", "QA fixture", tp.ProtocolSignatureEmpty)
 				_, err := db.ExecContext(ctx, `INSERT INTO submission_row(submission_id,standard_model_id,supplier_model_name,coefficient,test_fingerprint) VALUES($1,$2,$3,0.5,$4)`, f.Submissions[0], modelID, fmt.Sprintf("qa-extra-%d", i), fp)
 				must(err)
 			}
@@ -363,7 +363,7 @@ func TestNativeHandlingDaily42Success(t *testing.T) {
 	must(err)
 	var jobs []string
 	for _, category := range []tp.Category{tp.CategoryBaseline, tp.CategoryStress} {
-		fp := tp.TargetFingerprint(mustInt(f.Model), "qa-native-model", "https://supplier.example/api", "QA fixture")
+		fp := tp.TargetFingerprint(mustInt(f.Model), "qa-native-model", "https://supplier.example/api", "QA fixture", tp.ProtocolSignatureEmpty)
 		job, created, err := store.CreateJob(ctx, tp.NewJobRecord{ResourceID: f.Resource, Category: category, ActorID: "1", TargetFingerprint: fp, IdempotencyKey: f.Run + string(category)})
 		must(err)
 		if !created {

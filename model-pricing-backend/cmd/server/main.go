@@ -285,7 +285,7 @@ func main() {
 		credentialSvc = nil
 	}
 	// 供应商准入测试配置组（000052，原型对齐：一个主体多组 URL/Key）。
-	testConfigGroupSvc, err := newSupplierTestConfigGroupService(dbClient.DB)
+	testConfigGroupSvc, err := newSupplierTestConfigGroupService(dbClient.DB, protocolCatalog(testPlatform))
 	if err != nil {
 		log.Warn("initialize supplier test config group service", zap.Error(err))
 		testConfigGroupSvc = nil
@@ -336,6 +336,7 @@ func main() {
 		ManualTests:              api.NewManualTestStore(rawDB),
 		TestCallbacks:            testCallbackReceiver(testPlatform),
 		ResourceTestTargets:      testTargets(testPlatform),
+		ProtocolCatalog:          protocolCatalog(testPlatform),
 		SupplyRoutes:             &supplyRoutes,
 		SupplierSubmissions:      submissionSvc,
 		SupplierCredentials:      credentialSvc,

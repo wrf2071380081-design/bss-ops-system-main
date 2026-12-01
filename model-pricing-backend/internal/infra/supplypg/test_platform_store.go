@@ -458,6 +458,10 @@ type ResourceTestTarget struct {
 	SupplierName    string
 	// OriginRowID 是资源对应的申报行（手工登记的资源为 0）。
 	OriginRowID int64
+	// Protocols 是该资源所挂配置组选中的接口协议（000087，任务 23）。
+	// 内部补测必须按它拼 params.probes，否则供应商侧只勾了两条协议、
+	// 内部补测却仍按平台默认探三条 —— 两边证据对不上（V7 验的就是这条）。
+	Protocols []tpdomain.Protocol
 	// TargetSource 标明这次测试目标取自哪一档（任务 21 §2.1）：
 	//   ROW_SNAPSHOT       申报行快照 —— 与申报行 test_fingerprint 同源，成对证据可用
 	//   CONFIG_GROUP       配置组当前值 —— 已同步回行，指纹与行一致

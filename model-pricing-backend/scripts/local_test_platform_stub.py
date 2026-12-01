@@ -10,6 +10,14 @@
   据此给 verdict：2xx 才 pass，其余一律 fail —— 所以它不会伪造通过；
 - 结果由 BSS 的 test-platform-poll 轮询取回，落 test_job / test_report，source=INTERNAL。
 
+任务 23 起还实现了协议探测那一段（与真实平台契约逐条对齐，2026-12-01 实测口径）：
+- GET  /open-api/api/v1/protocolprobe/protocols      → 12 项协议目录
+- POST test-jobs 的 params.probes 必须是**对象数组**；传字符串数组回 400
+  「cannot unmarshal string into Params.probes.0 of type protocolprobe.Probe」；
+  不传 = 按平台默认探 3 条（chat / responses / anthropic），传几条就只探几条；
+- 每条探针都**真的**发一次 HTTP，报告里一行一条，`total` / `finished_probes` 与行数一致。
+  所以「报告共 N 行」是这个桩跑出来的事实，不是我们照着选择数拼的。
+
 用法：
     python scripts/local_test_platform_stub.py --port 18080 --token local-stub-token
 """
@@ -30,6 +38,101 @@ JOBS = {}
 LOCK = threading.Lock()
 SEQ = 0
 TOKEN = "local-stub-token"
+
+
+# 与任务书 §1.1 一致的 12 条协议（真实平台的协议目录副本）。
+PROTOCOLS = [
+    {"id": "openai-chat", "name": "OpenAI Chat Completions", "kind": "chat", "path": "/v1/chat/completions"},
+    {"id": "openai-responses", "name": "OpenAI Responses", "kind": "responses", "path": "/v1/responses"},
+    {"id": "openai-responses-compact", "name": "OpenAI Responses Compact", "kind": "responses_compact", "path": "/v1/responses/compact"},
+    {"id": "anthropic-messages", "name": "Anthropic Messages", "kind": "anthropic", "path": "/v1/messages"},
+    {"id": "gemini-generate", "name": "Gemini generateContent", "kind": "gemini", "path": "/v1beta/models/{model}:generateContent"},
+    {"id": "openai-embeddings", "name": "OpenAI Embeddings", "kind": "embeddings", "path": "/v1/embeddings"},
+    {"id": "openai-rerank", "name": "Rerank", "kind": "rerank", "path": "/v1/rerank"},
+    {"id": "openai-tts", "name": "OpenAI TTS", "kind": "tts", "path": "/v1/audio/speech"},
+    {"id": "openai-images", "name": "OpenAI Images 生成", "kind": "images", "path": "/v1/images/generations"},
+    {"id": "video-ark", "name": "视频 · 火山方舟", "kind": "video", "path": "/api/v3/contents/generations/tasks"},
+    {"id": "video-gateway", "name": "视频 · 网关兼容接口 v1", "kind": "video", "path": "/v1/video/generations"},
+    {"id": "video-svc2", "name": "视频 · 网关兼容接口 v2", "kind": "video", "path": "/v2/video/generate"},
+]
+PROTOCOL_BY_ID = {item["id"]: item for item in PROTOCOLS}
+# 不传 probes 时平台的默认三位（真实平台实测就是这个口径）。
+DEFAULT_PROBES = ["openai-chat", "openai-responses", "anthropic-messages"]
+
+
+def probe_path(target_base, probe):
+    """拼出探测地址：基址去掉尾部的 /v1，再拼协议路径。
+
+    真实平台有自己的一套拼接规则；这里只要「能让本机 mock 服务真的收到请求」即可，
+    因为本桩的价值是证明 BSS **真按勾选发单**，不是复刻平台的 URL 拼接。
+    """
+    base = (target_base or "").rstrip("/")
+    if base.endswith("/v1"):
+        base = base[: -len("/v1")]
+    return base + (probe.get("path") or PROTOCOL_BY_ID.get(probe.get("id"), {}).get("path") or "")
+
+
+def run_probe(target, probe):
+    """真打一次探针，返回一行结果（报告里一行一条）。"""
+    url = probe_path(target.get("base_url"), probe)
+    api_key = target.get("api_key") or ""
+    req = urllib.request.Request(url, data=b"{}", method="POST")
+    req.add_header("Content-Type", "application/json")
+    if api_key:
+        req.add_header("Authorization", "Bearer " + api_key)
+    started = time.perf_counter()
+    try:
+        with urllib.request.urlopen(req, timeout=15) as resp:
+            elapsed = (time.perf_counter() - started) * 1000
+            ok = 200 <= resp.status < 300
+            return {"id": probe.get("id"), "path": probe.get("path") or url, "result": "pass" if ok else "fail",
+                    "http_status": resp.status, "duration_ms": round(elapsed, 2), "error": ""}
+    except urllib.error.HTTPError as e:
+        elapsed = (time.perf_counter() - started) * 1000
+        detail = ""
+        try:
+            detail = e.read().decode("utf-8", "ignore")[:200]
+        except Exception:
+            pass
+        return {"id": probe.get("id"), "path": probe.get("path") or url, "result": "fail",
+                "http_status": e.code, "duration_ms": round(elapsed, 2),
+                "error": "HTTP %d %s %s" % (e.code, e.reason, detail)}
+    except Exception as e:
+        elapsed = (time.perf_counter() - started) * 1000
+        return {"id": probe.get("id"), "path": probe.get("path") or url, "result": "fail",
+                "http_status": 0, "duration_ms": round(elapsed, 2),
+                "error": "%s: %s" % (type(e).__name__, e)}
+
+
+def resolve_probes(params):
+    """把 params.probes 解析成 [{id,path}]。
+
+    平台契约（实测）：probes 必须是对象数组；传字符串数组直接 400
+    `cannot unmarshal string into Params.probes.0 of type protocolprobe.Probe`。
+    不传 → 默认 3 条。
+    """
+    if not isinstance(params, dict) or "probes" not in params or params.get("probes") is None:
+        return [dict(PROTOCOL_BY_ID[i]) for i in DEFAULT_PROBES]
+    raw = params.get("probes")
+    if not isinstance(raw, list):
+        raise ValueError("json: cannot unmarshal object into Go struct field Params.params.probes of type []protocolprobe.Probe")
+    out = []
+    for index, item in enumerate(raw):
+        if not isinstance(item, dict):
+            raise ValueError(
+                "json: cannot unmarshal %s into Params.probes.%d of type protocolprobe.Probe"
+                % (type(item).__name__ if not isinstance(item, str) else "string", index)
+            )
+        pid = (item.get("id") or "").strip()
+        if not pid:
+            raise ValueError("params.probes.%d.id: 不能为空" % index)
+        if pid not in PROTOCOL_BY_ID:
+            raise ValueError("params.probes.%d.id: 未知协议 %s" % (index, pid))
+        probe = dict(PROTOCOL_BY_ID[pid])
+        if (item.get("path") or "").strip():
+            probe["path"] = item["path"].strip()
+        out.append(probe)
+    return out
 
 
 def now_iso():
@@ -112,8 +215,33 @@ def load_test(target, concurrency=4, duration=3.0):
     return stats
 
 
-def run_job(job_id, category, target):
-    if category == "stress":
+def run_job(job_id, category, target, probes=None):
+    if category == "protocolprobe":
+        # 协议探测：一行一条探针，**只探勾选的那几条**。
+        # 报告里的 total / finished_probes 与行数严格一致 —— V2/V3 就是按这三个数验的。
+        rows = [run_probe(target, probe) for probe in (probes or [])]
+        passed_all = bool(rows) and all(row["result"] == "pass" for row in rows)
+        any_pass = any(row["result"] == "pass" for row in rows)
+        # 判定口径对齐真实平台：全通过 → pass；一条都没过 → fail；
+        # 部分通过 → pass_with_warnings（不判 fail，避免"差一条就整行死"）。
+        if passed_all:
+            verdict = "pass"
+        elif any_pass:
+            verdict = "pass_with_warnings"
+        else:
+            verdict = "fail"
+        summary = {
+            "target": target.get("base_url"),
+            "total": len(rows),
+            "finished_probes": len(rows),
+            "probes": rows,
+            "checks": [{
+                "layer": "PROBE", "name": row["id"], "result": row["result"],
+                "http_status": row["http_status"], "duration_ms": row["duration_ms"],
+                "error": row["error"],
+            } for row in rows],
+        }
+    elif category == "stress":
         stats = load_test(target)
         seconds = stats["elapsed"]
         qps = round(stats["requests"] / seconds, 2)
@@ -155,7 +283,8 @@ def run_job(job_id, category, target):
             "finished_at": now_iso(),
             "report": {"job_id": job_id, "category": category, "verdict": verdict, "summary": summary},
         })
-    logging.info("job %s category=%s -> %s", job_id, category, verdict)
+    logging.info("job %s category=%s probes=%d -> %s", job_id, category,
+                 len((JOBS.get(job_id) or {}).get("summary", {}).get("probes") or []), verdict)
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -203,6 +332,9 @@ class Handler(BaseHTTPRequestHandler):
                             ("job_id", "status", "category", "verdict", "summary",
                              "report_dir", "current_node", "created_by", "created_at", "finished_at")})
             return
+        if path == "/open-api/api/v1/protocolprobe/protocols":
+            self._envelope({"items": PROTOCOLS})
+            return
         if path == "/open-api/api/v1/test-jobs":
             # Ping 用：只要一个合法信封，不解析业务字段。
             self._envelope({"items": [], "total": 0})
@@ -226,6 +358,13 @@ class Handler(BaseHTTPRequestHandler):
             return
         length = int(self.headers.get("Content-Length") or 0)
         body = json.loads(self.rfile.read(length) or b"{}")
+        category = body.get("category", "")
+        try:
+            probes = resolve_probes(body.get("params")) if category == "protocolprobe" else None
+        except ValueError as exc:
+            # 平台对非法 probes 就是 400 + 这句 unmarshal 文案（字符串数组那条实测就是它）。
+            self._send(400, {"code": 40001, "message": str(exc), "data": None})
+            return
         global SEQ
         with LOCK:
             SEQ += 1
@@ -237,7 +376,7 @@ class Handler(BaseHTTPRequestHandler):
         logging.info("create job %s category=%s owner=%s target=%s",
                      job_id, body.get("category"), body.get("owner"),
                      (body.get("target") or {}).get("base_url"))
-        threading.Thread(target=run_job, args=(job_id, body.get("category", ""), body.get("target") or {}),
+        threading.Thread(target=run_job, args=(job_id, category, body.get("target") or {}, probes),
                          daemon=True).start()
         self._envelope({"job_id": job_id, "status": "queued", "position": 1, "estimated_seconds": 3})
 

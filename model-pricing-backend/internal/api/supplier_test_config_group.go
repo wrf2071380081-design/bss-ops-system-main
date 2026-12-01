@@ -21,6 +21,7 @@ import (
 	"github.com/gin-gonic/gin"
 
 	"model_bss/internal/api/middleware"
+	tpdomain "model_bss/internal/domain/testplatform"
 	"model_bss/internal/infra/supplypg"
 	"model_bss/pkg/apperr"
 	"model_bss/pkg/response"
@@ -50,6 +51,26 @@ type TestConfigGroupDTO struct {
 	Enabled   bool   `json:"enabled"`
 	SortOrder int    `json:"sort_order"`
 	UpdatedAt string `json:"updated_at,omitempty"`
+	// Protocols 是该组选中的接口协议（000087）。**空数组 = 未选择**，
+	// 发单时不传 probes、走平台默认；不要把它当成"全选"。
+	Protocols []TestConfigProtocolDTO `json:"protocols"`
+}
+
+// TestConfigProtocolDTO 是配置组上的一条协议选择。
+//
+// 只回 id 与 path：name/kind 由「协议目录」接口提供，这里再回一遍就会出现
+// 两份可能不一致的展示文案。path 为空表示"用平台目录里的默认路径"。
+type TestConfigProtocolDTO struct {
+	ID   string `json:"id"`
+	Path string `json:"path,omitempty"`
+}
+
+func buildTestConfigProtocolDTOs(items []tpdomain.Protocol) []TestConfigProtocolDTO {
+	out := make([]TestConfigProtocolDTO, 0, len(items))
+	for _, item := range items {
+		out = append(out, TestConfigProtocolDTO{ID: item.ID, Path: item.Path})
+	}
+	return out
 }
 
 func buildTestConfigGroupDTO(group supplypg.TestConfigGroup) TestConfigGroupDTO {
@@ -60,6 +81,7 @@ func buildTestConfigGroupDTO(group supplypg.TestConfigGroup) TestConfigGroupDTO 
 		HasAPIKey: group.HasAPIKey,
 		Enabled:   group.Enabled,
 		SortOrder: group.SortOrder,
+		Protocols: buildTestConfigProtocolDTOs(group.Protocols),
 	}
 	if !group.UpdatedAt.IsZero() {
 		dto.UpdatedAt = group.UpdatedAt.Format(time.RFC3339)
@@ -67,17 +89,50 @@ func buildTestConfigGroupDTO(group supplypg.TestConfigGroup) TestConfigGroupDTO 
 	return dto
 }
 
+// ProtocolCatalogPort 是「接口协议目录」端口（运行时从平台拉取，平台不可达时降级）。
+//
+// 定义在 api 侧而不是直接依赖 infra：路由装配只需要"能给出一份目录 + 是否降级"，
+// 不需要知道它是缓存、是 HTTP、还是内置常量。
+type ProtocolCatalogPort interface {
+	List(ctx context.Context) (items []tpdomain.Protocol, stale bool)
+}
+
 // SupplierTestConfigGroupService 配置组的读写服务。
 type SupplierTestConfigGroupService struct {
-	store *supplypg.TestConfigGroupStore
+	store   *supplypg.TestConfigGroupStore
+	catalog ProtocolCatalogPort
 }
 
 // NewSupplierTestConfigGroupService 构造。
-func NewSupplierTestConfigGroupService(store *supplypg.TestConfigGroupStore) *SupplierTestConfigGroupService {
+//
+// catalog 用于校验"这个协议 id 平台到底认不认"。为 nil 时退回内置 12 项
+// （配置组仍可读写，只是没法跟上平台后续新增的协议）。
+func NewSupplierTestConfigGroupService(store *supplypg.TestConfigGroupStore, catalog ProtocolCatalogPort) *SupplierTestConfigGroupService {
 	if store == nil {
 		return nil
 	}
-	return &SupplierTestConfigGroupService{store: store}
+	return &SupplierTestConfigGroupService{store: store, catalog: catalog}
+}
+
+// protocolCatalog 取当前可用目录；catalog 未注入时退回内置清单。
+func (s *SupplierTestConfigGroupService) protocolCatalog(ctx context.Context) (items []tpdomain.Protocol, stale bool) {
+	if s.catalog == nil {
+		return tpdomain.BuiltinProtocols(), true
+	}
+	return s.catalog.List(ctx)
+}
+
+// normalizeProtocols 校验并归一化一组的协议选择。
+//
+// 校验放在**服务层**而不是 handler：Create 与 Update 两条路都要过，
+// 放 handler 里迟早有一条漏掉（改协议不校验 = 存进一个平台不认的 id，
+// 到发单时才 400，现场离原因很远）。
+func (s *SupplierTestConfigGroupService) normalizeProtocols(ctx context.Context, items []tpdomain.Protocol) ([]tpdomain.Protocol, error) {
+	catalog, _ := s.protocolCatalog(ctx)
+	if err := tpdomain.ValidateProtocols(items, catalog); err != nil {
+		return nil, apperr.New(apperr.ErrInvalidParams.Code, err.Error(), 400)
+	}
+	return tpdomain.NormalizeProtocols(items), nil
 }
 
 // List 列出主体的全部组（含停用，前端要能展示并重新启用）。
@@ -94,12 +149,17 @@ func (s *SupplierTestConfigGroupService) List(ctx context.Context, supplierID in
 }
 
 // Create 新建一组。名称重复 → 409。
-func (s *SupplierTestConfigGroupService) Create(ctx context.Context, supplierID int64, name, baseURL string, apiKey *string, updatedBy int64) (*TestConfigGroupDTO, error) {
+func (s *SupplierTestConfigGroupService) Create(ctx context.Context, supplierID int64, name, baseURL string, apiKey *string, protocols []tpdomain.Protocol, updatedBy int64) (*TestConfigGroupDTO, error) {
 	trimmedName, trimmedURL, err := validateGroupInput(name, baseURL, apiKey)
 	if err != nil {
 		return nil, err
 	}
-	group, err := s.store.Create(ctx, supplierID, trimmedName, trimmedURL, apiKey, updatedBy)
+	// 新建时没勾协议是合法的（= 走平台默认），与存量配置组行为一致。
+	items, err := s.normalizeProtocols(ctx, protocols)
+	if err != nil {
+		return nil, err
+	}
+	group, err := s.store.Create(ctx, supplierID, trimmedName, trimmedURL, apiKey, items, updatedBy)
 	if err != nil {
 		return nil, err
 	}
@@ -118,7 +178,7 @@ func (s *SupplierTestConfigGroupService) Update(ctx context.Context, supplierID,
 	if err := validateTestConfigGroupPatch(&patch); err != nil {
 		return nil, err
 	}
-	if patch.Name == nil && patch.BaseURL == nil && patch.APIKey == nil && patch.Enabled == nil {
+	if patch.Name == nil && patch.BaseURL == nil && patch.APIKey == nil && patch.Enabled == nil && patch.Protocols == nil {
 		// 空操作：读当前状态返回，不写库。
 		current, err := s.store.GetForTest(ctx, supplierID, id)
 		if err != nil {
@@ -127,11 +187,23 @@ func (s *SupplierTestConfigGroupService) Update(ctx context.Context, supplierID,
 		dto := buildTestConfigGroupDTO(current.TestConfigGroup)
 		return &dto, nil
 	}
+	// 协议同样要过校验（非法 id / 重复 / path 形态 / 上限），并归一化成
+	// 「按 id 升序」再入库——顺序影响指纹，不归一化会让「只是调了勾选顺序」
+	// 也判成目标变更，旧证据白失效一次。
+	if patch.Protocols != nil {
+		items, itemsErr := s.normalizeProtocols(ctx, *patch.Protocols)
+		if itemsErr != nil {
+			return nil, itemsErr
+		}
+		patch.Protocols = &items
+	}
 	group, err := s.store.Update(ctx, supplierID, id, patch, updatedBy)
 	if err != nil {
 		return nil, err
 	}
-	if patch.BaseURL != nil || patch.APIKey != nil {
+	// 协议变化同样是「受测配置变更」：刷该组上未提交行的快照与指纹，
+	// 页面上这些行才会显示「目标已变更，需重测」。不新造失效机制，沿用 URL/Key 那套。
+	if patch.BaseURL != nil || patch.APIKey != nil || patch.Protocols != nil {
 		if err := s.store.RefreshOpenRowSnapshotsByGroup(ctx, supplierID, id); err != nil {
 			return nil, err
 		}
@@ -219,6 +291,23 @@ func validateGroupInput(name, baseURL string, apiKey *string) (string, string, e
 	return trimmedName, trimmedURL, nil
 }
 
+// protocolInput 是请求体里的一条协议选择。
+//
+// 与 DTO 分开定义：入参允许缺 path（= 用平台默认），出参也一样，
+// 但入参没有 name/kind —— 那两个字段由平台目录决定，客户端传了也不采信。
+type protocolInput struct {
+	ID   string `json:"id"`
+	Path string `json:"path"`
+}
+
+func protocolInputsToDomain(inputs []protocolInput) []tpdomain.Protocol {
+	items := make([]tpdomain.Protocol, 0, len(inputs))
+	for _, item := range inputs {
+		items = append(items, tpdomain.Protocol{ID: item.ID, Path: item.Path})
+	}
+	return items
+}
+
 // writeTestConfigGroupError 把仓储错误翻译成可读的 HTTP 错误。
 func writeTestConfigGroupError(c *gin.Context, err error) {
 	var appErr apperr.Error
@@ -271,6 +360,8 @@ type createTestConfigGroupRequest struct {
 	Name    string  `json:"name"`
 	BaseURL string  `json:"base_url"`
 	APIKey  *string `json:"api_key"`
+	// Protocols 可缺省：不传 = 不选协议（走平台默认），与存量配置组一致。
+	Protocols []protocolInput `json:"protocols"`
 }
 
 // create 新建一组。
@@ -292,7 +383,8 @@ func (h *SupplierTestConfigGroupHandler) create(c *gin.Context) {
 		response.Error(c, apperr.New(apperr.ErrInvalidParams.Code, "请求体格式不正确", 400))
 		return
 	}
-	dto, err := h.svc.Create(c.Request.Context(), supplierID, req.Name, req.BaseURL, req.APIKey, accountID)
+	dto, err := h.svc.Create(c.Request.Context(), supplierID, req.Name, req.BaseURL, req.APIKey,
+		protocolInputsToDomain(req.Protocols), accountID)
 	if err != nil {
 		writeTestConfigGroupError(c, err)
 		return
@@ -307,6 +399,9 @@ type patchTestConfigGroupRequest struct {
 	// api_key 三态：不传=不改；传 ""=清空；传值=覆盖。
 	APIKey  *string `json:"api_key"`
 	Enabled *bool   `json:"enabled"`
+	// protocols 三态：不传=不改；传 [] = 清空（回到平台默认）；传值=覆盖。
+	// 用指针区分「没这个键」和「传了个空数组」——后者是清空协议，语义完全不同。
+	Protocols *[]protocolInput `json:"protocols"`
 }
 
 // update 局部更新一组（改名/换 URL/换 Key/启停）。
@@ -333,8 +428,14 @@ func (h *SupplierTestConfigGroupHandler) update(c *gin.Context) {
 		return
 	}
 	// 空 body 是合法的空操作（PATCH 语义），不再 400。
+	var protocols *[]tpdomain.Protocol
+	if req.Protocols != nil {
+		items := protocolInputsToDomain(*req.Protocols)
+		protocols = &items
+	}
 	dto, err := h.svc.Update(c.Request.Context(), supplierID, id, supplypg.TestConfigGroupPatch{
 		Name: req.Name, BaseURL: req.BaseURL, APIKey: req.APIKey, Enabled: req.Enabled,
+		Protocols: protocols,
 	}, accountID)
 	if err != nil {
 		writeTestConfigGroupError(c, err)

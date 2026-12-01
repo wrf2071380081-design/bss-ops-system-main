@@ -3,7 +3,7 @@ import { computed, onBeforeUnmount, onMounted, ref } from "vue";
 import { onBeforeRouteLeave, useRoute, useRouter } from "vue-router";
 import { ElMessage, ElMessageBox } from "element-plus";
 import { supplierSubmissionsApi } from "../../api/supplierSubmissions";
-import { supplierTestConfigGroupsApi, type SupplierTestConfigGroupDTO } from "../../api/supplierTestConfigGroups";
+import { supplierTestConfigGroupsApi, type SupplierTestConfigGroupDTO, type SupplierTestProtocolOptionDTO } from "../../api/supplierTestConfigGroups";
 import { ApiError } from "../../domain/common";
 import type { SupplierImportPreviewDTO, SupplierModelOptionDTO, SupplierSubmissionDTO, SupplierSubmissionRowDTO, SupplierSubmissionTestDTO, SupplierSubmissionWriteRow, SupplierTestCategory, SupplierTestJobDTO, SupplierTestProgressRowDTO } from "../../api/supplierSubmissions.types";
 
@@ -60,6 +60,129 @@ const groupSaving = ref(false);
 const groupDialog = ref(false);
 const groupEditingID = ref("");
 const groupForm = ref({ name: "", base_url: "", api_key: "" });
+
+// ---- 接口协议（000087 / 任务 23）----
+//
+// 每个配置组可以勾「探哪几条协议」。空 = 走平台默认（chat/responses/anthropic 三条）。
+// 这不是锦上添花：纯 OpenAI 协议的中转站收到默认里的 /v1/messages 会返回 403，
+// 平台汇总结论变「无法判定」，而判定只认 pass —— 那一行就永远提交不了（2026-12-01 报障）。
+//
+// 路径可以逐项覆盖（原型也允许）。存的时候**只存改过的**：没改就省略 path，
+// 让平台按它自己的目录补；我们这边硬填一份默认值，平台改路径就会两边打架。
+const protocolCatalog = ref<SupplierTestProtocolOptionDTO[]>([]);
+const protocolStale = ref(false);
+const protocolLoading = ref(false);
+const protocolLoaded = ref(false);
+const protocolLoadError = ref("");
+// id → 自定义路径。没有这个键 = 用默认路径（不是"未选"；选中与否看 key 是否存在）。
+const protocolDrafts = ref<Record<string, string>>({});
+
+// 按 kind 分组的顺序与标题（对齐原型「接口协议」折叠区）。
+const PROTOCOL_GROUPS: { key: string; label: string; kinds: string[] }[] = [
+  { key: "text", label: "文本", kinds: ["chat", "responses", "responses_compact", "anthropic", "gemini"] },
+  { key: "embedding", label: "向量", kinds: ["embeddings"] },
+  { key: "rerank", label: "排序", kinds: ["rerank"] },
+  { key: "tts", label: "语音", kinds: ["tts"] },
+  { key: "image", label: "图片", kinds: ["images"] },
+  { key: "video", label: "视频", kinds: ["video"] },
+];
+
+/** 目录按 kind 分组；未知 kind 归到「其他」，不能静默丢掉（平台加了新 kind 会看不见）。 */
+const protocolGroups = computed(() => {
+  const known = new Set(PROTOCOL_GROUPS.flatMap(group => group.kinds));
+  const out = PROTOCOL_GROUPS.map(group => ({
+    key: group.key,
+    label: group.label,
+    items: protocolCatalog.value.filter(item => group.kinds.includes(item.kind)),
+  }));
+  const others = protocolCatalog.value.filter(item => !known.has(item.kind));
+  if (others.length) out.push({ key: "other", label: "其他", items: others });
+  return out.filter(group => group.items.length > 0);
+});
+const selectedProtocolCount = computed(() => Object.keys(protocolDrafts.value).length);
+// 测试进行中或表单只读时不许改协议：改了会让正在跑的那一轮结果立刻作废。
+const protocolEditLocked = computed(() =>
+  locked.value || batchBusy.value !== "" || Object.values(testBusy.value).some(Boolean));
+function protocolOption(id: string) { return protocolCatalog.value.find(item => item.id === id); }
+function isProtocolSelected(id: string) { return Object.prototype.hasOwnProperty.call(protocolDrafts.value, id); }
+function defaultProtocolPath(id: string) { return protocolOption(id)?.path || ""; }
+function protocolDraftPath(id: string) { return protocolDrafts.value[id] || defaultProtocolPath(id); }
+function isProtocolCustom(id: string) {
+  const draft = protocolDrafts.value[id];
+  return !!draft && draft !== defaultProtocolPath(id);
+}
+function toggleProtocol(id: string, checked: boolean) {
+  if (protocolEditLocked.value) return;
+  if (checked) protocolDrafts.value = { ...protocolDrafts.value, [id]: "" };
+  else clearOneProtocol(id);
+}
+function clearOneProtocol(id: string) {
+  const next = { ...protocolDrafts.value };
+  delete next[id];
+  protocolDrafts.value = next;
+}
+/** 改路径：改回默认值就当作"没改过"（省掉一个无意义的 path 字段）。 */
+function setProtocolPath(id: string, value: string) {
+  if (protocolEditLocked.value) return;
+  const trimmed = value.trim();
+  const next = { ...protocolDrafts.value };
+  if (!trimmed || trimmed === defaultProtocolPath(id)) next[id] = "";
+  else next[id] = trimmed;
+  protocolDrafts.value = next;
+}
+function resetProtocolPath(id: string) {
+  if (protocolEditLocked.value) return;
+  protocolDrafts.value = { ...protocolDrafts.value, [id]: "" };
+}
+function selectAllProtocols() {
+  if (protocolEditLocked.value) return;
+  const next = { ...protocolDrafts.value };
+  for (const item of protocolCatalog.value) if (!(item.id in next)) next[item.id] = "";
+  protocolDrafts.value = next;
+}
+function clearProtocols() {
+  if (protocolEditLocked.value) return;
+  protocolDrafts.value = {};
+}
+/** 保存用：按目录顺序输出；未改路径的省略 path（让平台按目录补）。 */
+function protocolsForSubmit() {
+  return protocolCatalog.value
+    .filter(item => isProtocolSelected(item.id))
+    .map(item => isProtocolCustom(item.id)
+      ? { id: item.id, path: protocolDrafts.value[item.id] }
+      : { id: item.id });
+}
+/** 打开弹窗时按已保存的选择回填。 */
+function resetProtocolDrafts(protocols: { id: string; path?: string }[]) {
+  const next: Record<string, string> = {};
+  for (const item of protocols) next[item.id] = (item.path || "").trim();
+  protocolDrafts.value = next;
+}
+/**
+ * 拉协议目录（只拉一次，打开弹窗时触发）。
+ *
+ * 平台不可达时后端降级返回内置 12 项 + stale=true（仍 200），所以这里是
+ * "拿到就用"，只有真 4xx/5xx 才提示——不要因为平台抖动让配置组保存不了。
+ */
+async function loadProtocolCatalog(force = false) {
+  if (protocolLoading.value) return;
+  if (protocolLoaded.value && !force) return;
+  protocolLoading.value = true;
+  protocolLoadError.value = "";
+  try {
+    const catalog = await supplierTestConfigGroupsApi.protocols();
+    if (!active) return;
+    protocolCatalog.value = catalog.items;
+    protocolStale.value = catalog.stale;
+    protocolLoaded.value = true;
+  } catch (value) {
+    if (active) protocolLoadError.value = value instanceof Error && value.message
+      ? value.message
+      : "协议清单读取失败，可稍后重试。";
+  } finally {
+    if (active) protocolLoading.value = false;
+  }
+}
 // 弹窗内错误。**不能复用页面顶部的 error**：那片区域在弹窗打开时被完全遮挡，
 // 结果是「点保存没反应、窗口关不掉」，用户看不到真正原因（最常见是组名重复 409）。
 const groupError = ref("");
@@ -120,16 +243,21 @@ async function loadGroups() {
 function openCreateGroup() {
   groupEditingID.value = "";
   groupForm.value = { name: "", base_url: "", api_key: "" };
+  // 新组默认不勾协议 = 走平台默认，与存量配置组行为一致。
+  resetProtocolDrafts([]);
   groupError.value = "";
   groupDialog.value = true;
+  void loadProtocolCatalog();
 }
 
 function openEditGroup(group: SupplierTestConfigGroupDTO) {
   groupEditingID.value = group.id;
   // Key 不回显：留空＝保持已保存的 Key。
   groupForm.value = { name: group.name, base_url: group.base_url, api_key: "" };
+  resetProtocolDrafts(Array.isArray(group.protocols) ? group.protocols : []);
   groupError.value = "";
   groupDialog.value = true;
+  void loadProtocolCatalog();
 }
 
 async function saveGroup() {
@@ -151,13 +279,18 @@ async function saveGroup() {
     const apiKey = groupForm.value.api_key.trim();
     if (groupEditingID.value) {
       // 不传 api_key = 保留原 Key；传值 = 覆盖。
-      const patch: { name: string; base_url: string; api_key?: string } = { name, base_url: baseURL };
+      // protocols 每次都传当前状态：传 [] 就是"清空协议"（回到平台默认），
+      // 与「不传 = 不改」是两件事，这里要的是前者。
+      const patch: { name: string; base_url: string; api_key?: string; protocols: { id: string; path?: string }[] } =
+        { name, base_url: baseURL, protocols: protocolsForSubmit() };
       if (apiKey) patch.api_key = apiKey;
       await supplierTestConfigGroupsApi.update(groupEditingID.value, patch, crypto.randomUUID());
       ElMessage.success("配置组已保存");
     } else {
       const created = await supplierTestConfigGroupsApi.create(
-        apiKey ? { name, base_url: baseURL, api_key: apiKey } : { name, base_url: baseURL },
+        apiKey
+          ? { name, base_url: baseURL, api_key: apiKey, protocols: protocolsForSubmit() }
+          : { name, base_url: baseURL, protocols: protocolsForSubmit() },
         crypto.randomUUID(),
       );
       ElMessage.success("配置组已新增");
@@ -272,8 +405,12 @@ function isRowTesting(row: EditableRow) {
   return status === "QUEUED" || status === "RUNNING";
 }
 // 连通性结论的唯一读法：数据库字段优先；轮询只更新 job 时按 job.passed/verdict 兜底。
-function connState(row: EditableRow): "TESTING" | "PASS" | "FAIL" | "NONE" {
+function connState(row: EditableRow): "TESTING" | "PASS" | "FAIL" | "STALE" | "NONE" {
   if (isRowTesting(row)) return "TESTING";
+  // 目标已变更（改了协议/地址/Key，或换了组）→ 旧结论不算数。
+  // 只认后端派生的 STALE，不在前端自己比指纹（两处口径迟早会分叉）。
+  // 复用既有 stale 文案：展示仍是「已失效」，不新造状态。
+  if (String(row.row_status || "").toUpperCase() === "STALE") return "STALE";
   const db = String(row.connectivity_status || "").toUpperCase();
   if (db === "PASS" || db === "FAIL") return db;
   const job = row.connectivity_job;
@@ -930,6 +1067,13 @@ onBeforeUnmount(() => { active = false; stopPolling(); optionRequest?.abort(); d
             <el-tag v-if="!group.enabled" size="small" type="info">已停用</el-tag>
           </div>
           <div class="group-url" :title="group.base_url">{{ group.base_url }}</div>
+          <!-- 协议回显：空数组 = 未选择（走平台默认），不要显示成"全选"。 -->
+          <div class="group-protocols">
+            <template v-if="group.protocols && group.protocols.length">
+              <el-tag v-for="p in group.protocols" :key="p.id" size="small" effect="plain">{{ p.id }}<template v-if="p.path"> · {{ p.path }}</template></el-tag>
+            </template>
+            <span v-else class="muted">未选择协议（按平台默认探测）</span>
+          </div>
           <div class="group-card-foot">
             <el-tag size="small" :type="group.has_api_key ? 'success' : 'warning'">
               {{ group.has_api_key ? "Key 已保存" : "待配置 Key" }}
@@ -993,6 +1137,7 @@ onBeforeUnmount(() => { active = false; stopPolling(); optionRequest?.abort(); d
             </el-icon>测试中
           </el-tag>
           <el-tag v-else-if="connState(row) === 'PASS'" size="small" type="success">通过</el-tag>
+          <el-tag v-else-if="connState(row) === 'STALE'" size="small" type="warning" title="目标已变更，需重测">已失效</el-tag>
           <el-tag v-else-if="connState(row) === 'FAIL'" size="small" type="danger">未通过</el-tag>
           <el-tag v-else size="small" type="info">未测试</el-tag>
         </template>
@@ -1061,10 +1206,11 @@ onBeforeUnmount(() => { active = false; stopPolling(); optionRequest?.abort(); d
       </template>
     </el-dialog>
     <!-- 新增/编辑配置组 -->
-    <el-dialog v-model="groupDialog" :title="groupEditingID ? '编辑配置组' : '新增配置组'" width="520px">
+    <el-dialog v-model="groupDialog" :title="groupEditingID ? '编辑配置组' : '新增配置组'" width="680px" top="6vh">
       <!-- 错误必须落在弹窗里：页面顶部的 error 区域会被遮罩完全挡住。 -->
       <el-alert v-if="groupError" :title="groupError" type="error" show-icon :closable="false" class="group-dialog-error" />
-      <el-form label-width="110px">
+      <!-- 协议区最多 12 项，弹窗内容会超过一屏；给表单加滚动，否则底部「保存」够不着。 -->
+      <el-form label-width="110px" class="group-form-scroll">
         <el-form-item label="组名" required>
           <el-input v-model="groupForm.name" maxlength="64" placeholder="如：原单组配置 / 华东通道" :disabled="groupSaving" />
         </el-form-item>
@@ -1078,6 +1224,45 @@ onBeforeUnmount(() => { active = false; stopPolling(); optionRequest?.abort(); d
           <p v-if="groupEditingID" class="muted" style="margin:6px 0 0;font-size:12px">
             该组已保存过 Key（出于安全不回显）。留空 = 保持原 Key；要更换请直接填写新的。
           </p>
+        </el-form-item>
+        <el-form-item label="接口协议">
+          <div class="protocol-block" v-loading="protocolLoading">
+            <el-alert v-if="protocolLoadError" :title="protocolLoadError" type="error" :closable="false" show-icon class="protocol-alert" />
+            <!-- stale 只做轻提示：平台抖动不该拦住「改 URL/Key」这类正常操作。 -->
+            <el-alert v-if="protocolStale && !protocolLoadError" title="协议清单为内置兜底，可能不是最新" type="warning" :closable="false" show-icon class="protocol-alert" />
+            <p v-if="protocolEditLocked" class="warn-text">测试进行中，稍后再改。</p>
+            <div class="protocol-head">
+              <span v-if="!selectedProtocolCount" class="muted">未选择协议（将按平台默认探测常用协议：chat / responses / anthropic）</span>
+              <span v-else class="muted">已选 {{ selectedProtocolCount }} 条；连通性测试只探这几条。</span>
+              <span class="protocol-actions">
+                <el-button text size="small" :disabled="protocolEditLocked || !protocolCatalog.length" @click="selectAllProtocols">全选</el-button>
+                <el-button text size="small" :disabled="protocolEditLocked || !selectedProtocolCount" @click="clearProtocols">清空</el-button>
+              </span>
+            </div>
+            <div v-for="grp in protocolGroups" :key="grp.key" class="protocol-group">
+              <div class="protocol-group-title">{{ grp.label }}</div>
+              <div v-for="item in grp.items" :key="item.id" class="protocol-row">
+                <el-checkbox
+                  :model-value="isProtocolSelected(item.id)"
+                  :disabled="protocolEditLocked"
+                  @update:model-value="toggleProtocol(item.id, $event === true)"
+                >
+                  {{ item.name }}<span class="protocol-id">{{ item.id }}</span>
+                </el-checkbox>
+                <template v-if="isProtocolSelected(item.id)">
+                  <el-input
+                    size="small" class="protocol-path"
+                    :model-value="protocolDraftPath(item.id)"
+                    placeholder="默认路径"
+                    :disabled="protocolEditLocked"
+                    @update:model-value="setProtocolPath(item.id, String($event))"
+                  />
+                  <el-tag v-if="isProtocolCustom(item.id)" size="small" type="warning">已改</el-tag>
+                  <el-button v-if="isProtocolCustom(item.id)" text size="small" :disabled="protocolEditLocked" @click="resetProtocolPath(item.id)">恢复默认</el-button>
+                </template>
+              </div>
+            </div>
+          </div>
         </el-form-item>
       </el-form>
       <template #footer>
@@ -1128,4 +1313,18 @@ onBeforeUnmount(() => { active = false; stopPolling(); optionRequest?.abort(); d
 .inline-error { color: #b42318; }
 .security-note { margin: 0; }
 @media(max-width: 900px) { .group-cards { grid-template-columns: 1fr; } }
+
+/* ---- 接口协议（000087 / 任务 23）---- */
+.group-protocols { display: flex; flex-wrap: wrap; gap: 4px; font-size: 12px; }
+.protocol-block { display: grid; gap: 8px; width: 100%; }
+.protocol-alert { margin: 0; }
+.protocol-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.protocol-actions { display: flex; gap: 2px; flex-shrink: 0; }
+.protocol-group { border-top: 1px dashed var(--app-border); padding-top: 6px; }
+.protocol-group-title { font-size: 12px; font-weight: 600; color: var(--app-text-muted); margin-bottom: 4px; }
+.protocol-row { display: flex; align-items: center; gap: 8px; padding: 2px 0; }
+.protocol-row :deep(.el-checkbox) { margin-right: 0; }
+.protocol-id { margin-left: 6px; color: var(--app-text-muted); font-size: 11px; font-family: var(--app-mono, monospace); }
+.protocol-path { width: 240px; flex-shrink: 0; }
+.group-form-scroll { max-height: 58vh; overflow-y: auto; padding-right: 6px; }
 </style>
