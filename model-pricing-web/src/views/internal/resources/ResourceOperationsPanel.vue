@@ -175,7 +175,9 @@ async function saveFormalConfig() {
   configBusy.value = true;
   configError.value = "";
   try {
-    const input = { scope, base_url: baseURL, api_key: key, reason, config_group_id: configGroup.value?.config_group_id };
+    // 配置必须跟着**资源的部署区域**走，不是供应商主体区域：
+    // 同一供应商可能同时有国内/海外资源，按主体建会让绑定校验永远对不上。
+    const input = { scope, base_url: baseURL, api_key: key, reason, region: props.resource.region, config_group_id: configGroup.value?.config_group_id };
     const saved = editingConfig.value
       ? await resourceOperationsApi.updateFormalConfig(props.resource.supplier_id, editingConfig.value, input, configLifecycle.value)
       : await resourceOperationsApi.createFormalConfig(props.resource.supplier_id, input, configLifecycle.value);
