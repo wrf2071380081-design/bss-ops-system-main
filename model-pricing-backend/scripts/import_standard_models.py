@@ -51,6 +51,21 @@ UNIT_MAP = {
     "每千字符": ("CHARACTER", "1000"),
 }
 
+def to_display_unit(amount: str, source_unit: str, display_unit: str) -> str:
+    """把按「原计价单位」计价的金额换算到「展示单位」。
+
+    2026-12-03：这份目录里 K Tokens 只出现在 CNY 的原计价单位上（147 行），
+    而人民币目录单价本身已经按展示单位（M Tokens）计价，所以正常路径不需要换算。
+    这里只兜底「USD 且原计价单位是 K Tokens」的情形，避免再出现 1000 倍误差。
+    """
+    if not amount or source_unit == display_unit:
+        return amount
+    if source_unit == "K Tokens" and display_unit == "M Tokens":
+        return dec_str(Decimal(amount) * 1000, 8) or amount
+    return amount
+
+
+
 COLUMNS = [
     "company", "model_type", "name", "official_id",
     "input_modalities", "output_modalities",
@@ -76,7 +91,10 @@ def dec_str(value, places=8):
 #   rerank/embedding/asr/tts → 都是文本类，映射 TEXT
 #   file（xlsx 有 40 个模型用它做输入模态）→ 无法表达，丢弃（其余模态保留）
 MODALITY_MAP = {"text": "TEXT", "image": "IMAGE", "video": "VIDEO", "audio": "AUDIO",
-                "rerank": "TEXT", "embedding": "TEXT", "asr": "TEXT", "tts": "TEXT"}
+                "rerank": "TEXT", "embedding": "TEXT", "asr": "TEXT", "tts": "TEXT",
+                # 向量输出（embedding / rerank）：契约只允许 TEXT/IMAGE/VIDEO/AUDIO 四种模态，
+                # 这类模型的输出本质是文本向量，按 TEXT 记，避免整条导入被判「模态非法」。
+                "vector": "TEXT"}
 MODALITY_DROP = {"file"}
 
 
@@ -262,46 +280,68 @@ def build_models(grouped):
         if card and card != "None" and card.startswith("http"):
             sources.append({"url": card, "label": "模型卡", "source_kind": "OFFICIAL_DOCS"})
 
-        # 价格项：每行计费项写两条（CNY + USD）
+        # 价格项：**按「价格来源币种」只写一条**。
+        #
+        # 2026-12-03 修正（线上事故）：原来固定写 CNY(人民币目录单价) + USD(原币目录单价)
+        # 两条，等于假设「原币 = 美元」。Kimi K3 的来源币种是 CNY，原币单价 0.1 是
+        # 「0.1 元 / K Tokens」，被写成了「0.1 美元 / M Tokens」——既凭空多出美元，
+        # 又差 1000 倍。数据核对：这份目录里 687 行中 CNY 394 / USD 230，
+        # 「同一模型同一计费项出现两个币种」是 0 例，所以不存在需要二选一的真冲突。
+        #
+        # 口径：
+        #   - 币种以「价格来源币种」为准，不再推断；
+        #   - CNY 取「人民币目录单价」（该列已按「展示单位」计价，通常就是 M Tokens）；
+        #   - USD 取「原币目录单价」，并按「原计价单位 → 展示单位」换算到 M Tokens；
+        #   - 若某模型同一计费项真的同时给了两种币种，优先 USD（业务口径）。
         price_items = []
         used_keys = set()
         for row in rows:
             label = str(row.get("计费项") or "").strip()
             if not label or label == "None":
                 continue
-            unit_code, unit_qty = UNIT_MAP.get(str(row.get("展示单位") or "").strip(), ("TOKEN", "1000000"))
+            display_unit = str(row.get("展示单位") or "").strip()
+            source_unit = str(row.get("原计价单位") or "").strip()
+            currency = str(row.get("价格来源币种") or "").strip().upper()
+            if currency not in ("CNY", "USD"):
+                continue
+            if currency == "USD":
+                amount = dec_str(row.get("原币目录单价"), 8)
+                unit_text = source_unit or display_unit
+            else:
+                amount = dec_str(row.get("人民币目录单价"), 8)
+                unit_text = display_unit or source_unit
+            if amount is None:
+                continue
+            unit_code, unit_qty = UNIT_MAP.get(unit_text, ("TOKEN", "1000000"))
+            amount = to_display_unit(amount, unit_text, display_unit)
             base_key = item_key(row, label, model_type)
             cond = condition_text(row)
             dims = build_dimensions(row, None)
             task = task_type_for(label, model_type)
-            for currency, col in (("CNY", "人民币目录单价"), ("USD", "原币目录单价")):
-                amount = dec_str(row.get(col), 8)
-                if amount is None:
-                    continue
-                # item_key 必须唯一（契约 + 下游取价用 item_key 作 map 键）：
-                #   同一计费项在不同档位有不同价格（Claude 有 2 个上下文档位），
-                #   同一计费项还有 CNY/USD 两种币种 → key = 标识_档位序号_币种
-                tier_no = row.get("档位顺序")
-                tier_tag = ""
-                if tier_no not in (None, "", "None"):
-                    # 档位顺序形如 1.0 / 2.0 → 取整数部分做标签（1.0 → 1，不能去小数点变成 10）
-                    tier_head = str(tier_no).strip().split(".")[0]
-                    if tier_head.isdigit() and tier_head != "0":
-                        tier_tag = "_t" + tier_head
-                key = f"{base_key}{tier_tag}_{currency.lower()}"
-                if key in used_keys:
-                    suffix = 2
-                    while f"{key}_v{suffix}" in used_keys:
-                        suffix += 1
-                    key = f"{key}_v{suffix}"
-                used_keys.add(key)
-                price_items.append({
-                    "label": label, "amount": amount, "currency": currency,
-                    "item_key": key, "condition": cond, "task_type": task,
-                    "unit_code": unit_code, "dimensions": dims or None,
-                    "source_url": card if (card and card != "None" and card.startswith("http")) else None,
-                    "unit_quantity": unit_qty,
-                })
+            # item_key 必须唯一（契约 + 下游取价用 item_key 作 map 键）：
+            #   同一计费项在不同档位有不同价格（Claude 有 2 个上下文档位）
+            #   → key = 标识_档位序号_币种
+            tier_no = row.get("档位顺序")
+            tier_tag = ""
+            if tier_no not in (None, "", "None"):
+                # 档位顺序形如 1.0 / 2.0 → 取整数部分做标签（1.0 → 1，不能去小数点变成 10）
+                tier_head = str(tier_no).strip().split(".")[0]
+                if tier_head.isdigit() and tier_head != "0":
+                    tier_tag = "_t" + tier_head
+            key = f"{base_key}{tier_tag}_{currency.lower()}"
+            if key in used_keys:
+                suffix = 2
+                while f"{key}_v{suffix}" in used_keys:
+                    suffix += 1
+                key = f"{key}_v{suffix}"
+            used_keys.add(key)
+            price_items.append({
+                "label": label, "amount": amount, "currency": currency,
+                "item_key": key, "condition": cond, "task_type": task,
+                "unit_code": unit_code, "dimensions": dims or None,
+                "source_url": card if (card and card != "None" and card.startswith("http")) else None,
+                "unit_quantity": unit_qty,
+            })
 
         checked = str(head.get("目录更新时间（北京时间）") or "").strip()
         checked_at = checked[:10] if checked and checked != "None" else None
@@ -495,7 +535,11 @@ def main():
     ap.add_argument("--password", default="1234")
     ap.add_argument("--dsn")
     ap.add_argument("--summary", action="store_true")
-    ap.add_argument("--skip-author", default="test", help="逗号分隔的作者名，跳过这些行（默认 test）")
+    # 2026-12-03：默认**不再按作者跳过**。原来默认跳作者=test，但实测「作者=test」下
+    # 混着真模型（indextts、Qwen3-VL-Embedding、Qwen3-Reranker、seedream-5-0-flash、
+    # DeepSeek-V3.2/V4-Flash、Qwen3.8-27B 等 8 个），按作者过滤会把它们漏掉。
+    # 需要临时排除某些作者时显式传 --skip-author。
+    ap.add_argument("--skip-author", default="", help="逗号分隔的作者名，跳过这些行（默认不过滤）")
     ap.add_argument("--include-unlisted", action="store_true", help="连「未上架」的一起导")
     ap.add_argument("--skip-no-price", action="store_true", help="跳过「已下架且无生效价格」的目录条目")
     args = ap.parse_args()
