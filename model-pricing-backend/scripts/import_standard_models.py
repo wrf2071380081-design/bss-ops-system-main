@@ -287,8 +287,11 @@ def build_models(grouped):
         # 官方来源
         sources = []
         card = str(head.get("模型卡链接") or "").strip()
+        # 官方来源：业务口径统一叫「官方来源 N」，不再写「模型卡」。
+        # xlsx 只给一条模型卡链接，运营后续可在详情里补第二条、第三条
+        # （如 gemini-2.5-pro 有 models/pricing/rate-limits 三份官方文档）。
         if card and card != "None" and card.startswith("http"):
-            sources.append({"url": card, "label": "模型卡", "source_kind": "OFFICIAL_DOCS"})
+            sources.append({"url": card, "label": "官方来源1", "source_kind": "OFFICIAL_DOCS"})
 
         # 价格项：**按「价格来源币种」只写一条**。
         #

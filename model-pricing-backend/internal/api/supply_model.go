@@ -26,6 +26,8 @@ type supplyModelHandler struct {
 	writer          SupplyModelWriter
 	manualWriter    SupplyManualModelWriter
 	operations      *supply.SourceOperationReader
+	// clues 记录「补充资料线索」（只落可回查记录，不改模型有效事实）。
+	clues SupplyModelClueWriter
 }
 type supplyModelPermissions struct {
 	CanEdit   bool `json:"can_edit"`
@@ -545,6 +547,57 @@ func (h *supplyModelHandler) manualUpdate(c *gin.Context) {
 	}
 	model, err := h.manualWriter.SaveManual(c.Request.Context(), meta, c.Param("id"), req.ExpectedRevision, req.ModelData)
 	h.writeResult(c, model, err, req.ExpectedRevision)
+}
+
+// supplyModelClueRequest 是「补充资料线索」的请求体。
+//
+// Scope 对应原型「涉及资料」下拉（全部资料 / 基本信息 / 技术规格 / 核心能力 /
+// 官方计费 / API / 生命周期）；Links 是官方资料链接或其他可回查线索。
+type supplyModelClueRequest struct {
+	Scope string   `json:"scope"`
+	Links []string `json:"links"`
+	Note  string   `json:"note"`
+}
+
+// createClue 记录一条补充资料线索。
+//
+// 线索不是对模型资料的直接修改：它只落一条可回查记录，由采集/核验环节消费。
+// 这样运营可以随时补链接，又不会绕过官方资料核验直接改有效事实。
+//
+// @Summary 补充标准模型资料线索
+// @Tags supply-standard-models
+// @Security BearerAuth
+// @Accept json
+// @Param id path string true "标准模型ID"
+// @Param Idempotency-Key header string true "写操作幂等键"
+// @Param body body supplyModelClueRequest true "涉及资料、官方链接与补充说明"
+// @Success 200 {object} response.Body "code=0 已记录"
+// @Router /api/internal/standard-models/{id}/clues [post]
+func (h *supplyModelHandler) createClue(c *gin.Context) {
+	if h.clues == nil {
+		supplyHTTPError(c, supply.ErrDependencyUnavailable)
+		return
+	}
+	modelID := c.Param("id")
+	if _, err := planPositiveID(modelID); err != nil {
+		supplyHTTPError(c, err)
+		return
+	}
+	var req supplyModelClueRequest
+	if err := decodeSupplyRequest(c, &req, []string{"scope", "links", "note"}); err != nil {
+		supplyHTTPError(c, err)
+		return
+	}
+	actorID, err := reportActorID(c)
+	if err != nil {
+		supplyHTTPError(c, err)
+		return
+	}
+	if err := h.clues.Append(c.Request.Context(), modelID, actorID, req.Scope, req.Links, req.Note, requestIDOf(c)); err != nil {
+		supplyHTTPError(c, err)
+		return
+	}
+	response.Success(c, gin.H{"model_id": modelID, "recorded": true})
 }
 
 // @Summary 人工核验标准模型

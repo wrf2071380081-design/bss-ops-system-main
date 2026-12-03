@@ -309,8 +309,9 @@ onBeforeUnmount(() => { active = false; clearTimeout(keywordTimer); request?.abo
             <td class="price-cell" :title="model.load_error || '点击编辑官方价格与计费项'" @click="open(model)"><div v-for="group in modelPriceGroups(model.price_items)" :key="group.key" class="price-group"><p v-for="line in group.lines" :key="line" class="spec-line">{{ line }}</p><p class="spec-line">{{ group.unit }}</p><p v-if="group.condition" class="spec-line price-condition">{{ group.condition }}</p><p v-for="value in group.dimensions" :key="value" class="spec-line">{{ value }}</p></div><span v-if="!model.price_items.length" class="unknown">{{ model.load_error ? '资料异常' : '未核实' }}</span></td>
             <td><p v-for="fact in model.api_access" :key="fact.key" class="spec-line" :class="{ unknown: fact.disclosure !== 'DISCLOSED' }">{{ fact.label || modelParameterLabel(fact.key) }}：{{ factText(fact) }}</p><span v-if="!model.api_access.length" class="unknown">待补齐</span></td>
             <td><p v-for="fact in model.lifecycle" :key="fact.key" class="spec-line" :class="{ unknown: fact.disclosure !== 'DISCLOSED' }">{{ fact.label || modelParameterLabel(fact.key) }}：{{ factText(fact) }}</p><span v-if="!model.lifecycle.length" class="unknown">待补齐</span></td>
-            <!-- 官方来源：原型口径是「官方来源 N」，点开是官方页面（xlsx 的模型卡链接）。 -->
-            <td><a v-for="source in model.sources" :key="source.url" class="source-link" :href="source.url" target="_blank" rel="noopener noreferrer">{{ source.label || '官方来源' }}</a><span v-if="!model.sources.length" class="unknown">待补齐</span></td>
+            <!-- 官方来源：统一按「官方来源 1/2/3」编号展示，不出现「模型卡」这类内部叫法。
+                 链接来源是 xlsx 的模型卡链接，运营可在详情「补充资料线索」里继续补。 -->
+            <td><a v-for="(source, index) in model.sources" :key="source.url" class="source-link" :href="source.url" target="_blank" rel="noopener noreferrer">官方来源{{ index + 1 }}</a><span v-if="!model.sources.length" class="unknown">待补齐</span></td>
             <td><span class="mono">{{ formatDateTime(model.checked_at, '未记录', false) }}</span></td>
             <td><el-button size="small" :title="model.load_error || '查看并维护模型资料'" @click="open(model)">详情</el-button></td>
           </tr>

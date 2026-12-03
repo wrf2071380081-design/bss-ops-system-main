@@ -10,6 +10,21 @@ function normalizePage(page: StandardModelPage): StandardModelPage {
   return { ...page, list: page.list.map(model => normalizeStandardModel(model)) };
 }
 export const standardModelsApi = {
+  /**
+   * 补充资料线索：只落可回查记录，不改模型有效事实。
+   *
+   * 运营在详情里补官方链接/说明，由采集核验环节消费——这样既能随时补充，
+   * 又不会绕过官方资料核验直接改「已确认」的事实。
+   */
+  async createClue(modelId: string, payload: { scope: string; links: string[]; note: string }) {
+    const url = `${base}/${standardModelVersion(modelId)}/clues`;
+    return apiRequest<{ model_id: string; recorded: boolean }>({
+      method: "POST",
+      url,
+      data: payload,
+      idempotency: { scope: url, payload },
+    });
+  },
   async options(keyword: string, regions: string[], signal?: AbortSignal) {
     const params = buildModelFilters({ page: 1, size: 20, regions });
     return validateModelOptions(await apiRequest<unknown>({ url: `${base}/filter-options`, params: { keyword, regions: params.regions }, signal }), regions);

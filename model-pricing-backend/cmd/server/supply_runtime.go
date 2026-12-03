@@ -85,6 +85,12 @@ func newSupplyRuntimeDeps(db *gorm.DB, idem middleware.IdempotencyStore, workflo
 	}
 
 	read := supplypg.ModelReadTransactions(raw)
+	// 补充资料线索：只落 operation_log，不改模型有效事实。
+	clueStore, err := supplypg.NewModelClueStore(raw, "public")
+	if err != nil {
+		return api.SupplyDeps{}, err
+	}
+	deps.ModelClues = clueStore
 	mergePreviewStore, err := supplypg.NewSupplierMergePreviewStore("public", supplierStore, read)
 	if err != nil {
 		return api.SupplyDeps{}, err

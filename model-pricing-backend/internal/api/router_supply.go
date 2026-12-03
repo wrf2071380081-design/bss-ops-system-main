@@ -20,6 +20,12 @@ type SupplyModelWriter interface {
 type SupplyManualModelWriter interface {
 	SaveManual(context.Context, supply.WriteMeta, string, uint64, supply.ModelData) (*supply.StandardModel, error)
 }
+
+// SupplyModelClueWriter 记录运营提交的「补充资料线索」。
+// 线索只落可回查记录，不改模型有效事实（采集/核验环节再消费）。
+type SupplyModelClueWriter interface {
+	Append(ctx context.Context, modelID, actorID, scope string, links []string, note, requestID string) error
+}
 type SupplyNoticeWriter interface {
 	MarkRead(context.Context, supply.WriteMeta, string) (*supply.NoticeReadReceipt, error)
 }
@@ -103,6 +109,8 @@ type SupplyDeps struct {
 	SupplierMergePreviewReader SupplySupplierMergePreviewReader
 	Reader                     *supply.ModelReader
 	Writer                     SupplyModelWriter
+	// ModelClues 记录「补充资料线索」（详情页运营补充官方链接/说明）。
+	ModelClues                 SupplyModelClueWriter
 	IdemStore                  middleware.IdempotencyStore
 	Resources                  *supply.ResourceReader
 	Notices                    *supply.NoticeReader
@@ -127,7 +135,7 @@ func RegisterSupplyRoutes(internal *gin.RouterGroup, deps SupplyDeps) {
 	group := internal.Group("/standard-models")
 	group.Use(requireSupplyInternalStaff)
 	manualWriter, _ := deps.Writer.(SupplyManualModelWriter)
-	h := &supplyModelHandler{reader: deps.Reader, writer: deps.Writer, manualWriter: manualWriter, operations: deps.SourceOperations, manualResources: deps.ManualResources}
+	h := &supplyModelHandler{reader: deps.Reader, writer: deps.Writer, manualWriter: manualWriter, operations: deps.SourceOperations, manualResources: deps.ManualResources, clues: deps.ModelClues}
 	group.GET("", h.list)
 	group.GET("/filter-options", h.options)
 	group.GET("/operations", h.modelOperations)
@@ -155,6 +163,10 @@ func RegisterSupplyRoutes(internal *gin.RouterGroup, deps SupplyDeps) {
 	group.PUT("/:id", idem, h.update)
 	group.POST("/manual-completion", idemCommand, h.manualCreate)
 	group.PUT("/:id/manual-completion", idem, h.manualUpdate)
+	// 补充资料线索：只落可回查记录，不改模型有效事实。
+	if deps.ModelClues != nil {
+		group.POST("/:id/clues", idem, h.createClue)
+	}
 	group.POST("/:id/verify", idem, h.verify)
 	group.POST("/:id/manual-resource", idem, h.manualResource)
 	resources := internal.Group("/resources")

@@ -99,6 +99,59 @@ async function canLeave() {
   try { await ElMessageBox.confirm("尚有未保存的资料，是否放弃这些修改？", "离开维护", { confirmButtonText: "放弃修改", cancelButtonText: "继续编辑", type: "warning" }); return true; } catch { return false; }
 }
 async function close() { if (await canLeave()) emit("close"); }
+
+/**
+ * 「补充资料线索」：运营在详情里补官方链接或可回查线索。
+ *
+ * 它与「手动补全」不同——不改模型有效事实，只落一条记录给采集/核验环节消费。
+ * 涉及资料下拉对应原型：全部资料 / 基本信息 / 技术规格 / 核心能力 / 官方计费 / API / 生命周期。
+ */
+const clueOpen = ref(false);
+const clueBusy = ref(false);
+const clueError = ref("");
+const clueScope = ref("全部资料");
+const clueLinks = ref("");
+const clueNote = ref("");
+const CLUE_SCOPES = ["全部资料", "基本信息", "技术规格", "核心能力", "官方计费", "API", "生命周期"];
+
+function openClue() {
+  clueScope.value = "全部资料";
+  clueLinks.value = "";
+  clueNote.value = "";
+  clueError.value = "";
+  clueOpen.value = true;
+}
+
+async function submitClue() {
+  const id = props.id;
+  if (!id || clueBusy.value) return;
+  const links = clueLinks.value
+    .split(/[\s,，\n]+/)
+    .map(value => value.trim())
+    .filter(Boolean);
+  const bad = links.find(value => !/^https?:\/\//.test(value));
+  if (bad) { clueError.value = `链接必须以 http:// 或 https:// 开头：${bad}`; return; }
+  if (!links.length && !clueNote.value.trim()) {
+    clueError.value = "请至少填写一条官方资料链接或补充说明。";
+    return;
+  }
+  clueBusy.value = true;
+  clueError.value = "";
+  try {
+    await standardModelsApi.createClue(id, {
+      scope: clueScope.value,
+      links,
+      note: clueNote.value.trim(),
+    });
+    clueOpen.value = false;
+    ElMessage.success("线索已记录，采集核验时会参考");
+    emit("saved");
+  } catch (value) {
+    clueError.value = value instanceof ApiError ? value.message : "线索提交失败，请重试。";
+  } finally {
+    clueBusy.value = false;
+  }
+}
 async function reload() { if (await canLeave()) await load(); }
 function failed(value: unknown) {
   error.value = message(value);
@@ -163,7 +216,34 @@ onBeforeUnmount(() => { active = false; detailRequest?.abort(); historyRequest?.
       </el-form>
       <p v-if="issues.length && !readonly" class="validation-hint">{{ issues.length }} 处已填写内容需修正：{{ issues[0]!.path ? standardFieldLabel(issues[0]!.path) + '，' : '' }}{{ issues[0]!.message }}</p>
     </div>
-    <template #footer><div class="dialog-actions"><el-button :disabled="saving" @click="close">{{ readonly ? '关闭' : '取消' }}</el-button><el-button v-if="!readonly" type="primary" :disabled="blocked" :loading="saving" @click="save">保存并留痕</el-button></div></template>
+    <template #footer><div class="dialog-actions">
+      <el-button :disabled="saving" @click="close">{{ readonly ? '关闭' : '取消' }}</el-button>
+      <!-- 手动更新：产品尚未确认这里要做什么，先留位置，不开放点击。 -->
+      <el-button v-if="readonly" disabled title="产品确认后开放">手动更新</el-button>
+      <el-button v-if="readonly" type="primary" @click="openClue">补充资料线索</el-button>
+      <el-button v-if="!readonly" type="primary" :disabled="blocked" :loading="saving" @click="save">保存并留痕</el-button>
+    </div></template>
+  </el-dialog>
+  <!-- 补充资料线索（原型同名弹窗）：涉及资料 + 官方链接/可回查线索 + 补充说明 -->
+  <el-dialog v-if="clueOpen" :model-value="true" title="补充资料线索" width="min(720px, 95vw)" append-to-body :close-on-click-modal="false" @close="clueOpen = false">
+    <el-alert v-if="clueError" :title="clueError" type="error" :closable="false" show-icon />
+    <el-form label-position="top" :disabled="clueBusy">
+      <el-form-item label="涉及资料">
+        <el-select v-model="clueScope" style="width: 240px">
+          <el-option v-for="scope in CLUE_SCOPES" :key="scope" :label="scope" :value="scope" />
+        </el-select>
+      </el-form-item>
+      <el-form-item label="官方资料链接或其他可回查线索">
+        <el-input v-model="clueLinks" type="textarea" :rows="3" placeholder="每行一条，例如 https://aistudio.google.com/docs/pricing" />
+      </el-form-item>
+      <el-form-item label="补充说明（选填）">
+        <el-input v-model="clueNote" type="textarea" :rows="3" placeholder="例如：官方已改用新的计费页面，请按此链接核对" />
+      </el-form-item>
+    </el-form>
+    <template #footer>
+      <el-button :disabled="clueBusy" @click="clueOpen = false">取消</el-button>
+      <el-button type="primary" :loading="clueBusy" @click="submitClue">提交线索</el-button>
+    </template>
   </el-dialog>
   <el-dialog v-if="tab === 'advanced'" :model-value="true" title="补充模型资料" width="min(880px, 95vw)" align-center append-to-body :close-on-click-modal="false" @close="tab = 'profile'">
     <p class="hint">补充来源、计费维度和自定义操作说明；返回手动补全后统一保存并留痕。</p>
