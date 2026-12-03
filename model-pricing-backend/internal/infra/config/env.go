@@ -77,7 +77,10 @@ func Load() (*Config, error) {
 	// configs/config.yaml 或环境变量提供；缺任何一个，运行装配会跳过出站调用。
 	v.SetDefault("test_platform.enable", true)
 	v.SetDefault("test_platform.timeout", 30*time.Second)
-	v.SetDefault("test_platform.poll_interval", 15*time.Second)
+	// 结果轮询周期。测试平台侧通常 1-2 秒就出结果，15 秒只会让「测试已完成」
+	// 在 BSS 这边迟迟不显示（用户感受是"平台很快、我们很慢"）。
+	// 3 秒是延迟与平台压力的折中：每轮只查 ≤PollLimit 条待收口任务。
+	v.SetDefault("test_platform.poll_interval", 3*time.Second)
 	v.SetDefault("test_platform.poll_limit", 50)
 	v.SetDefault("test_platform.report_dir", "bin/test-reports")
 	v.SetDefault("test_platform.internal_base_url", "")

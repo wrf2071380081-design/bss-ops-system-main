@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log"
 	"strconv"
 	"strings"
 	"time"
@@ -130,6 +131,12 @@ func (r *SubmissionRowRecord) ApplyConfigGroup(group *TestConfigGroupCredential)
 	}
 	r.ConnectivityStale = staleAgainst(r.ConnectivityJobFingerprint)
 	r.StressStale = staleAgainst(r.StressJobFingerprint)
+	// 判成失效时把参与指纹的字段打出来，否则只能靠猜：
+	// 「跑成功了却显示已失效」通常是发单与判定取到了不同的 URL/Key/模型名/协议。
+	if r.ConnectivityStale {
+		log.Printf("test stale: row=%d model=%d/%s base=%s proto=%s job_fp=%s cur_fp=%s",
+			r.ID, r.StandardModelID, r.SupplierModelName, baseURL, signature, r.ConnectivityJobFingerprint, current)
+	}
 }
 
 // SubmissionRowInput 是写入用的行。
@@ -660,14 +667,26 @@ WHERE id=$1 AND submission_id=$2`, row.ID, submissionID).Scan(&existingKey); err
 			if err != nil {
 				return err
 			}
-			fingerprint := tpdomain.TargetFingerprint(row.StandardModelID, row.SupplierModelName, row.TestBaseURL, effectiveKey, signature)
+			// URL/Key 以配置组当前值为准（前端不回传时同源），并回写行字段。
+			groupBase, groupKey, err := groupTestTarget(ctx, tx, groupTable, row.TestConfigGroupID)
+			if err != nil {
+				return err
+			}
+			effectiveBase := strings.TrimSpace(row.TestBaseURL)
+			if effectiveBase == "" {
+				effectiveBase = groupBase
+			}
+			if strings.TrimSpace(effectiveKey) == "" {
+				effectiveKey = groupKey
+			}
+			fingerprint := tpdomain.TargetFingerprint(row.StandardModelID, row.SupplierModelName, effectiveBase, effectiveKey, signature)
 			result, err := tx.ExecContext(ctx, `UPDATE `+table+`
 SET standard_model_id=$3, supplier_model_name=$4, coefficient=$5::numeric,
     test_base_url=NULLIF($6,''), test_api_key_enc=COALESCE(NULLIF($7,''), test_api_key_enc),
     test_fingerprint=NULLIF($8,''), participate_test=$9, test_config_group_id=$10
 WHERE id=$1 AND submission_id=$2`,
 				row.ID, submissionID, row.StandardModelID, row.SupplierModelName,
-				row.Coefficient, row.TestBaseURL, row.SealedAPIKey, fingerprint, row.ParticipateTest,
+				row.Coefficient, effectiveBase, effectiveKey, fingerprint, row.ParticipateTest,
 				nullableTestConfigGroupID(row.TestConfigGroupID))
 			if err != nil {
 				return err
@@ -681,11 +700,22 @@ WHERE id=$1 AND submission_id=$2`,
 			continue
 		}
 		var newID int64
+		// 新增行同样按组取值：前端不回传 URL/Key 时，行字段为空会算出与读侧不同的指纹。
+		newBase, newKey, err := groupTestTarget(ctx, tx, groupTable, row.TestConfigGroupID)
+		if err != nil {
+			return err
+		}
+		if v := strings.TrimSpace(row.TestBaseURL); v != "" {
+			newBase = v
+		}
+		if v := strings.TrimSpace(row.SealedAPIKey); v != "" {
+			newKey = v
+		}
 		if err := tx.QueryRowContext(ctx, `INSERT INTO `+table+`
 (submission_id, standard_model_id, supplier_model_name, coefficient, test_base_url, test_api_key_enc, participate_test, row_status, test_fingerprint, test_config_group_id)
 VALUES ($1,$2,$3,$4::numeric,NULLIF($5,''),NULLIF($6,''),$8,'PENDING',$7,$9) RETURNING id`,
-			submissionID, row.StandardModelID, row.SupplierModelName, row.Coefficient, row.TestBaseURL, row.SealedAPIKey,
-			tpdomain.TargetFingerprint(row.StandardModelID, row.SupplierModelName, row.TestBaseURL, row.SealedAPIKey,
+			submissionID, row.StandardModelID, row.SupplierModelName, row.Coefficient, newBase, newKey,
+			tpdomain.TargetFingerprint(row.StandardModelID, row.SupplierModelName, newBase, newKey,
 				groupProtocolSignatureOrEmpty(ctx, tx, groupTable, row.TestConfigGroupID)),
 			row.ParticipateTest, nullableTestConfigGroupID(row.TestConfigGroupID)).Scan(&newID); err != nil {
 			return err
@@ -723,6 +753,28 @@ VALUES ($1,$2,$3,$4::numeric,NULLIF($5,''),NULLIF($6,''),$7,'PENDING',$8)`,
 //
 // groupID 为空或组已不存在时返回 "default"（= 没选协议，走平台默认），
 // 而不是空串——空串会让「组查不到」和「签名算出来是空」在哈希里撞在一起。
+// groupTestTarget 取配置组当前的测试地址与凭据。
+//
+// 与读侧（applyTestStaleness）同一取数口径：读侧一直用组当前值算指纹，
+// 而保存申报时用的是前端传来的行字段。任务 23 起前端不再传 URL/Key（服务端按组回填），
+// 行字段为空，于是「发单指纹」按空 URL 算、「当前指纹」按组 URL 算，两者永不相等，
+// 结果就是测试跑成功也一直显示「已失效」（2026-12-03 反馈）。
+// 现在保存一侧也先取组值兜底，并回写行字段，保证两边同源。
+func groupTestTarget(ctx context.Context, tx *sql.Tx, groupTable string, groupID int64) (baseURL, apiKey string, err error) {
+	if groupID <= 0 {
+		return "", "", nil
+	}
+	var base, key sql.NullString
+	err = tx.QueryRowContext(ctx, `SELECT COALESCE(base_url,''), COALESCE(api_key_enc,'') FROM `+groupTable+` WHERE id = $1`, groupID).Scan(&base, &key)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", "", nil
+	}
+	if err != nil {
+		return "", "", err
+	}
+	return strings.TrimSpace(base.String), strings.TrimSpace(key.String), nil
+}
+
 func groupProtocolSignature(ctx context.Context, tx *sql.Tx, groupTable string, groupID int64) (string, error) {
 	if groupID <= 0 {
 		return tpdomain.ProtocolSignatureEmpty, nil

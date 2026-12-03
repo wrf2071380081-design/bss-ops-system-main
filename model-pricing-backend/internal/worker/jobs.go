@@ -107,7 +107,7 @@ func RegisterTestPlatformPollJob(s *Scheduler, workerCfg config.Worker, tp confi
 	}
 	interval := tp.PollInterval
 	if interval <= 0 {
-		interval = 15 * time.Second
+		interval = 3 * time.Second
 	}
 	limit := tp.PollLimit
 	if limit <= 0 {
