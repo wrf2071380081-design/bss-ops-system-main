@@ -97,6 +97,9 @@ MODALITY_MAP = {"text": "TEXT", "image": "IMAGE", "video": "VIDEO", "audio": "AU
                 "vector": "TEXT"}
 MODALITY_DROP = {"file"}
 
+# 平台目录里的测试数据名（test-222 / test test copy 等）。业务确认不导入。
+TEST_MODEL_NAME = re.compile(r"^(test|demo|temp|tmp)([\s\-_（(]|$)", re.IGNORECASE)
+
 
 def parse_json_array(raw):
     if raw is None or str(raw).strip() in ("", "None", "null"):
@@ -207,6 +210,13 @@ def collect(xlsx_path, skip_authors, include_unlisted, skip_no_price=False):
         author = str(row.get("作者") or "").strip()
         if author in skip_authors:
             skipped[f"作者={author}"] += 1
+            continue
+        # 2026-12-03：排除平台目录里的测试数据（test-222 / test-333 / test-444 /
+        # test test / test test copy）。按作者过滤会误伤真模型，所以改成按模型名判定：
+        # 以 test/demo/temp/tmp 开头且后面是分隔符或结尾的，才是测试数据。
+        # 真实模型里没有以这些词开头的（DeepSeek/通义 等都不匹配）。
+        if TEST_MODEL_NAME.match(str(row.get("模型名称") or "").strip()):
+            skipped["测试数据"] += 1
             continue
         if skip_no_price and str(row.get("价格状态") or "").strip() == "无生效价格":
             skipped["无生效价格"] += 1

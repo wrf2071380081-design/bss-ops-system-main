@@ -312,7 +312,7 @@ onBeforeUnmount(() => { active = false; clearTimeout(keywordTimer); request?.abo
             <!-- 官方来源：原型口径是「官方来源 N」，点开是官方页面（xlsx 的模型卡链接）。 -->
             <td><a v-for="source in model.sources" :key="source.url" class="source-link" :href="source.url" target="_blank" rel="noopener noreferrer">{{ source.label || '官方来源' }}</a><span v-if="!model.sources.length" class="unknown">待补齐</span></td>
             <td><span class="mono">{{ formatDateTime(model.checked_at, '未记录', false) }}</span></td>
-            <td><el-button size="small" :disabled="!!model.load_error" :title="model.load_error || '查看并维护模型资料'" @click="open(model)">详情</el-button></td>
+            <td><el-button size="small" :title="model.load_error || '查看并维护模型资料'" @click="open(model)">详情</el-button></td>
           </tr>
           <tr v-if="!loading && !error && !data?.list.length"><td colspan="11" class="empty-row">当前筛选暂无模型</td></tr>
         </tbody></table>

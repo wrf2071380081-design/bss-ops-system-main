@@ -817,7 +817,13 @@ func (s *SupplierStore) verifySupplierAuditSnapshot(ctx context.Context, tx *sql
 	if !hasStaffActor && !hasNamedActor {
 		return supply.ErrReadContract
 	}
-	if !reason.Valid || strings.TrimSpace(reason.String) == "" || !requestID.Valid || !modelIdentity(profile.BuyerID) || !validSupplierAuditTimestamp(action.String, profile.CreatedAt, profile.UpdatedAt, loggedAt) {
+	// 2026-12-03：**不再要求归属采购人**（去掉 !modelIdentity(profile.BuyerID)）。
+	// 依据：产品规则 2「供应商自主注册或由运营人员主动引入后**即为潜在供应商**」，
+	// 规则 2/16 只有「内部维护权限」，没有「归属采购人」概念；交互原型里也没有
+	// 「待认领/认领」这一步。原判定让每个自助注册主体都停在 audit_status=INCOMPLETE、
+	// 门户申报与模型管理被锁死，必须由超管手工认领才能用——这是我们自己加的流程。
+	// 归属采购人保留为可选的业务归属记录（assignment_log 历史照旧），但不再是可用前提。
+	if !reason.Valid || strings.TrimSpace(reason.String) == "" || !requestID.Valid || !validSupplierAuditTimestamp(action.String, profile.CreatedAt, profile.UpdatedAt, loggedAt) {
 		return supply.ErrReadContract
 	}
 	switch action.String {
