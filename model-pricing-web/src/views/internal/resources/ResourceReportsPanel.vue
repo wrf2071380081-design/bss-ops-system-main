@@ -69,8 +69,8 @@ const sourceText = (value: ResourceReport["source"]) => value === "SUPPLIER" ? "
 const metricText = (value: string | null, status: ResourceReport["status"]) => value === null && status === "RUNNING" ? "测试中" : resourceMetricDisplay(value, "COMPLETED");
 const cacheText = (report: ResourceReport) => report.cache_stats.status === "NOT_TESTED" ? report.status === "RUNNING" ? "测试中" : "未提供" : resourceCacheDisplay(report.cache_stats, "COMPLETED");
 
-/** 测试项目：baseline / stress 翻成人话；专项上传用文件名当项目名。 */
-const projectText = (item: string) => item === "baseline" ? "连通性" : item === "stress" ? "压力测试" : item || "测试";
+/** 测试项目：平台门类翻成人话；专项上传用文件名当项目名。 */
+const projectText = (item: string) => item === "baseline" || item === "comprehensive" || item === "protocolprobe" ? "连通性测试" : item === "stress" ? "压力测试" : item || "测试";
 /**
  * 结果/内容一列（原型就是这样合的）：连通给 ms，压力给 RPS / TPS。
  * 压力不带结论——平台对 stress 不返回 verdict，「未判定」不能写成「不通过」。
@@ -201,6 +201,42 @@ async function download(file: ResourceReportDetail["files"][number]) {
   } catch (value) { if (active && detail.value?.id === report.id) fileError.value = message(value); }
   finally { if (active) downloading.value = ""; }
 }
+/**
+ * 下载平台「压测报告」原件（xlsx）。
+ *
+ * 2026-12-03 业务口径：对外只交付平台出具的这份报告，不再用我们自己的 JSON 摘要。
+ * 服务端实时向平台取；平台任务被清理或不可达时明确报错，不静默给空文件。
+ */
+const reportDownloading = ref(false);
+async function downloadPerformanceReport() {
+  const report = detail.value;
+  if (!report || reportDownloading.value) return;
+  reportDownloading.value = true; fileError.value = "";
+  try {
+    const blob = await resourceReportsApi.performanceReport(props.resourceID, report.id);
+    if (!active || detail.value?.id !== report.id) return;
+    const name = `压测报告_${report.test_report_id || report.id}.xlsx`;
+    const url = URL.createObjectURL(blob), link = document.createElement("a");
+    link.href = url; link.download = name; link.rel = "noopener";
+    document.body.append(link); link.click(); link.remove(); window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+  } catch (value) {
+    if (active && detail.value?.id === report.id) fileError.value = message(value) || "压测报告暂时无法下载，平台任务可能已清理。";
+  } finally { reportDownloading.value = false; }
+}
+
+/** 打开平台任务详情：报告号与平台任务号没有对应关系，必须由后端翻译。 */
+const platformOpening = ref(false);
+async function openPlatformJob() {
+  const report = detail.value;
+  if (!report || platformOpening.value) return;
+  platformOpening.value = true; fileError.value = "";
+  try {
+    const link = await resourceReportsApi.platformLink(props.resourceID, report.id);
+    window.open(link.url, "_blank", "noopener");
+  } catch (value) {
+    fileError.value = message(value) || "平台任务链接获取失败。";
+  } finally { platformOpening.value = false; }
+}
 watch(() => props.resourceID, () => { page.value = 1; backToHistory(); retestRequest?.abort();retestIntent=crypto.randomUUID();retestOpen.value = false; void load(); void loadUploaded(); }, { immediate: true });
 onBeforeUnmount(() => { active = false; listRequest?.abort(); detailRequest?.abort();retestRequest?.abort();if(pollTimer)clearTimeout(pollTimer); });
 </script>
@@ -269,6 +305,12 @@ onBeforeUnmount(() => { active = false; listRequest?.abort(); detailRequest?.abo
           <dt>原资源</dt><dd class="mono">{{ detail.resource_id }}</dd>
         </dl>
         <p class="muted">{{ detail.cache_stats.scene || "未提供缓存测试场景" }}</p>
+        <!-- 压测报告原件与平台任务入口：报告是准入证据，必须能直接取到可读的原件。 -->
+        <div class="report-actions">
+          <el-button type="primary" size="small" :loading="reportDownloading" @click="downloadPerformanceReport">下载压测报告</el-button>
+          <el-button v-if="detail.test_job_id" size="small" :loading="platformOpening" @click="openPlatformJob">查看平台任务</el-button>
+          <span class="muted">报告由测试平台出具（xlsx），下载即平台原件。</span>
+        </div>
         <h4 class="section-title">原附件</h4>
         <el-empty v-if="!detail.files.length" description="本报告未提供附件" :image-size="50" />
         <div v-for="file in detail.files" :key="file.id" class="report-file">

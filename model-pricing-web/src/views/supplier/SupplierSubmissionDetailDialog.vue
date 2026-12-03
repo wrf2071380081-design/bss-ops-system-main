@@ -61,6 +61,30 @@ const configGroups = computed(() => {
 
 /** 供应商查看自己的测试报告：直接列出该行连通/压测的平台结论与报告编号。 */
 const reportOpen = ref(false), reportRow = ref<SupplierSubmissionRowDTO | null>(null);
+/**
+ * 供应商下载压测报告原件（平台 xlsx）。
+ *
+ * 2026-12-03：原来这里只显示「报告编号 + 请联系办理人」，供应商拿不到任何可读文件。
+ * 现在由后端代理实时向平台取，供应商点一下就能拿到同一份压测报告。
+ */
+const reportDownloading = ref("");
+const reportError = ref("");
+function fileNameOf(reportID: string) {
+  return `压测报告_${reportID}.xlsx`;
+}
+async function downloadReport(reportID: string) {
+  const id = detail.value?.id;
+  if (!id || !reportID || reportDownloading.value) return;
+  reportDownloading.value = reportID; reportError.value = "";
+  try {
+    const blob = await supplierSubmissionsApi.performanceReport(id, reportID);
+    const url = URL.createObjectURL(blob), link = document.createElement("a");
+    link.href = url; link.download = fileNameOf(reportID); link.rel = "noopener";
+    document.body.append(link); link.click(); link.remove(); window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+  } catch (value) {
+    reportError.value = value instanceof Error ? value.message : "压测报告暂时无法下载，请联系对接的技术办理人。";
+  } finally { reportDownloading.value = ""; }
+}
 function openReportHint(row: SupplierSubmissionRowDTO) {
   reportRow.value = row;
   reportOpen.value = true;
@@ -299,8 +323,22 @@ watch(() => [props.modelValue, props.submissionId], ([open]) => {
         <el-table-column label="报告编号" min-width="110">
           <template #default="{ row }"><span class="mono">{{ row.report || "—" }}</span></template>
         </el-table-column>
+        <el-table-column label="压测报告" min-width="110">
+          <template #default="{ row }">
+            <el-button
+              v-if="row.report"
+              link
+              type="primary"
+              :loading="reportDownloading === row.report"
+              :disabled="Boolean(reportDownloading) && reportDownloading !== row.report"
+              @click="downloadReport(row.report)"
+            >下载</el-button>
+            <span v-else class="muted">—</span>
+          </template>
+        </el-table-column>
       </el-table>
-      <p class="muted">报告由测试平台出具；如需 PDF/Excel 原件，请联系对接的技术办理人。</p>
+      <el-alert v-if="reportError" :title="reportError" type="error" :closable="false" show-icon />
+      <p class="muted">报告由测试平台出具，下载即为平台原件（xlsx）。</p>
       <template #footer><el-button @click="reportOpen = false">关闭</el-button></template>
     </el-dialog>
     <template #footer>

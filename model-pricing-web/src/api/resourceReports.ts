@@ -70,6 +70,23 @@ export const resourceReportsApi = {
   async file(resourceID: string, reportID: string, fileID: string) {
     return apiFileRequest({ url: `${base(resourceID)}/${standardModelVersion(reportID)}/files/${standardModelVersion(fileID)}` });
   },
+  /**
+   * 压测报告原件（平台 performance-report.xlsx）。
+   *
+   * 2026-12-03：对外只交付这一份平台原件，不再给 JSON 摘要。
+   * 服务端实时向平台取，不落我们的库，所以这里没有缓存语义。
+   */
+  async performanceReport(resourceID: string, reportID: string) {
+    return apiFileRequest({ url: `${base(resourceID)}/${standardModelVersion(reportID)}/performance-report` });
+  },
+  /** 该报告对应的平台任务详情地址（内部侧「查看平台任务」用）。 */
+  async platformLink(resourceID: string, reportID: string) {
+    const result = await apiRequest<{ external_job_id: string; url: string }>({
+      url: `${base(resourceID)}/${standardModelVersion(reportID)}/platform-link`,
+    });
+    if (!result || typeof result.external_job_id !== "string" || typeof result.url !== "string" || !/^https?:\/\//.test(result.url)) invalid();
+    return result;
+  },
   // 原型「上传专项报告」：外部报告只留档，不参与准入判定。
   async upload(resourceID: string, body: {
     file_name: string; content_base64: string; scene?: string;

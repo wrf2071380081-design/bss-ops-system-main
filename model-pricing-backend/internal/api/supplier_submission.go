@@ -1860,6 +1860,12 @@ func registerSupplierSubmissionRoutes(protected *gin.RouterGroup, deps Deps, ide
 	group.POST("/:id/tests", perClick, handler.batchTests)
 	group.POST("/:id/submit", idempotent, handler.submit)
 	group.POST("/:id/withdraw", idempotent, handler.withdraw)
+	// 压测报告原件（平台 performance-report.xlsx）。
+	// 供应商没有平台凭据，只能由我们代理取回；归属校验按「报告 → 测试任务 → 申报行 → 供应商」。
+	if deps.SupplyRoutes != nil && deps.SupplyRoutes.PerformanceReports != nil {
+		group.GET("/:id/reports/:reportId/performance-report",
+			(&supplierPerformanceReportHandler{reader: deps.SupplyRoutes.PerformanceReports, supplierID: handler.supplierID}).download)
+	}
 }
 
 // protocolForCategory 只对压测给 openai；protocolprobe 必须留空。

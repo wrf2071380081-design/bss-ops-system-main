@@ -84,6 +84,17 @@ export const supplierSubmissionsApi = {
   importTemplate() {
     return apiFileRequest({ url: `${base}/import/template` });
   },
+  /**
+   * 下载自己申报行所属任务的压测报告（平台 performance-report.xlsx）。
+   *
+   * 2026-12-03：供应商不再只看到「报告编号」，可直接取平台原件。
+   * 出站由后端代理（供应商没有平台凭据），归属按「报告 → 任务 → 申报行 → 供应商」校验。
+   */
+  performanceReport(id: string, reportID: string) {
+    return apiFileRequest({
+      url: `${base}/${submissionID(id)}/reports/${standardModelVersion(reportID)}/performance-report`,
+    });
+  },
   async parseImport(file: File) {
     const form = new FormData();
     form.append("file", file);

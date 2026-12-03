@@ -84,6 +84,11 @@ type SupplyDeps struct {
 	ResourceWorkflow           SupplyResourceWorkflowReader
 	ResourceEvidence           SupplyResourceEvidenceWriter
 	ResourceReports            SupplyResourceReportReader
+	// PerformanceReports 取平台出具的「压测报告」原件（xlsx）。
+	// 与 ResourceReports 分开：前者返回我们自己的摘要，后者是平台原件。
+	PerformanceReports PerformanceReportReader
+	// TestPlatformBaseURL 是 llm-inspector 的对外地址，用于拼「查看平台任务」链接。
+	TestPlatformBaseURL string
 	FormalConfigs              SupplyFormalConfigWriter
 	FormalConfigReader         SupplyFormalConfigReader
 	F12Reader                  SupplyF12Reader
@@ -165,6 +170,13 @@ func RegisterSupplyRoutes(internal *gin.RouterGroup, deps SupplyDeps) {
 	resources.POST("/:id/test-reports", idem, rph.upload)
 	resources.GET("/:id/test-reports/:reportId", rph.get)
 	resources.GET("/:id/test-reports/:reportId/files/:fileId", rph.file)
+	// 压测报告原件（平台 performance-report.xlsx）：实时向平台取，不落我方库。
+	prh := &performanceReportHandler{reader: deps.PerformanceReports}
+	if deps.PerformanceReports != nil {
+		resources.GET("/:id/test-reports/:reportId/performance-report", prh.download)
+		resources.GET("/:id/test-reports/:reportId/platform-link",
+			(&performanceReportLinkHandler{linker: deps.PerformanceReports, platformBaseURL: deps.TestPlatformBaseURL}).link)
+	}
 	rwh := &supplyResourceOperationHandler{admitter: deps.ResourceAdmitter, binder: deps.ResourceConfigBinder}
 	resources.POST("/:id/admit", idem, rwh.admit)
 	resources.PUT("/:id/formal-config", idem, rwh.bindFormalConfig)
