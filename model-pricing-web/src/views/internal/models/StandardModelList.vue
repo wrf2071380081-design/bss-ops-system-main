@@ -29,6 +29,15 @@ const modelNames = ref<Record<string, string>>({});
 const companyOptions = computed(() => options.value.companies.map(value => ({ label: value, value })));
 const typeOptions = Object.entries(modelTypeLabels).map(([value, label]) => ({ label, value }));
 const regionOptions = [{ label: "国内", value: "CN" }, { label: "海外", value: "OVERSEAS" }];
+/**
+ * 抓取相关 UI 开关。
+ *
+ * 2026-12-03：自动抓取（采集 Agent）还没接进来，产品要求先隐藏「上次成功抓取 / 定时抓取 /
+ * 模型抓取」这些入口，避免页面上出现永远跑不通的按钮。代码保留，Agent 接入后置 true 即可。
+ */
+const crawlUiEnabled = false;
+// 原型的筛选只有「厂商 / 类型 / 生命周期」，部署节点筛选不属于标准模型库口径，已下线。
+void regionOptions;
 let keywordTimer: ReturnType<typeof setTimeout> | undefined;
 
 const query = reactive<StandardModelQuery>({ page: 1, size: 100, keyword: "", companies: [], model_types: [], supplier_ids: [], regions: [], verify_status: "", sort_by: "updated_at", order: "desc" });
@@ -252,6 +261,9 @@ onBeforeUnmount(() => { active = false; clearTimeout(keywordTimer); request?.abo
     <section v-if="activeTab === 'records'" class="catalog-panel records-panel"><header class="catalog-heading"><h2>操作记录</h2></header><StandardModelOperationRecords  /></section>
     <template v-else>
       <div class="crawl-status" role="status">
+        <!-- 2026-12-03：自动抓取（采集 Agent）尚未接入，按要求先把抓取相关的状态与入口隐藏。
+             恢复时把 crawlUiEnabled 置 true 即可，不需要改模板。 -->
+        <template v-if="crawlUiEnabled">
         <span>上次成功抓取：{{ formatDateTime(latestSuccess, '暂无成功记录', false) }}</span>
         <span>最近尝试：{{ formatDateTime(latestAttempt, '尚未执行', false) }}</span>
         <span v-if="starting">正在发起采集…</span>
@@ -264,18 +276,18 @@ onBeforeUnmount(() => { active = false; clearTimeout(keywordTimer); request?.abo
         <el-button v-if="canCrawl" size="small" :disabled="taskRunning || starting" @click="openStart">模型抓取</el-button>
         <el-button v-if="completedSources.length" size="small" @click="reviewSources = completedSources">查看变更与审核</el-button>
         </div>
+        </template>
         <el-button v-if="canCrawl" class="add-model" type="primary" size="small" @click="open()">＋ 新增模型</el-button>
-        <div v-if="runResults.length" class="crawl-vendors"><el-tag v-for="{ vendor, crawl } in runResults" :key="vendor" size="small"
+        <div v-if="crawlUiEnabled && runResults.length" class="crawl-vendors"><el-tag v-for="{ vendor, crawl } in runResults" :key="vendor" size="small"
           :type="crawl?.status === 'SUCCEEDED' ? 'success' : crawl?.status === 'FAILED' ? 'danger' : 'info'">
           {{ catalogVendors[vendor] }} · {{ statusLabels[crawl?.status ?? 'UNKNOWN'] || '待确认' }}
         </el-tag></div>
       </div>
       <section class="catalog-panel">
       <form class="catalog-filters" @submit.prevent="load(true)">
-        <CatalogFilterSelect v-model="query.companies!" label="模型公司" :options="companyOptions" :loading="optionsLoading" remote @search="loadOptions" @change="filtersChanged" />
-        <CatalogFilterSelect v-model="query.model_types!" label="模型类型" :options="typeOptions" @change="filtersChanged" />
-        <CatalogFilterSelect v-model="query.regions!" label="部署节点" :options="regionOptions" @change="regionChanged" />
-        <el-input v-model="query.keyword" class="catalog-search" clearable aria-label="搜索模型名称或官方ID" placeholder="搜索模型名称 / 官方 ID" @input="keywordChanged" />
+        <CatalogFilterSelect v-model="query.companies!" label="厂商" :options="companyOptions" :loading="optionsLoading" remote @search="loadOptions" @change="filtersChanged" />
+        <CatalogFilterSelect v-model="query.model_types!" label="类型" :options="typeOptions" @change="filtersChanged" />
+        <el-input v-model="query.keyword" class="catalog-search" clearable aria-label="搜索模型名称、Model ID、别名或系列" placeholder="搜索模型名称 / Model ID / 别名 / 系列" @input="keywordChanged" />
         <el-button @click="reset">重置</el-button>
       </form>
       <el-alert v-if="optionsError" :title="optionsError" type="warning" :closable="false"><el-button text @click="loadOptions()">重新加载筛选选项</el-button></el-alert>
@@ -284,22 +296,25 @@ onBeforeUnmount(() => { active = false; clearTimeout(keywordTimer); request?.abo
       <el-alert v-if="error" :title="error" type="error" show-icon :closable="false"><el-button text @click="load()">重新加载</el-button></el-alert>
       <div v-loading="loading" class="official-scroll" tabindex="0" role="region" aria-label="官方模型参数表，可横向滚动">
         <table class="official-table"><thead><tr>
-          <th scope="col">模型名称</th><th scope="col">模型类型 / 输入输出</th>
-          <th scope="col">容量规格</th><th scope="col">核心能力</th><th scope="col">官方价格 / 计费单位</th><th scope="col">API / 访问概况</th><th scope="col">版本 / 生命周期</th><th scope="col">最近更新结果</th><th scope="col">上次成功</th><th scope="col">操作</th>
+          <th scope="col">模型 / 官方 ID</th><th scope="col">厂商</th><th scope="col">类型</th>
+          <th scope="col">技术规格</th><th scope="col">核心能力</th><th scope="col">官方计费</th><th scope="col">API</th><th scope="col">生命周期</th>
+          <th scope="col">官方来源</th><th scope="col">更新时间</th><th scope="col">操作</th>
         </tr></thead><tbody>
           <tr v-for="model in data?.list || []" :key="model.id">
-            <td><strong>{{ model.name || model.official_id || '待补充名称' }}</strong><el-tag v-if="model.load_error" class="load-error-tag" size="small" type="danger" effect="plain" :title="model.load_error">资料异常</el-tag></td>
+            <td><strong>{{ model.name || model.official_id || '待补充名称' }}</strong><el-tag v-if="model.load_error" class="load-error-tag" size="small" type="danger" effect="plain" :title="model.load_error">资料异常</el-tag><p class="spec-line model-id">{{ model.official_id || '官方 ID 待补齐' }}</p></td>
+            <td>{{ model.company || '待补齐' }}</td>
             <td><span class="model-type">{{ modelTypeLabels[model.model_type] || '类型待补齐' }}</span><p class="spec-line">输入：{{ model.input_modalities.map(value => modelTypeLabels[value]).join('、') || '待补齐' }}</p><p class="spec-line">输出：{{ model.output_modalities.map(value => modelTypeLabels[value]).join('、') || '待补齐' }}</p></td>
             <td><p v-for="fact in model.capacity" :key="fact.key" class="spec-line" :class="{ unknown: fact.disclosure !== 'DISCLOSED' }">{{ fact.label || modelParameterLabel(fact.key) }}：{{ factText(fact) }}</p><span v-if="!model.capacity.length" class="unknown">待补齐</span></td>
             <td><p v-for="ability in model.abilities" :key="ability.key" class="spec-line" :class="{ unknown: !['SUPPORTED', 'UNSUPPORTED'].includes(ability.state) }">{{ modelParameterLabel(ability.key) }}：{{ ability.state === 'SUPPORTED' ? '支持' : ability.state === 'UNSUPPORTED' ? '不支持' : ability.state === 'UNDISCLOSED' ? '未披露' : '未核实' }}<span v-if="ability.description">（{{ ability.description }}）</span></p><span v-if="!model.abilities.length" class="unknown">待补齐</span></td>
             <td class="price-cell" :title="model.load_error || '点击编辑官方价格与计费项'" @click="open(model)"><div v-for="group in modelPriceGroups(model.price_items)" :key="group.key" class="price-group"><p v-for="line in group.lines" :key="line" class="spec-line">{{ line }}</p><p class="spec-line">{{ group.unit }}</p><p v-if="group.condition" class="spec-line price-condition">{{ group.condition }}</p><p v-for="value in group.dimensions" :key="value" class="spec-line">{{ value }}</p></div><span v-if="!model.price_items.length" class="unknown">{{ model.load_error ? '资料异常' : '未核实' }}</span></td>
             <td><p v-for="fact in model.api_access" :key="fact.key" class="spec-line" :class="{ unknown: fact.disclosure !== 'DISCLOSED' }">{{ fact.label || modelParameterLabel(fact.key) }}：{{ factText(fact) }}</p><span v-if="!model.api_access.length" class="unknown">待补齐</span></td>
             <td><p v-for="fact in model.lifecycle" :key="fact.key" class="spec-line" :class="{ unknown: fact.disclosure !== 'DISCLOSED' }">{{ fact.label || modelParameterLabel(fact.key) }}：{{ factText(fact) }}</p><span v-if="!model.lifecycle.length" class="unknown">待补齐</span></td>
-            <td><span class="update-state">{{ modelStateLabels[modelStatuses[model.id]?.state || 'UNKNOWN'] }}</span></td>
-            <td><span>{{ formatDateTime(modelStatuses[model.id]?.lastCompleteAt, '暂无完整成功记录', false) }}</span><span class="meta">资料核验：{{ model.checked_at || '未记录' }}</span></td>
+            <!-- 官方来源：原型口径是「官方来源 N」，点开是官方页面（xlsx 的模型卡链接）。 -->
+            <td><a v-for="source in model.sources" :key="source.url" class="source-link" :href="source.url" target="_blank" rel="noopener noreferrer">{{ source.label || '官方来源' }}</a><span v-if="!model.sources.length" class="unknown">待补齐</span></td>
+            <td><span class="mono">{{ formatDateTime(model.checked_at, '未记录', false) }}</span></td>
             <td><el-button size="small" :disabled="!!model.load_error" :title="model.load_error || '查看并维护模型资料'" @click="open(model)">详情</el-button></td>
           </tr>
-          <tr v-if="!loading && !error && !data?.list.length"><td colspan="10" class="empty-row">当前筛选暂无模型</td></tr>
+          <tr v-if="!loading && !error && !data?.list.length"><td colspan="11" class="empty-row">当前筛选暂无模型</td></tr>
         </tbody></table>
       </div>
 
@@ -392,6 +407,10 @@ onBeforeUnmount(() => { active = false; clearTimeout(keywordTimer); request?.abo
 .official-table strong{display:block;font-size:13px;font-weight:700}
 .official-table code{display:block;margin:5px 0;font-size:11px;color:#617a82;word-break:break-word}
 .spec-line{margin:3px 0;line-height:1.5;white-space:pre-line}
+/* 官方来源：原型是「官方来源 N」，点开即官方模型卡页面。 */
+.source-link{display:block;color:#2f6fdd;text-decoration:none;line-height:1.6}
+.source-link:hover{text-decoration:underline}
+.model-id{margin:2px 0 0;color:#8b9299;font-size:12px}
 .update-state{display:inline-block;font-size:10px;padding:2px 6px;border-radius:5px;background:#f0f1f4;color:#727985;margin-bottom:4px;line-height:18px}
 .meta{display:block;font-size:12px;color:#8b9098;margin-top:3px;line-height:16px}
 .unknown,.price-condition{color:#8b9299}
