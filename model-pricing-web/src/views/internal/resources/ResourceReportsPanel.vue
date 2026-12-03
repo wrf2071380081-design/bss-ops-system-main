@@ -151,7 +151,10 @@ const historyRows = computed<HistoryRow[]>(() => {
 });
 
 function message(value: unknown) {
-  if (value instanceof ApiError && [404, 501, 503].includes(value.httpStatus)) return "报告服务暂不可用，请联系测试办理人员；当前报告摘要仍可查看。";
+  // 503 在这里基本都是「连不上测试平台」：报告正文要实时向平台取，
+  // 内网/VPN 不通时平台侧超时。直接说清楚，别让人以为是系统坏了。
+  if (value instanceof ApiError && value.httpStatus === 503) return "连不上测试平台，请确认已连接公司内网后重试。";
+  if (value instanceof ApiError && [404, 501].includes(value.httpStatus)) return "报告服务暂不可用，请联系测试办理人员；当前报告摘要仍可查看。";
   return value instanceof Error ? value.message : "报告加载失败，请重试。";
 }
 async function load(silent = false) {
@@ -305,17 +308,12 @@ onBeforeUnmount(() => { active = false; listRequest?.abort(); detailRequest?.abo
           <dt>原资源</dt><dd class="mono">{{ detail.resource_id }}</dd>
         </dl>
         <p class="muted">{{ detail.cache_stats.scene || "未提供缓存测试场景" }}</p>
-        <!-- 压测报告原件与平台任务入口：报告是准入证据，必须能直接取到可读的原件。 -->
+        <!-- 压测报告只有压力测试才有；连通性测试平台不产出 performance-report.xlsx，
+             之前不分类型一律给按钮，点了必然失败。 -->
         <div class="report-actions">
-          <el-button type="primary" size="small" :loading="reportDownloading" @click="downloadPerformanceReport">下载压测报告</el-button>
+          <el-button v-if="detail.test_item === 'stress'" type="primary" size="small" :loading="reportDownloading" @click="downloadPerformanceReport">下载压测报告</el-button>
           <el-button v-if="detail.test_job_id" size="small" :loading="platformOpening" @click="openPlatformJob">查看平台任务</el-button>
-          <span class="muted">报告由测试平台出具（xlsx），下载即平台原件。</span>
-        </div>
-        <h4 class="section-title">原附件</h4>
-        <el-empty v-if="!detail.files.length" description="本报告未提供附件" :image-size="50" />
-        <div v-for="file in detail.files" :key="file.id" class="report-file">
-          <span>{{ file.name }}<small v-if="file.unavailable_reason">{{ file.unavailable_reason }}</small></span>
-          <el-button link type="primary" :disabled="!file.can_download || Boolean(downloading)" :loading="downloading === file.id" @click="download(file)">{{ file.can_download ? "查看附件" : "暂不可下载" }}</el-button>
+          <span class="muted">{{ detail.test_item === 'stress' ? '报告由测试平台出具（xlsx），下载即平台原件。' : '连通性测试不产出压测报告。' }}</span>
         </div>
         <el-alert v-if="fileError" :title="fileError" type="error" :closable="false" />
       </template>

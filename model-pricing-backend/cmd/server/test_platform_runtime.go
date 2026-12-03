@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"errors"
+	"fmt"
 	"strconv"
 	"strings"
 	"time"
@@ -11,11 +12,31 @@ import (
 	"gorm.io/gorm"
 
 	"model_bss/internal/api"
+	"model_bss/internal/domain/supply"
 	"model_bss/internal/domain/testplatform"
 	"model_bss/internal/infra/config"
 	"model_bss/internal/infra/supplypg"
 	tpinfra "model_bss/internal/infra/testplatform"
 )
+
+// perfReportFetcher 把测试平台的报告错误翻译成供应域语义。
+//
+// 不翻译的话，平台 404（该任务没有压测报告）会一路落到兜底 500，
+// 前端再统一显示「服务暂时不可用」——用户既看不到原因也不知道下一步做什么。
+type perfReportFetcher struct{ gw *tpinfra.Gateway }
+
+func (f perfReportFetcher) FetchPerformanceReport(ctx context.Context, jobID string) ([]byte, error) {
+	raw, err := f.gw.FetchPerformanceReport(ctx, jobID)
+	if err != nil {
+		if errors.Is(err, tpinfra.ErrReportMissing) {
+			// 业务事实：这条任务没有压测报告（例如连通性测试）。
+			return nil, fmt.Errorf("%w: %v", supply.ErrNotFound, err)
+		}
+		// 环境问题：平台不可达或返回异常。
+		return nil, fmt.Errorf("%w: %v", supply.ErrDependencyUnavailable, err)
+	}
+	return raw, nil
+}
 
 // testPlatformRuntime 汇总 B 线测试对接所需的运行期对象。
 //
@@ -168,7 +189,7 @@ func newTestPlatformRuntime(cfg *config.Config, db *gorm.DB, log *zap.Logger) (*
 	}
 	runtime.Service = service
 	// 压测报告原件：与出站共用同一个 gateway，平台关停时自然降级（路由不注册）。
-	if reportSvc, reportErr := supplypg.NewPerformanceReportService(raw, "public", gateway); reportErr != nil {
+	if reportSvc, reportErr := supplypg.NewPerformanceReportService(raw, "public", perfReportFetcher{gw: gateway}); reportErr != nil {
 		log.Warn("test platform: performance report service unavailable", zap.Error(reportErr))
 	} else {
 		runtime.PerformanceReports = reportSvc

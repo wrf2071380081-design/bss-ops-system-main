@@ -93,6 +93,7 @@ export const supplierSubmissionsApi = {
   performanceReport(id: string, reportID: string) {
     return apiFileRequest({
       url: `${base}/${submissionID(id)}/reports/${standardModelVersion(reportID)}/performance-report`,
+      keepServerMessage: true,
     });
   },
   async parseImport(file: File) {

@@ -77,12 +77,12 @@ export const resourceReportsApi = {
    * 服务端实时向平台取，不落我们的库，所以这里没有缓存语义。
    */
   async performanceReport(resourceID: string, reportID: string) {
-    return apiFileRequest({ url: `${base(resourceID)}/${standardModelVersion(reportID)}/performance-report` });
+    return apiFileRequest({ url: `${base(resourceID)}/${standardModelVersion(reportID)}/performance-report`, keepServerMessage: true });
   },
   /** 该报告对应的平台任务详情地址（内部侧「查看平台任务」用）。 */
   async platformLink(resourceID: string, reportID: string) {
     const result = await apiRequest<{ external_job_id: string; url: string }>({
-      url: `${base(resourceID)}/${standardModelVersion(reportID)}/platform-link`,
+      url: `${base(resourceID)}/${standardModelVersion(reportID)}/platform-link`, keepServerMessage: true,
     });
     if (!result || typeof result.external_job_id !== "string" || typeof result.url !== "string" || !/^https?:\/\//.test(result.url)) invalid();
     return result;

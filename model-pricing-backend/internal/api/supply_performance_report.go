@@ -2,6 +2,7 @@ package api
 
 import (
 	"context"
+	"errors"
 	"mime"
 	"net/http"
 	"strconv"
@@ -9,6 +10,8 @@ import (
 
 	"github.com/gin-gonic/gin"
 	"model_bss/internal/domain/supply"
+	"model_bss/pkg/apperr"
+	"model_bss/pkg/response"
 )
 
 // PerformanceReportReader 是「压测报告原件」的读取端口。
@@ -43,7 +46,7 @@ func (h *performanceReportHandler) download(c *gin.Context) {
 	}
 	report, err := h.reader.ForInternal(c.Request.Context(), actorID, resourceID, reportID)
 	if err != nil {
-		supplyHTTPError(c, err)
+		writePerformanceReportError(c, err)
 		return
 	}
 	writePerformanceReport(c, report)
@@ -77,7 +80,7 @@ func (h *performanceReportLinkHandler) link(c *gin.Context) {
 	}
 	jobID, err := h.linker.ExternalJobID(c.Request.Context(), actorID, resourceID, reportID)
 	if err != nil {
-		supplyHTTPError(c, err)
+		writePerformanceReportError(c, err)
 		return
 	}
 	url := strings.TrimRight(h.platformBaseURL, "/") + "/test-jobs/" + jobID
@@ -116,10 +119,33 @@ func (h *supplierPerformanceReportHandler) download(c *gin.Context) {
 	}
 	report, err := h.reader.ForSupplier(c.Request.Context(), strconv.FormatInt(supplierID, 10), submissionID, reportID)
 	if err != nil {
-		supplyHTTPError(c, err)
+		writePerformanceReportError(c, err)
 		return
 	}
 	writePerformanceReport(c, report)
+}
+
+// writePerformanceReportError 把报告获取失败翻译成可执行提示。
+//
+// 通用 supplyHTTPError 会把「平台不可达」「该任务没有报告」都压成 503/500，
+// 前端再统一显示「服务暂时不可用」——用户既不知道是内网问题还是本来就没有报告。
+func writePerformanceReportError(c *gin.Context, err error) {
+	switch {
+	case errors.Is(err, supply.ErrNotFound):
+		response.Error(c, apperr.New(apperr.ErrNotFound.Code,
+			"该测试任务没有压测报告：只有压力测试会产出，连通性测试不产出", 404))
+	case errors.Is(err, supply.ErrDependencyUnavailable):
+		response.Error(c, apperr.New(apperr.ErrSystem.Code,
+			"连不上测试平台，请确认已连接公司内网后重试", 503))
+	case errors.Is(err, supply.ErrReadContract):
+		response.Error(c, apperr.New(apperr.ErrSystem.Code,
+			"测试平台返回的不是有效的压测报告，请稍后重试", 502))
+	case errors.Is(err, supply.ErrForbidden):
+		response.Error(c, apperr.ErrForbidden)
+	default:
+		response.Error(c, apperr.New(apperr.ErrSystem.Code,
+			"压测报告获取失败，请稍后重试", 502))
+	}
 }
 
 // writePerformanceReport 统一出口：只写文件流，不走统一响应信封。

@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, ref, watch } from "vue";
 import { ElMessage } from "element-plus";
+import { ApiError } from "../../domain/common";
 import { supplierSubmissionsApi } from "../../api/supplierSubmissions";
 import { supplierTestCredentialApi } from "../../api/supplierTestCredential";
 import type { SupplierSubmissionDTO, SupplierSubmissionRowDTO, SupplierSubmissionTestDTO } from "../../api/supplierSubmissions.types";
@@ -82,7 +83,9 @@ async function downloadReport(reportID: string) {
     link.href = url; link.download = fileNameOf(reportID); link.rel = "noopener";
     document.body.append(link); link.click(); link.remove(); window.setTimeout(() => URL.revokeObjectURL(url), 1000);
   } catch (value) {
-    reportError.value = value instanceof Error ? value.message : "压测报告暂时无法下载，请联系对接的技术办理人。";
+    reportError.value = value instanceof ApiError && value.httpStatus === 503
+      ? "连不上测试平台，请联系对接的技术办理人。"
+      : value instanceof Error ? value.message : "压测报告暂时无法下载，请联系对接的技术办理人。";
   } finally { reportDownloading.value = ""; }
 }
 function openReportHint(row: SupplierSubmissionRowDTO) {
