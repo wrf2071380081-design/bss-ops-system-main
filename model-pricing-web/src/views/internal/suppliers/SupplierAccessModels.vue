@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref, watch } from "vue";
+import { supplierResourceActionsApi } from "../../../api/supplierResourceActions";
 import { ElMessage, ElMessageBox, type UploadFile } from "element-plus";
 import { useRoute, useRouter } from "vue-router";
 import { supplierEntitiesApi } from "../../../api/supplierEntities";
@@ -185,6 +186,81 @@ function resourceNodes(id:string){return progress.value.filter(n=>n.resource_id=
 // 不再跳走单条资源的详情抽屉——那样看不到同批其他模型，也没法对照办理进度。
 // 三个字段与「完成当前模型技术登记」都由 ResourceOperationsPanel 渲染，这里只维护开关与当前行。
 const ifaceOpen = ref(false), ifaceRow = ref<ResourceRow>();
+/**
+ * 资源操作里的「登记接入」/「取消接入」——原型 `registeredAction` 的等价实现。
+ *
+ * 原型条件：资源处于「待接入」、未接入过、流程进行中、且操作人是该流程的 CONFIG 办理人。
+ * 这里前端只做能看到的判断（状态 + 是否已配置），**办理人由服务端校验**，
+ * 不是本人会返回 403，不用前后端各写一套会产生分歧的规则。
+ */
+const accessBusyID = ref("");
+function rowStage(row: ResourceRow) { return String(row.state || "").toUpperCase(); }
+/** 已配置（绑了正式配置）且还没接入：可以登记接入。 */
+function canRegisterAccess(row: ResourceRow) {
+  return rowStage(row) === "PENDING_ACCESS" && !row.ever_admitted && Boolean(row.formal_config_id);
+}
+/** 同上的资源，也可以取消接入（原型里两者互斥显示，这里按业务保留入口）。 */
+function canCancelAccess(row: ResourceRow) {
+  return rowStage(row) === "PENDING_ACCESS" && !row.ever_admitted && Boolean(row.formal_config_id);
+}
+
+async function registerAccess(row: ResourceRow) {
+  if (accessBusyID.value) return;
+  try {
+    await ElMessageBox.confirm(
+      `确认 ${row.model_name} 已在生产平台完成配置？确认后登记为已接入。`,
+      "登记接入",
+      { confirmButtonText: "确认登记", cancelButtonText: "取消", type: "warning" },
+    );
+  } catch { return; }
+  accessBusyID.value = row.id;
+  try {
+    const results = await supplierResourceActionsApi.apply(supplierID.value, {
+      action: "CONFIRM",
+      items: [{
+        resource_id: row.id,
+        expected_revision: row.revision,
+        ...(row.formal_config_id ? { formal_config_id: row.formal_config_id } : {}),
+        ...(row.formal_config_revision ? { expected_config_revision: row.formal_config_revision } : {}),
+      }],
+      reason: `登记 ${row.model_name} 接入`,
+      external_confirmed: true,
+      completion_note: `已核对 ${row.model_name} 的生产配置`,
+    }, crypto.randomUUID());
+    const failed = results.find(item => item.status !== 0 && !item.receipt);
+    if (failed) throw new Error(failed.message || "登记接入失败，请刷新后重试。");
+    ElMessage.success("已登记接入");
+    await load(); await loadProgress();
+  } catch (value) {
+    ElMessage.error(value instanceof Error ? value.message : "登记接入失败，请重试。");
+  } finally {
+    accessBusyID.value = "";
+  }
+}
+
+async function cancelAccess(row: ResourceRow) {
+  let reason = "";
+  try {
+    const input = await ElMessageBox.prompt("取消接入后该资源不再进入接入，请填写原因。", "取消接入", {
+      confirmButtonText: "确认取消", cancelButtonText: "关闭", inputPlaceholder: "取消原因", inputValidator: v => Boolean(v && v.trim()) || "请填写取消原因",
+    });
+    reason = input.value.trim();
+  } catch { return; }
+  try {
+    const results = await supplierResourceActionsApi.apply(supplierID.value, {
+      action: "CANCEL",
+      items: [{ resource_id: row.id, expected_revision: row.revision }],
+      reason,
+    }, crypto.randomUUID());
+    const failed = results.find(item => item.status !== 0 && !item.receipt);
+    if (failed) throw new Error(failed.message || "取消接入失败，请刷新后重试。");
+    ElMessage.success("已取消接入");
+    await load(); await loadProgress();
+  } catch (value) {
+    ElMessage.error(value instanceof Error ? value.message : "取消接入失败，请重试。");
+  }
+}
+
 /** 把「接入模型」行转成接口配置面板要的资源：只读与否只看 state 是否真的已接入。 */
 function asAccessResource(row: any) {
   return { ...row, ever_admitted: String(row?.state || "").toUpperCase() === "ADMITTED" };
@@ -773,7 +849,7 @@ onBeforeUnmount(() => { active = false; stopMetricsPoll(); request?.abort(); pro
             <span>商务：{{ flowSummary.contractDone ? '已完成' : '待完成' }}<template v-if="!flowSummary.contractDone && flowSummary.contractAssignee"> · {{ flowSummary.contractAssignee }}</template></span>
             <span v-if="flowSummary.configAssignee">技术办理 · {{ flowSummary.configAssignee }}</span>
           </p>
-          <SupplierAccessBatchPanel :supplier-id="supplierID" :supplier-name="supplierName" :selected="batchSelected" @changed="load();loadProgress()" @register="openRegister"/>
+          <!-- 原型没有顶部「接入 / 上架 / 下架」批量按钮：这三个动作已收进每行「资源操作」。 -->
           <div class="model-filters">
             <label>模型公司<el-select v-model="modelFilters.company" clearable placeholder="全部" aria-label="模型公司" style="width:150px"><el-option v-for="company in modelCompanies" :key="company" :label="company" :value="company"/></el-select></label>
             <label>模型类型<el-select v-model="modelFilters.modelType" clearable placeholder="全部" aria-label="模型类型" style="width:130px"><el-option v-for="(name,key) in modelTypeLabels" :key="key" :label="name" :value="key"/></el-select></label>
@@ -793,21 +869,19 @@ onBeforeUnmount(() => { active = false; stopMetricsPoll(); request?.abort(); pro
             <el-table-column label="最近上架时间" width="170"><template #default="{ row }">{{ row.admitted_at ? formatDateTime(row.admitted_at) : "未记录" }}</template></el-table-column>
             <!-- 状态列已移除（2026-11-23）：办理进度看上方进度条与「资源操作」，单列状态重复且口径易歧义 -->
             <el-table-column label="测试与报告" width="112" fixed="right"><template #default="{ row }"><el-button size="small" text type="primary" @click.stop="openReports(row)">测试与报告</el-button></template></el-table-column>
-            <!-- 原型末列「资源操作」里就是「接口配置」；行点击仍会选中行看下方详情，不再单占一列。 -->
-            <el-table-column label="资源操作" width="110" fixed="right"><template #default="{ row }"><el-button size="small" text type="primary" @click.stop="openInterfaceConfig(row)">接口配置</el-button></template></el-table-column>
+            <!-- 原型「资源操作」：接口配置 + 登记接入 / 取消接入（二选一，按是否已配置）。
+                 行点击仍会选中行看下方详情，不单占一列。 -->
+            <el-table-column label="资源操作" width="196" fixed="right">
+              <template #default="{ row }">
+                <el-button size="small" text type="primary" @click.stop="openInterfaceConfig(row)">接口配置</el-button>
+                <el-button v-if="canRegisterAccess(row)" size="small" text type="primary" :loading="accessBusyID === row.id" @click.stop="registerAccess(row)">登记接入</el-button>
+                <el-button v-if="canCancelAccess(row)" size="small" text type="danger" @click.stop="cancelAccess(row)">取消接入</el-button>
+              </template>
+            </el-table-column>
             <template #empty><el-empty description="该供应商暂无接入模型" :image-size="64" /></template>
           </el-table>
 
-          <!-- 原型：接入模型表下面跟一块「上下架登记历史」，只做留痕展示。 -->
-          <h3 class="state-history-title">上下架登记历史</h3>
-          <el-table v-loading="stateHistoryLoading" :data="stateHistory" size="small" empty-text="暂无上下架记录">
-            <el-table-column label="平台模型名称" min-width="180"><template #default="{ row }">{{ rows.find(item => item.id === row.resource_id)?.model_name || "—" }}</template></el-table-column>
-            <el-table-column label="接口模型 ID" min-width="160"><template #default="{ row }">{{ row.supplier_model_id || "—" }}</template></el-table-column>
-            <el-table-column label="操作" width="90"><template #default="{ row }">{{ stateActionLabel(row.action) }}</template></el-table-column>
-            <el-table-column label="时间" min-width="170"><template #default="{ row }">{{ formatDateTime(row.created_at) }}</template></el-table-column>
-            <el-table-column label="操作人" width="110"><template #default="{ row }">{{ row.operator_name || "—" }}</template></el-table-column>
-            <el-table-column label="备注" min-width="200" show-overflow-tooltip><template #default="{ row }">{{ row.reason || "—" }}</template></el-table-column>
-          </el-table>
+          <!-- 原型接入模型表下方没有「上下架登记历史」区块，按产品口径移除。 -->
         </el-tab-pane>
         <el-tab-pane label="档案与办理" name="profile" lazy>
           <div v-loading="profileLoading" class="supplier-tab-content">

@@ -90,17 +90,11 @@ export async function completeResourceAccess(
     revision = fresh.revision;
   }
 
-  await resourceOperationsApi.admit(
-    {
-      ...resource, revision, state: "PENDING_ACCESS", ever_admitted: false,
-      formal_config_id: config.id, formal_config_revision: config.revision,
-    },
-    {
-      externalConfirmed: true,
-      completionNote: `已核对 ${resource.model_name} 的生产配置：Base URL ${baseURL}，生产 API Key 已登记。`,
-      reason,
-    },
-    crypto.randomUUID()
-  );
+  // 只做到「配置完成 + 绑定」为止（资源停在待接入）。
+  //
+  // 原型把这一步和「登记接入」分成两个动作：接口配置弹窗底部是「完成当前模型技术登记」
+  // （把 URL/Key 落成正式配置并绑到资源），资源行「资源操作」里的「登记接入」才是
+  // 确认外部已配置、把资源置为已接入。之前这里一步做完两件事，导致资源直接 ADMITTED，
+  // 行内永远看不到「登记接入」，与原型不一致。
   return { config, revision };
 }
