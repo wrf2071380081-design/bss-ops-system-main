@@ -952,6 +952,18 @@ async function submitDraft() {
   submitting.value = true;
   error.value = "";
   try {
+    // 提交前先对齐服务端版本号。
+    //
+    // 一键连通性测试会先保存草稿、再异步回写测试结果，这期间页面上持有的 revision
+    // 可能已经落后；此时 update 直接 409「申报单已变化」，用户只能刷新页面，
+    // 而刷新会掉登录、供应商还要重新收短信（2026-12-03 反馈）。
+    // 这里只取版本号，不动本地录入的行，避免覆盖用户正在编辑的内容。
+    if (submissionID.value) {
+      try {
+        const latest = await supplierSubmissionsApi.get(submissionID.value);
+        if (latest?.revision) revision.value = latest.revision;
+      } catch { /* 取不到就按本地版本提交，让后端给出准确判断 */ }
+    }
     // 2026-11：不再有草稿。提交时一次性「创建 + 提交」：
     // 服务端先做本地模拟连通检查，不通过则整单不落库、也不产生待审记录。
     const payload = writePayload();

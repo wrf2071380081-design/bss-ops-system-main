@@ -226,12 +226,32 @@ export const useSessionStore = defineStore("session", () => {
   const isDevSession = ref(false);
   const isAuthenticated = computed(() => Boolean(user.value));
 
+  /**
+   * 持久化登录态。
+   *
+   * 之前只持久化 dev 会话，真实 token 只放内存，注释写「等后端支持安全恢复」——
+   * 结果是**每次刷新都回登录页**，而供应商登录要收短信，开关 VPN 来回折腾，
+   * 体验极差（2026-12-03 反馈）。
+   *
+   * 现在把 token + 用户快照存 sessionStorage：
+   * - 刷新仍在（同一标签页），关闭标签页即失效，比 localStorage 收敛
+   * - 不做跨标签页共享，配合服务端 12 小时会话 TTL 使用
+   * 真正的安全方案是 httpOnly Cookie，需要后端支持，届时只需替换这一处。
+   */
   function persist() {
-    if (!isDevSession.value || !user.value || !portal.value) return;
-    sessionStorage.setItem(
-      STORAGE_KEY,
-      JSON.stringify({ identityKey: user.value.identityKey, portal: portal.value }),
-    );
+    if (!user.value || !portal.value) return;
+    try {
+      sessionStorage.setItem(
+        STORAGE_KEY,
+        JSON.stringify({
+          token: token.value,
+          user: user.value,
+          portal: portal.value,
+          permissionCodes: permissionCodes.value,
+          isDevSession: isDevSession.value,
+        }),
+      );
+    } catch { /* 存储不可用（隐私模式）时退化为内存态，不影响本次会话 */ }
   }
 
   function startDevSession(identityKey: DevIdentityKey) {
@@ -261,6 +281,29 @@ export const useSessionStore = defineStore("session", () => {
 
   function restoreSession() {
     if (initialized.value) return;
+    // 先尝试恢复真实登录态（刷新页面时 token 仍在 sessionStorage）。
+    try {
+      const saved = JSON.parse(sessionStorage.getItem(STORAGE_KEY) || "null") as {
+        token?: string | null;
+        user?: CurrentUser | null;
+        portal?: PortalType | null;
+        permissionCodes?: string[];
+        isDevSession?: boolean;
+      } | null;
+      if (saved?.user && saved?.portal && (saved.token || saved.isDevSession)) {
+        token.value = saved.token ?? null;
+        user.value = saved.user;
+        portal.value = saved.portal;
+        permissionCodes.value = Array.isArray(saved.permissionCodes) ? saved.permissionCodes : [];
+        isDevSession.value = Boolean(saved.isDevSession);
+        initialized.value = true;
+        usePermissionStore().rebuild(permissionCodes.value, saved.user.roleCodes);
+        return;
+      }
+      if (!saved?.user) sessionStorage.removeItem(STORAGE_KEY);
+    } catch {
+      sessionStorage.removeItem(STORAGE_KEY);
+    }
     if (devAuthBypass) {
       try {
         const saved = JSON.parse(sessionStorage.getItem(STORAGE_KEY) || "null") as {
@@ -317,6 +360,8 @@ export const useSessionStore = defineStore("session", () => {
     permissionCodes.value = [...(snapshot.perms || [])];
     legacyRole.value = "VIEWER";
     usePermissionStore().rebuild(permissionCodes.value, roleCodes);
+    // 登录成功后落盘，刷新页面可恢复（见 persist 说明）。
+    persist();
   }
 
   return {
