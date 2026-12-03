@@ -62,6 +62,7 @@ export function buildResourceConfigBinding(resource: ResourceRow, config: Formal
 }
 
 export function validateFormalConfigOptions(value: unknown, supplierID: string, region: string): FormalConfigOption[] {
+  void region; // 区域过滤由调用方按资源做，见下方说明
   standardModelVersion(supplierID);
   if (!Array.isArray(value)) throw new Error("正式配置列表响应不符合约定，请重新加载。");
   return value.map((candidate) => {
@@ -69,8 +70,12 @@ export function validateFormalConfigOptions(value: unknown, supplierID: string, 
     const item = candidate as Record<string, unknown>;
     if (["api_key", "api_key_enc", "secret", "ciphertext"].some(key => key in item)) throw new Error("正式配置响应包含不应返回的凭据字段。");
     const id = standardModelVersion(item.id);
+    // 不再因为「区域与当前资源不同」就整批失败：配置列表按供应商返回，
+    // 同一个供应商可能同时有国内/海外配置。区域过滤交给调用方（sameSupplierActive），
+    // 这里只保证结构合法。之前这条校验会让列表加载整体报错，页面顶部和「正式配置」
+    // 区块同时红字「正式配置与供应商或区域不匹配」，看起来像填错了。
     if (item.supplier_id !== supplierID || (item.region !== "CN" && item.region !== "OVERSEAS") ||
-        (region && item.region !== region) || typeof item.scope !== "string" || !item.scope.trim() ||
+        typeof item.scope !== "string" || !item.scope.trim() ||
         typeof item.base_url !== "string" || !item.base_url.trim() || typeof item.has_api_key !== "boolean" ||
         !["ACTIVE", "INACTIVE"].includes(String(item.status)) || typeof item.revision !== "string" ||
         typeof item.confirmed_revision !== "string") throw new Error("正式配置与供应商或区域不匹配，请重新加载。");
