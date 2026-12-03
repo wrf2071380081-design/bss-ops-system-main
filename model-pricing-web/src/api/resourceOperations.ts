@@ -49,6 +49,18 @@ export const resourceOperationsApi = {
       throw new Error("准入配置响应不符合约定。");
     return result;
   },
+  /**
+   * 复制供方准入 Key 明文。仅该资源的技术办理人可调用（服务端校验）。
+   * Key 不进入列表/详情响应，只能通过这个专用接口取一次。
+   */
+  async accessKey(resourceID: string): Promise<string> {
+    const result = await apiRequest<{ api_key: string }>({
+      url: `/internal/resources/${encodeURIComponent(standardModelVersion(resourceID))}/access-key`,
+      keepServerMessage: true,
+    });
+    if (!result || typeof result.api_key !== "string" || !result.api_key) throw new Error("准入 Key 暂时无法复制。");
+    return result.api_key;
+  },
   async formalConfigs(supplierID: string, region: string, signal?: AbortSignal): Promise<FormalConfigOption[]> {
     const result = await apiRequest<unknown>({ url: `/internal/suppliers/${encodeURIComponent(standardModelVersion(supplierID))}/formal-configs`, signal });
     return validateFormalConfigOptions(result, supplierID, region);

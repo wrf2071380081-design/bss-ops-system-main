@@ -181,6 +181,8 @@ func RegisterSupplyRoutes(internal *gin.RouterGroup, deps SupplyDeps) {
 	// 供方准入来源（只读）：两段式接口配置弹窗的上段数据。
 	if deps.AccessConfig != nil {
 		resources.GET("/:id/access-config", (&supplyAccessConfigHandler{reader: deps.AccessConfig}).get)
+		// 准入 Key 明文复制：仅技术办理人，专用接口，不进普通响应。
+		resources.GET("/:id/access-key", (&supplyAccessConfigHandler{reader: deps.AccessConfig}).accessKey)
 	}
 	rph := &supplyResourceReportHandler{reader: deps.ResourceReports}
 	resources.GET("/:id/test-reports", rph.list)

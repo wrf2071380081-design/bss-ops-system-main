@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from "vue";
 import { ElMessage, ElMessageBox } from "element-plus";
+import { ApiError } from "../../../domain/common";
 import { resourceOperationsApi } from "../../../api/resourceOperations";
 import { completeResourceAccess } from "../../../api/resourceAccess";
 import { canAdmitResource, canBindFormalConfig, type FormalConfigOption } from "../../../api/resourceOperations.contract";
@@ -102,8 +103,26 @@ function restoreProgress() {
   } catch { /* 忽略损坏的草稿 */ }
 }
 
-/** 准入 Key 由供应商维护，内部只确认「已设置」，不提供明文或复制明文。 */
-function copyAccessKeyHint() { ElMessage.info("准入 Key 由供应商维护，此处只显示是否已设置。"); }
+/**
+ * 复制供方准入 Key。
+ *
+ * 依据规则 14：指定技术办理人可直接复制已保存的申报 Key。
+ * 服务端校验「是不是该资源 CONFIG 节点的办理人」，不是本人返回 403。
+ */
+const accessKeyCopying = ref(false);
+async function copyAccessKey() {
+  if (accessKeyCopying.value) return;
+  accessKeyCopying.value = true;
+  try {
+    const key = await resourceOperationsApi.accessKey(props.resource.id);
+    await navigator.clipboard.writeText(key);
+    ElMessage.success("API Key 已复制");
+  } catch (value) {
+    ElMessage.warning(value instanceof ApiError ? value.message : "复制失败，请重试。");
+  } finally {
+    accessKeyCopying.value = false;
+  }
+}
 const accessBusy = ref(false), accessError = ref(""), accessDone = ref(false);
 // 登记成功后父组件可能还没来得及刷新，这里先记住刚绑定的配置，避免摘要显示「未登记」。
 const accessResult = ref<FormalConfigOption>();
@@ -311,7 +330,7 @@ onBeforeUnmount(() => { active = false; configRequest?.abort(); workflowRequest?
         </el-form-item>
         <el-form-item label="API Key">
           <el-input :model-value="''" readonly :placeholder="accessConfig.key_set ? '已设置（脱敏）' : '未记录'" aria-label="准入 API Key">
-            <template #append><el-button :disabled="!accessConfig.key_set" @click="copyAccessKeyHint">复制</el-button></template>
+            <template #append><el-button :disabled="!accessConfig.key_set" @click="copyAccessKey">复制</el-button></template>
           </el-input>
         </el-form-item>
       </el-form>

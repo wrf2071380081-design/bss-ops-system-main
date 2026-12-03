@@ -89,3 +89,56 @@ func decodeAccessProtocols(raw []byte) []supply.AccessProtocol {
 	}
 	return out
 }
+
+// AccessKey 返回供方准入 Key 明文，**仅该资源的技术办理人**可取。
+//
+// 依据规则 14 / 22 §64：指定技术办理人可直接复制来源明确的已保存申报 Key；
+// 但 Key 明文不进入操作记录、测试报告、错误提示，所以只能通过这个专用接口一次性返回，
+// 不进列表/详情响应。
+//
+// 「技术办理人」= 该供应商最新准入流程里 CONFIG 节点的 assignee
+// （与原生办理流的节点口径一致，不用 Proof 判定——那会把技术办理人误判成无权）。
+func (r *AccessConfigReader) AccessKey(ctx context.Context, actorID, resourceID string) (string, error) {
+	if r == nil || r.db == nil {
+		return "", supply.ErrDependencyUnavailable
+	}
+	if !modelIdentity(actorID) || !modelIdentity(resourceID) {
+		return "", supply.ErrForbidden
+	}
+	const query = `
+SELECT COALESCE(g.api_key_enc, ''), COALESCE(n.assignee_id, 0)
+FROM %s res
+LEFT JOIN LATERAL (
+  SELECT sr.test_config_group_id FROM %s sr WHERE sr.resource_id = res.id ORDER BY sr.id DESC LIMIT 1
+) sr ON TRUE
+LEFT JOIN %s g ON g.id = sr.test_config_group_id
+LEFT JOIN LATERAL (
+  SELECT nn.assignee_id
+  FROM %s f
+  JOIN %s nn ON nn.flow_id = f.id AND nn.node_key = 'CONFIG'
+  WHERE f.kind = 'SUPPLIER' AND f.owner_id = res.supplier_id
+  ORDER BY f.id DESC
+  LIMIT 1
+) n ON TRUE
+WHERE res.id = $1`
+	var apiKey string
+	var assignee int64
+	err := r.db.QueryRowContext(ctx, fmt.Sprintf(query,
+		r.table("resource"), r.table("submission_row"), r.table("supplier_test_config_group"),
+		r.table("onboarding_flow"), r.table("onboarding_node")), resourceID).Scan(&apiKey, &assignee)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", supply.ErrNotFound
+	}
+	if err != nil {
+		return "", fmt.Errorf("read access key: %w", err)
+	}
+	// 不是该资源的技术办理人：一律拒绝，且不区分「没有 Key」和「无权限」。
+	var actor int64
+	if _, err := fmt.Sscan(actorID, &actor); err != nil || actor != assignee {
+		return "", supply.ErrForbidden
+	}
+	if apiKey == "" {
+		return "", supply.ErrNotFound
+	}
+	return apiKey, nil
+}
