@@ -131,7 +131,14 @@ func newSupplyRuntimeDeps(db *gorm.DB, idem middleware.IdempotencyStore, workflo
 		}
 		f12Files = store
 		f12AttachmentVerifier = supplypg.F12AttachmentBlobVerifier{Files: store}
-	} else if f12AttachmentRoot := strings.TrimSpace(os.Getenv("MODEL_BSS_F12_ATTACHMENT_STORE_DIR")); f12AttachmentRoot != "" {
+	} else {
+		// 本地目录兜底：环境变量没设时用 data/attachments，而不是让整块附件能力为 nil。
+		// 之前没设变量就直接不装配，合同与授信的「保存资料」一律返回「服务暂不可用」，
+		// 看起来像服务坏了，其实是没配目录（2026-12-03 反馈）。
+		f12AttachmentRoot := strings.TrimSpace(os.Getenv("MODEL_BSS_F12_ATTACHMENT_STORE_DIR"))
+		if f12AttachmentRoot == "" {
+			f12AttachmentRoot = "data/attachments"
+		}
 		fileStore, err := supplyfiles.NewF12AttachmentFileStore(f12AttachmentRoot)
 		if err != nil {
 			return api.SupplyDeps{}, err
