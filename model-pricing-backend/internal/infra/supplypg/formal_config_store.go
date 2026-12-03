@@ -381,7 +381,7 @@ func (t *formalConfigTransaction) validateStage(c *supply.FormalConfig) error {
 	// 授权在领域层做（归属采购人 / M3:E 维护人 / 本供应商办理中的分派办理人），
 	// 这里只做引用一致性校验；原先还要求 c.UpdatedBy == BuyerID，
 	// 会把技术办理人自己登记接口配置挡成"数据不一致"。
-	if t.staged != nil || t.logged || t.supplier.ID == "" || t.supplier.Status != "ACTIVE" || c.SupplierID != t.supplier.ID || c.Region != t.supplier.Region || !modelIdentity(c.UpdatedBy) {
+	if t.staged != nil || t.logged || t.supplier.ID == "" || t.supplier.Status != "ACTIVE" || c.SupplierID != t.supplier.ID || !modelIdentity(c.UpdatedBy) {
 		return supply.ErrReadContract
 	}
 	return nil

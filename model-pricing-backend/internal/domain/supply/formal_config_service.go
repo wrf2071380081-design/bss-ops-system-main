@@ -122,10 +122,14 @@ func (s *FormalConfigService) Create(ctx context.Context, meta WriteMeta, suppli
 			return ErrReadContract
 		}
 		now := s.now().UTC().Truncate(time.Microsecond)
-		// 区域必须等于供应商主体区域：store 层有不变量 c.Region == supplier.Region
-		// （formal_config_store.go:384），覆盖它会让创建直接判 ErrReadContract。
-		// 主体区域与资源部署区域不一致时，需要产品先定义口径，不能在这里绕。
-		config := &FormalConfig{ID: id, SupplierID: supplierID, Region: supplier.Region, Scope: input.Scope, BaseURL: input.BaseURL, Note: strings.TrimSpace(input.Note), APIKey: *input.APIKey, Status: "ACTIVE", Revision: 1,
+		// 配置区域默认沿用主体区域，但允许调用方指定：依据 01 需求规格 §4.2
+		// 「主体属性 ≠ 业务平台 ≠ 资源部署节点」，一个主体可关联国内+海外两个业务平台。
+		// 之前 store 层强制 c.Region == supplier.Region，导致海外主体无法为国内资源配接入。
+		region := supplier.Region
+		if input.Region == "CN" || input.Region == "OVERSEAS" {
+			region = input.Region
+		}
+		config := &FormalConfig{ID: id, SupplierID: supplierID, Region: region, Scope: input.Scope, BaseURL: input.BaseURL, Note: strings.TrimSpace(input.Note), APIKey: *input.APIKey, Status: "ACTIVE", Revision: 1,
 			CreatedBy: meta.ActorID, UpdatedBy: meta.ActorID, CreatedAt: now, UpdatedAt: now, ConfirmedBy: meta.ActorID, ConfirmedAt: now, ConfirmedRevision: 1}
 		if err := tx.CreateConfig(ctx, config.Clone()); err != nil {
 			return err
