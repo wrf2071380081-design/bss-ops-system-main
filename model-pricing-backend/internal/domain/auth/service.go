@@ -38,6 +38,14 @@ type Service struct {
 	limit FailLimiter
 	now   TimeFunc
 	cfg   Config
+	// otp 是短信验证码服务；nil 时退回旧的固定码比对（仅便于单测与未配置环境）。
+	otp *OTPService
+}
+
+// WithOTP 注入短信验证码服务。传 nil 表示继续用固定码（devSMSCode）。
+func (s *Service) WithOTP(otp *OTPService) *Service {
+	s.otp = otp
+	return s
 }
 
 // Config 控制登录安全参数。
@@ -152,13 +160,30 @@ func (s *Service) issueSession(ctx context.Context, acct *Account, portal, suppl
 	return &LoginResult{Token: token, Snapshot: *snap}, nil
 }
 
-// devSMSCode 当前阶段的统一验证码（短信未接入）。
+// devSMSCode 是未接短信通道时的固定验证码（仅 otp==nil 的兜底路径使用）。
 const devSMSCode = "1234"
 
-// LoginSupplierByMobile 供应商手机号 + 验证码登录（验证码固定 1234）。
+// verifyOTP 是登录与注册共用的验证码校验入口。
+//
+// otp 未注入（单测、未配置环境）时退回固定码，保证既有用例与演示不受影响；
+// 注入后一律走 OTP 服务，固定码只由 sms.mode=fixed 表达。
+func (s *Service) verifyOTP(ctx context.Context, mobile, scene, code string) error {
+	if s.otp == nil {
+		if code != devSMSCode {
+			return ErrBadCredentials
+		}
+		return nil
+	}
+	if err := s.otp.Verify(ctx, mobile, scene, code); err != nil {
+		return ErrBadCredentials
+	}
+	return nil
+}
+
+// LoginSupplierByMobile 供应商手机号 + 验证码登录。
 func (s *Service) LoginSupplierByMobile(ctx context.Context, mobile, code string) (*LoginResult, error) {
-	if code != devSMSCode {
-		return nil, ErrBadCredentials
+	if err := s.verifyOTP(ctx, mobile, OTPSceneLogin, code); err != nil {
+		return nil, err
 	}
 	sup, err := s.store.FindSupplierByPhone(ctx, mobile)
 	if err != nil {
@@ -179,8 +204,8 @@ func (s *Service) LoginSupplierByMobile(ctx context.Context, mobile, code string
 
 // RegisterSupplier 供应商注册（手机号 + 验证码），成功后直接建会话。
 func (s *Service) RegisterSupplier(ctx context.Context, in SupplierRegisterInput) (*LoginResult, error) {
-	if in.Code != devSMSCode {
-		return nil, ErrBadCredentials
+	if err := s.verifyOTP(ctx, in.Phone, OTPSceneRegister, in.Code); err != nil {
+		return nil, err
 	}
 	in.Phone = strings.TrimSpace(in.Phone)
 	in.CompanyName = strings.TrimSpace(in.CompanyName)

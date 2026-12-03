@@ -39,6 +39,8 @@ type Deps struct {
 	Log             *zap.Logger
 	Health          Pinger
 	AuthService     *auth.Service
+	// OTP 是供应商短信验证码服务；nil 时不注册发码路由（登录退回固定码）。
+	OTP *auth.OTPService
 	SessionReader   auth.SessionReader
 	IdemStore       middleware.IdempotencyStore
 	// SupplyRoutes contains A-owned handlers assembled over the current schema.
@@ -211,10 +213,14 @@ func registerPortal(api *gin.RouterGroup, portal string, deps Deps) {
 	authGroup.POST("/login", LoginHandler(deps.AuthService, portal))
 	// logout 放在公开组：登出需要携带 token，但会话即使已过期也应允许吊销。
 	authGroup.POST("/logout", LogoutHandler(deps.AuthService))
-	// 供应商：手机号+验证码登录 / 注册（短信未接入，验证码固定 1234）。
+	// 供应商：手机号+验证码登录 / 注册 / 发码。
+	// 验证码由本服务生成并校验，短信平台只负责发送。
 	if portal == "supplier" {
 		authGroup.POST("/login-mobile", SupplierMobileLoginHandler(deps.AuthService))
 		authGroup.POST("/register", SupplierRegisterHandler(deps.AuthService))
+		if deps.OTP != nil {
+			authGroup.POST("/otp/send", SendOTPHandler(deps.OTP))
+		}
 	}
 
 	// ---- 受保护路由：AuthN → DataScope（顺序固定，AuthZ 在路由级追加） ----

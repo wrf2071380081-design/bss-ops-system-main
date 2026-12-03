@@ -56,3 +56,17 @@ export const registerSupplier = (payload: SupplierRegisterPayload) =>
     data: payload,
     anonymous: true,
   });
+
+/**
+ * 发送短信验证码。
+ *
+ * 2026-12-03：验证码由 BSS 生成并校验，短信平台只负责发送。
+ * 返回 retry_after 供前端做重发倒计时（后端同号冷却也是这个值）。
+ */
+export const sendSupplierOtp = (payload: { mobile: string; scene: "login" | "register" }) =>
+  apiRequest<{ expires_in: number; retry_after: number }>({
+    url: "/supplier/auth/otp/send",
+    method: "POST",
+    data: payload,
+    anonymous: true,
+  });

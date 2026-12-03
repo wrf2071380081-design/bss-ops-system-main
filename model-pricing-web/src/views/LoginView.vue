@@ -1,8 +1,8 @@
 <script setup lang="ts">
-import { computed, ref, watch } from "vue";
+import { computed, onBeforeUnmount, ref, watch } from "vue";
 import { useRoute, useRouter } from "vue-router";
 import { ElMessage } from "element-plus";
-import { login, loginSupplierMobile, registerSupplier } from "../api/auth";
+import { login, loginSupplierMobile, registerSupplier, sendSupplierOtp } from "../api/auth";
 import { ApiError } from "../domain/common";
 import SubjectDuplicateDialog from "../components/SubjectDuplicateDialog.vue";
 import { subjectConflictsFrom, type SubjectConflict } from "../domain/subjectConflict";
@@ -33,7 +33,7 @@ const error = ref("");
 // 供应商登录/注册
 const supplierTab = ref<"login" | "register">("login");
 const mobile = ref("");
-const code = ref("1234");
+const code = ref("");
 const companyName = ref("");
 // 商务主体属性：v0.2.3 版本变更说明 §3.2 要求「显式选择、不预选、不由平台/部署位置/税率/币种反推」。
 const subjectAttribute = ref<"" | "DOMESTIC" | "OVERSEAS">("");
@@ -67,13 +67,63 @@ watch(portal, () => {
   supplierTab.value = "login";
 });
 
-function sendCode() {
-  ElMessage.info("演示阶段验证码固定为 1234");
+/**
+ * 发码倒计时：同号 60 秒内不能重复获取（后端也会拦，这里只是别让用户白点）。
+ */
+const cooldown = ref(0);
+const sendingCode = ref(false);
+let cooldownTimer: number | undefined;
+
+function startCooldown(seconds: number) {
+  cooldown.value = Math.max(1, seconds);
+  window.clearInterval(cooldownTimer);
+  cooldownTimer = window.setInterval(() => {
+    cooldown.value -= 1;
+    if (cooldown.value <= 0) window.clearInterval(cooldownTimer);
+  }, 1000);
+}
+
+onBeforeUnmount(() => window.clearInterval(cooldownTimer));
+
+/**
+ * 获取验证码：由 BSS 生成并下发，短信平台只负责发送。
+ * 验证码不落前端，用户必须从手机上读。
+ */
+async function sendCode() {
+  if (sendingCode.value || cooldown.value > 0) return;
+  const phone = mobile.value.trim();
+  if (!/^1[3-9]\d{9}$/.test(phone)) {
+    error.value = "请输入正确的 11 位手机号。";
+    return;
+  }
+  error.value = "";
+  sendingCode.value = true;
+  try {
+    const result = await sendSupplierOtp({
+      mobile: phone,
+      scene: supplierTab.value === "login" ? "login" : "register",
+    });
+    startCooldown(result.retry_after || 60);
+    ElMessage.success("验证码已发送，请查收短信");
+  } catch (cause) {
+    error.value = otpErrorMessage(cause);
+  } finally {
+    sendingCode.value = false;
+  }
+}
+
+/** 把后端业务码翻成人话；提示要指向下一步动作，而不是只说失败。 */
+function otpErrorMessage(cause: unknown) {
+  if (cause instanceof ApiError) {
+    if (cause.code === 10010) return "操作过于频繁，请稍后再试。";
+    if (cause.code === 10012) return "短信发送失败，请稍后重试或联系管理员。";
+    if (cause.code === 10001) return "手机号格式不正确，请检查后重试。";
+  }
+  return cause instanceof Error ? cause.message : "验证码发送失败，请重试。";
 }
 
 function fillSupplier(item: { name: string; phone: string }) {
   mobile.value = item.phone;
-  code.value = "1234";
   error.value = "";
 }
 
@@ -204,7 +254,7 @@ async function submitSupplierRegister() {
 
       <header class="login-head">
         <h1>{{ isInternal ? "用户登录" : "供应商登录" }}</h1>
-        <p>{{ isInternal ? "使用员工账号进入内部工作台。" : "供应商登录 / 注册；演示阶段验证码固定为 1234。" }}</p>
+        <p>{{ isInternal ? "使用员工账号进入内部工作台。" : "供应商登录 / 注册；验证码将发送到你的手机。" }}</p>
       </header>
 
       <nav class="login-roles" aria-label="选择登录身份">
@@ -245,10 +295,10 @@ async function submitSupplierRegister() {
               <el-input id="supplier-mobile" v-model="mobile" placeholder="请输入手机号" :disabled="busy" />
               <label for="supplier-code">验证码</label>
               <div class="code-row">
-                <el-input id="supplier-code" v-model="code" placeholder="演示验证码 1234" :disabled="busy" />
-                <el-button :disabled="busy" @click="sendCode">获取验证码</el-button>
+                <el-input id="supplier-code" v-model="code" placeholder="请输入 6 位验证码" maxlength="6" autocomplete="one-time-code" :disabled="busy" />
+                <el-button :loading="sendingCode" :disabled="busy || cooldown > 0" @click="sendCode">{{ cooldown > 0 ? `重新获取(${cooldown}s)` : "获取验证码" }}</el-button>
               </div>
-              <p class="login-hint">演示阶段不发送短信，验证码固定为 <b>1234</b>。</p>
+              <p class="login-hint">验证码 5 分钟内有效，用于登录或注册同一个手机号。</p>
               <p v-if="error" role="alert" class="login-error">{{ error }}</p>
               <el-button type="primary" native-type="submit" :loading="busy">登录</el-button>
             </form>
@@ -271,8 +321,8 @@ async function submitSupplierRegister() {
                 <div>
                   <label for="reg-code">验证码</label>
                   <div class="code-row">
-                    <el-input id="reg-code" v-model="code" placeholder="1234" :disabled="busy" />
-                    <el-button :disabled="busy" @click="sendCode">获取验证码</el-button>
+                    <el-input id="reg-code" v-model="code" placeholder="请输入 6 位验证码" maxlength="6" autocomplete="one-time-code" :disabled="busy" />
+                    <el-button :loading="sendingCode" :disabled="busy || cooldown > 0" @click="sendCode">{{ cooldown > 0 ? `重新获取(${cooldown}s)` : "获取验证码" }}</el-button>
                   </div>
                 </div>
                 <div>

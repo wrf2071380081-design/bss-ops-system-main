@@ -111,6 +111,12 @@ func main() {
 	log.Info("permission points validated", zap.Int("count", len(perm.All())))
 
 	authService := auth.NewService(authRepo, newCacheLimiter(cache.New()), auth.Config{})
+	// 短信验证码：平台只发送、不校验；凭据缺失时 OTP 仍会构造（fixed 模式可用，
+	// real 模式发码返回「短信服务暂不可用」），不影响服务启动。
+	otpService := newOTPService(cfg, log)
+	if otpService != nil {
+		authService = authService.WithOTP(otpService)
+	}
 
 	quoteRepo := repo.NewQuoteRepo(dbClient.DB)
 	quoteSvc := supplier.NewQuoteService(quoteRepo)
@@ -335,6 +341,7 @@ func main() {
 		Log:                      log,
 		Health:                   dbClient,
 		AuthService:              authService,
+		OTP:                      otpService,
 		SessionReader:            authRepo,
 		IdemStore:                idemStore,
 		StaffPositions:           staffPositionStore,

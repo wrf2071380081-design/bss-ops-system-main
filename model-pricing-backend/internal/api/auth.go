@@ -2,6 +2,7 @@
 package api
 
 import (
+	"errors"
 	"net/http"
 	"strings"
 
@@ -101,8 +102,63 @@ type SupplierMobileLoginRequest struct {
 	Code   string `json:"code"`
 }
 
+// SendOTPRequest 发码请求。
+type SendOTPRequest struct {
+	Mobile string `json:"mobile"`
+	// Scene 仅允许 login / register。
+	Scene string `json:"scene"`
+}
+
+// SendOTPHandler 返回 POST /api/supplier/auth/otp/send 的处理函数。
+//
+// 匿名接口：靠同号冷却 + 同号/同 IP 小时配额防刷，不引入图形码（原型无此步骤）。
+func SendOTPHandler(otp *auth.OTPService) gin.HandlerFunc {
+	return func(c *gin.Context) {
+		if otp == nil {
+			response.Error(c, apperr.ErrSMSUnavailable)
+			return
+		}
+		var req SendOTPRequest
+		if err := c.ShouldBindJSON(&req); err != nil {
+			response.Error(c, apperr.ErrInvalidParams)
+			return
+		}
+		req.Mobile = strings.TrimSpace(req.Mobile)
+		req.Scene = strings.TrimSpace(req.Scene)
+		if req.Mobile == "" || req.Scene == "" {
+			response.Error(c, apperr.ErrInvalidParams)
+			return
+		}
+		retryAfter, err := otp.Send(c.Request.Context(), req.Mobile, req.Scene, c.ClientIP())
+		if err != nil {
+			response.Error(c, otpToAppErr(err))
+			return
+		}
+		response.Success(c, gin.H{
+			"expires_in":  int(otp.TTL().Seconds()),
+			"retry_after": int(retryAfter.Seconds()),
+		})
+	}
+}
+
+// otpToAppErr 把 OTP 的内部错误收敛成对外的三个业务码。
+//
+// 不区分「码错 / 过期 / 已用」：一旦区分，外部就能据此判断某个号码是否在流程里。
+func otpToAppErr(err error) apperr.Error {
+	switch {
+	case errors.Is(err, auth.ErrSMSTooFrequent):
+		return apperr.ErrSMSThrottled
+	case errors.Is(err, auth.ErrSMSUnavailable):
+		return apperr.ErrSMSUnavailable
+	case errors.Is(err, auth.ErrCodeInvalid), errors.Is(err, auth.ErrBadCredentials):
+		return apperr.ErrCodeInvalid
+	default:
+		return apperr.ErrInvalidParams
+	}
+}
+
 // SupplierMobileLoginHandler 返回 POST /api/supplier/auth/login-mobile 的处理函数。
-// 当前阶段短信未接入：验证码固定 1234。
+// 验证码由 OTP 服务校验（未注入 OTP 时才退回固定码）。
 func SupplierMobileLoginHandler(svc *auth.Service) gin.HandlerFunc {
 	return func(c *gin.Context) {
 		var req SupplierMobileLoginRequest

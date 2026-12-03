@@ -121,3 +121,22 @@ formal_config:
   # 演示环境带 example.com；**生产部署必须清空本列表**。
   demo_allowed_hosts:
     - "*.example.com"
+
+# 短信验证码（供应商注册/登录）。平台只发送，不校验；验证码由本服务生成并比对。
+# 正文必须与平台报备模板逐字一致，否则平台返回模板匹配失败。
+sms:
+  mode: real                # real | fixed（fixed 仅本地演示）
+  enable: true
+  domain: api.sms.caih.com
+  resolve_ip: ""            # 内网 DNS 劫持时填公网 IP
+  client_id: ""
+  password: ""
+  sign: "中国东信"
+  template: "【中国东信】您的BSS验证码为：{code}，5分钟内有效，请勿泄露与他人。"
+  sign_mode: with_common    # with_common | payload_only
+  timeout: 10s
+  otp_ttl: 5m
+  resend_interval: 60s
+  mobile_hourly_limit: 5
+  ip_hourly_limit: 20
+  fixed_code: "1234"

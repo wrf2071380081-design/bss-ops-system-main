@@ -60,6 +60,13 @@ var (
 	ErrTooManyRequests = New(10007, "请求过于频繁", 429)
 	// ErrConflict 数据已存在（注册/唯一键冲突）。
 	ErrConflict = New(10008, "数据已存在", 409)
+
+	// ErrCodeInvalid 短信验证码不正确或已过期（登录/注册通用，不区分具体原因，防枚举）。
+	ErrCodeInvalid = New(10009, "验证码不正确或已过期", 401)
+	// ErrSMSThrottled 发码过于频繁（同号冷却 / 同号或同 IP 小时配额耗尽）。
+	ErrSMSThrottled = New(10010, "操作过于频繁，请稍后再试", 429)
+	// ErrSMSUnavailable 短信通道不可用（未配置、平台拒绝、超时）。
+	ErrSMSUnavailable = New(10012, "短信服务暂不可用，请稍后重试", 503)
 )
 
 var registry = map[int]Error{
@@ -73,6 +80,9 @@ var registry = map[int]Error{
 	10006: ErrSubjectFrozen,
 	10007: ErrTooManyRequests,
 	10008: ErrConflict,
+	10009: ErrCodeInvalid,
+	10010: ErrSMSThrottled,
+	10012: ErrSMSUnavailable,
 }
 
 // FromCode 根据业务码返回对应的 Error 实例；若码未注册则回退到 ErrSystem。

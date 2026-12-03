@@ -18,6 +18,8 @@ type Config struct {
 	Docs         Docs         `mapstructure:"docs"`
 	Features     Features     `mapstructure:"features"`
 	TestPlatform TestPlatform `mapstructure:"test_platform"`
+	// SMS 是供应商注册/登录的短信验证码通道配置。
+	SMS SMS `mapstructure:"sms"`
 	// FormalConfig 正式接口配置的环境策略（演示域名白名单等）。
 	FormalConfig FormalConfig `mapstructure:"formal_config"`
 	Uploads      Uploads      `mapstructure:"uploads"`
@@ -36,6 +38,44 @@ type Uploads struct {
 // Token 属于密钥，只写在被 .gitignore 忽略的 configs/config.yaml 或环境变量里，
 // config.example.yaml 只保留占位。
 // FormalConfig 是正式接口配置（供应商生产平台）相关的环境策略。
+
+// SMS 是短信验证码通道配置。
+//
+// 平台只负责发送，**不参与校验**：验证码由本服务生成、存缓存、自己比对。
+// Mode=fixed 是演示救急用的固定码开关，生产必须 real。
+type SMS struct {
+	// Mode：real | fixed
+	Mode string `mapstructure:"mode"`
+	// Enable 允许出站；false 时发码返回「短信服务暂不可用」。
+	Enable bool `mapstructure:"enable"`
+	// Domain 不带 scheme，例如 api.sms.caih.com。
+	Domain string `mapstructure:"domain"`
+	// ResolveIP 非空时强制解析到该 IP（绕过内网 DNS 劫持），空则走系统 DNS。
+	ResolveIP string `mapstructure:"resolve_ip"`
+	// ClientID 是子账号（d 开头 6 位）。
+	ClientID string `mapstructure:"client_id"`
+	// Password 是密钥，只写 config.yaml 或 MODEL_BSS_SMS_PASSWORD。
+	Password string `mapstructure:"password"`
+	// Sign 是已报备的签名（不含【】），拼进正文开头。
+	Sign string `mapstructure:"sign"`
+	// Template 是已报备的正文模板，含 {code} 占位。
+	Template string `mapstructure:"template"`
+	// SignMode 见 sms.SignModeWithCommon / payload_only。
+	SignMode string `mapstructure:"sign_mode"`
+	// Timeout 单次请求超时。
+	Timeout time.Duration `mapstructure:"timeout"`
+	// OTPTTL 验证码有效期。
+	OTPTTL time.Duration `mapstructure:"otp_ttl"`
+	// ResendInterval 同号最短重发间隔。
+	ResendInterval time.Duration `mapstructure:"resend_interval"`
+	// MobileHourlyLimit 同号每小时上限。
+	MobileHourlyLimit int `mapstructure:"mobile_hourly_limit"`
+	// IPHourlyLimit 同 IP 每小时上限。
+	IPHourlyLimit int `mapstructure:"ip_hourly_limit"`
+	// FixedCode 是 fixed 模式下的固定验证码。
+	FixedCode string `mapstructure:"fixed_code"`
+}
+
 type FormalConfig struct {
 	// DemoAllowedHosts 是**演示域名白名单**（任务 13 / D8-b）：命中时只跳过
 	// 「公网可解析」这一项，https、禁 query/fragment/内嵌凭据、禁私网 IP 一律照旧。

@@ -83,6 +83,23 @@ func Load() (*Config, error) {
 	v.SetDefault("test_platform.internal_base_url", "")
 	v.SetDefault("test_platform.internal_api_key", "")
 
+	// 短信验证码（供应商注册/登录）。
+	// 凭据不落默认值：client_id / password 只能写在 config.yaml 或环境变量里，
+	// 缺失时发码接口返回「短信服务暂不可用」，服务照常启动。
+	v.SetDefault("sms.mode", "real")
+	v.SetDefault("sms.enable", true)
+	v.SetDefault("sms.domain", "api.sms.caih.com")
+	v.SetDefault("sms.timeout", 10*time.Second)
+	v.SetDefault("sms.sign_mode", "with_common")
+	v.SetDefault("sms.otp_ttl", 5*time.Minute)
+	v.SetDefault("sms.resend_interval", 60*time.Second)
+	v.SetDefault("sms.mobile_hourly_limit", 5)
+	v.SetDefault("sms.ip_hourly_limit", 20)
+	v.SetDefault("sms.fixed_code", "1234")
+	v.SetDefault("sms.sign", "中国东信")
+	// 正文必须与平台报备模板逐字一致（含【签名】与中文标点），否则平台返回模板匹配失败。
+	v.SetDefault("sms.template", "【中国东信】您的BSS验证码为：{code}，5分钟内有效，请勿泄露与他人。")
+
 	// 模块开关（重构收敛）：原型 v0.19 用不到的模块默认关闭，路由返回 404。
 	// configs/config.yaml 被 .gitignore 忽略，默认值必须落在代码里；
 	// 要恢复某模块，改这里/配置为 true 即可（代码与表都还在，不删）。
