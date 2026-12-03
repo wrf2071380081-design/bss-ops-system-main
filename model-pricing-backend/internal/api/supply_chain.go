@@ -746,6 +746,13 @@ WHERE NOT EXISTS (SELECT 1 FROM public.onboarding_node WHERE flow_id=$1 AND node
 	}
 	// 每次审批都可以换人：复用流程时把"未完成"节点的办理人改成这次选的。
 	// （2026-11-19：之前复用流程不更新 assignee，第二次申报派谁都不生效）
+	//
+	// 2026-12-03 业务确认：**新分配的办理人接管「未完成」的资源**。
+	// 已接入（ADMITTED）的资源不受影响——它们的历史办理人保留在 operation_log 里，
+	// 满足 11-core-user-journeys §64「合并时保原申报来源和已完成证据」。
+	// 也就是说办理人是流程级（CONFIG 节点）而非资源级：合并多批后，
+	// 未完成部分共用一个办理人，以最后一次审批为准。要改成按资源各归各的，
+	// 必须先给 resource / submission_row 加流程锚点，不能只改这条 UPDATE。
 	if _, err := tx.ExecContext(ctx, `UPDATE public.onboarding_node
 SET assignee_id=$2, status='IN_PROGRESS'
 WHERE flow_id=$1 AND node_key='CONFIG' AND status<>'COMPLETED'`, flowID, testAssignee); err != nil {
