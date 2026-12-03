@@ -74,6 +74,8 @@ type SMS struct {
 	IPHourlyLimit int `mapstructure:"ip_hourly_limit"`
 	// FixedCode 是 fixed 模式下的固定验证码。
 	FixedCode string `mapstructure:"fixed_code"`
+	// DisableThrottle 关闭同号冷却与小时配额，仅本地联调使用；生产必须 false。
+	DisableThrottle bool `mapstructure:"disable_throttle"`
 }
 
 type FormalConfig struct {

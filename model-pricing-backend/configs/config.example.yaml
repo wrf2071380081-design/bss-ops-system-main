@@ -140,3 +140,5 @@ sms:
   mobile_hourly_limit: 5
   ip_hourly_limit: 20
   fixed_code: "1234"
+  # 关闭同号冷却与小时配额：仅本地联调用，生产必须 false（频控是防短信轰炸的唯一手段）
+  disable_throttle: false

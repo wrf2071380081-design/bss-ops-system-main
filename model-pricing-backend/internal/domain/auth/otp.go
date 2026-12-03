@@ -56,6 +56,11 @@ type OTPConfig struct {
 	IPHourlyLimit int
 	// ContentTemplate 短信正文，必须与平台报备的模板一致，含 {code} 占位。
 	ContentTemplate string
+	// DisableThrottle 关闭「同号冷却 + 小时配额」。
+	//
+	// 只给本地/演示联调用：频控是防短信轰炸与刷额度的唯一手段，生产必须保持 false。
+	// 用「Disable」而不是「Enable」命名，零值就是开启频控，避免漏配把生产放开。
+	DisableThrottle bool
 }
 
 // OTPService 负责「生成码 → 下发 → 校验」。
@@ -115,18 +120,20 @@ func (s *OTPService) Send(ctx context.Context, mobile, scene, ip string) (time.D
 	if s.sender == nil || !s.sender.Enabled() {
 		return 0, ErrSMSUnavailable
 	}
-	// 同号冷却用 SetNX 占位：并发两次点击只有一次能拿到。
-	if !s.cache.SetNX(otpCooldownKey(mobile), []byte("1"), s.cfg.ResendInterval) {
-		return 0, ErrSMSTooFrequent
-	}
-	hour := s.now().Format("2006010215")
-	if cache.IncrWithTTL(s.cache, "otp:quota:m:"+mobile+":"+hour, time.Hour) > s.cfg.MobileHourlyLimit {
-		s.cache.Delete(otpCooldownKey(mobile))
-		return 0, ErrSMSTooFrequent
-	}
-	if strings.TrimSpace(ip) != "" && cache.IncrWithTTL(s.cache, "otp:quota:ip:"+ip+":"+hour, time.Hour) > s.cfg.IPHourlyLimit {
-		s.cache.Delete(otpCooldownKey(mobile))
-		return 0, ErrSMSTooFrequent
+	if !s.cfg.DisableThrottle {
+		// 同号冷却用 SetNX 占位：并发两次点击只有一次能拿到。
+		if !s.cache.SetNX(otpCooldownKey(mobile), []byte("1"), s.cfg.ResendInterval) {
+			return 0, ErrSMSTooFrequent
+		}
+		hour := s.now().Format("2006010215")
+		if cache.IncrWithTTL(s.cache, "otp:quota:m:"+mobile+":"+hour, time.Hour) > s.cfg.MobileHourlyLimit {
+			s.cache.Delete(otpCooldownKey(mobile))
+			return 0, ErrSMSTooFrequent
+		}
+		if strings.TrimSpace(ip) != "" && cache.IncrWithTTL(s.cache, "otp:quota:ip:"+ip+":"+hour, time.Hour) > s.cfg.IPHourlyLimit {
+			s.cache.Delete(otpCooldownKey(mobile))
+			return 0, ErrSMSTooFrequent
+		}
 	}
 
 	code, err := randomDigits(otpCodeDigits)
@@ -157,6 +164,10 @@ func (s *OTPService) Send(ctx context.Context, mobile, scene, ip string) (time.D
 		return 0, ErrSMSUnavailable
 	}
 	log.Printf("sms sent: mobile=%s scene=%s sid=%s", maskMobile(mobile), scene, sid)
+	if s.cfg.DisableThrottle {
+		// 返回 0 让前端不做倒计时，联调时不必等 60 秒。
+		return 0, nil
+	}
 	return s.cfg.ResendInterval, nil
 }
 

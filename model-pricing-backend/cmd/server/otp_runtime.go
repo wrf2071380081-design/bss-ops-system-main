@@ -59,5 +59,6 @@ func newOTPService(cfg *config.Config, log *zap.Logger) *auth.OTPService {
 		MobileHourlyLimit: smsCfg.MobileHourlyLimit,
 		IPHourlyLimit:     smsCfg.IPHourlyLimit,
 		ContentTemplate:   smsCfg.Template,
+		DisableThrottle:   smsCfg.DisableThrottle,
 	}, time.Now)
 }

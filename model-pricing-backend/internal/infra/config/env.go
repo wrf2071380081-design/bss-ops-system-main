@@ -96,6 +96,7 @@ func Load() (*Config, error) {
 	v.SetDefault("sms.mobile_hourly_limit", 5)
 	v.SetDefault("sms.ip_hourly_limit", 20)
 	v.SetDefault("sms.fixed_code", "1234")
+	v.SetDefault("sms.disable_throttle", false)
 	v.SetDefault("sms.sign", "中国东信")
 	// 正文必须与平台报备模板逐字一致（含【签名】与中文标点），否则平台返回模板匹配失败。
 	v.SetDefault("sms.template", "【中国东信】您的BSS验证码为：{code}，5分钟内有效，请勿泄露与他人。")

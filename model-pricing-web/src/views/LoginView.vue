@@ -103,7 +103,8 @@ async function sendCode() {
       mobile: phone,
       scene: supplierTab.value === "login" ? "login" : "register",
     });
-    startCooldown(result.retry_after || 60);
+    // retry_after=0 表示后端关闭了频控（本地联调），不要自己补 60 秒倒计时。
+    if (result.retry_after > 0) startCooldown(result.retry_after);
     ElMessage.success("验证码已发送，请查收短信");
   } catch (cause) {
     error.value = otpErrorMessage(cause);
