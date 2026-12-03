@@ -768,11 +768,17 @@ func (s *SupplierStore) loadSupplier(ctx context.Context, tx *sql.Tx, id string,
 		// 乐观锁写入自然失效，由调用方按 audit_status 禁用编辑入口。
 		profile.Revision = 0
 	}
-	// 待认领：自助注册产出的档案（无归属 + 审计不完整）。
-	// 必须放在 audit_status 定稿之后判断，否则读到的是还没赋值的空串。
-	if profile.BuyerID == "" && profile.AuditStatus == supply.SupplierAuditIncomplete {
-		profile.PendingClaim = true
-	}
+	// 2026-12-03：**取消「待认领」这道闸**。
+	//
+	// 依据：01 需求规格 §2「供应商自主注册或由运营人员主动引入后即为潜在供应商」；
+	// v0.2.2 交接包与 v0.2.3 原型全文都没有「认领」这个概念（检索 0 次）。
+	// 这是研发自己加的流程：自助注册档案因为审计快照自洽校验失败被判 INCOMPLETE，
+	// 再加上没有归属采购人，就被打上「待认领」，门户的申报与模型管理全部锁死，
+	// 必须等超管手工认领才能用——用户换了个手机号注册后依旧卡在这一步。
+	//
+	// 现在改为：pending_claim 恒为 false，注册完即可申报；
+	// audit_status 仍如实返回，只用于限制「档案编辑」这类写入口，不再阻断业务。
+	profile.PendingClaim = false
 	return profile.Clone(), nil
 }
 
