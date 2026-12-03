@@ -12,7 +12,9 @@ export const resourceRetestsApi={
  async start(resourceID:string,category:RetestCategory,lifecycle:string){
   if(!["baseline","stress"].includes(category))throw new Error("请选择连通性或压力测试。");
   const url=path(resourceID),data={category};
-  const value=await apiRequest<{job_id:string;external_job_id:string;status:string}>({method:"POST",url,data,idempotency:{scope:url,payload:data,lifecycle}});
+  // keepServerMessage：补测失败最常见的原因是「平台不可达」或「压测模板未配置」，
+  // 这两个原因必须让办理人看到，不能被统一兜底成「服务暂时不可用」。
+  const value=await apiRequest<{job_id:string;external_job_id:string;status:string}>({method:"POST",url,data,keepServerMessage:true,idempotency:{scope:url,payload:data,lifecycle}});
   standardModelVersion(value?.job_id);if(typeof value.external_job_id!=="string"||!value.external_job_id||typeof value.status!=="string")throw new Error("测试受理响应不完整，请刷新报告确认任务。");
   return {job_id:value.job_id,status:value.status};
  },
