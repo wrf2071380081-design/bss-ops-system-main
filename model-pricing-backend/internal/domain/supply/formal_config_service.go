@@ -122,7 +122,11 @@ func (s *FormalConfigService) Create(ctx context.Context, meta WriteMeta, suppli
 			return ErrReadContract
 		}
 		now := s.now().UTC().Truncate(time.Microsecond)
-		config := &FormalConfig{ID: id, SupplierID: supplierID, Region: supplier.Region, Scope: input.Scope, BaseURL: input.BaseURL, Note: strings.TrimSpace(input.Note), APIKey: *input.APIKey, Status: "ACTIVE", Revision: 1,
+		region := supplier.Region
+		if input.Region == "CN" || input.Region == "OVERSEAS" {
+			region = input.Region
+		}
+		config := &FormalConfig{ID: id, SupplierID: supplierID, Region: region, Scope: input.Scope, BaseURL: input.BaseURL, Note: strings.TrimSpace(input.Note), APIKey: *input.APIKey, Status: "ACTIVE", Revision: 1,
 			CreatedBy: meta.ActorID, UpdatedBy: meta.ActorID, CreatedAt: now, UpdatedAt: now, ConfirmedBy: meta.ActorID, ConfirmedAt: now, ConfirmedRevision: 1}
 		if err := tx.CreateConfig(ctx, config.Clone()); err != nil {
 			return err

@@ -63,7 +63,7 @@ export async function completeResourceAccess(
     if (!apiKey) throw new Error("首次登记该地址需要填写生产 API Key。");
     config = await resourceOperationsApi.createFormalConfig(
       resource.supplier_id,
-      { scope: `${resource.model_name} 生产配置`, base_url: baseURL, api_key: apiKey, reason, config_group_id: groupID || undefined },
+      { scope: `${resource.model_name} 生产配置`, base_url: baseURL, api_key: apiKey, reason, region: resource.region, config_group_id: groupID || undefined },
       crypto.randomUUID()
     );
   }

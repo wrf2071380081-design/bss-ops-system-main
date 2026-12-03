@@ -38,10 +38,11 @@ export const resourceOperationsApi = {
     const result = await apiRequest<unknown>({ url: `/internal/suppliers/${encodeURIComponent(standardModelVersion(supplierID))}/formal-configs`, signal });
     return validateFormalConfigOptions(result, supplierID, region);
   },
-  async createFormalConfig(supplierID: string, input: { scope: string; base_url: string; api_key: string; reason: string; config_group_id?: string }, lifecycle: string) {
+  async createFormalConfig(supplierID: string, input: { scope: string; base_url: string; api_key: string; reason: string; region?: string; config_group_id?: string }, lifecycle: string) {
     supplierID = standardModelVersion(supplierID);
     const url = `/internal/suppliers/${encodeURIComponent(supplierID)}/formal-configs`;
     const data = { ...input, scope: input.scope.trim(), base_url: input.base_url.trim(), api_key: input.api_key.trim(), reason: input.reason.trim(), external_confirmed: true as const, ...(input.config_group_id ? { config_group_id: Number(input.config_group_id) } : {}) };
+    if (!data.region) delete data.region;
     const result = await apiRequest<unknown>({ method: "POST", url, data, idempotency: { scope: `formal-config:create:${supplierID}`, payload: data, lifecycle } });
     return validateFormalConfigOptions([result], supplierID, "")[0]!;
   },

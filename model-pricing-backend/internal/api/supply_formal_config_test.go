@@ -208,7 +208,7 @@ func TestFormalConfigHTTPRejectsUnknownOrNumericFieldsAndMapsInactiveConflict(t 
 	r := formalConfigHTTPRouter(supplyHTTPStaff(), fake)
 	for i, body := range []string{
 		`{"scope":"生产接口","base_url":"https://api.vendor.example/v1","api_key":"secret","external_confirmed":true,"reason":"说明","buyer_id":"7"}`,
-		`{"scope":"生产接口","base_url":"https://api.vendor.example/v1","api_key":"secret","external_confirmed":true,"reason":"说明","region":"CN"}`,
+		`{"scope":"生产接口","base_url":"https://api.vendor.example/v1","api_key":"secret","external_confirmed":true,"reason":"说明","unknown_field":"CN"}`,
 	} {
 		rec := supplyHTTPCall(r, "POST", "/api/internal/suppliers/21/formal-configs", body, "formal-bad-"+string(rune('a'+i)), "trace-formal-bad")
 		if rec.Code != 400 {

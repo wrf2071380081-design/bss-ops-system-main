@@ -28,6 +28,9 @@ type FormalConfigInput struct {
 	Note string `json:"note,omitempty"`
 	// ConfigGroupID 是所属准入配置组：同组模型共用一条正式配置（2026-11-20）。
 	ConfigGroupID *int64 `json:"config_group_id,omitempty"`
+	// Region 是配置服务的部署节点。空则沿用供应商主体区域（历史行为）；
+	// 明确传入时以资源部署区域为准——同一供应商可同时有国内/海外资源。
+	Region string `json:"region,omitempty"`
 }
 
 // FormalConfig is a persistence aggregate. Transport and audit use View, never
