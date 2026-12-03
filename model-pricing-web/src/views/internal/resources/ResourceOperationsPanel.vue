@@ -84,8 +84,6 @@ const showQuickAccess = computed(() => !showAccessSummary.value);
 // 那会让同批其它模型看起来"自动填好了"，实际是复用了别人的凭据。
 const reuseConfig = computed(() => undefined);
 // 能用「接口配置」一步走完时，分步面板收起；不能时自动展开，避免功能被藏起来。
-const advancedOpen = ref<string[]>([]);
-watch(showQuickAccess, (quick) => { advancedOpen.value = quick || accessDone.value ? [] : ["advanced"]; }, { immediate: true });
 // 只有当这条配置**确实绑在本资源上**才回填 URL。
 // 之前只要"能解析出某个配置"就回填，加上组件复用，就变成"配一个同批全填好"。
 watch(boundConfig, (config) => {
@@ -99,7 +97,7 @@ async function copyField(value: string, label: string) {
   try { await navigator.clipboard.writeText(value); ElMessage.success(`${label}已复制`); }
   catch { ElMessage.warning("浏览器未授权剪贴板，请手动选择复制"); }
 }
-function copyKeyHint() { ElMessage.info("API Key 不回显；需要更换请展开「分步办理与配置维护（高级）」重置。"); }
+function copyKeyHint() { ElMessage.info("API Key 不回显；需要更换请在下方「正式配置」里修改。"); }
 
 async function completeAccess() {
   if (accessBusy.value) return;
@@ -310,8 +308,9 @@ onBeforeUnmount(() => { active = false; configRequest?.abort(); workflowRequest?
       </el-form>
     </section>
 
-    <el-collapse v-model="advancedOpen" class="advanced-block">
-      <el-collapse-item title="分步办理与配置维护（高级）" name="advanced">
+    <!-- 原型与交接文档里都没有「分步办理/高级」这一层：这几块能力直接平铺，
+         不再自造一个折叠入口。 -->
+    <div class="advanced-block">
     <section v-if="workflow?.can_refresh_tests" class="operation-card">
       <h3>同步办理测试结果</h3><p class="muted">把申报阶段跑出来的连通、压力结果挂到本资源上；这是可选动作，不挂也能登记接入。</p>
       <el-input v-model="evidenceReason" aria-label="同步测试原因" placeholder="填写同步原因" maxlength="300" :disabled="evidenceBusy" />
@@ -358,8 +357,7 @@ onBeforeUnmount(() => { active = false; configRequest?.abort(); workflowRequest?
       <el-alert v-if="admissionError" type="error" :closable="false" :title="admissionError"><el-button text @click="emit('updated')">刷新资源后重试</el-button></el-alert>
       <el-button type="primary" :loading="admissionBusy" :disabled="!workflow?.can_admit || admissionBusy || !externalConfirmed || !completionNote.trim() || !admissionReason.trim()" @click="admit">登记接入</el-button>
     </section>
-      </el-collapse-item>
-    </el-collapse>
+    </div>
 
     <section v-if="workflow?.approved_prices.length" class="operation-card">
       <h3>供应商批准改价</h3>

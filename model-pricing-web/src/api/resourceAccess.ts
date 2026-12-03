@@ -55,8 +55,11 @@ export async function completeResourceAccess(
   // 2026-11-23 业务裁决：**每个模型单独配置**，不再跨资源复用同组配置。
   // 之前按"同组复用"实现，但测试阶段两组用同一 URL+Key，导致永远分不清是该复用还是该新建，
   // 反复修不好。现在只认"这个资源自己已经绑定过的配置"，其余一律要求填写并新建。
+  // 只有「同区域」的已绑配置才能复用：历史上有跨区域绑定的脏数据
+  // （配置按供应商主体区域建、资源却部署在国内），直接复用会在绑定校验时报
+  // 「正式配置与供应商或区域不匹配」。这种情况应当重新建一条属于本资源区域的配置。
   const bound = resource.formal_config_id
-    ? configs.find(item => item.id === resource.formal_config_id)
+    ? configs.find(item => item.id === resource.formal_config_id && item.region === resource.region)
     : undefined;
   let config = bound;
   if (!config) {
