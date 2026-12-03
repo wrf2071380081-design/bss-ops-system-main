@@ -117,7 +117,9 @@ LEFT JOIN LATERAL (
   FROM %s f
   JOIN %s nn ON nn.flow_id = f.id AND nn.node_key = 'CONFIG'
   WHERE f.kind = 'SUPPLIER' AND f.owner_id = res.supplier_id
-  ORDER BY f.id DESC
+  -- 优先进行中的流程：同一个供应商历史上会有多条已完成流程，
+  -- 只按 id 取最新可能取到已结束的那条，把当前办理人判成无权。
+  ORDER BY (f.status = 'PROCESSING') DESC, f.id DESC
   LIMIT 1
 ) n ON TRUE
 WHERE res.id = $1`
