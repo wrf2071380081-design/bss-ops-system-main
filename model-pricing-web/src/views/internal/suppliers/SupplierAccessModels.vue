@@ -181,7 +181,7 @@ const latestQualificationText = computed(() => {
 });
 function resetQuoteFilters() { Object.assign(quoteFilters, { kind: "", status: "", range: [] }); }
 function resourceNodes(id:string){return progress.value.filter(n=>n.resource_id===id);}
-// 原型「接口配置」是页内弹窗（接口模型 ID / Base URL / API Key + 复制 + 历史版本与证据），
+// 原型「接口配置」是页内弹窗（两段配置 + 复制 + 完成当前模型技术登记），
 // 不再跳走单条资源的详情抽屉——那样看不到同批其他模型，也没法对照办理进度。
 // 三个字段与「完成当前模型技术登记」都由 ResourceOperationsPanel 渲染，这里只维护开关与当前行。
 const ifaceOpen = ref(false), ifaceRow = ref<ResourceRow>();
@@ -1045,8 +1045,9 @@ onBeforeUnmount(() => { active = false; stopMetricsPoll(); request?.abort(); pro
       <!-- :key 强制每个模型一个全新实例：切模型必重新挂载，任何残留状态都不可能带过去 -->
       <ResourceOperationsPanel :key="ifaceRow.id" :resource="asAccessResource(ifaceRow)" variant="plain" @updated="afterInterfaceChange" />
       <template #footer>
+        <!-- 原型底部只有「关闭」+「完成当前模型技术登记」（后者在面板内），
+             不再放「历史版本与证据」入口。 -->
         <el-button @click="ifaceOpen = false">关闭</el-button>
-        <el-button @click="openReports(ifaceRow)">历史版本与证据</el-button>
       </template>
     </el-dialog>
 

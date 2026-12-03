@@ -81,6 +81,27 @@ async function loadAccessConfig() {
     if (active) accessConfig.value = { interface_model_id: "", base_url: "", key_set: false, protocols: [] };
   }
 }
+/**
+ * 逐字段失焦保存「配置进度」（原型行为）。
+ *
+ * 只持久化 Base URL；API Key 明文不落 sessionStorage——原型也只放在内存里
+ * （productionSecrets），刷新即失效，避免在浏览器里留明文凭据。
+ */
+function draftKey() { return `access-progress:${props.resource.id}`; }
+function saveProgress() {
+  if (!accessForm.base_url.trim()) return;
+  try { sessionStorage.setItem(draftKey(), JSON.stringify({ base_url: accessForm.base_url })); } catch { /* 存储不可用不影响填写 */ }
+  ElMessage.info("配置进度已保存，尚未完成技术登记");
+}
+function restoreProgress() {
+  try {
+    const raw = sessionStorage.getItem(draftKey());
+    if (!raw) return;
+    const saved = JSON.parse(raw) as { base_url?: string };
+    if (saved?.base_url && !accessForm.base_url) accessForm.base_url = saved.base_url;
+  } catch { /* 忽略损坏的草稿 */ }
+}
+
 /** 准入 Key 由供应商维护，内部只确认「已设置」，不提供明文或复制明文。 */
 function copyAccessKeyHint() { ElMessage.info("准入 Key 由供应商维护，此处只显示是否已设置。"); }
 const accessBusy = ref(false), accessError = ref(""), accessDone = ref(false);
@@ -128,6 +149,7 @@ async function completeAccess() {
     accessDone.value = true;
     accessResult.value = config;
     accessForm.api_key = "";
+    try { sessionStorage.removeItem(draftKey()); } catch { /* 忽略 */ }
     ElMessage.success("当前模型技术登记已完成");
     emit("updated");
   } catch (error) {
@@ -242,7 +264,7 @@ async function admit() {
 }
 
 // 配置列表始终加载：既用于「接口配置」预填/复用，也用于已接入资源的只读摘要。
-onMounted(() => { void loadWorkflow(); void loadConfigs(); void loadAccessConfig(); });
+onMounted(() => { void loadWorkflow(); void loadConfigs(); void loadAccessConfig(); restoreProgress(); });
 watch(() => props.resource.revision, () => { void loadWorkflow(); void loadConfigs(); });
 watch(() => props.resource.id, () => {
   // 弹窗切换模型时组件是复用的，不会重新挂载——必须手动清空上一个模型填过的
@@ -308,7 +330,7 @@ onBeforeUnmount(() => { active = false; configRequest?.abort(); workflowRequest?
           </el-input>
         </el-form-item>
         <el-form-item label="Base URL *">
-          <el-input v-model="accessForm.base_url" placeholder="未记录" maxlength="512" aria-label="Base URL">
+          <el-input v-model="accessForm.base_url" placeholder="未记录" maxlength="512" aria-label="Base URL" @blur="saveProgress">
             <template #append><el-button @click="copyField(accessForm.base_url, 'Base URL')">复制</el-button></template>
           </el-input>
         </el-form-item>
@@ -316,7 +338,7 @@ onBeforeUnmount(() => { active = false; configRequest?.abort(); workflowRequest?
           <el-input v-model="accessForm.api_key" type="password" show-password autocomplete="new-password"
             :disabled="Boolean(reuseConfig)"
             :placeholder="accessForm.api_key ? '' : '未记录'"
-            maxlength="512" aria-label="API Key">
+            maxlength="512" aria-label="API Key" @blur="saveProgress">
             <template #append><el-button @click="copyField(accessForm.api_key, 'API Key')">复制</el-button></template>
           </el-input>
         </el-form-item>
@@ -359,54 +381,8 @@ onBeforeUnmount(() => { active = false; configRequest?.abort(); workflowRequest?
 
     <!-- 原型与交接文档里都没有「分步办理/高级」这一层：这几块能力直接平铺，
          不再自造一个折叠入口。 -->
-    <div class="advanced-block">
-    <section v-if="workflow?.can_refresh_tests" class="operation-card">
-      <h3>同步办理测试结果</h3><p class="muted">把申报阶段跑出来的连通、压力结果挂到本资源上；这是可选动作，不挂也能登记接入。</p>
-      <el-input v-model="evidenceReason" aria-label="同步测试原因" placeholder="填写同步原因" maxlength="300" :disabled="evidenceBusy" />
-      <el-alert v-if="evidenceError" type="error" :closable="false" :title="evidenceError" />
-      <el-button :loading="evidenceBusy" :disabled="!evidenceReason.trim()" @click="refreshEvidence">同步测试结果</el-button>
-    </section>
-
-    <section v-if="bindable" class="operation-card">
-      <header class="config-heading"><h3>正式配置</h3><el-button size="small" @click="openCreateConfig">新建正式配置</el-button></header>
-      <p class="muted">正式凭据与供应商申报测试 Key 分开维护；列表只显示安全摘要。</p>
-      <el-alert v-if="configError" type="error" :closable="false" :title="configError"><el-button text @click="loadConfigs">重新加载配置</el-button></el-alert>
-      <el-table :data="configs" row-key="id" empty-text="暂无正式配置" size="small">
-        <el-table-column prop="scope" label="配置名称" min-width="120" />
-        <el-table-column prop="base_url" label="服务地址" min-width="220" />
-        <el-table-column label="状态 / 版本" min-width="130"><template #default="{ row }"><el-tag :type="row.status === 'ACTIVE' ? 'success' : 'info'">{{ row.status === 'ACTIVE' ? '有效' : '已停用' }}</el-tag><div class="muted">修订 {{ row.revision }}</div></template></el-table-column>
-        <el-table-column label="凭据" width="90"><template #default="{ row }">{{ row.has_api_key ? '已设置' : '未设置' }}</template></el-table-column>
-        <el-table-column label="操作" width="130"><template #default="{ row }"><el-button link type="primary" :disabled="row.status !== 'ACTIVE'" @click="openEditConfig(row)">修改</el-button><el-button link type="danger" :disabled="row.status !== 'ACTIVE'" @click="disableConfig(row)">停用</el-button></template></el-table-column>
-      </el-table>
-      <h3>关联正式配置</h3>
-      <p class="muted">选择此供应商和区域下已人工确认、包含正式凭据的配置。测试凭据不会写入此关联。</p>
-      <el-alert v-if="!loadingConfigs && !eligibleConfigs.length && !configError" type="warning" :closable="false" title="没有可关联的已确认配置，请先由有权限人员维护并确认正式配置。" />
-      <el-form label-position="top" @submit.prevent="bindConfig">
-        <el-form-item label="正式配置">
-          <el-select v-model="selectedConfigID" aria-label="正式配置" placeholder="选择已确认的正式配置" :loading="loadingConfigs" :disabled="loadingConfigs || !eligibleConfigs.length || bindBusy">
-            <el-option v-for="config in eligibleConfigs" :key="config.id" :label="`${config.scope} · ${config.base_url} · 修订 ${config.revision}`" :value="config.id" />
-          </el-select>
-        </el-form-item>
-        <el-form-item label="操作原因"><el-input v-model="bindReason" aria-label="操作原因" maxlength="300" show-word-limit :disabled="bindBusy" /></el-form-item>
-      </el-form>
-      <el-alert v-if="bindMessage" type="success" :closable="false" :title="bindMessage" />
-      <el-alert v-if="bindError" type="error" :closable="false" :title="bindError"><el-button text @click="emit('updated')">刷新资源后重试</el-button></el-alert>
-      <el-button type="primary" :loading="bindBusy" :disabled="!workflow?.can_bind || loadingConfigs || !eligibleConfigs.length || !selectedConfigID || !bindReason.trim()" @click="bindConfig">关联正式配置</el-button>
-    </section>
-
-    <section v-if="admissible" class="operation-card">
-      <h3>登记资源接入</h3>
-      <p class="muted">正式配置关联后即可登记；测试结果不作为前置条件。页面记录外部实际操作依据，办理资格由服务端核验。</p>
-      <el-checkbox v-model="externalConfirmed" :disabled="admissionBusy">已在{{ resourceRegionLabels[resource.region] }} B 端完成该模型实际配置</el-checkbox>
-      <el-form label-position="top" @submit.prevent="admit">
-        <el-form-item label="完成依据"><el-input v-model="completionNote" aria-label="完成依据" type="textarea" :rows="3" maxlength="500" show-word-limit :disabled="admissionBusy" /></el-form-item>
-        <el-form-item label="登记原因"><el-input v-model="admissionReason" aria-label="登记原因" maxlength="300" show-word-limit :disabled="admissionBusy" /></el-form-item>
-      </el-form>
-      <el-alert v-if="admissionMessage" type="success" :closable="false" :title="admissionMessage" />
-      <el-alert v-if="admissionError" type="error" :closable="false" :title="admissionError"><el-button text @click="emit('updated')">刷新资源后重试</el-button></el-alert>
-      <el-button type="primary" :loading="admissionBusy" :disabled="!workflow?.can_admit || admissionBusy || !externalConfirmed || !completionNote.trim() || !admissionReason.trim()" @click="admit">登记接入</el-button>
-    </section>
-    </div>
+    <!-- 原型接口配置弹窗只有两段配置 + 完成登记；同步测试/配置列表/关联/登记接入
+         这四块在 v0.2.3 原型里没有，按产品口径移除。登记接入由「完成当前模型技术登记」内部完成。 -->
 
     <section v-if="workflow?.approved_prices.length" class="operation-card">
       <h3>供应商批准改价</h3>
@@ -451,4 +427,9 @@ onBeforeUnmount(() => { active = false; configRequest?.abort(); workflowRequest?
 /* 嵌在「接口配置」弹窗里时不再套一层卡片边框，视觉上就是原型那张表单。 */
 .resource-operations.is-plain .operation-card{border:0;border-radius:0;padding:0}
 .resource-operations.is-plain .operation-card>.el-button{margin-top:4px}
+/* 两段式接口配置：上段只读、下段可编辑，中间用分隔线区分（对齐原型布局） */
+.access-section-title{margin-top:26px;padding-top:20px;border-top:1px solid #e6e8ed}
+.access-path-title{margin:16px 0 6px;font-size:13px;font-weight:600;color:#30343b}
+.access-paths{margin:0;padding-left:18px;font-size:13px;line-height:1.9;color:#6e747e}
+.access-paths code{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;color:#30343b}
 </style>
