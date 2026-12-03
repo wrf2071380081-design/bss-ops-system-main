@@ -205,9 +205,10 @@ func BuildResourceSnapshot(record *ResourceRecord) (*ResourceSnapshot, error) {
 	if supplier.Status != "ACTIVE" {
 		block("SUPPLIER_INACTIVE")
 	}
-	if supplier.Region != r.Region {
-		block("SUPPLIER_REGION_MISMATCH")
-	}
+	// 2026-12-03 业务口径：任何主体都能提供国内/海外资源（01 需求规格 §4.2
+	// 「主体属性 ≠ 业务平台 ≠ 资源部署节点」）。这里原本要求 supplier.Region == r.Region，
+	// 导致海外主体为国内资源配好接入后，admit 仍被 SUPPLIER_REGION_MISMATCH 拦成 409。
+	// 资源自身的部署区域（r.Region）才是报价与接入的依据，主体区域不参与判定。
 	if !m.Readiness().Ready {
 		// 业务裁决（2026-11-25）：资料不全/未核验不再阻断可报价，改为提示。
 		warn("MODEL_NOT_READY")
