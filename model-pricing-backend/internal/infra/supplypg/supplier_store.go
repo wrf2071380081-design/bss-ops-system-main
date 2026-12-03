@@ -640,12 +640,9 @@ func (s *SupplierStore) List(ctx context.Context, query supply.SupplierListQuery
 		nameMatch += ` OR EXISTS (SELECT 1 FROM ` + s.table("supplier_alias") + ` sa WHERE sa.supplier_id=` + s.table("supplier") + `.id AND sa.alias_name ILIKE '%'||$2||'%')`
 	}
 	where := ` WHERE ($1='' OR region=$1) AND ($2='' OR (` + nameMatch + `))`
-	// 「待认领」= 一条 buyer_id 流水都没有。审计是否完整由读侧算，
-	// 但读侧的 INCOMPLETE 恰恰起因于「没有归属人」，所以这里用它等价表达，
-	// 且能下推到 SQL（不能把 audit_status 放进 WHERE）。
-	if query.PendingClaim {
-		where += ` AND NOT EXISTS (SELECT 1 FROM ` + s.table("assignment_log") + ` a WHERE a.entity_type='supplier' AND a.entity_id=` + s.table("supplier") + `.id AND a.field='buyer_id')`
-	}
+	// 2026-12-03：「待认领」概念整体取消（文档与原型均无此流程，见 account_store 同处说明）。
+	// 筛选参数保留只为不破坏旧调用，但不再产生过滤条件——否则会筛出一批
+	// 「没有任何 buyer 流水」的供应商，让这个已废弃的概念继续存在。
 	var total int64
 	if err := tx.QueryRowContext(ctx, `SELECT count(*) FROM `+s.table("supplier")+where, query.Region, query.Keyword).Scan(&total); err != nil {
 		return nil, err

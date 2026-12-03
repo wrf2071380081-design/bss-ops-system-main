@@ -187,9 +187,12 @@ SELECT s.id, s.name, s.region,
        (SELECT count(*) FROM %[1]s.submission sub WHERE sub.supplier_id = s.id),
        EXISTS (SELECT 1 FROM %[1]s.resource ra WHERE ra.supplier_id = s.id AND ra.ever_admitted),
        COALESCE(q.name, ''), COALESCE(q.file_ref, ''), q.uploaded_at,
-       -- 待认领：一条 buyer_id 归属流水都没有（自助注册后的初始状态）。
-       NOT EXISTS (SELECT 1 FROM %[1]s.assignment_log a
-                    WHERE a.entity_type = 'supplier' AND a.entity_id = s.id AND a.field = 'buyer_id')
+       -- 2026-12-03：待认领恒为 false。
+       -- 依据 01 需求规格 §2「供应商自主注册或由运营人员主动引入后即为潜在供应商」，
+       -- v0.2.2 交接文档与 v0.2.3 原型都没有「认领」（检索 0 次）。
+       -- 原实现按「没有 buyer_id 归属流水」判待认领，把每个自助注册主体都锁在门户之外，
+       -- 必须超管手工分配采购人才能申报——这是研发自加流程，不是产品要求。
+       false AS pending_claim
   FROM %[1]s.supplier s
   LEFT JOIN LATERAL (
         SELECT sq.name, sq.file_ref, sq.uploaded_at

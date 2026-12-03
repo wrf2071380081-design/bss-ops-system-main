@@ -215,7 +215,7 @@ onBeforeUnmount(() => { active = false; listRequest?.abort(); window.removeEvent
     <form class="entity-filters" @submit.prevent="query">
       <el-input v-model="filters.keyword" clearable aria-label="主体名称搜索" :placeholder="aliasesSupported === true ? '搜索供应商名称 / 曾用名' : '搜索供应商名称'" @keyup.enter="query" />
       <el-select v-model="filters.region" clearable aria-label="主体区域筛选" placeholder="全部区域"><el-option label="国内" value="CN" /><el-option label="海外" value="OVERSEAS" /></el-select>
-      <el-checkbox v-model="filters.pendingClaim" @change="query">只看待认领</el-checkbox>
+      <!-- 2026-12-03：「待认领」概念取消（文档与原型均无此流程），不再提供筛选。 -->
       <el-button type="primary" native-type="submit">查询</el-button><el-button @click="reset">重置</el-button>
     </form>
     <el-alert v-if="error" :title="error" type="error" show-icon :closable="false"><el-button text @click="load">重新加载</el-button></el-alert>
@@ -233,8 +233,7 @@ onBeforeUnmount(() => { active = false; listRequest?.abort(); window.removeEvent
           <el-tooltip :content="row.buyer_id ? `员工 ID ${row.buyer_id}` : '还没有任何归属流水'" placement="top">
             <span :class="{ muted: !row.buyer_name }">{{ row.buyer_name || "未分配" }}</span>
           </el-tooltip>
-          <!-- 待认领 = 自助注册且没人认领（后端判定 pending_claim），不能只靠 tooltip -->
-          <el-tag v-if="row.pending_claim" size="small" type="warning" effect="plain" class="claim-tag">待认领</el-tag>
+
           <div class="muted">{{ row.can_edit ? "当前账号可维护" : "只读" }}</div>
         </template></el-table-column>
         <el-table-column v-if="showContact" label="更新时间" min-width="160"><template #default="{ row }">{{ formatDate(row.updated_at) }}</template></el-table-column>
