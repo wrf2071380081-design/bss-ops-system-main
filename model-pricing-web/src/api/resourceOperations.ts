@@ -34,6 +34,21 @@ export const resourceOperationsApi = {
     if (!result || typeof result !== "object" || Array.isArray(result)) throw new Error("配置组响应不符合约定。");
     return result as { config_group_id?: string; config_group_name?: string; base_url?: string; has_api_key?: boolean };
   },
+  /**
+   * 供方准入来源（只读）：接口配置弹窗上段的数据。
+   *
+   * 依据 22 §64 / 12 §121：内部只展示、不可修改。数据由后端从
+   * 「资源 → 最新申报行 → 准入配置组」取，前端不做任何推导。
+   */
+  async accessConfig(resourceID: string, signal?: AbortSignal): Promise<{ interface_model_id: string; base_url: string; key_set: boolean; protocols: { id: string; path: string }[] }> {
+    const result = await apiRequest<{ interface_model_id: string; base_url: string; key_set: boolean; protocols: { id: string; path: string }[] }>({
+      url: `/internal/resources/${encodeURIComponent(standardModelVersion(resourceID))}/access-config`,
+      signal,
+    });
+    if (!result || typeof result.interface_model_id !== "string" || typeof result.base_url !== "string" || typeof result.key_set !== "boolean" || !Array.isArray(result.protocols))
+      throw new Error("准入配置响应不符合约定。");
+    return result;
+  },
   async formalConfigs(supplierID: string, region: string, signal?: AbortSignal): Promise<FormalConfigOption[]> {
     const result = await apiRequest<unknown>({ url: `/internal/suppliers/${encodeURIComponent(standardModelVersion(supplierID))}/formal-configs`, signal });
     return validateFormalConfigOptions(result, supplierID, region);

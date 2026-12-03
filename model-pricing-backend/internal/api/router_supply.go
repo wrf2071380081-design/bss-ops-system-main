@@ -107,6 +107,8 @@ type SupplyDeps struct {
 	SupplierPlatformServices   *SupplierPlatformService
 	SupplierQualificationFiles *supply.SupplierQualificationService
 	SupplierMergePreviewReader SupplySupplierMergePreviewReader
+	// AccessConfig 读取「供应商申报配置」（只读视图）。
+	AccessConfig SupplyAccessConfigReader
 	Reader                     *supply.ModelReader
 	Writer                     SupplyModelWriter
 	// ModelClues 记录「补充资料线索」（详情页运营补充官方链接/说明）。
@@ -176,6 +178,10 @@ func RegisterSupplyRoutes(internal *gin.RouterGroup, deps SupplyDeps) {
 	resources.GET("/filter-options", rh.options)
 	resources.GET("/:id", rh.get)
 	resources.GET("/:id/config-group", rh.configGroup)
+	// 供方准入来源（只读）：两段式接口配置弹窗的上段数据。
+	if deps.AccessConfig != nil {
+		resources.GET("/:id/access-config", (&supplyAccessConfigHandler{reader: deps.AccessConfig}).get)
+	}
 	rph := &supplyResourceReportHandler{reader: deps.ResourceReports}
 	resources.GET("/:id/test-reports", rph.list)
 	resources.GET("/:id/uploaded-reports", rph.uploaded)

@@ -195,6 +195,11 @@ func newSupplyRuntimeDeps(db *gorm.DB, idem middleware.IdempotencyStore, workflo
 		return api.SupplyDeps{}, err
 	}
 	deps.Resources = supply.NewResourceReader(resourceStore)
+	accessConfig, err := supplypg.NewAccessConfigReader(raw, "public")
+	if err != nil {
+		return api.SupplyDeps{}, err
+	}
+	deps.AccessConfig = accessConfig
 	reportReader, err := supplypg.NewResourceReportReader("public", read)
 	if err != nil {
 		return api.SupplyDeps{}, err

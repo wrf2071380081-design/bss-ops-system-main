@@ -65,6 +65,24 @@ let active = true, configRequest: AbortController | undefined;
 // 一个按钮内部依次完成「建或复用正式配置 → 关联 → 挂测试证据（尽力而为）→ 登记接入」，
 // 四步各自留审计；测试不是前置条件（申报阶段已跑过，这里只是把结果挂上）。
 const accessForm = reactive({ base_url: "", api_key: "" });
+/**
+ * 供方准入来源（只读）。数据由后端从「资源 → 最新申报行 → 准入配置组」取；
+ * 前端不做任何推导，也不与生产配置互相回填——两类对象按 12 §121 不得混用。
+ */
+const accessConfig = ref<{ interface_model_id: string; base_url: string; key_set: boolean; protocols: { id: string; path: string }[] }>({
+  interface_model_id: "", base_url: "", key_set: false, protocols: [],
+});
+async function loadAccessConfig() {
+  try {
+    const result = await resourceOperationsApi.accessConfig(props.resource.id);
+    if (active) accessConfig.value = result;
+  } catch {
+    // 取不到就显示「未记录」，不影响下段填写。
+    if (active) accessConfig.value = { interface_model_id: "", base_url: "", key_set: false, protocols: [] };
+  }
+}
+/** 准入 Key 由供应商维护，内部只确认「已设置」，不提供明文或复制明文。 */
+function copyAccessKeyHint() { ElMessage.info("准入 Key 由供应商维护，此处只显示是否已设置。"); }
 const accessBusy = ref(false), accessError = ref(""), accessDone = ref(false);
 // 登记成功后父组件可能还没来得及刷新，这里先记住刚绑定的配置，避免摘要显示「未登记」。
 const accessResult = ref<FormalConfigOption>();
@@ -224,7 +242,7 @@ async function admit() {
 }
 
 // 配置列表始终加载：既用于「接口配置」预填/复用，也用于已接入资源的只读摘要。
-onMounted(() => { void loadWorkflow(); void loadConfigs(); });
+onMounted(() => { void loadWorkflow(); void loadConfigs(); void loadAccessConfig(); });
 watch(() => props.resource.revision, () => { void loadWorkflow(); void loadConfigs(); });
 watch(() => props.resource.id, () => {
   // 弹窗切换模型时组件是复用的，不会重新挂载——必须手动清空上一个模型填过的
@@ -254,8 +272,35 @@ onBeforeUnmount(() => { active = false; configRequest?.abort(); workflowRequest?
     <el-alert v-if="workflowError" type="warning" :closable="false" :title="workflowError"><el-button text :loading="workflowBusy" @click="loadWorkflow">刷新办理信息</el-button></el-alert>
     <!-- 原型「接口配置」：接口模型 ID / Base URL / API Key 三个字段，一次点击完成技术登记 -->
     <section v-if="showQuickAccess" class="operation-card quick-access">
-      <h3>接口配置</h3>
-      <p class="muted">生产配置待登记；申报时用的准入测试 Key 不会自动带入，生产 Key 需要单独登记。</p>
+      <!-- 上段：供应商申报配置（只读）。依据 22 §64 / 12 §121，
+           内部只展示供方准入来源，不授予修改权限。 -->
+      <h3>供应商申报配置</h3>
+      <p class="muted">由供应商在申报表单维护，内部只展示、不可修改。</p>
+      <el-form label-position="top">
+        <el-form-item label="接口模型 ID">
+          <el-input :model-value="accessConfig.interface_model_id" readonly placeholder="未记录" aria-label="准入接口模型 ID">
+            <template #append><el-button :disabled="!accessConfig.interface_model_id" @click="copyField(accessConfig.interface_model_id, '接口模型 ID')">复制</el-button></template>
+          </el-input>
+        </el-form-item>
+        <el-form-item label="Base URL">
+          <el-input :model-value="accessConfig.base_url" readonly placeholder="未记录" aria-label="准入 Base URL">
+            <template #append><el-button :disabled="!accessConfig.base_url" @click="copyField(accessConfig.base_url, 'Base URL')">复制</el-button></template>
+          </el-input>
+        </el-form-item>
+        <el-form-item label="API Key">
+          <el-input :model-value="''" readonly :placeholder="accessConfig.key_set ? '已设置（脱敏）' : '未记录'" aria-label="准入 API Key">
+            <template #append><el-button :disabled="!accessConfig.key_set" @click="copyAccessKeyHint">复制</el-button></template>
+          </el-input>
+        </el-form-item>
+      </el-form>
+      <h4 class="access-path-title">接口协议与路径</h4>
+      <p v-if="!accessConfig.protocols.length" class="muted">未记录</p>
+      <ul v-else class="access-paths">
+        <li v-for="item in accessConfig.protocols" :key="item.id + item.path">{{ item.id }} <code>{{ item.path }}</code></li>
+      </ul>
+
+      <!-- 下段：我方生产接入配置（可编辑）。 -->
+      <h3 class="access-section-title">我方生产接入配置</h3>
       <el-form label-position="top" @submit.prevent="completeAccess">
         <el-form-item label="接口模型 ID">
           <el-input :model-value="resource.supplier_model_id" readonly aria-label="接口模型 ID">
@@ -263,19 +308,21 @@ onBeforeUnmount(() => { active = false; configRequest?.abort(); workflowRequest?
           </el-input>
         </el-form-item>
         <el-form-item label="Base URL *">
-          <el-input v-model="accessForm.base_url" placeholder="https://api.example.com/v1" maxlength="512" aria-label="Base URL">
+          <el-input v-model="accessForm.base_url" placeholder="未记录" maxlength="512" aria-label="Base URL">
             <template #append><el-button @click="copyField(accessForm.base_url, 'Base URL')">复制</el-button></template>
           </el-input>
         </el-form-item>
-        <el-form-item :label="reuseConfig ? 'API Key（沿用该地址已登记的 Key）' : 'API Key *'">
+        <el-form-item label="API Key *">
           <el-input v-model="accessForm.api_key" type="password" show-password autocomplete="new-password"
             :disabled="Boolean(reuseConfig)"
-            :placeholder="reuseConfig ? '该 Base URL 已有正式配置，Key 沿用；如需更换请到高级里重置' : '生产环境凭据，保存后不回显'"
+            :placeholder="accessForm.api_key ? '' : '未记录'"
             maxlength="512" aria-label="API Key">
             <template #append><el-button @click="copyField(accessForm.api_key, 'API Key')">复制</el-button></template>
           </el-input>
         </el-form-item>
       </el-form>
+      <h4 class="access-path-title">接口协议与路径</h4>
+      <p class="muted">未记录</p>
       <el-alert v-if="accessError" type="error" :closable="false" :title="accessError" />
       <el-button type="primary" :loading="accessBusy" :disabled="accessBusy || !accessForm.base_url.trim()" @click="completeAccess">完成当前模型技术登记</el-button>
     </section>
