@@ -34,6 +34,7 @@ import (
 
 // Deps 是路由装配所需的全部依赖。
 type Deps struct {
+	OpsAlerts       *OpsAlertStore
 	CatalogBusiness *CatalogBusinessStore
 	Config          *config.Config
 	Log             *zap.Logger
@@ -156,6 +157,7 @@ func New(deps Deps) *gin.Engine {
 	r.Use(middleware.FeatureGate(deps.Config.Features))
 
 	r.GET("/healthz", HealthzHandler(deps.Health))
+	registerOpsAlertIngress(r, deps.OpsAlerts, os.Getenv("MODEL_BSS_OPS_ALERT_SOURCE_ID"), os.Getenv("MODEL_BSS_OPS_ALERT_INGEST_TOKEN"))
 	registerCatalogBusiness(r, deps.CatalogBusiness, deps.SessionReader, os.Getenv("MODEL_BSS_AGENT_CATALOG_TOKEN"))
 	// 构建戳：部署后用它核对线上二进制是否就是本地 HEAD，无需人工比对界面。
 	r.GET("/api/version", func(c *gin.Context) {

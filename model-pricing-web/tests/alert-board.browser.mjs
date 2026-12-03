@@ -1,0 +1,116 @@
+import assert from 'node:assert/strict';
+import { mkdir } from 'node:fs/promises';
+import { createRequire } from 'node:module';
+import { pathToFileURL } from 'node:url';
+import { createServer } from 'vite';
+
+const { chromium } = createRequire('D:/CodingSoftware/NodeEnvs/codex-node/package.json')('playwright');
+process.env.VITE_AUTH_ENABLED = 'false';
+process.env.VITE_MOCK_ENABLED = 'false';
+const server = await createServer({server:{host:'127.0.0.1',port:0},logLevel:'error'});
+let browser;
+let page;
+try {
+  await mkdir('.qa/alert-board', {recursive:true});
+  await server.listen();
+  browser = await chromium.launch({headless:true,channel:'msedge'});
+  const prototype = await browser.newPage({viewport:{width:1600,height:1000}});
+  await prototype.goto(pathToFileURL('E:/Desktop/Dongxin/docs/bss营运中心/告警看板.html').href);
+  await prototype.screenshot({path:'.qa/alert-board/prototype.png',fullPage:true});
+  await prototype.close();
+  page = await browser.newPage({viewport:{width:1600,height:1000}});
+  page.setDefaultTimeout(15000);
+  const errors = [];
+  page.on('pageerror',error => errors.push(error.message));
+  let ownerOptionCalls = 0;
+  await page.route('**/api/internal/ops-alert-owner-options', route => {
+    ownerOptionCalls++;
+    return route.fulfill({ contentType: 'application/json', body: JSON.stringify({ code: 0, data: { list: [], customers: [] } }) });
+  });
+  await page.route('**/api/internal/alert-board**',route => route.fulfill({status:503,contentType:'application/json',body:JSON.stringify({code:10000,message:'接口尚未就绪',data:null})}));
+  await page.goto(`http://127.0.0.1:${server.httpServer.address().port}/#/internal/alert-board`);
+  const board = page.locator('.alert-board');
+  await board.getByRole('button',{name:'看板工具',exact:true}).click();
+  await board.locator('.el-switch').click();
+  await page.getByRole('navigation',{name:'业务导航'}).getByRole('link',{name:/告警看板/}).waitFor();
+  const nav = board.getByRole('navigation',{name:'渠道告警分类'});
+  assert.equal(await nav.getByRole('button').count(),4);
+  const high = board.getByRole('region',{name:'高渠道错误率告警',exact:true});
+  await high.locator('.channel-group').nth(2).waitFor();
+  await board.locator('.board-tools-panel').waitFor({state:'hidden'});
+  assert.equal(await board.getByRole('tablist',{name:'告警类型'}).count(),0);
+  assert.equal(await board.getByText('客户业务上量预警',{exact:false}).count(),0);
+  assert.equal(await high.locator('.channel-group').count(),3);
+  assert.deepEqual(await high.locator('.channel-kpi strong').allTextContents(),['1','1','1']);
+  await page.screenshot({path:'.qa/alert-board/initial.png',fullPage:true});
+  for (const label of ['待受理','处理中','处理完 · 待恢复']) {
+    const card = high.locator('.channel-kpi').filter({has:page.getByText(label,{exact:true})});
+    await card.click();
+    assert.equal(await card.getAttribute('aria-pressed'),'true');
+    assert.equal(await high.locator('.channel-group').count(),1);
+    await card.click();
+    assert.equal(await card.getAttribute('aria-pressed'),'false');
+    assert.equal(await high.locator('.channel-group').count(),3);
+  }
+  const group = high.locator('[data-alert-id="AL-2501"]');
+  await group.getByRole('button',{name:/展开报错组明细/}).click();
+  await group.locator('.group-observation').nth(2).waitFor();
+  assert.equal(await group.locator('.group-observation').count(),3);
+  assert.equal(await group.locator('.group-items select').count(),0);
+  await group.getByRole('button',{name:'查看详情',exact:true}).click();
+  const drawer = page.locator('.board-detail-drawer');
+  await drawer.getByRole('heading',{name:'归组依据（七字段完全一致）',exact:true}).waitFor();
+  assert.equal(await drawer.locator('.detail-item').count(),15);
+  await drawer.getByRole('heading',{name:'处置闭环时间线',exact:true}).waitFor();
+  await drawer.getByRole('heading',{name:'报错组明细（不展示处理状态 / 恢复状态）',exact:true}).waitFor();
+  assert.equal(await drawer.locator('.detail-observation').count(),3);
+  assert.match(await drawer.innerText(),/未真实投递/);
+  await drawer.screenshot({path:'.qa/alert-board/error-detail.png'});
+  await drawer.getByRole('button',{name:'关闭告警详情'}).click();
+  await drawer.waitFor({state:'hidden'});
+  const select = group.getByRole('combobox');
+  for (const state of ['HANDLING','OPEN','RESOLVED']) {
+    await select.selectOption(state);
+    await group.locator(`select.state-${state.toLowerCase()}`).waitFor();
+    assert.equal(await page.getByRole('dialog').count(),0);
+  }
+  assert.equal(await high.locator('[data-alert-id="AL-2501"]').count(),1);
+  await group.getByText('未恢复',{exact:true}).waitFor();
+  await group.getByRole('button',{name:'模拟系统收到恢复通知',exact:true}).click();
+  await group.waitFor({state:'detached'});
+  await nav.getByRole('button',{name:/^已闭环/}).click();
+  const closed = board.getByRole('region',{name:'已闭环告警',exact:true});
+  await closed.locator('[data-alert-id="AL-2501"]').waitFor();
+  assert.equal(await closed.locator('.channel-group').count(),2);
+  await closed.locator('[data-alert-id="AL-2501"]').getByRole('combobox').selectOption('OPEN');
+  await closed.locator('[data-alert-id="AL-2501"]').waitFor({state:'detached'});
+  await nav.getByRole('button',{name:/^高渠道错误率告警/}).click();
+  await high.locator('[data-alert-id="AL-2501"] select.state-open').waitFor();
+  await page.screenshot({path:'.qa/alert-board/desktop.png',fullPage:true});
+  await nav.getByRole('button',{name:/^中 \/ 低等级告警/}).click();
+  assert.equal(await board.locator('.channel-low-table tbody tr').count(),9);
+  assert.equal(await board.locator('.channel-lamp.medium').count(),4);
+  assert.equal(await board.locator('.channel-lamp.low').count(),5);
+  assert.equal(await board.locator('.channel-low-table select').count(),0);
+  await page.screenshot({path:'.qa/alert-board/low.png',fullPage:true});
+  await nav.getByRole('button',{name:'告警处置闭环流程',exact:true}).click();
+  assert.equal(await board.locator('.flow-step').count(),5);
+  await nav.getByRole('button',{name:/^高渠道错误率告警/}).click();
+  await board.locator('.channel-group').first().waitFor();
+  await board.getByRole('button',{name:'看板工具',exact:true}).click();
+  await board.locator('.el-switch').click();
+  await board.getByRole('alert').waitFor();
+  assert.equal(await board.locator('.channel-group').count(),0);
+  await board.getByRole('button',{name:'看板工具',exact:true}).click();
+  await board.locator('.el-switch').click();
+  await board.locator('.channel-group').first().waitFor();
+  await page.setViewportSize({width:900,height:900});
+  assert.equal(await board.locator('.channel-groups').evaluate(element => getComputedStyle(element).gridTemplateColumns.split(' ').length),1);
+  await page.screenshot({path:'.qa/alert-board/narrow.png',fullPage:true});
+  assert.deepEqual(errors,[]);
+  assert.equal(ownerOptionCalls, 0, 'preview and closed drawers must not request real owner options');
+  console.log('PASS: channel-only prototype, no customer surge entry, groups, middle/low display, closure, reversible states, details and preview isolation');
+} catch (error) {
+  if (page) { await page.screenshot({path:'.qa/alert-board/failure.png',fullPage:true}); console.error((await page.locator('body').innerText()).slice(0,2400)); }
+  throw error;
+} finally { await browser?.close(); await server.close(); }

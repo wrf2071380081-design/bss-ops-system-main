@@ -8,6 +8,7 @@ import Sync from "../modules/pricing/views/OfficialPriceSync.vue";
 import ModulePlaceholderView from "../views/ModulePlaceholderView.vue";
 import SupplierQuoteList from "../views/internal/supplierQuotes/SupplierQuoteList.vue";
 import AlertList from "../views/internal/alerts/AlertList.vue";
+import AlertBoard from "../views/internal/alerts/AlertBoard.vue";
 import AuditLogList from "../views/internal/audit/AuditLogList.vue";
 import CurrentCostBaselineList from "../views/internal/cost/CurrentCostBaselineList.vue";
 import PriceBookList from "../views/internal/pricing/PriceBookList.vue";
@@ -63,6 +64,19 @@ export const internalRoutes: RouteRecordRaw = {
         title: "工作台",
         menu: true,
         order: 10,
+      },
+    },
+    {
+      path: "alert-board",
+      component: AlertBoard,
+      meta: {
+        requiresAuth: true,
+        portal: "internal",
+        routeKey: "internal.alertBoard",
+        requiredPermission: ROUTE_REQUIREMENTS["internal.alertBoard"],
+        title: "告警看板",
+        menu: true,
+        order: 15,
       },
     },
     {

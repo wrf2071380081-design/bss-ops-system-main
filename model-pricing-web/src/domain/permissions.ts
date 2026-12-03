@@ -55,6 +55,7 @@ export const ROUTE_REQUIREMENTS: Record<string, PermissionCode | null> = {
   "internal.customers": PERMISSIONS.CUSTOMER_VIEW,
   "internal.finance": PERMISSIONS.FINANCE_VIEW,
   "internal.alerts": PERMISSIONS.ALERT_VIEW,
+  "internal.alertBoard": PERMISSIONS.ALERT_VIEW,
   "internal.audit": PERMISSIONS.AUDIT_VIEW,
   "internal.orgPermissions": PERMISSIONS.ORG_PERMISSION_VIEW,
   "internal.accounts": PERMISSIONS.ORG_PERMISSION_VIEW,

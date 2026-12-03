@@ -324,6 +324,7 @@ func main() {
 	api.SetBuildInfo(buildSHA, buildAt)
 	loadStressTemplate(cfg, log)
 	router := api.New(api.Deps{
+		OpsAlerts:                &api.OpsAlertStore{DB: dbClient.DB},
 		CatalogBusiness:          api.NewCatalogBusinessStore(rawDB),
 		Config:                   cfg,
 		Log:                      log,
