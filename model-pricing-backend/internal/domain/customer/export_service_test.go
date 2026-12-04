@@ -55,6 +55,11 @@ func (f *fakeExportStore) LoadCustomerLegalName(_ context.Context, _ int64) (str
 	return f.legalName, f.legalErr
 }
 
+// LoadQuoteHeaderInfo 是详单表头的数据源；测试里返回空结构即可（表头缺失不阻断导出）。
+func (f *fakeExportStore) LoadQuoteHeaderInfo(_ context.Context, _, _ int64) (QuoteHeaderInfo, error) {
+	return QuoteHeaderInfo{}, nil
+}
+
 // selfScope 构造 SELF 数据域（批次 2b 用例用）。
 func selfScope(staffID int64) OwnerScope {
 	return OwnerScope{DataScope: auth.ScopeSELF, StaffID: staffID}
