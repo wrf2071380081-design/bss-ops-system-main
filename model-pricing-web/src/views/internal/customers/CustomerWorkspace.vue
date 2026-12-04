@@ -834,11 +834,13 @@ async function saveDraft(exportAfter: boolean, submitAfter = false, exportFormat
         : `报价单 #${result.id} 已提交审批，等待超管逐模型批准。`);
       reapplyFrom.value = null;
     } else if (exportAfter) {
-      const blob = await customerQuotesApi.exportXlsx(result.id);
+      const blob = await customerQuotesApi.exportXlsx(result.id, exportFormat);
       const url = URL.createObjectURL(blob);
       const link = document.createElement("a");
       link.href = url;
-      link.download = `customer_quote_${result.id}.xlsx`;
+      link.download = exportFormat === "detail"
+        ? `customer_quote_${result.id}_detail.xlsx`
+        : `customer_quote_${result.id}.xlsx`;
       link.click();
       URL.revokeObjectURL(url);
       ElMessage.success(`报价单 #${result.id} 已生成并导出。`);
