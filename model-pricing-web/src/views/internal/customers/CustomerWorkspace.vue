@@ -1489,16 +1489,19 @@ onMounted(async () => {
         <el-table v-loading="quoteLoading" :data="recordRows" row-key="id" class="grid">
           <el-table-column label="报价单 ID" width="120"><template #default="{ row }">#{{ row.id }}</template></el-table-column>
           <el-table-column label="客户" min-width="200"><template #default="{ row }">{{ row.customer_name }}</template></el-table-column>
-          <el-table-column label="销售" width="130"><template #default="{ row }">{{ row.owner_name || "—" }}</template></el-table-column>
-          <el-table-column label="提交时间" width="180"><template #default="{ row }">{{ formatDateTime(row.created_at, "—", false) }}</template></el-table-column>
+          <!-- 列名与原型一致：报价经办人 / 记录时间 / 模型数 / 当前状态（正式报价 · N 版）/ 查看。 -->
+          <el-table-column label="报价经办人" width="130"><template #default="{ row }">{{ row.owner_name || "—" }}</template></el-table-column>
+          <el-table-column label="记录时间" width="180"><template #default="{ row }">{{ formatDateTime(row.created_at, "—", false) }}</template></el-table-column>
           <el-table-column label="模型数" width="90" align="right"><template #default="{ row }"><span class="mono">{{ row.item_count }}</span></template></el-table-column>
-          <el-table-column label="当前状态" width="120">
-            <template #default="{ row }"><el-tag size="small" :type="quoteStatusType(row.status)">{{ statusText(row.status) }}</el-tag></template>
-          </el-table-column>
-          <el-table-column label="操作" width="160">
+          <el-table-column label="当前状态" width="150">
             <template #default="{ row }">
-              <el-button v-if="!isReadonlyQuote(row.status)" link type="primary" @click="openRowQuote(row)">继续编辑</el-button>
-              <el-button v-else link type="primary" @click="openQuoteRecord(row)">查看</el-button>
+              <el-tag v-if="row.status === 'DRAFT'" size="small" type="info">草稿</el-tag>
+              <el-tag v-else size="small" :type="quoteStatusType(row.status)">正式报价 · {{ row.version_no }} 版</el-tag>
+            </template>
+          </el-table-column>
+          <el-table-column label="操作" width="120">
+            <template #default="{ row }">
+              <el-button link type="primary" @click="openQuoteRecord(row)">查看</el-button>
             </template>
           </el-table-column>
           <template #empty><el-empty description="暂无报价记录" :image-size="64" /></template>

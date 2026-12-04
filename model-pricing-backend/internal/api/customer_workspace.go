@@ -281,7 +281,12 @@ func (rt *CustomerWorkspaceRuntime) ListQuotes(ctx context.Context, op *middlewa
 	rows, err := rt.raw.QueryContext(ctx, `
 		SELECT cq.id, cq.customer_id, ls.legal_name, cq.version_no, cq.quote_type, cq.status,
 		       cq.price_book_version, cq.valid_until, st.name,
-		       (SELECT COUNT(*) FROM customer_quote_item i WHERE i.customer_quote_id = cq.id),
+		       -- 报价记录列表这一列是「模型数」，不是价项行数：
+		       -- 一个模型有 8 个计费项，按 COUNT(*) 会显示 16（2026-12-04 反馈）。
+		       (SELECT COUNT(DISTINCT r.standard_model_id)
+		          FROM customer_quote_item i
+		          JOIN resource r ON r.id = i.resource_id
+		         WHERE i.customer_quote_id = cq.id),
 		       cq.our_company, cq.created_at`+from+`
 		 ORDER BY cq.created_at DESC, cq.id DESC
 		 LIMIT $`+strconv.Itoa(len(args)-1)+` OFFSET $`+strconv.Itoa(len(args)),

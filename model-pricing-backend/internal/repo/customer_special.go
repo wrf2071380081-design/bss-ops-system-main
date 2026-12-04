@@ -264,6 +264,28 @@ func (r *CustomerSpecialRepo) LoadCustomerLegalName(ctx context.Context, custome
 	return name, nil
 }
 
+// LoadQuoteHeaderInfo 读报价详单表头要用的客户名、税率与报价人姓名。
+//
+// 报价单表本身只有 owner_sales_operator_id，税率在客户档案上，姓名在 internal_staff，
+// 导出时一次查齐，避免在渲染层拼三次查询。
+func (r *CustomerSpecialRepo) LoadQuoteHeaderInfo(ctx context.Context, customerID, ownerSalesID int64) (customer.QuoteHeaderInfo, error) {
+	var row struct {
+		LegalName string
+		TaxRate   string
+		OwnerName string
+	}
+	err := r.txOf(ctx).Table("customer_profile AS cp").
+		Select("COALESCE(ls.legal_name,'') AS legal_name, COALESCE(cp.tax_rate::text,'') AS tax_rate, COALESCE(st.name,'') AS owner_name").
+		Joins("LEFT JOIN legal_subject ls ON ls.id = cp.subject_id").
+		Joins("LEFT JOIN internal_staff st ON st.id = ?", ownerSalesID).
+		Where("cp.id = ?", customerID).
+		Scan(&row).Error
+	if err != nil {
+		return customer.QuoteHeaderInfo{}, fmt.Errorf("load quote header %d: %w", customerID, err)
+	}
+	return customer.QuoteHeaderInfo{LegalName: row.LegalName, TaxRate: row.TaxRate, OwnerName: row.OwnerName}, nil
+}
+
 // LoadCurrentUnitCosts 读 cost_baseline.unit_cost（与 9a 的 customer.Store 同语义，独立写本 repo 避免循环）。
 func (r *CustomerSpecialRepo) LoadCurrentUnitCosts(ctx context.Context, skuIDs []int64) (map[int64]customer.UnitCostInfo, error) {
 	type costRow struct {

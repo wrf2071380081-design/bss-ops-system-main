@@ -75,6 +75,15 @@ type ExportStore interface {
 	// LoadCustomerLegalName 读 legal_subject.legal_name。
 	// 模板取消抬头与水印后导出已不再调用，保留给后续 PDF 版（需要抬头）使用。
 	LoadCustomerLegalName(ctx context.Context, customerID int64) (string, error)
+	// LoadQuoteHeaderInfo 读详单表头：客户名 / 税率 / 报价人姓名。
+	LoadQuoteHeaderInfo(ctx context.Context, customerID, ownerSalesID int64) (QuoteHeaderInfo, error)
+}
+
+// QuoteHeaderInfo 是报价详单表头的补充信息（报价单行里没有这些）。
+type QuoteHeaderInfo struct {
+	LegalName string
+	TaxRate   string
+	OwnerName string
 }
 
 // GenerateXLSX 生成 XLSX 文件流（直返 []byte）。
@@ -108,7 +117,12 @@ func (s *ExportService) GenerateXLSX(ctx context.Context, scope OwnerScope, quot
 		return nil, fmt.Errorf("load items: %w", err)
 	}
 	if format == "detail" {
-		return s.renderDetailXLSX(items)
+		// 表头信息取不到不阻断导出：明细才是这份文件的正文。
+		header, headerErr := s.store.LoadQuoteHeaderInfo(ctx, quote.CustomerID, quote.OwnerSalesID)
+		if headerErr != nil {
+			header = QuoteHeaderInfo{}
+		}
+		return s.renderDetailXLSX(quote, header, items)
 	}
 	return s.renderXLSX(items)
 }
@@ -168,20 +182,43 @@ func (s *ExportService) renderXLSX(items []QuoteItemDetail) ([]byte, error) {
 //
 // 对外报价单（renderXLSX）刻意只有「模型名 / 对外报价」两列，
 // 客户反馈过于简略时用这份详单补充——两个文件并存，不改原口径。
-func (s *ExportService) renderDetailXLSX(items []QuoteItemDetail) ([]byte, error) {
+func (s *ExportService) renderDetailXLSX(quote *QuoteRow, header QuoteHeaderInfo, items []QuoteItemDetail) ([]byte, error) {
 	f := excelize.NewFile()
 	defer func() { _ = f.Close() }()
 	sheet := "报价详单"
 	if err := f.SetSheetName(f.GetSheetName(0), sheet); err != nil {
 		return nil, fmt.Errorf("rename sheet: %w", err)
 	}
+	// 表头区：客户反馈「只有模型名和系数太简略」，这里补齐商务要素。
+	validUntil := ""
+	if quote != nil && quote.ValidUntil != nil {
+		validUntil = quote.ValidUntil.Format("2006-01-02")
+	}
+	versionNo, quoteID, ourCompany := 0, int64(0), ""
+	if quote != nil {
+		versionNo, quoteID, ourCompany = quote.VersionNo, quote.ID, quote.OurCompany
+	}
+	headRows := [][2]string{
+		{"客户名称", header.LegalName},
+		{"报价单编号", fmt.Sprintf("#%d", quoteID)},
+		{"版本", fmt.Sprintf("V%d", versionNo)},
+		{"报价人", header.OwnerName},
+		{"税率", header.TaxRate},
+		{"有效期至", validUntil},
+		{"我方签约主体", ourCompany},
+	}
+	for i, pair := range headRows {
+		_ = f.SetCellValue(sheet, fmt.Sprintf("A%d", i+1), pair[0])
+		_ = f.SetCellValue(sheet, fmt.Sprintf("B%d", i+1), pair[1])
+	}
+	headerRow := len(headRows) + 2
 	headers := []string{"模型", "供应商", "上架平台", "计费项", "币种", "单价", "报价系数", "官方价"}
 	for i, h := range headers {
-		cell, _ := excelize.CoordinatesToCellName(i+1, 1)
+		cell, _ := excelize.CoordinatesToCellName(i+1, headerRow)
 		_ = f.SetCellValue(sheet, cell, h)
 		_ = f.SetColWidth(sheet, string(rune('A'+i)), string(rune('A'+i)), 18)
 	}
-	row := 2
+	row := headerRow + 1
 	for _, it := range items {
 		region := "国内"
 		if it.Region == "OVERSEAS" {
