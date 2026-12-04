@@ -8,7 +8,7 @@
 
 ## 运行方式
 
-前置条件：本机 Docker 已启动，`model_bss_pg`、`model_bss_api_latest` 可访问，当前主数据库为 v93，前端依赖与本机 Playwright / Edge 已安装。克隆库中需要存在本机验收员工 `smoke_admin` 及在用员工档案。仅限本机验收环境。下文 v91/v92 验收为历史记录，当前来源多组关联验证使用 v93。
+前置条件：本机 Docker 已启动，`model_bss_pg`、`model_bss_api_latest` 可访问，主数据库已按实际结构兼容升级至 v99，前端依赖与本机 Playwright / Edge 已安装。克隆库中需要存在本机验收员工 `smoke_admin` 及在用员工档案。仅限本机验收环境。下文 v91–v93 验收为历史记录；新迁移编号为 94–99，来源多组关联结构不变。
 
 在 `E:/Desktop/Dongxin/bss-ops-system` 执行：
 
