@@ -707,6 +707,11 @@ async function submitComplete() {
   }
 }
 
+const onboardingStatusText = (status?: string) =>
+  ({ PENDING: "待开通", OPENED: "已开通", CANCELED: "已取消" } as Record<string, string>)[String(status || "")] || "未申请";
+const onboardingStatusType = (status?: string) =>
+  status === "OPENED" ? "success" : status === "CANCELED" ? "info" : status === "PENDING" ? "warning" : "info";
+
 const nodeStatusText = (status: string) =>
   ({ IN_PROGRESS: "办理中", WAITING_PREDECESSOR: "等待前序", COMPLETED: "已完成", CANCELED: "已取消", DISABLED: "已停用" } as Record<string, string>)[status] || status;
 const nodeStatusType = (status: string) =>
@@ -1305,7 +1310,7 @@ function backToList() {
         <el-table-column label="模型类型" width="100" sortable :sort-by="sortByType">
           <template #default="{ row }">{{ modelTypeLabels[row.model_type] || "待补齐" }}</template>
         </el-table-column>
-        <el-table-column label="部署区域" width="100" sortable :sort-by="sortByRegion">
+        <el-table-column label="上架平台" width="110" sortable :sort-by="sortByRegion">
           <template #default="{ row }">{{ row.region === "OVERSEAS" ? "海外" : row.region === "CN" ? "国内" : "—" }}</template>
         </el-table-column>
         <!-- 原型这里是「客户报价系数」；我们按单价报价（没有系数口径），
@@ -1316,10 +1321,19 @@ function backToList() {
             <span v-else class="hint">—</span>
           </template>
         </el-table-column>
-        <el-table-column label="采购系数" width="110" sortable :sort-by="sortByCoefficient">
+        <el-table-column label="采购系数（内部）" width="130" sortable :sort-by="sortByCoefficient">
           <template #default="{ row }">{{ row.coefficient ? coefficientText(row.coefficient) : "—" }}</template>
         </el-table-column>
-        <el-table-column label="登记状态" width="140">
+        <!-- 模型状态：开通到哪一步（待开通/已开通/已取消）。服务开关是另一个维度，
+             混用会让「已取消」的模型仍显示「服务中」。 -->
+        <el-table-column label="模型状态" width="120">
+          <template #default="{ row }">
+            <el-tag size="small" :type="onboardingStatusType(row.onboarding_status)">
+              {{ onboardingStatusText(row.onboarding_status) }}
+            </el-tag>
+          </template>
+        </el-table-column>
+        <el-table-column label="服务状态" width="110">
           <template #default="{ row }">
             <el-tag size="small" :type="row.service_state === '服务中' ? 'success' : row.service_state === '已禁用' ? 'info' : 'warning'">
               {{ row.service_state }}

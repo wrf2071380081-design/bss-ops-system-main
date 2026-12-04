@@ -65,11 +65,11 @@ const (
 // 「接入中」本轮没有数据源（开通流程在 G4-B），常量先留着避免前端枚举漂移；
 // 它的产出时机是：客户已发起开通但绑定尚未建立（下一轮由流程投影补充）。
 const (
-	ServiceStateServing        = "服务中"
-	ServiceStateAccessing      = "接入中"
+	ServiceStateServing   = "服务中"
+	ServiceStateAccessing = "接入中"
 	// ServiceStatePendingConfig 是「已进开通申请、还没有绑定来源」的模型。
 	// 原型把这些行也列在「接入模型」里（资源数为 0/0），否则运营看不到「还差哪个模型没配」。
-	ServiceStatePendingConfig = "待配置资源"
+	ServiceStatePendingConfig  = "待配置资源"
 	ServiceStateDisabled       = "已禁用"
 	ServiceStateOfflinePending = "来源待处理"
 	ServiceStateNoSource       = "无可用来源"
@@ -320,6 +320,9 @@ type CustomerModelServiceRow struct {
 	// 这里不拿旧快照冒充现价）。
 	QuotePriceMin string
 	QuotePriceMax string
+	// OnboardingStatus 是该客户最近一条开通流程里这个模型的状态：
+	// PENDING 待开通 / OPENED 已开通 / CANCELED 已取消 / 空 = 从未进入开通。
+	OnboardingStatus string
 }
 
 // CustomerModelService 是客户详情「接入模型」Tab 的投影行。
@@ -334,17 +337,20 @@ type CustomerModelServiceRow struct {
 //     available_count = 0，前端可据此直接显示「未接入」。
 //   - available_count：同 standard_model_id + **同 region** + resource.state='ADMITTED' 的资源数。
 type CustomerModelService struct {
-	StandardModelID int64    `json:"standard_model_id"`
-	ModelName       string   `json:"model_name"`
-	OfficialID      string   `json:"official_id"`
-	Company         string   `json:"company"`
-	ModelType       string   `json:"model_type"`
-	Region          string   `json:"region"`
-	Coefficient     string   `json:"coefficient"`
-	ServiceState    string   `json:"service_state"`
-	BoundCount      int64    `json:"bound_count"`
-	AvailableCount  int64    `json:"available_count"`
-	RiskFlags       []string `json:"risk_flags"`
+	StandardModelID int64  `json:"standard_model_id"`
+	ModelName       string `json:"model_name"`
+	OfficialID      string `json:"official_id"`
+	Company         string `json:"company"`
+	ModelType       string `json:"model_type"`
+	Region          string `json:"region"`
+	Coefficient     string `json:"coefficient"`
+	ServiceState    string `json:"service_state"`
+	// OnboardingStatus：开通状态（PENDING 待开通 / OPENED 已开通 / CANCELED 已取消 / 空 = 未进入开通）。
+	// 与 ServiceState（服务开关）是两件事，前端「模型状态」列用这个。
+	OnboardingStatus string   `json:"onboarding_status"`
+	BoundCount       int64    `json:"bound_count"`
+	AvailableCount   int64    `json:"available_count"`
+	RiskFlags        []string `json:"risk_flags"`
 	// PendingConfig 为真表示这行来自「进行中的开通申请」：已申请、还没有绑定来源。
 	// 前端用它把「配置资源」批量入口指向该申请，而不是当成已有来源去禁用/启用。
 	PendingConfig bool `json:"pending_config"`
@@ -366,23 +372,23 @@ type CustomerModelService struct {
 // AvailableActions 由状态机推导（见 AllowedActions），前端**不要**自己按 state
 // 硬编码按钮：状态机是唯一真相来源，前端复制一份必然漂移。
 type CustomerLinkDetail struct {
-	LinkID           int64      `json:"id"`
-	StandardModelID  int64      `json:"standard_model_id"`
-	ResourceID       int64      `json:"resource_id"`
-	SupplierID       int64      `json:"supplier_id"`
-	SupplierName     string     `json:"supplier_name"`
-	Region           string     `json:"region"`
-	ResourceState    string     `json:"resource_state"`
-	State            string     `json:"state"`
-	StateLabel       string     `json:"state_label"`
-	Revision         int        `json:"revision"`
+	LinkID          int64  `json:"id"`
+	StandardModelID int64  `json:"standard_model_id"`
+	ResourceID      int64  `json:"resource_id"`
+	SupplierID      int64  `json:"supplier_id"`
+	SupplierName    string `json:"supplier_name"`
+	Region          string `json:"region"`
+	ResourceState   string `json:"resource_state"`
+	State           string `json:"state"`
+	StateLabel      string `json:"state_label"`
+	Revision        int    `json:"revision"`
 	// 来源的最近一次测试结果（原型展开区直接把这些列摆出来，审批/议价时要看）。
 	// 没有测试报告时为空串，前端显示「未记录」。
-	TestConnectionMS  string `json:"test_connection_ms,omitempty"`
-	TestRPS           string `json:"test_rps,omitempty"`
-	TestTPS           string `json:"test_tps,omitempty"`
-	TestCacheHitRate  string `json:"test_cache_hit_rate,omitempty"`
-	TestCacheStatus   string `json:"test_cache_status,omitempty"`
+	TestConnectionMS string     `json:"test_connection_ms,omitempty"`
+	TestRPS          string     `json:"test_rps,omitempty"`
+	TestTPS          string     `json:"test_tps,omitempty"`
+	TestCacheHitRate string     `json:"test_cache_hit_rate,omitempty"`
+	TestCacheStatus  string     `json:"test_cache_status,omitempty"`
 	ActivatedAt      *time.Time `json:"activated_at,omitempty"`
 	CreatedAt        time.Time  `json:"created_at"`
 	UpdatedAt        time.Time  `json:"updated_at"`
@@ -415,19 +421,20 @@ func AllowedActions(state string) []string {
 // 确定的枚举值上；末尾还有一道空串断言，避免以后有人加分支时漏掉 default。
 func (r CustomerModelServiceRow) Project() CustomerModelService {
 	out := CustomerModelService{
-		StandardModelID: r.StandardModelID,
-		ModelName:       r.ModelName,
-		OfficialID:      r.OfficialID,
-		Company:         r.Company,
-		ModelType:       r.ModelType,
-		Region:          r.Region, // 无绑定时为 ""（不是 null），见 CustomerModelService 注释
-		Coefficient:     r.Coefficient,
-		BoundCount:      r.BoundCount,
-		AvailableCount:  r.AvailableCount,
-		RiskFlags:       make([]string, 0, 3),
-		PendingConfig:   r.PendingConfig,
-		QuotePriceMin:   r.QuotePriceMin,
-		QuotePriceMax:   r.QuotePriceMax,
+		StandardModelID:  r.StandardModelID,
+		ModelName:        r.ModelName,
+		OfficialID:       r.OfficialID,
+		Company:          r.Company,
+		ModelType:        r.ModelType,
+		Region:           r.Region, // 无绑定时为 ""（不是 null），见 CustomerModelService 注释
+		Coefficient:      r.Coefficient,
+		BoundCount:       r.BoundCount,
+		AvailableCount:   r.AvailableCount,
+		RiskFlags:        make([]string, 0, 3),
+		PendingConfig:    r.PendingConfig,
+		QuotePriceMin:    r.QuotePriceMin,
+		QuotePriceMax:    r.QuotePriceMax,
+		OnboardingStatus: r.OnboardingStatus,
 	}
 	switch {
 	case r.PendingConfig:

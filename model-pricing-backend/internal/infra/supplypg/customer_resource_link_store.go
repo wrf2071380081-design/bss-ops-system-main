@@ -500,7 +500,18 @@ SELECT b.standard_model_id,
            AND r3.region = b.region
            AND r3.state = 'ADMITTED') AS available_count,
        COALESCE(b.quote_price_min, '') AS quote_price_min,
-       COALESCE(b.quote_price_max, '') AS quote_price_max
+       COALESCE(b.quote_price_max, '') AS quote_price_max,
+       -- 开通状态：取该客户最近一条开通流程里这个模型的状态（PENDING/OPENED/CANCELED）。
+       -- 原型「模型状态」要表达的是"这个模型开通到哪一步"，不是服务开关（service_state），
+       -- 两者混用会让「已取消」的模型仍显示「服务中」。
+       COALESCE((
+         SELECT m2.status
+           FROM %s m2
+           JOIN %s f2 ON f2.id = m2.flow_id
+          WHERE f2.kind = 'CUSTOMER' AND f2.owner_id = $1
+            AND m2.standard_model_id = b.standard_model_id
+          ORDER BY m2.id DESC
+          LIMIT 1), '') AS onboarding_status
   FROM merged b
   LEFT JOIN %s sm ON sm.id = b.standard_model_id
  ORDER BY COALESCE(sm.name, '') ASC, b.standard_model_id ASC`,
@@ -508,7 +519,8 @@ SELECT b.standard_model_id,
 		s.table("customer_onboarding_model"), s.table("onboarding_flow"), s.table("resource"), s.table("customer_resource_link"),
 		s.table("customer_quote_approval_row"), s.table("customer_quote_approval"), s.table("customer_quote"), s.table("customer_profile"),
 		s.table("customer_quote_approval"), s.table("customer_resource_link"),
-		s.table("resource"), s.table("standard_model"))
+		s.table("resource"), s.table("standard_model"),
+		s.table("customer_onboarding_model"), s.table("onboarding_flow"))
 
 	rows, err := s.db.QueryContext(ctx, query, customerProfileID)
 	if err != nil {
@@ -528,6 +540,7 @@ SELECT b.standard_model_id,
 			&row.PendingConfig,
 			&row.AvailableCount,
 			&row.QuotePriceMin, &row.QuotePriceMax,
+			&row.OnboardingStatus,
 		); err != nil {
 			return nil, mapLinkStorageError(err)
 		}
