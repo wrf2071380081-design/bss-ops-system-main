@@ -616,6 +616,31 @@ const completeConfirmedPlatform = ref(false);
 const completeConfirmedCleanup = ref(false);
 /** 本次确认开通的模型（原型：确认开通弹窗列出模型清单，默认全选）。 */
 const completeModelIDs = ref<number[]>([]);
+/**
+ * 候选模型清单。
+ *
+ * 优先用流程里的模型明细；但「补建流程」的路径（EnsureFlowFromTasks）**不写模型明细**，
+ * 这时 flow.models 是空的——之前弹窗因此没有清单、提交空数组，被后端当成「整批开通」，
+ * 结果取消勾选也不生效（2026-12-04「故意没选 6.1-sol，两个都上了」）。
+ * 兜底用列表里尚未开通的行（onboarding_status 不是 OPENED/CANCELED）。
+ */
+const completeCandidates = computed(() => {
+  const fromFlow = flow.value?.models ?? [];
+  if (fromFlow.length) {
+    return fromFlow.map(item => ({
+      id: item.standard_model_id,
+      name: item.model_name,
+      source: `${item.supplier_name || "—"} #${item.resource_id}`,
+    }));
+  }
+  return modelRows.value
+    .filter((row: any) => !["OPENED", "CANCELED"].includes(String(row.onboarding_status || "")))
+    .map((row: any) => ({
+      id: row.standard_model_id,
+      name: row.model_name,
+      source: row.region === "OVERSEAS" ? "海外" : "国内",
+    }));
+});
 const completeNode = ref<OnboardingNodeDTO>();
 const completeReason = ref("");
 const completeReference = ref("");
@@ -667,7 +692,7 @@ function openComplete(node: OnboardingNodeDTO) {
   completeConfirmedPlatform.value = false;
   completeConfirmedCleanup.value = false;
   // 原型：确认开通弹窗列出本次要开通的模型，默认全选。
-  completeModelIDs.value = (flow.value?.models ?? []).map(item => item.standard_model_id);
+  completeModelIDs.value = completeCandidates.value.map((item: { id: number }) => item.id);
   completeVisible.value = true;
 }
 
@@ -1809,12 +1834,8 @@ function backToList() {
       <el-form label-position="top" :disabled="completeSubmitting">
         <el-form-item v-if="completeNode?.key === 'CONFIG'" label="本次开通的模型">
           <el-checkbox-group v-model="completeModelIDs" class="complete-models">
-            <el-checkbox
-              v-for="item in (flow?.models ?? [])"
-              :key="item.standard_model_id"
-              :value="item.standard_model_id"
-            >
-              {{ item.model_name }} · 来源 {{ item.supplier_name }} #{{ item.resource_id }}
+            <el-checkbox v-for="item in completeCandidates" :key="item.id" :value="item.id">
+              {{ item.name }} · 来源 {{ item.source }}
             </el-checkbox>
           </el-checkbox-group>
         </el-form-item>
