@@ -1357,10 +1357,10 @@ function backToList() {
                  按 04 §82「一份已接受报价允许先后多次部分模型申请」，应走新的申请。 -->
             <span v-if="row.onboarding_status === 'CANCELED'" class="hint">已取消，需重新申请</span>
             <el-button v-else-if="row.pending_config" link type="primary" @click="prepareConfigAccessFromRow(row)">确认开通</el-button>
+            <!-- 停用/恢复是「客户模型服务」的能力（01 §21），原型接入模型页不提供该动作；
+                 之前放在这里与「取消办理」混为一谈，已移除。 -->
             <template v-else>
-              <el-button v-if="canDisableRow(row)" link type="danger" @click="openRowService(row, 'disable')">禁用模型</el-button>
-              <el-button v-if="canRestoreRow(row)" link type="primary" @click="openRowService(row, 'restore')">启用模型</el-button>
-              <span v-if="!canDisableRow(row) && !canRestoreRow(row)" class="hint">展开查看来源</span>
+              <span class="hint">展开查看来源</span>
             </template>
           </template>
         </el-table-column>
