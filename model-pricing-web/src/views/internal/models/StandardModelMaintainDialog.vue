@@ -107,6 +107,19 @@ async function close() { if (await canLeave()) emit("close"); }
  * 涉及资料下拉对应原型：全部资料 / 基本信息 / 技术规格 / 核心能力 / 官方计费 / API / 生命周期。
  */
 const clueOpen = ref(false);
+/**
+ * 手动更新的「更新范围」弹窗（原型同名）：先选模型，再开始更新。
+ * 真正的自动拉取尚未接入（规划中的采集 Agent），这里只保留入口与范围选择，
+ * 点「开始更新」时明确告知能力未接入，不伪造成功。
+ */
+const updateScopeOpen = ref(false);
+const updateScopeModel = ref("");
+function startManualUpdate() {
+  ElMessage.info(updateScopeModel.value
+    ? `已记录「${updateScopeModel.value}」的更新意图；自动拉取能力尚未接入。`
+    : "请先选择更新范围。");
+  updateScopeOpen.value = false;
+}
 const clueBusy = ref(false);
 const clueError = ref("");
 const clueScope = ref("全部资料");
@@ -194,7 +207,7 @@ onBeforeUnmount(() => { active = false; detailRequest?.abort(); historyRequest?.
 </script>
 
 <template>
-  <el-dialog class="standard-model-dialog" :model-value="true" :title="current || id ? '手动补全' : '新增标准模型'" width="min(880px, 95vw)" align-center :before-close="close" :close-on-click-modal="false" :close-on-press-escape="!saving" destroy-on-close append-to-body>
+  <el-dialog class="standard-model-dialog" :model-value="true" :title="`${readonly ? '标准模型详情' : '手动补全'}${current?.name ? ' · ' + current.name : ''}`" width="min(880px, 95vw)" align-center :before-close="close" :close-on-click-modal="false" :close-on-press-escape="!saving" destroy-on-close append-to-body>
     <div v-loading="loading" class="model-maintenance">
       <el-alert v-if="error" :title="error" type="error" :closable="false" show-icon />
       <el-alert v-if="conflict" title="记录已更新。你的输入已保留，请核对最新资料后重新编辑。" type="warning" :closable="false"><el-button text @click="reload">重新读取当前资料</el-button></el-alert>
@@ -218,12 +231,23 @@ onBeforeUnmount(() => { active = false; detailRequest?.abort(); historyRequest?.
     </div>
     <template #footer><div class="dialog-actions">
       <el-button :disabled="saving" @click="close">{{ readonly ? '关闭' : '取消' }}</el-button>
-      <!-- 手动更新：产品尚未确认这里要做什么，先留位置，不开放点击。 -->
-      <el-button v-if="readonly" disabled title="产品确认后开放">手动更新</el-button>
+      <el-button v-if="readonly" @click="updateScopeOpen = true">手动更新</el-button>
       <el-button v-if="readonly" type="primary" @click="openClue">补充资料线索</el-button>
       <el-button v-if="!readonly" type="primary" :disabled="blocked" :loading="saving" @click="save">保存并留痕</el-button>
     </div></template>
   </el-dialog>
+  <!-- 手动更新（原型同名弹窗）：更新范围 → 开始更新；自动拉取能力待接入，先留入口 -->
+  <el-dialog v-if="updateScopeOpen" :model-value="true" title="手动更新" width="min(720px, 95vw)" append-to-body :close-on-click-modal="false" @close="updateScopeOpen = false">
+    <p class="muted">更新范围</p>
+    <el-select v-model="updateScopeModel" filterable style="width: 100%" placeholder="选择要更新的模型">
+      <el-option v-if="current" :label="`${current.name} · ${current.official_id || '官方 ID 待补齐'}`" :value="String(current.id)" />
+    </el-select>
+    <template #footer>
+      <el-button @click="updateScopeOpen = false">取消</el-button>
+      <el-button type="primary" @click="startManualUpdate">开始更新</el-button>
+    </template>
+  </el-dialog>
+
   <!-- 补充资料线索（原型同名弹窗）：涉及资料 + 官方链接/可回查线索 + 补充说明 -->
   <el-dialog v-if="clueOpen" :model-value="true" title="补充资料线索" width="min(720px, 95vw)" append-to-body :close-on-click-modal="false" @close="clueOpen = false">
     <el-alert v-if="clueError" :title="clueError" type="error" :closable="false" show-icon />
