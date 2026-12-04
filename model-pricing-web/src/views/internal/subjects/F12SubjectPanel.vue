@@ -644,7 +644,13 @@ onBeforeUnmount(() => { ++sequence; ++subjectEpoch; request?.abort(); });
         <el-table-column prop="document_name" label="合同名称" min-width="150"><template #default="{ row }">{{ row.document_name || "旧结构未记录名称" }}</template></el-table-column>
         <el-table-column prop="document_no" label="合同编号" min-width="140"><template #default="{ row }">{{ row.document_no || "—" }}</template></el-table-column>
         <el-table-column label="版本" width="110"><template #default="{ row }">V{{ row.version }}<span v-if="row.is_latest === true" class="latest-version">当前版本</span><span v-else-if="row.is_latest === false" class="historical-version">历史版本</span></template></el-table-column>
-        <el-table-column label="状态" width="100"><template #default="{ row }">{{ row.status === "ARCHIVED" ? "已归档" : "办理中" }}</template></el-table-column>
+        <!-- 历史版本不该显示「办理中」：它已被新版本取代，再显示办理中会让人以为还有一份在办。 -->
+        <el-table-column label="状态" width="100">
+          <template #default="{ row }">
+            <span v-if="row.is_latest === false">已取代</span>
+            <span v-else>{{ row.status === "ARCHIVED" ? "已归档" : "办理中" }}</span>
+          </template>
+        </el-table-column>
         <el-table-column label="适用平台" min-width="130"><template #default="{ row }">{{ platformsLabel(row.applies_to_platforms) }}</template></el-table-column>
         <el-table-column label="附件" min-width="140"><template #default="{ row }"><el-button v-if="canDownloadAttachment && row.file_id" link type="primary" :loading="downloading === row.file_id" @click="downloadFile(row.file_id, 'CONTRACT', row.document_name || 'contract.pdf')">下载 {{ row.has_attachment ? "附件" : "" }}</el-button><span v-else>{{ row.has_attachment ? "旧附件暂不可下载" : "未关联" }}</span></template></el-table-column>
         <el-table-column prop="created_by" :label="subjectType === 'SUPPLIER' ? '操作人' : '登记人ID'" width="100"><template #default="{ row }">{{ row.created_by || "—" }}</template></el-table-column>

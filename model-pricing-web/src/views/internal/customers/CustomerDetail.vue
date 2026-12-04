@@ -1776,7 +1776,11 @@ function backToList() {
     />
 
     <!-- 完成节点弹窗 -->
-    <el-dialog v-model="completeVisible" :title="`完成节点 · ${completeNode ? nodeKeyText(completeNode.key) : ''}`" width="min(620px, 96vw)">
+    <el-dialog
+      v-model="completeVisible"
+      :title="completeNode?.key === 'CONFIG' ? `确认开通 · ${profile?.legal_name || ''}` : `完成节点 · ${completeNode ? nodeKeyText(completeNode.key) : ''}`"
+      width="min(620px, 96vw)"
+    >
       <el-alert
         v-if="completeNode?.key === 'CONTRACT'"
         type="info"
