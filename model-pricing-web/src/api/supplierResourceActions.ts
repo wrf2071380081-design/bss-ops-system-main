@@ -39,7 +39,10 @@ export const supplierResourceActionsApi = {
     },
     lifecycle: string,
   ): Promise<SupplierResourceActionResult[]> {
-    const url = `/internal/suppliers/${encodeURIComponent(standardModelVersion(supplierID))}/resource-actions`;
+    // 路由是 /internal/supplier-entities/:id/resource-actions（router_supply.go 注册在 supplierEntities 组）。
+    // 之前写成 /internal/suppliers/... → 未匹配 → 404，被前端翻译成
+    // 「数据不存在或当前账号不可见」（2026-12-04 登记接入报错）。
+    const url = `/internal/supplier-entities/${encodeURIComponent(standardModelVersion(supplierID))}/resource-actions`;
     const data = {
       action: payload.action,
       items: payload.items,

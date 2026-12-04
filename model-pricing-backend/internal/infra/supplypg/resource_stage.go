@@ -61,7 +61,10 @@ func (w *ResourceStageWriter) Apply(ctx context.Context, meta supply.WriteMeta, 
 	if err != nil {
 		return nil, err
 	}
-	if r.Revision != expected || r.EverAdmitted || (r.State != "PENDING_TEST" && r.State != "PENDING_ACCESS") {
+	// PENDING_ADMIT 是当前读侧对「待接入」的规范状态名（resource_read 用它筛待接入），
+	// PENDING_ACCESS 是旧名，两者都要认；少认一个，界面上明明有「登记接入」
+	// 按钮、点下去却是 409（2026-12-04 反馈）。
+	if r.Revision != expected || r.EverAdmitted || (r.State != "PENDING_TEST" && r.State != "PENDING_ACCESS" && r.State != "PENDING_ADMIT") {
 		return nil, supply.ErrRevisionConflict
 	}
 	native := &NativeHandling{State: w.state}

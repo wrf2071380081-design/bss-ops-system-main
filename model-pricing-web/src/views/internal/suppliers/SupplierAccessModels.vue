@@ -195,13 +195,18 @@ const ifaceOpen = ref(false), ifaceRow = ref<ResourceRow>();
  */
 const accessBusyID = ref("");
 function rowStage(row: ResourceRow) { return String(row.state || "").toUpperCase(); }
+/** 待接入：读侧规范名是 PENDING_ADMIT，PENDING_ACCESS 是旧名，两者等价。 */
+function isPendingAdmit(row: ResourceRow) {
+  const stage = rowStage(row);
+  return stage === "PENDING_ADMIT" || stage === "PENDING_ACCESS";
+}
 /** 已配置（绑了正式配置）且还没接入：可以登记接入。 */
 function canRegisterAccess(row: ResourceRow) {
-  return rowStage(row) === "PENDING_ACCESS" && !row.ever_admitted && Boolean(row.formal_config_id);
+  return isPendingAdmit(row) && !row.ever_admitted && Boolean(row.formal_config_id);
 }
 /** 同上的资源，也可以取消接入（原型里两者互斥显示，这里按业务保留入口）。 */
 function canCancelAccess(row: ResourceRow) {
-  return rowStage(row) === "PENDING_ACCESS" && !row.ever_admitted && Boolean(row.formal_config_id);
+  return isPendingAdmit(row) && !row.ever_admitted && Boolean(row.formal_config_id);
 }
 
 async function registerAccess(row: ResourceRow) {

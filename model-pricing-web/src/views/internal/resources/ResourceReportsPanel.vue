@@ -313,7 +313,9 @@ onBeforeUnmount(() => { active = false; listRequest?.abort(); detailRequest?.abo
         <div class="report-actions">
           <el-button v-if="detail.test_item === 'stress'" type="primary" size="small" :loading="reportDownloading" @click="downloadPerformanceReport">下载压测报告</el-button>
           <el-button v-if="detail.test_job_id" size="small" :loading="platformOpening" @click="openPlatformJob">查看平台任务</el-button>
-          <span class="muted">{{ detail.test_item === 'stress' ? '报告由测试平台出具（xlsx），下载即平台原件。' : '连通性测试不产出压测报告。' }}</span>
+          <!-- 连通性测试不给报告：平台只出 JSON/Markdown，可读性差，暂不提供下载。
+               不写「不产出压测报告」这种半句解释，用户不需要知道平台的文件格式细节。 -->
+          <span v-if="detail.test_item === 'stress'" class="muted">报告由测试平台出具（xlsx），下载即平台原件。</span>
         </div>
         <el-alert v-if="fileError" :title="fileError" type="error" :closable="false" />
       </template>
