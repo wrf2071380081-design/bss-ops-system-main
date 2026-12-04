@@ -499,11 +499,22 @@ async function prepareConfigAccess() {
     standard_model_id: row.standard_model_id,
     model_name: row.model_name,
   }));
+  // 对齐原型「确认开通」：审批通过时供应来源已经确定（customer_quote_item.resource_id），
+  // 技术**不需要再选来源**——让他重选反而可能把客户接到另一家供应商的资源上，造成卖 A 接 B。
+  // 这里只负责把流程补齐（没有就按待办责任人补建），然后直接进入「完成资源配置」确认。
   if (!current) {
-    // 审批通过但还没发起开通：直接带着模型去发起开通（来源只能在发起时选），
-    // 否则「客户模型开通」待办点进来是个死链。
-    openStart(selectedModels);
-    ElMessage.info("该客户还没有开通流程，已带出本次勾选的模型，请选择供应来源后发起开通。");
+    try {
+      const ensured = await customerDetailApi.ensureOnboardingFlow(customerId.value);
+      flow.value = ensured;
+      flowMissing.value = false;
+      flowLoaded.value = true;
+    } catch (value) {
+      ElMessage.warning(message(value) || "补建开通流程失败，请先用「手工发起开通」。");
+      return;
+    }
+    const created = flow.value?.nodes.find(node => node.key === "CONFIG");
+    if (!created) { ElMessage.warning("开通流程里没有「资源配置」节点"); return; }
+    openComplete(created);
     return;
   }
   const config = current.nodes.find(node => node.key === "CONFIG");
@@ -515,9 +526,7 @@ async function prepareConfigAccess() {
     ElMessage.warning(`「资源配置」节点当前为${nodeStatusText(config.status)}，不能再往本次开通里加模型`);
     return;
   }
-  // 原型里「配置资源」是逐模型的：这里同样开逐模型选来源，走「追加到进行中的开通」。
-  openStart(selectedModels, current.id);
-  ElMessage.info("已带出本次勾选的模型：给每个模型选一条来源后「加入本次开通」，本次申请的模型配齐后会自动开通。");
+  openComplete(config);
 }
 
 /** 某行是否有可执行的服务动作（禁用/启用），判据与批量完全一致。 */
@@ -602,6 +611,9 @@ function onStarted(next: OnboardingFlowDTO) {
 
 // 完成节点：CONTRACT 必须填说明（作为「合同与授信已归档」的确认依据），可选填 F12 凭据。
 const completeVisible = ref(false);
+/** 原型「确认开通」的两个前置勾选：不勾不允许确认。 */
+const completeConfirmedPlatform = ref(false);
+const completeConfirmedCleanup = ref(false);
 const completeNode = ref<OnboardingNodeDTO>();
 const completeReason = ref("");
 const completeReference = ref("");
@@ -655,6 +667,10 @@ function openComplete(node: OnboardingNodeDTO) {
 
 async function submitComplete() {
   if (!completeNode.value || completeSubmitting.value) return;
+  if (completeNode.value.key === "CONFIG" && (!completeConfirmedPlatform.value || !completeConfirmedCleanup.value)) {
+    completeError.value = "请先确认两个前置条件后再提交。";
+    return;
+  }
   if (!completeReason.value.trim()) {
     completeError.value = "请填写本次操作说明（CONTRACT 节点即「合同与授信已归档」的确认依据）。";
     return;
@@ -1732,7 +1748,20 @@ function backToList() {
         title="完成前请先在上方「合同与授信」归档合同、登记授信额度"
         description="对齐原型：商务完成 = 合同与授信两份资料在档。资料未齐时后端会拒绝完成。"
       />
+      <el-alert
+        v-if="completeNode?.key === 'CONFIG'"
+        type="warning"
+        show-icon
+        :closable="false"
+        class="block-gap"
+        title="确认前请在管理平台核对：本次申请的模型已按已定供应来源完成配置"
+        description="供应来源由报价审批确定，不需要在这里重选；如与生产平台不一致，请先处理再确认。"
+      />
       <el-form label-position="top" :disabled="completeSubmitting">
+        <el-form-item v-if="completeNode?.key === 'CONFIG'" label="完成前确认">
+          <el-checkbox v-model="completeConfirmedPlatform">所选模型已在生产平台完成配置</el-checkbox>
+          <el-checkbox v-model="completeConfirmedCleanup">取消已确认的办理前，已在生产平台停用或清理</el-checkbox>
+        </el-form-item>
         <el-form-item label="操作说明 *">
           <el-input
             v-model="completeReason"
