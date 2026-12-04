@@ -860,6 +860,9 @@ async function runBatch() {
     // 发起成功就开始盯结果：压测要跑几十秒，别让用户守着点「刷新结果」。
     watchTestProgress();
   } catch (value) {
+    // 失败也要换 lifecycle：幂等中间件会记住这次请求的键，不换的话
+    // 用户再点一次就是「幂等冲突」，而不是重新发起（2026-12-04 反馈）。
+    lifecycle.value = crypto.randomUUID();
     if (active) showError(value, "测试未能启动，请重试。");
   } finally { if (active) batchBusy.value = ""; }
 }
@@ -1146,6 +1149,13 @@ onBeforeUnmount(() => { active = false; stopPolling(); optionRequest?.abort(); d
       <el-table-column label="对应标准模型" min-width="260">
         <template #default="{ row }">
           <el-select v-model="row.standard_model_id" filterable clearable remote :remote-method="searchModelOptions" :loading="modelLoading" placeholder="选择对应标准模型" :disabled="locked" @change="selectStandardModel(row, $event)" @visible-change="ensureModelOptions">
+            <!-- 远程搜索只加载了一部分选项：已选中的模型可能不在列表里，
+                 el-select 找不到 option 时会直接把 value（一个整数 id）显示出来，
+                看起来就是「对应标准模型」里莫名出现 361。这里用行上的名称兜底。 -->
+            <el-option v-if="row.standard_model_id && !modelOptions.some(item => item.id === row.standard_model_id)"
+              :key="`picked-${row.standard_model_id}`"
+              :label="row.standard_model_name ? `${row.standard_model_name}${row.official_id ? ' · ' + row.official_id : ''}` : `已选模型 #${row.standard_model_id}`"
+              :value="row.standard_model_id" />
             <el-option v-for="item in modelOptions" :key="item.id" :label="`${item.name} · ${item.official_id}`" :value="item.id" />
           </el-select>
           <small v-if="row.standard_model_name" class="muted">{{ row.standard_model_name }} · {{ row.official_id }}</small>
