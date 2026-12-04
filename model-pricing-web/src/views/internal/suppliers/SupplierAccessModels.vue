@@ -89,6 +89,10 @@ const activeTab = ref("models");
 // 测试列表弹窗：每次测试单独留档，仅在打开时按资源 ID 拉取报告。
 const reportsVisible = ref(false), reportsRow = ref<ResourceRow>();
 function openReports(row: ResourceRow) { reportsRow.value = row; reportsVisible.value = true; }
+// 弹窗里发起/完成测试后，主列表的 RPS/TPS 不会自己更新：
+// pollMetrics 只跟踪主列表上已处于 RUNNING 的行，而补测是从弹窗发起的，
+// 列表不知道有任务在跑。关闭弹窗时静默重拉一次，回来就能看到最新指标。
+watch(reportsVisible, (visible) => { if (!visible) void load(); });
 const profile = ref<SupplierEntityDTO>();
 const profileFormOpen = ref(false), profileSaving = ref(false), reloadingProfileConflict = ref(false), profileSaveError = ref(""), profileSaveConflict = ref(false), profileReloadKey = ref(0);
 // 档案改成页面内表单（原型样式）：编辑内容先落在草稿里，点「保存修改」才入库并写审计。
