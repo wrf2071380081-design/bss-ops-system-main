@@ -95,7 +95,30 @@ func (w *ResourceStageWriter) Apply(ctx context.Context, meta supply.WriteMeta, 
 			return nil, err
 		}
 		if !configured {
-			return nil, supply.ErrRevisionConflict
+			// 兼容：配置已绑定但缺 CONFIG_COMPLETE 证据。
+			//
+			// 前端「完成当前模型技术登记」走的是「建正式配置 + 绑定」（createFormalConfig /
+			// bindFormalConfig），并不经过 resource-actions 的 CONFIGURE 动作，
+			// 所以那条证据从来没被写过；而登记接入又要求它存在 → 永远 409
+			// （2026-12-04「版本、办理阶段或接入前提已变化」）。
+			// 只要资源已绑定正式配置，就补写一条同构证据再继续，而不是把用户挡在门外。
+			if r.FormalConfigID == "" || r.FormalConfigRevision == 0 {
+				return nil, supply.ErrRevisionConflict
+			}
+			marker := map[string]string{
+				"contract": "supply.config_completion/v1", "resource_revision": versionText(r.Revision),
+				"target_version": versionText(r.TargetVersion), "formal_config_id": r.FormalConfigID,
+				"formal_config_revision": versionText(r.FormalConfigRevision), "source_row_id": r.OriginRowID,
+				"flow_revision": versionText(proof.FlowRevision), "node_id": proof.NodeID,
+				"completion_note": "登记接入时补齐配置完成证据",
+			}
+			raw, marshalErr := json.Marshal(marker)
+			if marshalErr != nil {
+				return nil, marshalErr
+			}
+			if _, err = tx.ExecContext(ctx, `INSERT INTO `+w.state.table("operation_log")+` (entity_type,entity_id,action,operator_id,operator_name_snapshot,"after",reason,request_id) VALUES('resource',$1,'CONFIG_COMPLETE',$2,(SELECT name FROM `+w.state.table("internal_staff")+` WHERE id=$2),$3::jsonb,$4,$5)`, r.ID, meta.ActorID, string(raw), meta.Reason, meta.RequestID); err != nil {
+				return nil, err
+			}
 		}
 		after, err := w.admitter.Admit(ctx, meta, supply.ResourceAdmissionCommand{ResourceID: r.ID, ExpectedRevision: r.Revision, ExternalConfirmed: true, CompletionNote: note})
 		if err != nil {
