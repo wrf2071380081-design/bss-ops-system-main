@@ -614,6 +614,8 @@ const completeVisible = ref(false);
 /** 原型「确认开通」的两个前置勾选：不勾不允许确认。 */
 const completeConfirmedPlatform = ref(false);
 const completeConfirmedCleanup = ref(false);
+/** 本次确认开通的模型（原型：确认开通弹窗列出模型清单，默认全选）。 */
+const completeModelIDs = ref<number[]>([]);
 const completeNode = ref<OnboardingNodeDTO>();
 const completeReason = ref("");
 const completeReference = ref("");
@@ -662,11 +664,19 @@ function openComplete(node: OnboardingNodeDTO) {
   completeReason.value = "";
   completeReference.value = "";
   completeError.value = "";
+  completeConfirmedPlatform.value = false;
+  completeConfirmedCleanup.value = false;
+  // 原型：确认开通弹窗列出本次要开通的模型，默认全选。
+  completeModelIDs.value = (flow.value?.models ?? []).map(item => item.standard_model_id);
   completeVisible.value = true;
 }
 
 async function submitComplete() {
   if (!completeNode.value || completeSubmitting.value) return;
+  if (completeNode.value.key === "CONFIG" && !completeModelIDs.value.length) {
+    completeError.value = "请至少选择一个本次开通的模型。";
+    return;
+  }
   if (completeNode.value.key === "CONFIG" && (!completeConfirmedPlatform.value || !completeConfirmedCleanup.value)) {
     completeError.value = "请先确认两个前置条件后再提交。";
     return;
@@ -1757,7 +1767,25 @@ function backToList() {
         title="确认前请在管理平台核对：本次申请的模型已按已定供应来源完成配置"
         description="供应来源由报价审批确定，不需要在这里重选；如与生产平台不一致，请先处理再确认。"
       />
+      <!-- 原型：确认开通弹窗顶部先给出任务上下文（哪条流程、技术进度、商务状态）。 -->
+      <div v-if="completeNode?.key === 'CONFIG' && flow" class="complete-task muted">
+        任务 #{{ flow.id }} · {{ flow.models?.[0]?.region === 'OVERSEAS' ? '海外' : '国内' }}
+        · 模型 {{ flow.models?.length ?? 0 }} 个
+        · 技术 {{ flow.nodes.find(n => n.key === 'CONFIG')?.status === 'COMPLETED' ? '已完成' : '待完成' }}
+        · 商务 {{ flow.nodes.find(n => n.key === 'CONTRACT')?.status === 'COMPLETED' ? '已完成' : '待完成' }}
+      </div>
       <el-form label-position="top" :disabled="completeSubmitting">
+        <el-form-item v-if="completeNode?.key === 'CONFIG'" label="本次开通的模型">
+          <el-checkbox-group v-model="completeModelIDs" class="complete-models">
+            <el-checkbox
+              v-for="item in (flow?.models ?? [])"
+              :key="item.standard_model_id"
+              :value="item.standard_model_id"
+            >
+              {{ item.model_name }} · 来源 {{ item.supplier_name }} #{{ item.resource_id }}
+            </el-checkbox>
+          </el-checkbox-group>
+        </el-form-item>
         <el-form-item v-if="completeNode?.key === 'CONFIG'" label="完成前确认">
           <el-checkbox v-model="completeConfirmedPlatform">所选模型已在生产平台完成配置</el-checkbox>
           <el-checkbox v-model="completeConfirmedCleanup">取消已确认的办理前，已在生产平台停用或清理</el-checkbox>
