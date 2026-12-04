@@ -13,7 +13,6 @@ import { useThemeStore, type ThemeMode } from "../stores/theme";
 import { logout } from "../api/auth";
 import { ElMessage } from "element-plus";
 import { ref } from "vue";
-import { APP_VERSION_LABEL } from "../domain/appVersion";
 
 const route = useRoute();
 const router = useRouter();
@@ -81,7 +80,6 @@ function switchIdentity(value: DevIdentityKey) {
         <BrandLogo :size="30" />
         <span class="app-brand__name">Token Operation Platform</span>
       </router-link>
-      <div class="app-version">{{ APP_VERSION_LABEL }}</div>
       <div class="app-nav__label">{{ portalNames[portal] }}</div>
       <nav class="app-nav" aria-label="业务导航">
         <router-link
