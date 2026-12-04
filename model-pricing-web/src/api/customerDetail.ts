@@ -76,6 +76,8 @@ export interface CustomerModelServiceRow {
   service_state: string;
   /** 开通状态：PENDING 待开通 / OPENED 已开通 / CANCELED 已取消 / 空 = 未进入开通。与 service_state（服务开关）是两件事。 */
   onboarding_status?: string;
+  /** 客户报价系数（对外倍率）：实际对外价＝官方价×系数，三位小数向上取整。 */
+  quote_coefficient?: string;
   /**
    * 该行来自「进行中的开通申请」：已申请、还没有绑定来源。
    *

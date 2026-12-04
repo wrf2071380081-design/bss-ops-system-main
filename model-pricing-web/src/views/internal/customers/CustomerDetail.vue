@@ -707,6 +707,13 @@ async function submitComplete() {
   }
 }
 
+/** 对外倍率统一三位小数并向上取整（12-page §188）。 */
+function quoteCoefficientText(value: string) {
+  const amount = Number(value);
+  if (!Number.isFinite(amount) || amount <= 0) return "—";
+  return (Math.ceil(amount * 1000) / 1000).toFixed(3);
+}
+
 const onboardingStatusText = (status?: string) =>
   ({ PENDING: "待开通", OPENED: "已开通", CANCELED: "已取消" } as Record<string, string>)[String(status || "")] || "未申请";
 const onboardingStatusType = (status?: string) =>
@@ -1321,8 +1328,13 @@ function backToList() {
             <span v-else class="hint">—</span>
           </template>
         </el-table-column>
-        <el-table-column label="采购系数（内部）" width="130" sortable :sort-by="sortByCoefficient">
-          <template #default="{ row }">{{ row.coefficient ? coefficientText(row.coefficient) : "—" }}</template>
+        <!-- 客户报价系数＝对外倍率（12-page §188：实际对外价＝官方价×系数，三位小数向上取整）。
+             采购系数是内部成本口径，不在这张客户视图里出现，避免「卖价买价混为一谈」。 -->
+        <el-table-column label="客户报价系数" width="130" sortable :sort-by="sortByCoefficient">
+          <template #default="{ row }">
+            <span v-if="row.quote_coefficient" class="mono">{{ quoteCoefficientText(row.quote_coefficient) }}</span>
+            <span v-else class="hint">—</span>
+          </template>
         </el-table-column>
         <!-- 模型状态：开通到哪一步（待开通/已开通/已取消）。服务开关是另一个维度，
              混用会让「已取消」的模型仍显示「服务中」。 -->

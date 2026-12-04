@@ -511,7 +511,19 @@ SELECT b.standard_model_id,
           WHERE f2.kind = 'CUSTOMER' AND f2.owner_id = $1
             AND m2.standard_model_id = b.standard_model_id
           ORDER BY m2.id DESC
-          LIMIT 1), '') AS onboarding_status
+          LIMIT 1), '') AS onboarding_status,
+       -- 客户报价系数（原型「客户报价系数」列）：对外倍率 saleCoefficient，
+       -- 实际对外价＝官方价×系数（12-page §188）。取该客户最近一条把该模型报出去的价目行。
+       COALESCE((
+         SELECT qi.quotation_coefficient::text
+           FROM %s qi
+           JOIN %s q2 ON q2.id = qi.customer_quote_id
+           JOIN %s r4 ON r4.id = qi.resource_id
+          WHERE q2.customer_id = $1
+            AND r4.standard_model_id = b.standard_model_id
+            AND qi.quotation_coefficient IS NOT NULL
+          ORDER BY qi.id DESC
+          LIMIT 1), '') AS quote_coefficient
   FROM merged b
   LEFT JOIN %s sm ON sm.id = b.standard_model_id
  ORDER BY COALESCE(sm.name, '') ASC, b.standard_model_id ASC`,
@@ -520,7 +532,8 @@ SELECT b.standard_model_id,
 		s.table("customer_quote_approval_row"), s.table("customer_quote_approval"), s.table("customer_quote"), s.table("customer_profile"),
 		s.table("customer_quote_approval"), s.table("customer_resource_link"),
 		s.table("resource"), s.table("standard_model"),
-		s.table("customer_onboarding_model"), s.table("onboarding_flow"))
+		s.table("customer_onboarding_model"), s.table("onboarding_flow"),
+		s.table("customer_quote_item"), s.table("customer_quote"), s.table("resource"))
 
 	rows, err := s.db.QueryContext(ctx, query, customerProfileID)
 	if err != nil {
@@ -540,7 +553,7 @@ SELECT b.standard_model_id,
 			&row.PendingConfig,
 			&row.AvailableCount,
 			&row.QuotePriceMin, &row.QuotePriceMax,
-			&row.OnboardingStatus,
+			&row.OnboardingStatus, &row.QuoteCoefficient,
 		); err != nil {
 			return nil, mapLinkStorageError(err)
 		}

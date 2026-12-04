@@ -323,6 +323,8 @@ type CustomerModelServiceRow struct {
 	// OnboardingStatus 是该客户最近一条开通流程里这个模型的状态：
 	// PENDING 待开通 / OPENED 已开通 / CANCELED 已取消 / 空 = 从未进入开通。
 	OnboardingStatus string
+	// QuoteCoefficient 是客户报价系数（对外倍率 saleCoefficient），来自最近一条该模型的报价行。
+	QuoteCoefficient string
 }
 
 // CustomerModelService 是客户详情「接入模型」Tab 的投影行。
@@ -347,7 +349,9 @@ type CustomerModelService struct {
 	ServiceState    string `json:"service_state"`
 	// OnboardingStatus：开通状态（PENDING 待开通 / OPENED 已开通 / CANCELED 已取消 / 空 = 未进入开通）。
 	// 与 ServiceState（服务开关）是两件事，前端「模型状态」列用这个。
-	OnboardingStatus string   `json:"onboarding_status"`
+	OnboardingStatus string `json:"onboarding_status"`
+	// QuoteCoefficient：客户报价系数（对外倍率），实际对外价＝官方价×系数，三位小数向上取整。
+	QuoteCoefficient string   `json:"quote_coefficient"`
 	BoundCount       int64    `json:"bound_count"`
 	AvailableCount   int64    `json:"available_count"`
 	RiskFlags        []string `json:"risk_flags"`
@@ -435,6 +439,7 @@ func (r CustomerModelServiceRow) Project() CustomerModelService {
 		QuotePriceMin:    r.QuotePriceMin,
 		QuotePriceMax:    r.QuotePriceMax,
 		OnboardingStatus: r.OnboardingStatus,
+		QuoteCoefficient: r.QuoteCoefficient,
 	}
 	switch {
 	case r.PendingConfig:
