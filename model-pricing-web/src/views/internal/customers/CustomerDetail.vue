@@ -1352,7 +1352,11 @@ function backToList() {
         </el-table-column>
         <el-table-column label="操作" width="170" fixed="right">
           <template #default="{ row }">
-            <el-button v-if="row.pending_config" link type="primary" @click="prepareConfigAccessFromRow(row)">配置资源</el-button>
+            <!-- 文案对齐原型：这一列对「待开通」的行叫「确认开通」。
+                 已取消的行不再给「确认开通」——本批次已收口，节点完成后再点必然报错，
+                 按 04 §82「一份已接受报价允许先后多次部分模型申请」，应走新的申请。 -->
+            <span v-if="row.onboarding_status === 'CANCELED'" class="hint">已取消，需重新申请</span>
+            <el-button v-else-if="row.pending_config" link type="primary" @click="prepareConfigAccessFromRow(row)">确认开通</el-button>
             <template v-else>
               <el-button v-if="canDisableRow(row)" link type="danger" @click="openRowService(row, 'disable')">禁用模型</el-button>
               <el-button v-if="canRestoreRow(row)" link type="primary" @click="openRowService(row, 'restore')">启用模型</el-button>
