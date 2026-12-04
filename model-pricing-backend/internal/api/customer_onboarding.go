@@ -229,6 +229,9 @@ type completeNodeBody struct {
 	// F12Reference：可选的外部凭据（合同号 / F12 记录号），原样写进审计。
 	// 客户侧不走 F12 就绪校验，所以凭据由办理人手填以提高可追溯性。
 	F12Reference string `json:"f12_reference"`
+	// ModelIDs：本次确认开通的模型。空 = 整批开通；
+	// 非空 = 只开通这些，其余按「取消办理」处理（15-ux §79）。
+	ModelIDs []int64 `json:"model_ids"`
 }
 
 // CompleteCustomerNode 完成开通节点（M8:E + 幂等）。

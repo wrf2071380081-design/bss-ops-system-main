@@ -262,6 +262,8 @@ export interface StartOnboardingPayload {
 export interface CompleteNodePayload {
   /** 必填：CONTRACT 节点是「合同与授信已归档」的确认依据，CONFIG 是资源配置说明。 */
   reason: string;
+  /** 本次确认开通的模型（标准模型 id）。空 = 整批；非空时未列出者按取消办理。 */
+  model_ids?: number[];
   /** 可选：合同号 / F12 记录号，落审计。 */
   f12_reference?: string;
 }

@@ -148,6 +148,10 @@ type CompleteNodeInput struct {
 	F12Reference string `json:"f12_reference"`
 	Operator     int64  `json:"-"`
 	Request      string `json:"-"`
+	// ModelIDs 是本次确认开通的模型（标准模型 id）。为空表示整批开通（历史行为）；
+	// 非空时，未列出的模型按「取消办理」处理并记录原因——
+	// 依据 15-ux §79「取消只针对未开通模型并留原因」。
+	ModelIDs []int64 `json:"model_ids"`
 }
 
 // OnboardingNode 是节点投影。
@@ -204,6 +208,8 @@ type CompleteConfigRecord struct {
 	OperatorID int64
 	RequestID  string
 	Reason     string
+	// ModelIDs 为空 = 整批开通；非空 = 只开通这些，其余标记取消。
+	ModelIDs []int64
 }
 
 // CompleteContractRecord 是 CONTRACT 节点完成的落库参数。
@@ -501,6 +507,7 @@ func (s *OnboardingService) CompleteNode(ctx context.Context, in CompleteNodeInp
 		}
 		return s.store.CompleteConfig(ctx, CompleteConfigRecord{
 			FlowID: node.FlowID, OperatorID: in.Operator, RequestID: in.Request, Reason: reason,
+			ModelIDs: in.ModelIDs,
 		})
 	case OnboardingNodeContract:
 		if node.NodeStatus != OnboardingNodeInProgress {

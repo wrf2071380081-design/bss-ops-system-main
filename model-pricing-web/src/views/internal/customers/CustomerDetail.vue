@@ -691,6 +691,8 @@ async function submitComplete() {
     const next = await customerDetailApi.completeNode(completeNode.value.id, {
       reason: completeReason.value.trim(),
       f12_reference: completeReference.value.trim() || undefined,
+      // CONFIG 节点传本次勾选：未勾选的模型按「取消办理」处理并写取消原因。
+      ...(completeNode.value.key === "CONFIG" ? { model_ids: [...completeModelIDs.value] } : {}),
     });
     flow.value = next;
     completeVisible.value = false;

@@ -463,7 +463,26 @@ SELECT standard_model_id, resource_id FROM %s WHERE flow_id = $1 ORDER BY id`,
 		quoteID := flowQuoteID.Int64
 		quoteRef = &quoteID
 	}
+	// 本次确认的范围：ModelIDs 为空视为整批（历史行为）；非空时未列出的按取消处理。
+	selected := make(map[int64]bool, len(in.ModelIDs))
+	for _, id := range in.ModelIDs {
+		if id > 0 {
+			selected[id] = true
+		}
+	}
+	partial := len(selected) > 0
+	opened, canceled := 0, 0
 	for _, m := range models {
+		if partial && !selected[m.standardModelID] {
+			// 取消只针对未开通模型，并留原因（15-ux §79）。
+			if _, err := tx.ExecContext(ctx, fmt.Sprintf(`
+UPDATE %s SET status = 'CANCELED', cancel_reason = $3 WHERE flow_id = $1 AND standard_model_id = $2 AND status = 'PENDING'`,
+				s.table("customer_onboarding_model")), in.FlowID, m.standardModelID, in.Reason); err != nil {
+				return nil, mapOnboardingError(err)
+			}
+			canceled++
+			continue
+		}
 		if _, err := s.links.createLinkWith(ctx, tx, customer.CreateLinkRecord{
 			CustomerProfileID: ownerID,
 			StandardModelID:   m.standardModelID,
@@ -477,6 +496,26 @@ SELECT standard_model_id, resource_id FROM %s WHERE flow_id = $1 ORDER BY id`,
 		}); err != nil {
 			return nil, err // 已经是领域错误（ErrLinkDuplicateResource 等），整批回滚
 		}
+		if _, err := tx.ExecContext(ctx, fmt.Sprintf(`
+UPDATE %s SET status = 'OPENED' WHERE flow_id = $1 AND standard_model_id = $2 AND status <> 'CANCELED'`,
+			s.table("customer_onboarding_model")), in.FlowID, m.standardModelID); err != nil {
+			return nil, mapOnboardingError(err)
+		}
+		opened++
+	}
+	// 全取消不等于全成功（06-state §127）：一个都没开通时把流程按取消收口，不写 COMPLETED。
+	if opened == 0 && canceled > 0 {
+		if _, err := tx.ExecContext(ctx, fmt.Sprintf(`
+UPDATE %s SET status = 'CANCELED', completed_at = $2, note = $3 WHERE id = $1`,
+			s.table("onboarding_node")), nodeID, time.Now().UTC(), in.Reason); err != nil {
+			return nil, mapOnboardingError(err)
+		}
+		if _, err := tx.ExecContext(ctx, fmt.Sprintf(`
+UPDATE %s SET status = 'CANCELED', current_node = NULL, updated_at = $2 WHERE id = $1`,
+			s.table("onboarding_flow")), in.FlowID, time.Now().UTC()); err != nil {
+			return nil, mapOnboardingError(err)
+		}
+		return s.GetFlow(ctx, ownerID)
 	}
 
 	if _, err := tx.ExecContext(ctx, fmt.Sprintf(`
