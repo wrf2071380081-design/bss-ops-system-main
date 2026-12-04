@@ -246,7 +246,7 @@ onBeforeUnmount(() => { active = false; detailRequest?.abort(); historyRequest?.
         </el-descriptions>
 
         <h4 class="detail-title">官方计费</h4>
-        <p v-if="!current?.price_items?.length" class="unknown">暂无计费资料</p>
+        <p v-if="!current?.price_items?.length" class="unknown">官方计费待补充</p>
         <div v-else class="detail-price">
           <p v-for="group in detailPriceGroups" :key="group.key" class="spec-line">
             <span v-if="group.condition" class="price-condition">{{ group.condition }}：</span>{{ group.lines.join(' / ') }}
