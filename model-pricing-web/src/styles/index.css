@@ -228,3 +228,15 @@ body {
   color: #17171f;
   max-width: 152px;
 }
+
+/* 标准模型只读详情（对齐原型分区标题） */
+.model-detail .detail-title {
+  margin: 18px 0 8px;
+  font-size: 15px;
+  font-weight: 700;
+  color: #17171f;
+  border-bottom: 1px solid #eef0f4;
+  padding-bottom: 6px;
+}
+.model-detail .detail-title:first-child { margin-top: 0; }
+.model-detail .detail-price .spec-line { margin: 4px 0; }
