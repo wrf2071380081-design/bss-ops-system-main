@@ -188,5 +188,6 @@ export const customerQuotesApi = {
       newVersionNo: data.new_version_no, unchanged: data.unchanged, status: data.status,
       changedItems: data.changed_items.map(item => ({ skuId: responseId(item.sku_id), oldFloorPrice: item.old_floor_price, newFloorPrice: item.new_floor_price })) }));
   },
-  exportXlsx: (id: string) => apiFileRequest({ url: `${basePath}/${requestId(id)}/export`, method: "GET", params: { format: "xlsx" } }),
+  exportXlsx: (id: string, format: "xlsx" | "detail" = "xlsx") =>
+    apiFileRequest({ url: `${basePath}/${requestId(id)}/export`, method: "GET", params: { format } }),
 };

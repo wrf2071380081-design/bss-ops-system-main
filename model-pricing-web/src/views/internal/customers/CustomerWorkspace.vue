@@ -787,14 +787,14 @@ function openDuplicateArchive(candidate: SubjectConflict) {
 const severeVisible = ref(false);
 const severeRows = ref<Array<{ modelName: string; margin: number }>>([]);
 let severeNext: null | (() => void) = null;
-function requestSave(exportAfter: boolean, submitAfter = false) {
+function requestSave(exportAfter: boolean, submitAfter = false, exportFormat: "xlsx" | "detail" = "xlsx") {
   // 先做基础校验：客户没选、系数没填这类硬问题不该被"严重报价提示"挡在前面。
   const invalid = validateBeforeSubmit();
   if (invalid) { ElMessage.error(invalid); return; }
   const risky = severeLines();
   if (risky.length) {
     severeRows.value = risky;
-    severeNext = () => void saveDraft(exportAfter, submitAfter);
+    severeNext = () => void saveDraft(exportAfter, submitAfter, exportFormat);
     severeVisible.value = true;
     return;
   }
@@ -807,7 +807,7 @@ function acknowledgeSevere() {
   severeVisible.value = false;
   action?.();
 }
-async function saveDraft(exportAfter: boolean, submitAfter = false) {
+async function saveDraft(exportAfter: boolean, submitAfter = false, exportFormat: "xlsx" | "detail" = "xlsx") {
   const invalid = validateBeforeSubmit();
   if (invalid) { ElMessage.error(invalid); return; }
   if (submitting.value) return;
@@ -1474,6 +1474,7 @@ onMounted(async () => {
             <div class="foot-actions">
               <el-button :loading="submitting" :disabled="!canQuote" @click="requestSave(false)">保存报价</el-button>
               <el-button :loading="submitting" :disabled="!canQuote" @click="requestSave(true)">导出报价单</el-button>
+              <el-button :loading="submitting" :disabled="!canQuote" @click="requestSave(true, false, 'detail')">导出报价详单</el-button>
             </div>
           </div>
         </div>

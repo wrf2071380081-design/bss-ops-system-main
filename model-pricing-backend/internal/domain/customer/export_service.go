@@ -82,7 +82,8 @@ type ExportStore interface {
 // scope 是当前操作员的数据域（红线 7）。越域一律 ErrCustomerOutOfScope（→403），
 // 不得因"只是读"而放行——导出文件含对外报价，属越权读。
 func (s *ExportService) GenerateXLSX(ctx context.Context, scope OwnerScope, quoteID int64, format string) ([]byte, error) {
-	if format != "xlsx" {
+	// xlsx = 对外报价单（两列，产品口径）；detail = 报价详单（逐计费项单价）。
+	if format != "xlsx" && format != "detail" {
 		return nil, ErrExportFormatUnsupported
 	}
 	quote, err := s.store.LoadQuote(ctx, quoteID)
@@ -105,6 +106,9 @@ func (s *ExportService) GenerateXLSX(ctx context.Context, scope OwnerScope, quot
 	items, err := s.store.LoadQuoteItemsDetail(ctx, quoteID)
 	if err != nil {
 		return nil, fmt.Errorf("load items: %w", err)
+	}
+	if format == "detail" {
+		return s.renderDetailXLSX(items)
 	}
 	return s.renderXLSX(items)
 }
@@ -158,6 +162,63 @@ func (s *ExportService) renderXLSX(items []QuoteItemDetail) ([]byte, error) {
 		return nil, fmt.Errorf("write xlsx: %w", err)
 	}
 	return buf.Bytes(), nil
+}
+
+// renderDetailXLSX 渲染「报价详单」：保留逐计费项单价。
+//
+// 对外报价单（renderXLSX）刻意只有「模型名 / 对外报价」两列，
+// 客户反馈过于简略时用这份详单补充——两个文件并存，不改原口径。
+func (s *ExportService) renderDetailXLSX(items []QuoteItemDetail) ([]byte, error) {
+	f := excelize.NewFile()
+	defer func() { _ = f.Close() }()
+	sheet := "报价详单"
+	if err := f.SetSheetName(f.GetSheetName(0), sheet); err != nil {
+		return nil, fmt.Errorf("rename sheet: %w", err)
+	}
+	headers := []string{"模型", "供应商", "上架平台", "计费项", "币种", "单价", "报价系数", "官方价"}
+	for i, h := range headers {
+		cell, _ := excelize.CoordinatesToCellName(i+1, 1)
+		_ = f.SetCellValue(sheet, cell, h)
+		_ = f.SetColWidth(sheet, string(rune('A'+i)), string(rune('A'+i)), 18)
+	}
+	row := 2
+	for _, it := range items {
+		region := "国内"
+		if it.Region == "OVERSEAS" {
+			region = "海外"
+		}
+		values := []string{
+			it.ModelName, it.SupplierName, region, priceItemLabelForKey(it.PriceItemKey),
+			it.Currency, it.UnitPrice.String(), it.QuotationCoefficient, it.OfficialAmount,
+		}
+		for i, v := range values {
+			cell, _ := excelize.CoordinatesToCellName(i+1, row)
+			_ = f.SetCellValue(sheet, cell, v)
+		}
+		row++
+	}
+	var buf bytes.Buffer
+	if err := f.Write(&buf); err != nil {
+		return nil, fmt.Errorf("write xlsx: %w", err)
+	}
+	return buf.Bytes(), nil
+}
+
+// priceItemLabelForKey 把内部价项键转成可读名称（与前端 priceItemLabel 同口径）。
+func priceItemLabelForKey(key string) string {
+	switch {
+	case strings.HasPrefix(key, "prompt_cache_hit"):
+		return "缓存命中输入"
+	case strings.HasPrefix(key, "prompt_cache_miss"):
+		return "缓存未命中输入"
+	case strings.HasPrefix(key, "cache_write"):
+		return "缓存写入"
+	case strings.HasPrefix(key, "completion"):
+		return "输出"
+	case strings.HasPrefix(key, "prompt"):
+		return "输入"
+	}
+	return key
 }
 
 // groupQuotationLines 把明细折成两张表的行：一个模型一行、只留对外报价系数。
