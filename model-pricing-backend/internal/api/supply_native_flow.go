@@ -438,17 +438,21 @@ func RegisterNativeSupplyFlowRoutes(internal *gin.RouterGroup, runtime *SupplyCh
 			supplyHTTPError(c, err)
 			return
 		}
-		// UAT-008：技术 + 商务办理人都是必填（规则 14「缺任一不得写入审批决定」）。
-		// 之前缺商务办理人会一路走到领域层报 ErrForbidden，前端看到「无权执行此操作」，
-		// 把「你少填了一个人」错报成「你没权限」。
-		if strings.TrimSpace(body.Contract) == "" {
-			response.Error(c, apperr.New(apperr.ErrInvalidParams.Code, "请指定商务办理人（contract_assignee_id）", 400))
-			return
-		}
-		contract, err := planPositiveID(body.Contract)
-		if err != nil {
-			supplyHTTPError(c, err)
-			return
+		// 商务办理人：**只有本次确实需要办商务时**才必填。
+		//
+		// 产品《供应商申报相关规则解释》§3：合同授信按供应商主体及实际适用范围共享，
+		// 已有有效且适用的商务条件直接复用、不重复创建商务待办。
+		// 所以已办过商务的供应商再次申报时不该被强制指派商务办理人
+		// （2026-12-04：中国东信第二次申报被拦在「请指定商务办理人」）。
+		// 是否真的需要商务，由下游按「该主体是否已有完成的 CONTRACT」判断；
+		// 这里不再做无条件前置校验。
+		var contract uint64
+		if strings.TrimSpace(body.Contract) != "" {
+			contract, err = planPositiveID(body.Contract)
+			if err != nil {
+				supplyHTTPError(c, err)
+				return
+			}
 		}
 		meta, err := supplyWriteMetaOptional(c, body.Reason, "领导审批")
 		if err != nil {
