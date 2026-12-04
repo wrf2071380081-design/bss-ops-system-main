@@ -10,6 +10,8 @@
 package testplatform
 
 import (
+	tpdomain "model_bss/internal/domain/testplatform"
+
 	"bytes"
 	"context"
 	"encoding/json"
@@ -160,7 +162,10 @@ func (c *Client) do(ctx context.Context, method, path string, body []byte, idemp
 	}
 	resp, err := c.http.Do(req)
 	if err != nil {
-		return err
+		// 传输层错误统一成 ErrUnreachable：否则上层 writeTestStartError 认不出来，
+		// 落到 default → 500「系统错误」，用户只看到「系统错误」，
+		// 而真实原因是地址不通/握手失败（2026-12-04 公网平台 443 未就绪时就是这样）。
+		return fmt.Errorf("%w: %v", tpdomain.ErrUnreachable, err)
 	}
 	defer func() { _ = resp.Body.Close() }()
 
