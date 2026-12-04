@@ -359,6 +359,10 @@ def build_models(grouped):
         checked = str(head.get("目录更新时间（北京时间）") or "").strip()
         checked_at = checked[:10] if checked and checked != "None" else None
 
+        # 沙箱测试条目（test11 / test-555 / reanker-test 等）一律不入库
+        if official_id.lower().startswith("test/") or "test" in official_id.lower():
+            continue
+
         models.append({
             "company": company, "model_type": model_type, "name": name,
             "official_id": official_id,
@@ -402,8 +406,12 @@ def emit_sql(models):
             "company": m["company"], "model_type": m["model_type"], "name": m["name"],
             "official_id": m["official_id"],
             "input_modalities": m["input_modalities"], "output_modalities": m["output_modalities"],
-            "capacity": m["capacity"], "abilities": m["abilities"], "price_items": m["price_items"],
-            "api_access": m["api_access"], "lifecycle": m["lifecycle"], "sources": m["sources"],
+            # 空列表必须写成 null：Go 侧对该字段的规范形式是 nil，
+            # 写成 [] 会让 reflect.DeepEqual(读出的数据, 规范化数据) 为 false，整行降级。
+            "capacity": m["capacity"] or None, "abilities": m["abilities"] or None,
+            "price_items": m["price_items"] or None,
+            "api_access": m["api_access"] or None, "lifecycle": m["lifecycle"] or None,
+            "sources": m["sources"] or None,
             "checked_at": m["checked_at"],
         }
         # 快照里的 model.id 必须等于 standard_model.id（读适配器校验），所以用 SQL 侧的真实 id 构造
@@ -414,7 +422,7 @@ def emit_sql(models):
             #   id / revision / version_no / verify_status / maintainer_id / status /
             #   created_at / updated_at / checked_by / data
             "SELECT m.id,1,jsonb_build_object('model', jsonb_build_object("
-            "'id', m.id::text, 'revision', 1, 'version_no', 1, 'verify_status', 'INCOMPLETE', "
+            "'id', m.id::text, 'revision', 1, 'version_no', 1, 'verify_status', 'UNVERIFIED', "
             "'maintainer_id', '1', 'status', m.status, 'checked_by', '', "
             "'created_at', to_jsonb(m.created_at), 'updated_at', to_jsonb(m.updated_at), "
             "'data', " + sql_str(data_json) + "::jsonb)),'',"
@@ -543,6 +551,9 @@ def main():
     ap.add_argument("--emit-json")
     ap.add_argument("--apply", action="store_true")
     ap.add_argument("--apply-api", action="store_true", help="走应用写接口逐个创建（推荐）")
+    ap.add_argument("--apply-update", action="store_true",
+                    help="走应用写接口逐个【更新】已存在模型：不删除、不动 resource 引用，"
+                         "由系统生成新版本快照，是修复存量快照不合契约的唯一安全路径")
     ap.add_argument("--base-url", default="http://127.0.0.1:8080")
     ap.add_argument("--login-id", default="smoke_admin")
     ap.add_argument("--password", default="1234")
@@ -586,6 +597,83 @@ def main():
         Path(args.emit_json).write_text(json.dumps(payload, ensure_ascii=False, indent=1), encoding="utf-8")
         print(f"JSON 已写出: {args.emit_json}（{len(payload)} 个模型）")
 
+    if args.apply_update:
+        import urllib.request
+
+        base = args.base_url.rstrip("/")
+
+        def call(method, url, payload=None, token=None, key=None):
+            data = None if payload is None else json.dumps(payload, ensure_ascii=False).encode("utf-8")
+            req = urllib.request.Request(url, data=data, method=method)
+            req.add_header("Content-Type", "application/json")
+            if token:
+                req.add_header("Authorization", "Bearer " + token)
+            if key:
+                req.add_header("Idempotency-Key", key)
+            try:
+                with urllib.request.urlopen(req, timeout=30) as resp:
+                    return resp.status, json.loads(resp.read().decode())
+            except urllib.error.HTTPError as e:
+                return e.code, json.loads(e.read().decode() or "{}")
+
+        status, body = call("POST", base + "/api/internal/auth/login",
+                            {"login_id": args.login_id, "password": args.password})
+        token = (body.get("data") or {}).get("token")
+        if not token:
+            print("登录失败", body)
+            return 1
+
+        # 分页拉全量（验证过：size=200 可用，total 决定页数）
+        existing = {}
+        page = 1
+        while True:
+            status, body = call("GET", f"{base}/api/internal/standard-models?page={page}&size=100", token=token)
+            if page == 1:
+                print(f"[诊断] GET status={status} body={str(body)[:200]}")
+            data = body.get("data") or {}
+            batch = data.get("list") or []
+            for row in batch:
+                oid = (row.get("official_id") or "").strip()
+                name = (row.get("name") or "").strip()
+                if oid:
+                    existing[oid] = row
+                if name:
+                    existing.setdefault("name:" + name, row)
+            total = int(data.get("total") or 0)
+            if not batch or page * 100 >= total:
+                break
+            page += 1
+        print(f"[诊断] 库内可匹配条目 {len(existing)}（total={total}）")
+
+        ok = fail = skipped = 0
+        reason = "按《平台标准模型目录》重存，修正历史快照"
+        for idx, m in enumerate(models, 1):
+            row = existing.get(m["official_id"]) or existing.get("name:" + m["name"])
+            if not row:
+                skipped += 1
+                if skipped <= 3:
+                    print(f"  [跳过] {m['official_id']} 库里没有")
+                continue
+            payload = {k: m[k] for k in ("company", "model_type", "name", "official_id",
+                                         "input_modalities", "output_modalities", "capacity",
+                                         "abilities", "price_items", "api_access", "lifecycle",
+                                         "sources", "checked_at")}
+            # 列表对降级行返回 revision=0，真实值在快照里（本批导入都是 1）。
+            # 0 会被校验拒绝，所以为 0 时回落到 1。
+            revision = str(row.get("revision") or "0")
+            payload["expected_revision"] = revision if revision not in ("0", "") else "1"
+            payload["reason"] = reason
+            status, resp = call("PUT", f"{base}/api/internal/standard-models/{row['id']}/manual-completion",
+                                payload, token, str(uuid.uuid4()))
+            if status == 200:
+                ok += 1
+            else:
+                fail += 1
+                if fail <= 5:
+                    print(f"  失败 {m['name']}: HTTP {status} {str(resp)[:200]}")
+        print(f"更新完成：成功 {ok} / 失败 {fail} / 跳过 {skipped}")
+        return 0
+
     if args.apply_api:
         # 走产品自己的写接口创建：应用会生成正确的 standard_model 行与
         # standard_model_version 快照（含 maintainer_id/status/时间等字段），
@@ -610,10 +698,12 @@ def main():
                 "reason": "导入 2026-12-01 平台标准模型目录与各档售价",
             }
             req = urllib.request.Request(
-                base + "/api/internal/standard-models",
+                # 用「手动补全」端点：它接受不完整/未核验的资料，适合批量导入；
+                # /standard-models 走 create，对资料完整性要求更高（2026-12-04）。
+                base + "/api/internal/standard-models/manual-completion",
                 data=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
                 headers={"Content-Type": "application/json", "Authorization": "Bearer " + token,
-                         "Idempotency-Key": f"import-model-{idx:04d}"})
+                         "Idempotency-Key": str(uuid.uuid4())})
             try:
                 urllib.request.urlopen(req)
                 ok += 1
