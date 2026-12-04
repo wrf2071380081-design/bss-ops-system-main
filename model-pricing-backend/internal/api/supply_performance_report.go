@@ -83,7 +83,10 @@ func (h *performanceReportLinkHandler) link(c *gin.Context) {
 		writePerformanceReportError(c, err)
 		return
 	}
-	url := strings.TrimRight(h.platformBaseURL, "/") + "/test-jobs/" + jobID
+	// 平台详情页路由是 /jobs/{job_id}（实测 j_20261204_101427_e5fde6：
+	// http://10.19.218.33:18080/jobs/j_20261204_101427_e5fde6）。
+	// 之前拼的是 /test-jobs/（那是 API 路径），所以点进去只能落到平台首页。
+	url := strings.TrimRight(h.platformBaseURL, "/") + "/jobs/" + jobID
 	response := gin.H{"external_job_id": jobID, "url": url}
 	c.JSON(http.StatusOK, gin.H{"code": 0, "message": "ok", "data": response})
 }
