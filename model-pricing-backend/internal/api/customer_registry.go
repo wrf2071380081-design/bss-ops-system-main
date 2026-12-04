@@ -83,6 +83,7 @@ type createCustomerBody struct {
 	Region      string `json:"region"`
 	// SubjectAttribute 新建必填（DOMESTIC/OVERSEAS）；region / settlement_currency 由后端派生。
 	SubjectAttribute     string `json:"subject_attribute"`
+	FirstRegion          string `json:"first_region"`
 	SettlementCurrency   string `json:"settlement_currency"`
 	TaxRate              string `json:"tax_rate"`
 	OwnerSalesOperatorID int64  `json:"owner_sales_operator_id"`
@@ -128,6 +129,7 @@ func (h *CustomerRegistryHandler) CreateCustomer(c *gin.Context) {
 		USCC:                 body.USCC,
 		Region:               body.Region,
 		SubjectAttribute:     body.SubjectAttribute,
+		FirstRegion:          body.FirstRegion,
 		SettlementCurrency:   body.SettlementCurrency,
 		TaxRate:              body.TaxRate,
 		OwnerSalesOperatorID: body.OwnerSalesOperatorID,
