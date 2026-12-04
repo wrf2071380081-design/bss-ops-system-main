@@ -224,6 +224,15 @@ onBeforeUnmount(() => { active = false; detailRequest?.abort(); historyRequest?.
         <el-form-item label="API、限流与访问条件" class="full"><el-input v-model="notes.api" type="textarea" :rows="3" /></el-form-item>
         <el-form-item label="发布日期、版本与生命周期" class="full"><el-input v-model="notes.lifecycle" type="textarea" :rows="3" /></el-form-item>
         <el-form-item label="官方价格与计费条件" class="full"><StandardPriceEditor ref="priceEditor" v-model="draft.price_items" :disabled="blocked" :model-type="draft.model_type" :show-extras="false" /></el-form-item>
+        <!-- 有效商业计价依据：产品 01 §17/§52/§54 明确要求「独立商业基准」，
+             与官方计费分开（官方资料更新不直接生效商业价）。当前尚未建基准表，
+             先按原型形态占位，显示「暂无」，不编造数据。 -->
+        <el-form-item label="有效商业计价依据" class="full">
+          <div class="commercial-basis">
+            <p class="unknown">暂无商业计价依据</p>
+            <p class="muted">官方计费是外部事实；商业基准需内部核对后单独确认，官方更新不会自动改写。</p>
+          </div>
+        </el-form-item>
         <el-form-item label="原厂官方资料 URL" class="full"><el-input v-model="sourceURL" placeholder="https:// 原厂官网或原厂模型卡" /></el-form-item>
         <el-form-item label="核验日期"><input v-model="draft.checked_at" class="verification-date" type="date" :max="shanghaiToday()" :disabled="blocked" aria-label="核验日期" /></el-form-item>
       </el-form>
