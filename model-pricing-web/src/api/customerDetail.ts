@@ -230,6 +230,8 @@ export interface CreateCustomerPayload {
   uscc?: string;
   /** 商务主体属性：必选。region / settlement_currency 由后端派生，前端送一致值即可。 */
   subject_attribute: "DOMESTIC" | "OVERSEAS";
+  /** 首次业务区域：客户第一次接触/落地区域。一次性事实，与主体属性语义不同。 */
+  first_region?: "CN" | "OVERSEAS";
   region: string;
   settlement_currency: string;
   /** 字符串小数（如 "0.06"）；不要传 number。 */

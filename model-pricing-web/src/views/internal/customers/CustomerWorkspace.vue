@@ -663,6 +663,8 @@ const creatingCustomer = ref(false);
 const customerFormError = ref("");
 const customerForm = reactive({
   legalName: "",
+  /** 首次业务区域：客户第一次接触/落地区域，一次性事实，与主体属性语义不同。 */
+  firstRegion: "" as "" | "CN" | "OVERSEAS",
   subjectAttribute: "" as "" | "DOMESTIC" | "OVERSEAS",
   contactName: "",
   remark: "",
@@ -697,6 +699,7 @@ async function submitCreateCustomer() {
       legal_name: legalName,
       subject_type: "COMPANY",
       subject_attribute: attribute,
+      first_region: customerForm.firstRegion as "CN" | "OVERSEAS",
       region: attribute === "OVERSEAS" ? "OVERSEAS" : "CN",
       settlement_currency: attribute === "OVERSEAS" ? "USD" : "CNY",
       owner_sales_operator_id: Number(operatorId),
@@ -1728,12 +1731,19 @@ onMounted(async () => {
         <el-form-item label="客户名称" required>
           <el-input v-model="customerForm.legalName" maxlength="128" placeholder="填写客户名称" />
         </el-form-item>
+        <el-form-item label="首次业务区域" required>
+          <el-select v-model="customerForm.firstRegion" placeholder="请选择" style="width: 100%">
+            <el-option value="CN" label="国内" />
+            <el-option value="OVERSEAS" label="海外" />
+          </el-select>
+          <small class="muted">客户第一次接触/落地所在区域。只记录这一次，之后主体属性变化不会改动它。</small>
+        </el-form-item>
         <el-form-item label="商务主体属性" required>
           <el-select v-model="customerForm.subjectAttribute" placeholder="请选择（不预选）" style="width: 100%">
             <el-option value="DOMESTIC" label="国内主体" />
             <el-option value="OVERSEAS" label="海外主体" />
           </el-select>
-          <small class="muted">首次业务区域与结算币种由主体属性派生：国内主体＝国内 / CNY，海外主体＝海外 / USD。</small>
+          <small class="muted">当前商务身份，决定结算币种与税率：国内主体＝CNY / 6%，海外主体＝USD / 0%。与首次业务区域是两件事。</small>
         </el-form-item>
         <el-form-item label="联系人">
           <el-input v-model="customerForm.contactName" maxlength="64" placeholder="选填" />
