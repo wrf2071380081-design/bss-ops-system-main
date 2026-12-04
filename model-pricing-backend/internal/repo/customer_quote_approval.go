@@ -901,17 +901,29 @@ func (r *CustomerSpecialRepo) StaffCanApproveCustomerQuote(ctx context.Context, 
 // 后者全库没有更新路径（只在建客户时写默认值，见 customer_workspace.go 的口径注释），
 // 读它等于永远「待记录」→ 永远强制选商务办理人，和客户列表显示的合同状态也对不上。
 func (r *CustomerSpecialRepo) CustomerNeedsBusiness(ctx context.Context, quoteID int64) (bool, error) {
+	// 2026-12-04 修正事实源：改用**资料归档状态**判断，而不是开通流程节点。
+	//
+	// 原实现要求该客户存在一条 CUSTOMER 流程且 CONTRACT 节点已 COMPLETED。
+	// 但客户第一次报价时还没走过开通流程（流程是审批通过后才建的），
+	// 于是永远 needsBusiness=true —— 用户明明已经上传并归档了合同，
+	// 仍被要求指派商务办理人，形成死循环。
+	//
+	// 产品语义是「合同授信资料已归档即复用既有商务条件」（04 §67：归档≠商务完成，
+	// 但归档后不再重复建商务待办）。所以看 contract.status='ARCHIVED' 与授信是否存在。
+	// 历史数据里若走完过开通流程（CONTRACT 完成），同样视为已具备商务条件。
 	const query = `
 		SELECT CASE
+		         WHEN (
+		           EXISTS (SELECT 1 FROM contract c
+		                    WHERE c.subject_type = 'CUSTOMER' AND c.subject_id = q.customer_id
+		                      AND c.status = 'ARCHIVED')
+		           AND EXISTS (SELECT 1 FROM credit_line l
+		                        WHERE l.subject_type = 'CUSTOMER' AND l.subject_id = q.customer_id)
+		         ) THEN FALSE
 		         WHEN EXISTS (
 		           SELECT 1 FROM onboarding_flow f
 		             JOIN onboarding_node n ON n.flow_id = f.id AND n.node_key = 'CONTRACT' AND n.enabled
 		            WHERE f.kind = 'CUSTOMER' AND f.owner_id = q.customer_id AND n.status = 'COMPLETED'
-		         ) AND NOT EXISTS (
-		           SELECT 1 FROM onboarding_flow f2
-		             JOIN onboarding_node n2 ON n2.flow_id = f2.id AND n2.node_key = 'CONTRACT' AND n2.enabled
-		            WHERE f2.kind = 'CUSTOMER' AND f2.owner_id = q.customer_id
-		              AND n2.status IN ('IN_PROGRESS', 'WAITING_PREDECESSOR')
 		         ) THEN FALSE
 		         ELSE TRUE
 		       END
