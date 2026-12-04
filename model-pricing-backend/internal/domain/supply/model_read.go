@@ -32,6 +32,11 @@ type ModelFailure struct {
 	Status    string
 	UpdatedAt time.Time
 	Reason    string
+	// OfficialID / Sources 是平面列上的可信展示字段：它们不依赖快照解析，
+	// 即使整行因契约不一致被降级，也应当把「官方来源」链接带给用户
+	// （2026-12-04：降级行来源全空，用户看不到可跳转的官方文档）。
+	OfficialID string
+	Sources    []Source
 }
 
 // ModelEntry 是列表里的一行：要么是完整模型，要么是读不出来的占位（两者必居其一）。

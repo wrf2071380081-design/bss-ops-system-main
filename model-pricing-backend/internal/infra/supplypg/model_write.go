@@ -181,10 +181,19 @@ func (raw rawModelRow) entry() supply.ModelEntry {
 	if err == nil {
 		return supply.ModelEntry{Model: m}
 	}
-	return supply.ModelEntry{Failure: &supply.ModelFailure{
+	failure := &supply.ModelFailure{
 		ID: raw.id, Name: raw.row.Name, Company: raw.row.Company, ModelType: raw.row.ModelType,
 		Status: raw.status, UpdatedAt: raw.updatedAt, Reason: err.Error(),
-	}}
+		OfficialID: raw.row.OfficialID,
+	}
+	// 来源是平面列上的 JSONB，与快照无关：降级也带出去，保证官方文档可跳转。
+	if len(raw.row.Sources) > 0 {
+		var sources []supply.Source
+		if json.Unmarshal(raw.row.Sources, &sources) == nil {
+			failure.Sources = sources
+		}
+	}
+	return supply.ModelEntry{Failure: failure}
 }
 
 // scanStandardModel 是严格版本：单条读取与写前加锁用它，一行不合格就是错误。

@@ -232,7 +232,9 @@ func supplyModelUnreadable(failure *supply.ModelFailure) supplyModelDTO {
 		status = "ACTIVE"
 	}
 	return supplyModelDTO{
-		ModelData:      supply.ModelData{Company: failure.Company, Name: failure.Name, ModelType: failure.ModelType},
+		// 平面列（官方 ID / 官方来源）在降级行上依然可信，照常下发，
+		// 否则「资料异常」的模型连官方文档链接都看不到（2026-12-04）。
+		ModelData:      supply.ModelData{Company: failure.Company, Name: failure.Name, ModelType: failure.ModelType, OfficialID: failure.OfficialID, Sources: failure.Sources},
 		ID:             failure.ID,
 		Status:         status,
 		VerifyStatus:   "INCOMPLETE",
