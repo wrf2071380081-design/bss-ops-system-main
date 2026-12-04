@@ -6,7 +6,6 @@ import { alertBoardApi } from '../../../api/alertBoard';
 import { createAlertBoardPreview } from '../../../mocks/alertBoardPreview';
 import type { AlertPage, AlertWindow, BoardAlert, BoardQuery, BoardResult } from '../../../domain/alertBoard';
 import AlertBoardDetail from './AlertBoardDetail.vue';
-import AlertBoardRecords from './AlertBoardRecords.vue';
 import AlertBoardOwners from './AlertBoardOwners.vue';
 import AlertBoardReceipts from './AlertBoardReceipts.vue';
 import ChannelAlertBoard from './ChannelAlertBoard.vue';
@@ -16,7 +15,6 @@ const preview = createAlertBoardPreview();
 const demo = ref(false);
 const ownersOpen = ref(false);
 const receiptsOpen = ref(false);
-const recordsOpen = ref(false);
 const toolsOpen = ref(false);
 const clock = ref(Date.now());
 const query = reactive<BoardQuery>({ kind: 'CHANNEL_ERROR', platform: '', severity: '', status: '', q: '', sort: '', ascending: false, pinned_cursor: '', other_cursor: '', resolved_cursor: '', size: 20 });
@@ -167,7 +165,6 @@ onBeforeUnmount(() => { disposed = true; sequence++; detailSequence++; clearTime
             <h2>看板工具</h2>
             <el-switch v-model="demo" active-text="示例数据" inactive-text="真实接口" :disabled="!!busy" />
             <div class="tool-actions">
-              <button :aria-expanded="recordsOpen" @click="recordsOpen = !recordsOpen; toolsOpen = false">BSS 档案查询</button>
               <button v-if="!demo" @click="ownersOpen = !ownersOpen; toolsOpen = false">用户运营归属</button>
               <button v-if="!demo" :aria-expanded="receiptsOpen" @click="receiptsOpen = !receiptsOpen; toolsOpen = false">告警接收记录</button>
             </div>
@@ -177,7 +174,6 @@ onBeforeUnmount(() => { disposed = true; sequence++; detailSequence++; clearTime
         </el-popover>
       </div>
     </header>
-    <AlertBoardRecords v-if="recordsOpen" />
     <AlertBoardOwners v-if="ownersOpen && !demo" />
     <AlertBoardReceipts v-if="receiptsOpen && !demo" @detail="id => openDetail({ id })" />
     <div class="board-panel channel-panel" :aria-busy="loading">
