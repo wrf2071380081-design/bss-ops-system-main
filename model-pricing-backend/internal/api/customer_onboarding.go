@@ -272,8 +272,11 @@ func (h *CustomerOnboardingHandler) CompleteCustomerNode(c *gin.Context) {
 		NodeID:       id,
 		Reason:       body.Reason,
 		F12Reference: body.F12Reference,
-		Operator:     op.StaffID,
-		Request:      requestIDOf(c),
+		// 之前这里漏传：body 解析到了 model_ids，却没往下传，
+		// 领域层永远收到空数组 → 按「整批开通」处理 → 取消勾选永远不生效。
+		ModelIDs: body.ModelIDs,
+		Operator: op.StaffID,
+		Request:  requestIDOf(c),
 	})
 	if err != nil {
 		response.Error(c, customerOnboardingErrToAppErr(err))
