@@ -50,14 +50,17 @@ export const supplierResourceActionsApi = {
       ...(payload.external_confirmed ? { external_confirmed: true } : {}),
       ...(payload.completion_note ? { completion_note: payload.completion_note.trim() } : {}),
     };
-    const result = await apiRequest<SupplierResourceActionResult[]>({
+    const body = await apiRequest<{ results?: SupplierResourceActionResult[] }>({
       method: "POST",
       url,
       data,
       keepServerMessage: true,
       idempotency: { scope: url, payload: data, lifecycle },
     });
-    if (!Array.isArray(result)) throw new Error("资源动作响应不符合约定，请刷新后重试。");
-    return result;
+    // 服务端返回的是 { results: [...] }（resourceBatchHandler），不是裸数组。
+    // 之前按数组断言，导致「登记接入」明明成功却报「响应不符合约定」。
+    const results = Array.isArray(body) ? body : body?.results;
+    if (!Array.isArray(results)) throw new Error("资源动作响应不符合约定，请刷新后重试。");
+    return results;
   },
 };
