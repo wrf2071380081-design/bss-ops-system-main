@@ -1336,30 +1336,8 @@ function backToList() {
             <div class="cell-sub">{{ row.official_id || "官方 ID 待补齐" }}</div>
           </template>
         </el-table-column>
-        <el-table-column label="模型公司" width="130" sortable :sort-by="sortByCompany">
-          <template #default="{ row }">{{ row.company || "待补齐" }}</template>
-        </el-table-column>
-        <el-table-column label="模型类型" width="100" sortable :sort-by="sortByType">
-          <template #default="{ row }">{{ modelTypeLabels[row.model_type] || "待补齐" }}</template>
-        </el-table-column>
         <el-table-column label="上架平台" width="110" sortable :sort-by="sortByRegion">
           <template #default="{ row }">{{ row.region === "OVERSEAS" ? "海外" : row.region === "CN" ? "国内" : "—" }}</template>
-        </el-table-column>
-        <!-- 原型这里是「客户报价系数」；我们按单价报价（没有系数口径），
-             所以给的是审批通过时的客户报价区间，不用编一个系数糊上去。 -->
-        <el-table-column label="客户报价" width="130">
-          <template #default="{ row }">
-            <span v-if="row.quote_price_min" class="mono">{{ quotePriceText(row) }}</span>
-            <span v-else class="hint">—</span>
-          </template>
-        </el-table-column>
-        <!-- 客户报价系数＝对外倍率（12-page §188：实际对外价＝官方价×系数，三位小数向上取整）。
-             采购系数是内部成本口径，不在这张客户视图里出现，避免「卖价买价混为一谈」。 -->
-        <el-table-column label="客户报价系数" width="130" sortable :sort-by="sortByCoefficient">
-          <template #default="{ row }">
-            <span v-if="row.quote_coefficient" class="mono">{{ quoteCoefficientText(row.quote_coefficient) }}</span>
-            <span v-else class="hint">—</span>
-          </template>
         </el-table-column>
         <!-- 模型状态：开通到哪一步（待开通/已开通/已取消）。服务开关是另一个维度，
              混用会让「已取消」的模型仍显示「服务中」。 -->
@@ -1370,29 +1348,18 @@ function backToList() {
             </el-tag>
           </template>
         </el-table-column>
-        <el-table-column label="服务状态" width="110">
+        <el-table-column label="模型公司" width="130" sortable :sort-by="sortByCompany">
+          <template #default="{ row }">{{ row.company || "待补齐" }}</template>
+        </el-table-column>
+        <el-table-column label="模型类型" width="100" sortable :sort-by="sortByType">
+          <template #default="{ row }">{{ modelTypeLabels[row.model_type] || "待补齐" }}</template>
+        </el-table-column>
+        <!-- 客户报价系数＝对外倍率（12-page §188：实际对外价＝官方价×系数，三位小数向上取整）。
+             采购系数是内部成本口径，不在这张客户视图里出现，避免「卖价买价混为一谈」。 -->
+        <el-table-column label="客户报价系数" width="130" sortable :sort-by="sortByCoefficient">
           <template #default="{ row }">
-            <el-tag size="small" :type="row.service_state === '服务中' ? 'success' : row.service_state === '已禁用' ? 'info' : 'warning'">
-              {{ row.service_state }}
-            </el-tag>
-          </template>
-        </el-table-column>
-        <el-table-column label="最近测试" width="160">
-          <template #default="{ row }">
-            <span v-if="latestTestText(row)" class="mono">{{ latestTestText(row) }}</span>
-            <span v-else class="hint">暂无记录</span>
-          </template>
-        </el-table-column>
-        <el-table-column label="有效可用资源数" width="140" align="right" sortable :sort-by="sortByAvailable">
-          <template #default="{ row }"><span class="mono">{{ row.available_count }}</span></template>
-        </el-table-column>
-        <el-table-column label="已绑定资源数" width="130" align="right" sortable :sort-by="sortByBound">
-          <template #default="{ row }"><span class="mono">{{ row.bound_count }}</span></template>
-        </el-table-column>
-        <el-table-column label="风险异常" min-width="200" sortable :sort-by="sortByRisk">
-          <template #default="{ row }">
-            <el-tag v-for="flag in row.risk_flags" :key="flag" size="small" type="danger" class="stack-tag">{{ flag }}</el-tag>
-            <span v-if="!row.risk_flags?.length" class="hint">—</span>
+            <span v-if="row.quote_coefficient" class="mono">{{ quoteCoefficientText(row.quote_coefficient) }}</span>
+            <span v-else class="hint">—</span>
           </template>
         </el-table-column>
         <el-table-column label="操作" width="170" fixed="right">
