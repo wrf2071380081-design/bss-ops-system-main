@@ -308,6 +308,22 @@ const addBlockedReason = computed(() => hasOpenOnboarding.value ? "请先在首�
 // 「合同与授信」办理上下文：从工作台待办点「详情」进来时带 ?contract_flow=<节点 id>。
 // 原型 20261104 的路径是 详情 → 本页「档案与办理」→ 页面底部「当前办理范围」→ 办理弹窗，
 // 这里就落在同一个位置；资料写入仍由办理弹窗的 flowContext 绑定到本批次。
+/**
+ * 本批次唯一适用的业务平台：取该供应商现有资源的部署节点。
+ *
+ * 依据 12-page §228「平台沿用原办理或原资料；存在多个已核对的适用平台时新增须明确选择」，
+ * 01 §4.2「主体属性 ≠ 业务平台 ≠ 资源部署节点」——所以默认取**部署节点**（资源 region），
+ * 不取主体属性。只有一个平台时上传资料直接锁定；多平台时交给用户选。
+ */
+const batchPlatform = computed<"CN" | "OVERSEAS" | "">(() => {
+  const set = new Set<string>();
+  for (const row of rows.value) {
+    const region = String((row as { region?: string }).region || "").toUpperCase();
+    if (region === "CN" || region === "OVERSEAS") set.add(region);
+  }
+  return set.size === 1 ? ([...set][0] as "CN" | "OVERSEAS") : "";
+});
+
 const contractFlowID = ref("");
 const contractFlow = ref<SubmissionFlowView>();
 const contractFlowLoading = ref(false), contractFlowError = ref("");
@@ -952,7 +968,7 @@ onBeforeUnmount(() => { active = false; stopMetricsPoll(); request?.abort(); pro
               <!-- 说明：这张表是供应商**档案级**的合同/授信历史，不是本批次办理记录。
                  本批次要在下方「当前办理范围」里新增，别在这里改历史。 -->
             <p class="muted" style="margin:0 0 8px;font-size:12px">以下是该供应商的历史合同与授信记录（档案）；本次申报的办理请在下方「当前办理范围」中新增。</p>
-            <div ref="f12Anchor"><F12SubjectPanel v-if="profile" subject-type="SUPPLIER" :subject-id="profile.id" :can-manage="profile.can_edit" :flow-context="contractFlowContext" :flow-can-manage="contractCanHandle" :currency="f12Currency" layout="merged" :add-blocked-reason="addBlockedReason" @changed="loadProfile" /></div>
+            <div ref="f12Anchor"><F12SubjectPanel v-if="profile" subject-type="SUPPLIER" :subject-id="profile.id" :can-manage="profile.can_edit" :flow-context="contractFlowContext" :flow-can-manage="contractCanHandle" :currency="f12Currency" :batch-platform="batchPlatform" layout="merged" :add-blocked-reason="addBlockedReason" @changed="loadProfile" /></div>
 
               <!-- 原型页脚的「未完成申请」：还在办理中的开通流程，可跳审批记录与操作流水。 -->
               <template v-if="hasOpenOnboarding">
@@ -984,6 +1000,7 @@ onBeforeUnmount(() => { active = false; stopMetricsPoll(); request?.abort(); pro
                   :flow-context="contractFlowContext"
                   :flow-can-manage="contractCanHandle"
                   :currency="f12Currency"
+                  :batch-platform="batchPlatform"
                   layout="merged"
                   @changed="loadContractFlow"
                 />

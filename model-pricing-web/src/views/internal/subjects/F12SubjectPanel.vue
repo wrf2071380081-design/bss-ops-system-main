@@ -10,7 +10,17 @@ import { ApiError } from "../../../domain/common";
 import { f12ErrorMessage } from "../../../domain/f12Errors";
 import { canManageF12Subject } from "../../../domain/f12Permissions";
 
-const props = defineProps<{ subjectType: F12SubjectType; subjectId: string; canManage: boolean; flowContext?: F12FlowWriteContext; flowCanManage?: boolean; layout?: "full" | "merged"; addBlockedReason?: string; currency?: string }>();
+const props = defineProps<{
+  subjectType: F12SubjectType; subjectId: string; canManage: boolean; flowContext?: F12FlowWriteContext;
+  flowCanManage?: boolean; layout?: "full" | "merged"; addBlockedReason?: string; currency?: string;
+  /**
+   * 本批次唯一适用的业务平台。由父组件按「该批次资源部署节点」算出：
+   * 只有一个平台时传入 → 新增资料默认使用且锁定；多平台时传空 → 下拉可选（必选）。
+   * 依据 12-page §228「平台沿用原办理或原资料；存在多个已核对的适用平台时新增须明确选择」，
+   * 以及 01 §4.2「主体属性 ≠ 业务平台 ≠ 资源部署节点」——默认取部署节点，不取主体属性。
+   */
+  batchPlatform?: F12Platform | "";
+}>();
 const emit = defineEmits<{ (event: "refresh-flow-context"): void; (event: "changed"): void; (event: "readiness-change", ready: boolean): void }>();
 // These flags only control the UI. Every write and attachment read is authorized again by the server.
 const canManage = computed(() => canManageF12Subject(props.canManage, Boolean(props.flowContext), props.flowCanManage));
@@ -180,7 +190,9 @@ function openCreateContract() {
   if (!canManage.value || saving.value || loading.value || error.value) return;
   contractError.value = ""; clearContractConflict();
   editingContract.value = null;
-  contractForm.amount = ""; contractForm.documentName = ""; contractForm.documentNo = ""; contractForm.reason = ""; contractForm.platforms = [];
+  contractForm.amount = ""; contractForm.documentName = ""; contractForm.documentNo = ""; contractForm.reason = "";
+  // 本批次只有一个平台时沿用并锁定（多个平台才需要明确选择）。
+  contractForm.platforms = props.batchPlatform ? [props.batchPlatform] : [];
   contractFile.value = null; uploadedContractFile.value = null;
   contractUploadLifecycle.value = newLifecycle("contract-attachment"); contractWriteLifecycle.value = newLifecycle("contract-create"); contractDialog.value = true;
 }
@@ -230,7 +242,8 @@ function onCreditFileChange(event: Event) {
 function openCreditDialog() {
   if (!canManage.value || saving.value || loading.value || error.value) return;
   creditError.value = ""; clearCreditConflict();
-  creditForm.amount = ""; creditForm.currency = currency.value; creditForm.documentName = ""; creditForm.documentNo = ""; creditForm.reason = ""; creditForm.platform = "";
+  creditForm.amount = ""; creditForm.currency = currency.value; creditForm.documentName = ""; creditForm.documentNo = ""; creditForm.reason = "";
+  creditForm.platform = props.batchPlatform || "";
   creditFile.value = null; uploadedCreditFile.value = null;
   creditUploadLifecycle.value = newLifecycle("credit-attachment"); creditWriteLifecycle.value = newLifecycle("credit-version"); creditDialog.value = true;
 }
@@ -703,7 +716,7 @@ onBeforeUnmount(() => { ++sequence; ++subjectEpoch; request?.abort(); });
           <el-form-item label="资料编号"><el-input v-model="contractForm.documentNo" maxlength="128" :disabled="saving" aria-label="资料编号" /></el-form-item>
           <el-form-item :label="`授信额度（${currencyText}），合同可留空`"><el-input v-model="contractForm.amount" inputmode="decimal" :disabled="saving" aria-label="授信额度" /></el-form-item>
           <el-form-item label="适用业务平台">
-            <el-select v-model="contractForm.platforms" multiple collapse-tags placeholder="可多选，不选表示未登记" :disabled="saving" aria-label="适用业务平台">
+            <el-select v-model="contractForm.platforms" multiple collapse-tags :placeholder="batchPlatform ? '本批次平台（已锁定）' : '可多选，不选表示未登记'" :disabled="saving || (Boolean(batchPlatform) && !editingContract)" aria-label="适用业务平台">
               <el-option label="国内平台" value="CN" /><el-option label="海外平台" value="OVERSEAS" />
             </el-select>
             <small>与主体属性、资源部署节点是三个概念：一个主体可同时适用两个平台。</small>
@@ -728,7 +741,7 @@ onBeforeUnmount(() => { ++sequence; ++subjectEpoch; request?.abort(); });
           <el-form-item label="资料编号"><el-input v-model="creditForm.documentNo" maxlength="128" :disabled="saving" aria-label="资料编号" /></el-form-item>
           <el-form-item :label="`授信额度（${currencyText}）`"><el-input v-model="creditForm.amount" inputmode="decimal" placeholder="正数，最多两位小数" :disabled="saving" aria-label="授信额度" /></el-form-item>
           <el-form-item label="适用业务平台">
-            <el-select v-model="creditForm.platform" placeholder="必选：国内平台 / 海外平台" :disabled="saving" aria-label="适用业务平台">
+            <el-select v-model="creditForm.platform" :placeholder="batchPlatform ? '本批次平台（已锁定）' : '必选：国内平台 / 海外平台'" :disabled="saving || Boolean(batchPlatform)" aria-label="适用业务平台">
               <el-option label="国内平台" value="CN" /><el-option label="海外平台" value="OVERSEAS" />
             </el-select>
             <small>同一平台只有一份授信；已有额度请走续版，换平台请新建。</small>
