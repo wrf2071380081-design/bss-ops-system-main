@@ -286,8 +286,21 @@ func (n *NativeHandling) complete(ctx context.Context, tx *sql.Tx, rowID, actor,
 	}
 	// 技术条线完成。商务条线是并行推进的（原型「技术完成 x/y · 商务待完成 · 办理人」），
 	// 所以这里不再把合同节点从前序等待里推起来，只判断两条腿是否都完成。
+	// 未完成节点 = 本批次自己的节点 + 该供应商其他批次的未完成商务节点。
+	//
+	// 商务（CONTRACT）按供应商主体共享，只挂在第一批（产品《供应商申报相关规则解释》§3
+	// 「合同授信等商务条件按供应商主体及实际适用范围共享，不重复创建商务待办」）。
+	// 后续批次自己不带 CONTRACT 节点，若只数本批节点，商务还没办完批次就会收口——
+	// 所以这里要把供应商级未完成的 CONTRACT 一起算进来。
 	var pending int
-	if err := tx.QueryRowContext(ctx, `SELECT count(*) FROM `+n.State.table("onboarding_node")+` WHERE flow_id=$1 AND enabled AND status<>'COMPLETED'`, a.FlowID).Scan(&pending); err != nil {
+	if err := tx.QueryRowContext(ctx, `SELECT count(*) FROM `+n.State.table("onboarding_node")+` nd
+  JOIN `+n.State.table("onboarding_flow")+` f ON f.id = nd.flow_id
+ WHERE nd.enabled AND nd.status<>'COMPLETED'
+   AND (
+     nd.flow_id = $1
+     OR (nd.node_key='CONTRACT' AND f.kind='SUPPLIER'
+         AND f.owner_id = (SELECT owner_id FROM `+n.State.table("onboarding_flow")+` WHERE id=$1))
+   )`, a.FlowID).Scan(&pending); err != nil {
 		return err
 	}
 	if pending > 0 {

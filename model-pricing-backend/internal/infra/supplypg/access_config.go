@@ -113,13 +113,14 @@ LEFT JOIN LATERAL (
 ) sr ON TRUE
 LEFT JOIN %s g ON g.id = sr.test_config_group_id
 LEFT JOIN LATERAL (
+  -- 按资源自己的批次取办理人（resource.flow_id，000088 起有锚点）。
+  -- 原实现按「该供应商最近一条流程」推断：一个供应商只有一条流程时碰巧成立，
+  -- 但产品规则允许各批次并行办理、独立分派（《供应商申报相关规则解释》§3），
+  -- 一旦并行就会取到别的批次的办理人。
   SELECT nn.assignee_id
-  FROM %s f
-  JOIN %s nn ON nn.flow_id = f.id AND nn.node_key = 'CONFIG'
-  WHERE f.kind = 'SUPPLIER' AND f.owner_id = res.supplier_id
-  -- 优先进行中的流程：同一个供应商历史上会有多条已完成流程，
-  -- 只按 id 取最新可能取到已结束的那条，把当前办理人判成无权。
-  ORDER BY (f.status = 'PROCESSING') DESC, f.id DESC
+  FROM %s nn
+  WHERE nn.flow_id = res.flow_id AND nn.node_key = 'CONFIG'
+  ORDER BY nn.id DESC
   LIMIT 1
 ) n ON TRUE
 WHERE res.id = $1`
@@ -127,7 +128,7 @@ WHERE res.id = $1`
 	var assignee int64
 	err := r.db.QueryRowContext(ctx, fmt.Sprintf(query,
 		r.table("resource"), r.table("submission_row"), r.table("supplier_test_config_group"),
-		r.table("onboarding_flow"), r.table("onboarding_node")), resourceID).Scan(&apiKey, &assignee)
+		r.table("onboarding_node")), resourceID).Scan(&apiKey, &assignee)
 	if errors.Is(err, sql.ErrNoRows) {
 		return "", supply.ErrNotFound
 	}

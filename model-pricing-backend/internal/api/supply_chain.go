@@ -713,72 +713,41 @@ VALUES ('submission', $1, 'REJECT', $2::jsonb, $3, $4, now(), $5, (SELECT name F
 		return err
 	}
 	var flowID int64
-	// 任务 15 §3.1：复用条件必须排除「CONFIG 节点已完成」的流程。
-	// 否则新申报沿用一条 CONFIG 已 COMPLETED 的旧流程，RecordNativeApproval 里
-	// `WHERE node_key='CONFIG' AND status='IN_PROGRESS'` 查不到行 →
-	// ErrNoRows 冒成 500，而中间件仍提交事务 → 出现「状态 PROCESSING、却没有 APPROVE 审计」的半截数据
-	//（submission 24/25/26 就是这样产生的）。
+	// 每份申报独立成批。
+	//
+	// 依据产品《供应商申报相关规则解释》§3：
+	//   各获批批次独立分派技术办理人、计算办理范围及进度，允许多个批次并行办理，
+	//   正式分派后**不得改派或自动合并批次**。
+	//
+	// 原实现在「已有 CONFIG 未完成的流程」时复用同一 flow，并把未完成节点的 assignee
+	// 改成本次分派的人——那是合并批次 + 改派，与规则相反（2026-12-04 产品确认推翻）。
 	if err := tx.QueryRowContext(ctx, `INSERT INTO public.onboarding_flow(kind,owner_id,status,current_node)
-SELECT 'SUPPLIER',$1,'PROCESSING','CONFIG'
-WHERE NOT EXISTS (
-  SELECT 1 FROM public.onboarding_flow f
-   JOIN public.onboarding_node n ON n.flow_id=f.id
-  WHERE f.kind='SUPPLIER' AND f.owner_id=$1 AND f.status='PROCESSING'
-    AND n.node_key='CONFIG' AND n.status<>'COMPLETED')
+VALUES ('SUPPLIER',$1,'PROCESSING','CONFIG')
 RETURNING id`, supplierID).Scan(&flowID); err != nil {
-		if errors.Is(err, sql.ErrNoRows) {
-			// 已有「CONFIG 仍在办」的流程：复用它，不再新建（历史脏数据就是重复建出来的）
-			if err := tx.QueryRowContext(ctx, `SELECT f.id FROM public.onboarding_flow f
-  JOIN public.onboarding_node n ON n.flow_id=f.id
- WHERE f.kind='SUPPLIER' AND f.owner_id=$1 AND f.status='PROCESSING'
-   AND n.node_key='CONFIG' AND n.status<>'COMPLETED'
- ORDER BY f.id DESC LIMIT 1`, supplierID).Scan(&flowID); err != nil {
-				return err
-			}
-		} else {
-			return err
-		}
-	}
-	if _, err := tx.ExecContext(ctx, `INSERT INTO public.onboarding_node(flow_id,node_key,status,assignee_id)
-SELECT $1,'CONFIG','IN_PROGRESS',$2
-WHERE NOT EXISTS (SELECT 1 FROM public.onboarding_node WHERE flow_id=$1 AND node_key='CONFIG')`, flowID, testAssignee); err != nil {
 		return err
 	}
-	// 每次审批都可以换人：复用流程时把"未完成"节点的办理人改成这次选的。
-	// （2026-11-19：之前复用流程不更新 assignee，第二次申报派谁都不生效）
-	//
-	// 2026-12-03 业务确认：**新分配的办理人接管「未完成」的资源**。
-	// 已接入（ADMITTED）的资源不受影响——它们的历史办理人保留在 operation_log 里，
-	// 满足 11-core-user-journeys §64「合并时保原申报来源和已完成证据」。
-	// 也就是说办理人是流程级（CONFIG 节点）而非资源级：合并多批后，
-	// 未完成部分共用一个办理人，以最后一次审批为准。要改成按资源各归各的，
-	// 必须先给 resource / submission_row 加流程锚点，不能只改这条 UPDATE。
-	if _, err := tx.ExecContext(ctx, `UPDATE public.onboarding_node
-SET assignee_id=$2, status='IN_PROGRESS'
-WHERE flow_id=$1 AND node_key='CONFIG' AND status<>'COMPLETED'`, flowID, testAssignee); err != nil {
+	if _, err := tx.ExecContext(ctx, `INSERT INTO public.onboarding_node(flow_id,node_key,status,assignee_id)
+VALUES ($1,'CONFIG','IN_PROGRESS',$2)`, flowID, testAssignee); err != nil {
 		return err
 	}
 	if needsContract && contractAssignee > 0 {
-		// 技术（CONFIG）与商务（CONTRACT）是并行的两条腿，和原型一致：
-		// 审批一通过两条腿同时可办，谁先完成都可以，两个都完成才收口整单。
-		if _, err := tx.ExecContext(ctx, `INSERT INTO public.onboarding_node(flow_id,node_key,status,assignee_id)
-SELECT $1,'CONTRACT','IN_PROGRESS',$2
-WHERE NOT EXISTS (SELECT 1 FROM public.onboarding_node WHERE flow_id=$1 AND node_key='CONTRACT')`, flowID, contractAssignee); err != nil {
+		// 商务（合同/授信）按供应商主体共享，不重复创建商务待办：§3
+		//   「合同授信等商务条件按供应商主体及实际适用范围共享……不重复创建商务待办」
+		// 只在「该供应商还没有未完成的 CONTRACT」时建，后续批次共享那一条。
+		var existingContract int64
+		err := tx.QueryRowContext(ctx, `SELECT n.id FROM public.onboarding_node n
+  JOIN public.onboarding_flow f ON f.id = n.flow_id
+ WHERE f.kind='SUPPLIER' AND f.owner_id=$1 AND n.node_key='CONTRACT' AND n.status<>'COMPLETED'
+ ORDER BY n.id DESC LIMIT 1`, supplierID).Scan(&existingContract)
+		if errors.Is(err, sql.ErrNoRows) {
+			if _, err := tx.ExecContext(ctx, `INSERT INTO public.onboarding_node(flow_id,node_key,status,assignee_id)
+VALUES ($1,'CONTRACT','IN_PROGRESS',$2)`, flowID, contractAssignee); err != nil {
+				return err
+			}
+		} else if err != nil {
 			return err
 		}
-		if _, err := tx.ExecContext(ctx, `UPDATE public.onboarding_node
-SET assignee_id=$2, status='IN_PROGRESS'
-WHERE flow_id=$1 AND node_key='CONTRACT' AND status<>'COMPLETED'`, flowID, contractAssignee); err != nil {
-			return err
-		}
-	} else if !needsContract {
-		// 已经办过合同：不再要求商务办理。历史 flow 里若残留 IN_PROGRESS 的 CONTRACT 节点，
-		// 直接收口，否则整单永远等不到"两条腿都完成"。
-		if _, err := tx.ExecContext(ctx, `UPDATE public.onboarding_node
-SET status='COMPLETED', completed_at=COALESCE(completed_at, now())
-WHERE flow_id=$1 AND node_key='CONTRACT' AND status<>'COMPLETED'`, flowID); err != nil {
-			return err
-		}
+		// 已有未完成商务：本批不建节点，收口时按「供应商级 CONTRACT」判断。
 	}
 	if _, err := tx.ExecContext(ctx, `INSERT INTO public.assignment_log(entity_type,entity_id,field,old_staff_id,new_staff_id,changed_by)
 SELECT 'supplier',$1,'buyer_id',NULL,$2,$3
@@ -797,6 +766,15 @@ WHERE NOT EXISTS (SELECT 1 FROM public.assignment_log WHERE entity_type='supplie
 		return err
 	}
 	if err := supplypg.RecordNativeApproval(ctx, tx, state, fmt.Sprint(submissionID), fmt.Sprint(flowID), fmt.Sprint(actorID), strings.TrimSpace(reason), requestID); err != nil {
+		return err
+	}
+	// 把本批资源挂到本批流程上（批次锚点）。
+	// 资源在「发起测试」时就被建出来了（PENDING_TEST），那时还没有流程；
+	// 这里补上 flow_id，之后「这个资源属于哪一批 / 该由谁办理」才有唯一答案，
+	// 不再靠「供应商最新一条流程」间接推断（多批次并行时会取错人）。
+	if _, err := tx.ExecContext(ctx, `UPDATE public.resource SET flow_id=$2
+WHERE id IN (SELECT resource_id FROM public.submission_row WHERE submission_id=$1 AND resource_id IS NOT NULL)`,
+		submissionID, flowID); err != nil {
 		return err
 	}
 	if owned {

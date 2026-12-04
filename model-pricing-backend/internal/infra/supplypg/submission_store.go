@@ -1118,28 +1118,30 @@ func (s *SubmissionStore) EnsureTestResource(ctx context.Context, row *TestRow) 
 		}
 		return 0, err
 	}
-	// resource 上有唯一约束 (supplier_id, standard_model_id, region)：
-	// 同一主体对同一模型只允许一个资源，重复发起测试或同一模型多行申报都会撞上。
-	// 因此先 ON CONFLICT DO NOTHING，再回查取 id——已存在则复用，不再报 500。
-	// 任务 14 §4.1：建资源时必须带上**主体当前归属采购人**（assignment_log 最新一条），
-	// 否则资源一出生就是「未分配采购人」，读侧会判数据不完整（409），
-	// 而办理人又拿不到 revision 去做技术接入 —— 又一条死循环。
-	if _, err := tx.ExecContext(ctx, `INSERT INTO `+s.table("resource")+`
+	// 一个申报行最多对应一个资源（产品《供应商申报相关规则解释》§2）。
+	//
+	// 原先按 (supplier_id, standard_model_id, region) 唯一 + ON CONFLICT 复用：
+	// 那是「同一主体同一模型只有一个资源」的旧口径，与 §2「即使接入平台、接口模型 ID、
+	// Base URL、API Key、资源类型及采购价格完全相同，也允许合法新增」冲突，
+	// 唯一索引已由 000088 降级为普通索引，这里改为**按申报行**判重。
+	var existingResource int64
+	if err := tx.QueryRowContext(ctx, `SELECT COALESCE(resource_id,0) FROM `+s.table("submission_row")+` WHERE id=$1`, row.RowID).Scan(&existingResource); err != nil {
+		return 0, err
+	}
+	if existingResource > 0 {
+		return existingResource, nil
+	}
+	if err := tx.QueryRowContext(ctx, `INSERT INTO `+s.table("resource")+`
 (standard_model_id, supplier_id, supplier_model_name, standard_model_name_snapshot, region, coefficient, state, buyer_id)
 VALUES ($1,$2,$3,$4,$5,$6::numeric,'PENDING_TEST',
         (SELECT new_staff_id FROM `+s.table("assignment_log")+`
           WHERE entity_type='supplier' AND entity_id=$2 AND field='buyer_id'
           ORDER BY id DESC LIMIT 1))
-ON CONFLICT (supplier_id, standard_model_id, region) DO NOTHING`,
-		row.StandardModelID, row.SupplierID, row.SupplierModelName, modelName, row.Region, row.Coefficient); err != nil {
+RETURNING id`,
+		row.StandardModelID, row.SupplierID, row.SupplierModelName, modelName, row.Region, row.Coefficient).Scan(&existingResource); err != nil {
 		return 0, err
 	}
-	var resourceID int64
-	if err := tx.QueryRowContext(ctx, `SELECT id FROM `+s.table("resource")+`
-WHERE supplier_id=$1 AND standard_model_id=$2 AND region=$3`,
-		row.SupplierID, row.StandardModelID, row.Region).Scan(&resourceID); err != nil {
-		return 0, err
-	}
+	resourceID := existingResource
 	if _, err := tx.ExecContext(ctx, `UPDATE `+s.table("submission_row")+` SET resource_id=$2 WHERE id=$1`, row.RowID, resourceID); err != nil {
 		return 0, err
 	}
