@@ -247,7 +247,7 @@ func (s *ResourceStateStore) native(ctx context.Context, tx *sql.Tx, id string) 
 	}
 	p.BuyerID = buyer.String
 	p.LatestReportID = report.String
-	if p.State == "PENDING_ADMIT" {
+	if p.State == "PENDING_ACCESS" {
 		p.State = "PENDING_ACCESS"
 	}
 	return p, nil
@@ -467,7 +467,7 @@ func (s *ResourceStateStore) appendContext(ctx context.Context, tx *sql.Tx, befo
 }
 func nativeResourceState(state string) string {
 	if state == "PENDING_ACCESS" {
-		return "PENDING_ADMIT"
+		return "PENDING_ACCESS"
 	}
 	return state
 }

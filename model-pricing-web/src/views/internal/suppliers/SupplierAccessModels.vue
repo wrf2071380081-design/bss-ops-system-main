@@ -195,10 +195,9 @@ const ifaceOpen = ref(false), ifaceRow = ref<ResourceRow>();
  */
 const accessBusyID = ref("");
 function rowStage(row: ResourceRow) { return String(row.state || "").toUpperCase(); }
-/** 待接入：读侧规范名是 PENDING_ADMIT，PENDING_ACCESS 是旧名，两者等价。 */
+/** 待接入。状态字典已收敛到 PENDING_ACCESS 一个值（2026-12-04）。 */
 function isPendingAdmit(row: ResourceRow) {
-  const stage = rowStage(row);
-  return stage === "PENDING_ADMIT" || stage === "PENDING_ACCESS";
+  return rowStage(row) === "PENDING_ACCESS";
 }
 /** 已配置（绑了正式配置）且还没接入：可以登记接入。 */
 function canRegisterAccess(row: ResourceRow) {

@@ -113,7 +113,7 @@ func resourceReadQuery(q supply.ResourceListQuery, view string) (string, []any, 
 			}
 		}
 		if f.column == "r.state" && value == "PENDING_ACCESS" {
-			where = append(where, "(r.state="+add("PENDING_ADMIT")+" OR r.state="+add("PENDING_ACCESS")+")")
+			where = append(where, "(r.state="+add("PENDING_ACCESS")+" OR r.state="+add("PENDING_ACCESS")+")")
 		} else if f.column == "" {
 			where = append(where, `strpos(lower(m.name||' '||m.official_id||' '||s.name||' '||r.supplier_model_name),lower(`+add(value)+`::text))>0`)
 		} else {
@@ -131,7 +131,7 @@ func resourceReadQuery(q supply.ResourceListQuery, view string) (string, []any, 
 		for _, v := range f.values {
 			params = append(params, add(v))
 			if f.column == "r.state" && v == "PENDING_ACCESS" {
-				params = append(params, add("PENDING_ADMIT"))
+				params = append(params, add("PENDING_ACCESS"))
 			}
 		}
 		where = append(where, f.column+" IN ("+strings.Join(params, ",")+")")
@@ -210,7 +210,7 @@ func (s *ResourceReadStore) load(ctx context.Context, tx *sql.Tx, where string, 
 		row.p.UpdatedAt = updatedAt.Time
 		row.p.BuyerID = buyer.String
 		row.p.Supplier = supply.ResourceSupplier{ID: supplier.String, Name: name.String, Region: supplierRegion.String, Status: status.String}
-		if row.p.State == "PENDING_ADMIT" {
+		if row.p.State == "PENDING_ACCESS" {
 			row.p.State = "PENDING_ACCESS"
 		}
 		if admittedAt.Valid {
@@ -426,10 +426,10 @@ func resourceProjectionEqual(a, b ResourceProjection) bool {
 	}
 	a.Coefficient = x.RatString()
 	b.Coefficient = y.RatString()
-	if a.State == "PENDING_ADMIT" {
+	if a.State == "PENDING_ACCESS" {
 		a.State = "PENDING_ACCESS"
 	}
-	if b.State == "PENDING_ADMIT" {
+	if b.State == "PENDING_ACCESS" {
 		b.State = "PENDING_ACCESS"
 	}
 	return a == b

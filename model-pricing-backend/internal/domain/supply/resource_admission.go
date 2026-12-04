@@ -50,7 +50,7 @@ func ProposeResourceAdmission(record *ResourceRecord, proof *AdmissionProof, act
 		return nil, ErrReadContract
 	}
 	// PENDING_ADMIT 与 PENDING_ACCESS 都是「待接入」（前者是当前读侧规范名）。
-	if r.Revision != cmd.ExpectedRevision || (r.State != "PENDING_TEST" && r.State != "PENDING_ACCESS" && r.State != "PENDING_ADMIT") || r.EverAdmitted {
+	if r.Revision != cmd.ExpectedRevision || (r.State != "PENDING_TEST" && r.State != "PENDING_ACCESS") || r.EverAdmitted {
 		return nil, ErrRevisionConflict
 	}
 	if proof.ResourceID != r.ID || proof.SupplierID != r.SupplierID || proof.Region != r.Region || proof.OriginRowID != r.OriginRowID || proof.OriginRowVersion != r.OriginRowVersion || proof.TargetVersion != r.TargetVersion || !proof.FlowInProgress || !proof.NodeInProgress || !proof.PrerequisitesReady {

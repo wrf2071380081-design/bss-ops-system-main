@@ -92,7 +92,7 @@ func TestResourceReadPostgres34Native(t *testing.T) {
 		{"2", "21", modelIDs[0], "CN", "0.8000", "ADMITTED", true, true, "10", "100"},
 		{"10", "22", modelIDs[0], "CN", "0.6000", "ADMITTED", true, true, "0", "200"},
 		{"11", "23", modelIDs[0], "OVERSEAS", "0.2000", "OFFLINE", true, false, "", ""},
-		{"12", "21", modelIDs[1], "CN", "0.3000", "PENDING_ADMIT", false, false, "", ""},
+		{"12", "21", modelIDs[1], "CN", "0.3000", "PENDING_ACCESS", false, false, "", ""},
 	} {
 		var created, updated time.Time
 		err := tx.QueryRowContext(ctx, `INSERT INTO pg_temp.resource(id,standard_model_id,supplier_id,supplier_model_name,standard_model_name_snapshot,region,coefficient,state,ever_admitted,buyer_id,test_base_url,test_api_key_enc) OVERRIDING SYSTEM VALUE VALUES($1,$2,$3,'vendor %_','old display',$4,$5,$6,$7,7,'https://secret.invalid','test-secret') RETURNING created_at,updated_at`, item.id, item.model, item.supplier, item.region, item.coefficient, item.state, item.admitted).Scan(&created, &updated)
