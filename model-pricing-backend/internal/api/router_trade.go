@@ -21,6 +21,7 @@ func registerTradeRoutes(g *gin.RouterGroup, protected *gin.RouterGroup, portal 
 	if portal != "internal" {
 		return
 	}
+	registerOpsAlertRoutes(protected, deps.OpsAlerts, deps.IdemStore)
 
 	// F0 工作台：统一收件箱 + 人员选择 + 操作记录 + 公告已读。
 	if deps.WorkbenchInboxSvc != nil {

@@ -1,0 +1,10 @@
+BEGIN;
+ALTER TABLE ops_alert_incident DROP CONSTRAINT ops_alert_incident_severity_check;
+ALTER TABLE ops_alert_incident ADD CONSTRAINT ops_alert_incident_severity_check CHECK(severity IN ('HIGH','MEDIUM','LOW'));
+ALTER TABLE ops_alert_incident ADD CONSTRAINT ops_alert_medium_channel_only CHECK(severity<>'MEDIUM' OR kind='CHANNEL_ERROR');
+ALTER TABLE ops_alert_incident ADD COLUMN recovery_status text NOT NULL DEFAULT 'UNKNOWN' CHECK(recovery_status IN ('UNKNOWN','UNRECOVERED','RECOVERED'));
+ALTER TABLE ops_alert_incident ADD COLUMN recovered_at timestamptz;
+ALTER TABLE ops_alert_incident ADD CONSTRAINT ops_alert_recovery_time CHECK((recovery_status='RECOVERED')=(recovered_at IS NOT NULL));
+UPDATE ops_alert_incident SET pending_count=0 WHERE kind='CHANNEL_ERROR' AND severity<>'HIGH';
+CREATE INDEX ops_alert_channel_sections ON ops_alert_incident(severity,status,recovery_status,first_triggered_at DESC,id DESC) WHERE kind='CHANNEL_ERROR';
+COMMIT;
