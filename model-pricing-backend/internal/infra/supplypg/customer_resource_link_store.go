@@ -531,9 +531,13 @@ SELECT b.standard_model_id,
 		s.table("customer_onboarding_model"), s.table("onboarding_flow"), s.table("resource"), s.table("customer_resource_link"),
 		s.table("customer_quote_approval_row"), s.table("customer_quote_approval"), s.table("customer_quote"), s.table("customer_profile"),
 		s.table("customer_quote_approval"), s.table("customer_resource_link"),
-		s.table("resource"), s.table("standard_model"),
+		// 顺序必须与 SQL 里 %s 的出现顺序一致：
+		// available_count 的 resource → onboarding_status 的 m2/f2 →
+		// quote_coefficient 的 qi/q2/r4 → 最后才是 LEFT JOIN 的 standard_model。
+		s.table("resource"),
 		s.table("customer_onboarding_model"), s.table("onboarding_flow"),
-		s.table("customer_quote_item"), s.table("customer_quote"), s.table("resource"))
+		s.table("customer_quote_item"), s.table("customer_quote"), s.table("resource"),
+		s.table("standard_model"))
 
 	rows, err := s.db.QueryContext(ctx, query, customerProfileID)
 	if err != nil {
