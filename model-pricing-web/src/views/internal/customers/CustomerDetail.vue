@@ -1209,16 +1209,8 @@ function backToList() {
 
     <!-- ============ Tab 1 · 接入模型 ============ -->
     <template v-if="activeTab === 'models'">
-      <div v-if="onboardingSummary" class="flow-brief" aria-label="开通办理摘要">
-        <div class="flow-brief-main">
-          当前定位：<span class="mono">{{ onboardingSummary.id }}</span> · 技术 {{ onboardingSummary.techDone }}/{{ onboardingSummary.techTotal }}
-          · 已接入 {{ onboardingSummary.boundCount }}/{{ onboardingSummary.modelCount }}
-          · 已取消 {{ onboardingSummary.canceled }}
-          · 必要商务：{{ onboardingSummary.contractDone ? "已完成" : "待完成" }}
-          <template v-if="onboardingSummary.assignee"> · 办理人 {{ onboardingSummary.assignee }}</template>
-        </div>
-        <el-button link type="primary" @click="selectTab('onboarding')">办理原技术批次</el-button>
-      </div>
+      <!-- 原型接入模型页没有这条进度摘要：逐模型进度在「档案与办理」里看，
+           这里只保留列表本身，避免同一件事在两个地方各说一遍。 -->
       <el-alert v-if="modelError" :title="modelError" type="error" show-icon :closable="false" class="block-gap" />
       <div class="model-filterbar">
         <label>模型公司<el-select v-model="modelFilters.company" clearable placeholder="全部" aria-label="模型公司" style="width:150px"><el-option v-for="company in modelCompanies" :key="company" :label="company" :value="company" /></el-select></label>
@@ -1233,12 +1225,8 @@ function backToList() {
         <el-button @click="resetModelFilters">重置</el-button>
         <span v-if="modelRows.length" class="hint">共 {{ filteredModelRows.length }} / {{ modelRows.length }} 条</span>
       </div>
-      <div class="model-batchbar" aria-label="客户模型批量操作">
-        <el-button :disabled="!canEdit || !batchSelected.length" @click="prepareConfigAccess">配置资源</el-button>
-        <el-button :disabled="!canEdit || !batchSelected.length" @click="openBatchService('disable')">禁用</el-button>
-        <el-button :disabled="!canEdit || !batchSelected.length" @click="openBatchService('restore')">启用</el-button>
-        <span class="hint">{{ batchSelected.length ? `已选 ${batchSelected.length} 个模型` : "勾选后可批量配置资源 / 禁用 / 启用；待配置行需先配来源" }}</span>
-      </div>
+      <!-- 原型接入模型页没有批量条：配置资源与停用/恢复都在行内操作。
+           批量入口保留在「客户模型服务」侧，这里不再重复。 -->
       <el-table
         ref="modelTable"
         v-loading="modelLoading"
