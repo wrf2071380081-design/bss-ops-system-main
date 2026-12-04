@@ -19,11 +19,13 @@ var ErrReportMissing = errors.New("performance report not found")
 
 // reportFormatXLSX 是平台「压测报告」按钮对应的导出格式。
 //
-// 2026-12-03 实测依据：平台任务详情页的「压测报告」下载得到的文件名是
-// <job_id>_performance-report.xlsx。同一页面还有 JSON / Markdown / CSV / Excel
-// 四个按钮，其中 Excel 是原始数据表，与压测报告不是同一个文件，因此这里
-// 只认 xlsx，不做降级——降级会把「原始数据表」冒充成压测报告。
-const reportFormatXLSX = "xlsx"
+// 2026-12-04 在同一任务上实测（j_20261204_101427_e5fde6）：
+//   format=xlsx               → report.xlsx，12.9KB，**原始数据表**
+//   format=performance-report → performance-report.xlsx，26.3KB，**压测报告**
+// 其它取值（report/performance/summary/excel…）都回落到 JSON 全量（590KB+）。
+// 之前这里填的是 xlsx，所以用户下载到的其实是「Excel 数据表」而非压测报告。
+// 只认这一个值，不做降级——降级会把原始数据表冒充成压测报告。
+const reportFormatXLSX = "performance-report"
 
 // FetchPerformanceReport 按平台任务号取压测报告原件。
 func (g *Gateway) FetchPerformanceReport(ctx context.Context, jobID string) ([]byte, error) {
