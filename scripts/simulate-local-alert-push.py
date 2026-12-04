@@ -37,7 +37,7 @@ def query(statement):
     return command(sql + [statement]).decode().strip()
 
 schema = query('SELECT version::text||dirty::text FROM schema_migrations')
-assert schema in ['92false', '93false']
+assert schema in ['92false', '93false', '99false']
 existing_incident = "incident_id IN (SELECT id FROM ops_alert_incident WHERE coalesce(snapshot->>'platform_id','') NOT LIKE '" + run_id + "%')"
 filters = {
     'ops_alert_incident': "coalesce(snapshot->>'platform_id','') NOT LIKE '" + run_id + "%'",

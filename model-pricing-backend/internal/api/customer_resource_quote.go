@@ -37,10 +37,10 @@ type resourceQuoteItemBody struct {
 
 // resourceQuoteBody 是资源口径报价请求体。
 type resourceQuoteBody struct {
-	CustomerID int64                   `json:"customer_id" binding:"required"`
-	ValidTo    *time.Time              `json:"valid_to,omitempty"`
+	CustomerID int64      `json:"customer_id" binding:"required"`
+	ValidTo    *time.Time `json:"valid_to,omitempty"`
 	// OurCompany 我方签约主体：报价信息里手填，随单存下来（老单可为空）。
-	OurCompany string `json:"our_company,omitempty"`
+	OurCompany string                  `json:"our_company,omitempty"`
 	Items      []resourceQuoteItemBody `json:"items" binding:"required"`
 }
 
@@ -65,7 +65,18 @@ func (h *CustomerHandler) ListResourceQuoteCandidates(c *gin.Context) {
 	// region 由调用方按客户所在区域传入（CN / OVERSEAS）；不传则不限制。
 	region := strings.TrimSpace(c.Query("region"))
 	page, size := parsePageQuery(c)
-	result, err := h.svc.ListResourceQuoteCandidates(c.Request.Context(), keyword, region, page, size)
+	var result *customer.ResourceQuoteCandidatePage
+	var err error
+	if raw := c.Param("id"); raw != "" {
+		id, parseErr := strconv.ParseInt(raw, 10, 64)
+		if parseErr != nil || id <= 0 {
+			response.Error(c, apperr.ErrInvalidParams)
+			return
+		}
+		result, err = h.svc.CustomerQuoteCandidates(c.Request.Context(), id, scopeOf(op), keyword, page, size)
+	} else {
+		result, err = h.svc.ListResourceQuoteCandidates(c.Request.Context(), keyword, region, page, size)
+	}
 	if err != nil {
 		response.Error(c, customerErrToAppErr(err))
 		return
@@ -89,6 +100,14 @@ func (h *CustomerHandler) ListResourceQuoteCandidates(c *gin.Context) {
 // @Failure 409 {object} response.Body "code=10005 低于 floor（含 floor_violations[]）"
 // @Router /api/internal/customer-quotes/resource [post]
 func (h *CustomerHandler) GenerateResourceQuote(c *gin.Context) {
+	h.resourceQuote(c, false)
+}
+
+func (h *CustomerHandler) PreviewResourceQuote(c *gin.Context) {
+	h.resourceQuote(c, true)
+}
+
+func (h *CustomerHandler) resourceQuote(c *gin.Context, preview bool) {
 	op := middleware.OperatorFrom(c)
 	if op == nil {
 		response.Error(c, apperr.ErrUnauthorized)
@@ -106,9 +125,19 @@ func (h *CustomerHandler) GenerateResourceQuote(c *gin.Context) {
 			UnitPrice: it.UnitPrice, Coefficient: it.Coefficient,
 		})
 	}
-	res, err := h.svc.GenerateResourceQuote(c.Request.Context(), customer.GenerateResourceQuoteInput{
+	input := customer.GenerateResourceQuoteInput{
 		CustomerID: body.CustomerID, ValidTo: body.ValidTo, OurCompany: body.OurCompany, Items: items,
-	}, scopeOf(op), op.OperatorID, requestIDOf(c))
+	}
+	if preview {
+		lines, err := h.svc.PreviewResourceQuote(c.Request.Context(), input, scopeOf(op))
+		if err != nil {
+			response.Error(c, customerErrToAppErr(err))
+			return
+		}
+		response.Success(c, gin.H{"customer_id": body.CustomerID, "items": lines})
+		return
+	}
+	res, err := h.svc.GenerateResourceQuote(c.Request.Context(), input, scopeOf(op), op.OperatorID, requestIDOf(c))
 	if err != nil {
 		var floorErr *customer.ResourceQuoteFloorError
 		if errors.As(err, &floorErr) {
