@@ -4,6 +4,7 @@ import { useRoute, useRouter } from "vue-router";
 import { ElMessage } from "element-plus";
 import { customerWorkspaceApi, type CustomerApprovalRow, type CustomerQuoteRow, type CustomerWorkspaceRow } from "../../../api/customerWorkspace";
 import { customerDetailApi } from "../../../api/customerDetail";
+import { workbenchApi, type WorkbenchPersonDTO } from "../../../modules/workbench/api/workbench";
 import { customerQuotesApi, type QuoteForEditLineDTO } from "../../../api/customerQuotes";
 import { APPROVAL_STATUS_LABELS, APPROVAL_STATUS_TYPES, quoteApprovalApi, type QuoteApprovalSummaryDTO } from "../../../api/customerQuoteApproval";
 import { quoteCandidatesApi, type ResourceQuoteCandidate } from "../../../api/quoteCandidates";
@@ -666,11 +667,21 @@ const customerForm = reactive({
   /** 首次业务区域：客户第一次接触/落地区域，一次性事实，与主体属性语义不同。 */
   firstRegion: "" as "" | "CN" | "OVERSEAS",
   subjectAttribute: "" as "" | "DOMESTIC" | "OVERSEAS",
+  /** 销售负责人：默认当前登录人，可改派（原型：默认填自己，允许选其他人）。 */
+  salesOperatorId: "",
   contactName: "",
   remark: "",
 });
 
+const salesPeople = ref<WorkbenchPersonDTO[]>([]);
+async function loadSalesPeople() {
+  if (salesPeople.value.length) return;
+  try { salesPeople.value = await workbenchApi.people(); } catch { salesPeople.value = []; }
+}
+
 function openCreateCustomerDialog() {
+  void loadSalesPeople();
+  customerForm.salesOperatorId = session.user?.staffId ? String(session.user.staffId) : "";
   customerForm.legalName = "";
   customerForm.subjectAttribute = "";
   customerForm.contactName = "";
@@ -687,9 +698,9 @@ async function submitCreateCustomer() {
   if (!customerForm.subjectAttribute) {
     customerFormError.value = "请选择商务主体属性（国内主体 / 海外主体）。"; return;
   }
-  const operatorId = session.user?.staffId;
+  const operatorId = Number(customerForm.salesOperatorId || session.user?.staffId || 0);
   if (!operatorId) {
-    customerFormError.value = "当前登录身份缺少销售归属，无法新建客户；请改用正式内部账号。";
+    customerFormError.value = "请选择销售负责人。";
     return;
   }
   creatingCustomer.value = true;
@@ -1747,6 +1758,12 @@ onMounted(async () => {
         </el-form-item>
         <el-form-item label="联系人">
           <el-input v-model="customerForm.contactName" maxlength="64" placeholder="选填" />
+        </el-form-item>
+        <el-form-item label="销售负责人">
+          <el-select v-model="customerForm.salesOperatorId" filterable placeholder="默认当前登录人，可改派" style="width: 100%">
+            <el-option v-for="person in salesPeople" :key="person.id" :label="person.name" :value="String(person.id)" />
+          </el-select>
+          <small class="muted">默认填你自己，也可以直接改派给其他销售。</small>
         </el-form-item>
         <el-form-item label="备注">
           <el-input v-model="customerForm.remark" type="textarea" :rows="2" maxlength="500" show-word-limit placeholder="选填" />
