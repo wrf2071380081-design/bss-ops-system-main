@@ -94,17 +94,19 @@ function openReportHint(row: SupplierSubmissionRowDTO) {
 }
 function reportLines(row: SupplierSubmissionRowDTO | null) {
   if (!row) return [];
-  const out: { name: string; status: string; verdict: string; extra: string; report: string }[] = [];
+  // kind 决定「压测报告」列是否给下载：平台只对压力测试产出 performance-report，
+  // 连通性只出 JSON/Markdown，给了按钮点了也只能失败（2026-12-04 反馈）。
+  const out: { name: string; status: string; verdict: string; extra: string; report: string; kind: "connectivity" | "stress" }[] = [];
   const conn = row.connectivity_job;
   if (conn) out.push({
     name: "连通性测试", status: conn.status || "", verdict: conn.verdict || (conn.passed ? "pass" : ""),
-    extra: conn.connection_ms ? `${conn.connection_ms} ms` : "", report: conn.report_id || "",
+    extra: conn.connection_ms ? `${conn.connection_ms} ms` : "", report: conn.report_id || "", kind: "connectivity",
   });
   const stress = row.stress_job;
   if (stress) out.push({
     name: "压力测试", status: stress.status || "", verdict: stress.verdict || "",
     extra: [stress.rps ? `RPS ${stress.rps}` : "", stress.tps ? `TPS ${stress.tps}` : ""].filter(Boolean).join(" · "),
-    report: stress.report_id || "",
+    report: stress.report_id || "", kind: "stress",
   });
   return out;
 }
@@ -328,15 +330,15 @@ watch(() => [props.modelValue, props.submissionId], ([open]) => {
         </el-table-column>
         <el-table-column label="压测报告" min-width="110">
           <template #default="{ row }">
+            <!-- 只有压力测试有可读报告；连通性那一行整列留空，不放灰色破折号。 -->
             <el-button
-              v-if="row.report"
+              v-if="row.report && row.kind === 'stress'"
               link
               type="primary"
               :loading="reportDownloading === row.report"
               :disabled="Boolean(reportDownloading) && reportDownloading !== row.report"
               @click="downloadReport(row.report)"
             >下载</el-button>
-            <span v-else class="muted">—</span>
           </template>
         </el-table-column>
       </el-table>

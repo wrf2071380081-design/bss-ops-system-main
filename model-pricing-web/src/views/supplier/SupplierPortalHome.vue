@@ -204,31 +204,10 @@ onBeforeUnmount(() => { active = false; request?.abort(); });
       </section>
     </el-tab-pane>
 
-    <!-- 原型 vPortalPage 最终覆写：vTab('portal',['发起申报','草稿','申报记录'])（UAT-005） -->
-    <el-tab-pane label="草稿" name="drafts">
-      <section class="panel supplier-list-panel">
-        <div class="record-filters"><span class="record-hint">草稿只在本主体可见；测试与提交仍走「发起申报」里的同一份记录。</span></div>
-        <el-table :data="drafts" size="small" empty-text="暂无草稿">
-          <el-table-column label="申报编号" min-width="160">
-            <template #default="{ row }">{{ row.submission_no || row.id }}</template>
-          </el-table-column>
-          <el-table-column label="类型" width="110">
-            <template #default="{ row }">{{ row.kind === "PRICE_CHANGE" ? "价格变更" : "模型新增" }}</template>
-          </el-table-column>
-          <el-table-column label="模型数" width="90">
-            <template #default="{ row }">{{ row.row_count ?? "—" }}</template>
-          </el-table-column>
-          <el-table-column label="最后更新" width="190">
-            <template #default="{ row }">{{ formatDateTime(row.updated_at) }}</template>
-          </el-table-column>
-          <el-table-column label="操作" width="110">
-            <template #default="{ row }"><el-button link type="primary" @click="editDraft(row)">继续编辑</el-button></template>
-          </el-table-column>
-        </el-table>
-        <p class="record-count">共 {{ drafts.length }} 条</p>
-      </section>
-    </el-tab-pane>
-
+    <!-- 2026-12-04 产品确认：原型供应商门户只有「发起申报 / 申报记录」两个 tab，
+         草稿不作为独立入口。中途退出未提交的单据仍会在库中保留（后端 DRAFT），
+         重新从「发起申报」进入即可继续，不再单列一页。
+         注：此处原注释引用的 UAT-005「草稿」tab 已被产品口径覆盖。 -->
     <el-tab-pane label="申报记录" name="history">
       <section class="panel supplier-list-panel">
         <el-alert v-if="error" :title="error" type="error" :closable="false"><el-button text @click="load">重新加载</el-button></el-alert>
