@@ -209,3 +209,22 @@ body {
     flex-direction: column;
   }
 }
+
+/* 品牌区对齐原型：红色太阳花 + 两行粗体系统名（内部与供应商共用） */
+.app-brand,
+.supplier-brand {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 18px 16px 14px;
+  text-decoration: none;
+}
+.app-brand__name,
+.supplier-brand__name {
+  font-size: 17px;
+  font-weight: 800;
+  line-height: 1.2;
+  letter-spacing: 0.2px;
+  color: #17171f;
+  max-width: 152px;
+}

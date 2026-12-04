@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import BrandLogo from "../components/BrandLogo.vue";
 import { onMounted, ref } from "vue";
 import { useRoute, useRouter } from "vue-router";
 import { logout } from "../api/auth";
@@ -58,8 +59,8 @@ async function signOut() {
   <div class="supplier-shell">
     <aside class="supplier-sidebar">
       <router-link class="supplier-brand" to="/supplier/home">
-        <span class="supplier-brand__mark">T</span>
-        <span><b>Token Ops</b><small>BUSINESS CONSOLE</small></span>
+        <BrandLogo :size="30" />
+        <span class="supplier-brand__name">Token Operation Platform</span>
       </router-link>
 
       <div class="supplier-group">业务运营</div>

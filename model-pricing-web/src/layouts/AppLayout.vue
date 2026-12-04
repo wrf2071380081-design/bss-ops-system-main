@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import BrandLogo from "../components/BrandLogo.vue";
 import { computed } from "vue";
 import { useRoute, useRouter } from "vue-router";
 import { usePermissionStore } from "../stores/permission";
@@ -77,8 +78,8 @@ function switchIdentity(value: DevIdentityKey) {
   <div class="app-shell">
     <aside class="app-sidebar">
       <router-link class="app-brand" :to="portalHomes[portal]">
-        <span class="app-brand__mark">M</span>
-        <span>模型与定价中心<small>MODEL OPERATIONS</small></span>
+        <BrandLogo :size="30" />
+        <span class="app-brand__name">Token Operation Platform</span>
       </router-link>
       <div class="app-version">{{ APP_VERSION_LABEL }}</div>
       <div class="app-nav__label">{{ portalNames[portal] }}</div>
