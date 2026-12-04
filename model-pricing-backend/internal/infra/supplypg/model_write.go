@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"github.com/jackc/pgx/v5/pgconn"
+	"log"
 	"math"
 	"model_bss/internal/domain/supply"
 	appdb "model_bss/internal/infra/db"
@@ -181,6 +182,8 @@ func (raw rawModelRow) entry() supply.ModelEntry {
 	if err == nil {
 		return supply.ModelEntry{Model: m}
 	}
+	// 降级原因只进日志、不进界面（界面用固定文案），排查时必须能看到真实 err。
+	log.Printf("standard model degraded: model_id=%s reason=%v", raw.id, err)
 	failure := &supply.ModelFailure{
 		ID: raw.id, Name: raw.row.Name, Company: raw.row.Company, ModelType: raw.row.ModelType,
 		Status: raw.status, UpdatedAt: raw.updatedAt, Reason: err.Error(),
