@@ -292,9 +292,34 @@ export function priceUnitText(item: ApprovalPriceItemDTO): string {
   return quantity > 1 ? `${quantity} ${name}` : name;
 }
 
+/**
+ * 平台侧价项命名带币种与档位后缀（如 `cache_write_tokens_t1_usd`），
+ * 直接显示等于把内部键名甩给审批人（2026-12-04 反馈「报价明细不友好」）。
+ * 这里先剥后缀、再查标签，最后把档位补回去。
+ */
+const PRICE_ITEM_ALIAS: Record<string, string> = {
+  prompt_tokens: "输入",
+  completion_tokens: "输出",
+  prompt_cache_hit_tokens: "缓存命中输入",
+  prompt_cache_miss_tokens: "缓存未命中输入",
+  cache_write_tokens: "缓存写入",
+  cache_read_tokens: "缓存读取",
+};
+
+function priceItemLabel(key: string): string {
+  let base = String(key || "").toLowerCase().replace(/_(usd|cny)$/i, "");
+  let tier = "";
+  const matched = base.match(/_(t\d+)$/);
+  if (matched) {
+    tier = ` T${matched[1].slice(1)}`;
+    base = base.replace(/_(t\d+)$/, "");
+  }
+  return (PRICE_ITEM_LABELS[base] || PRICE_ITEM_ALIAS[base] || base || "价项") + tier;
+}
+
 /** 单条价目的展示文：`输入：USD 3 / 百万 tokens`。 */
 export function priceItemText(item: ApprovalPriceItemDTO): string {
-  const label = PRICE_ITEM_LABELS[item.key] || item.key || "价项";
+  const label = priceItemLabel(item.key);
   const symbol = item.currency === "USD" ? "USD " : item.currency === "CNY" ? "¥" : "";
   const unit = priceUnitText(item);
   return `${label}：${symbol}${item.price}${unit ? ` / ${unit}` : ""}`;

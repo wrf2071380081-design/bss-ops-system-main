@@ -947,6 +947,9 @@ function switchApprovalView(view: "pending" | "history") {
 
 /** 弹窗处理完（批准 / 驳回 / 撤回）后刷新两张表。 */
 async function onQuoteApprovalDecided() {
+  // 审批已落库就必须关掉弹窗：之前只刷新列表、弹窗还开着显示「待审批」，
+  // 用户看到的就是「点了批准、实际生效了、界面没变化」（2026-12-04）。
+  quoteApprovalVisible.value = false;
   await loadQuoteApprovals();
   await loadQuotes();
 }
