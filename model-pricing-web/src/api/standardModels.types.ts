@@ -15,6 +15,8 @@ export interface StandardModelData {
 export interface StandardModelDTO extends StandardModelData {
   id: string; maintainer_id: string; revision: string; version_no: string; current_version_no?: string;
   status: string; verify_status: string; checked_by: string; created_at: string; updated_at: string;
+  /** 系列（扁平列，不进快照）：原型详情「系列」一栏 */
+  series?: string;
   missing_fields: string[]; quote_readiness: { ready: boolean; reasons: string[]; standard_model_version_no: string };
   permissions: { can_edit: boolean; can_verify: boolean }; changed?: boolean;
   /**

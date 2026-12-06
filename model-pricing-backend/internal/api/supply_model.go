@@ -35,20 +35,22 @@ type supplyModelPermissions struct {
 }
 type supplyModelDTO struct {
 	supply.ModelData
-	ID               string                 `json:"id"`
-	MaintainerID     string                 `json:"maintainer_id"`
-	Status           string                 `json:"status"`
-	VerifyStatus     string                 `json:"verify_status"`
-	CheckedBy        string                 `json:"checked_by"`
-	VersionNo        uint64                 `json:"version_no,string"`
-	CurrentVersionNo uint64                 `json:"current_version_no,omitempty,string"`
-	Revision         uint64                 `json:"revision,string"`
-	CreatedAt        time.Time              `json:"created_at"`
-	UpdatedAt        time.Time              `json:"updated_at"`
-	MissingFields    []string               `json:"missing_fields"`
-	QuoteReadiness   supply.ModelReadiness  `json:"quote_readiness"`
-	Permissions      supplyModelPermissions `json:"permissions"`
-	Changed          *bool                  `json:"changed,omitempty"`
+	ID               string    `json:"id"`
+	MaintainerID     string    `json:"maintainer_id"`
+	Status           string    `json:"status"`
+	VerifyStatus     string    `json:"verify_status"`
+	CheckedBy        string    `json:"checked_by"`
+	VersionNo        uint64    `json:"version_no,string"`
+	CurrentVersionNo uint64    `json:"current_version_no,omitempty,string"`
+	Revision         uint64    `json:"revision,string"`
+	CreatedAt        time.Time `json:"created_at"`
+	UpdatedAt        time.Time `json:"updated_at"`
+	MissingFields    []string  `json:"missing_fields"`
+	// Series 来自扁平列（不进快照），原型详情「系列」一栏用它。
+	Series         string                 `json:"series"`
+	QuoteReadiness supply.ModelReadiness  `json:"quote_readiness"`
+	Permissions    supplyModelPermissions `json:"permissions"`
+	Changed        *bool                  `json:"changed,omitempty"`
 	// LoadError 非空表示这一行读不出来、已降级成占位行。前端据此把该行渲染成
 	// 「资料异常」，而不是让整页 500。内部原因不下发（细节对用户无意义，也泄露结构）。
 	LoadError string `json:"load_error,omitempty"`
@@ -90,7 +92,7 @@ func supplyModelResponse(model *supply.StandardModel, actor string, canMaintain 
 		readiness.Ready = false
 		readiness.Reasons = append(readiness.Reasons, "HISTORICAL_MODEL_VERSION")
 	}
-	return supplyModelDTO{ModelData: copied.Data, ID: model.ID, MaintainerID: model.MaintainerID, Status: model.Status, VerifyStatus: model.VerifyStatus, CheckedBy: model.CheckedBy, VersionNo: model.VersionNo, CurrentVersionNo: version, Revision: model.Revision, CreatedAt: model.CreatedAt, UpdatedAt: model.UpdatedAt, MissingFields: model.MissingFields(), QuoteReadiness: readiness, Permissions: permissions}
+	return supplyModelDTO{ModelData: copied.Data, ID: model.ID, MaintainerID: model.MaintainerID, Status: model.Status, VerifyStatus: model.VerifyStatus, CheckedBy: model.CheckedBy, VersionNo: model.VersionNo, CurrentVersionNo: version, Revision: model.Revision, CreatedAt: model.CreatedAt, UpdatedAt: model.UpdatedAt, MissingFields: model.MissingFields(), Series: copied.Series, QuoteReadiness: readiness, Permissions: permissions}
 }
 func supplyHTTPError(c *gin.Context, err error) {
 	var field *supply.FieldError
@@ -239,6 +241,7 @@ func supplyModelUnreadable(failure *supply.ModelFailure) supplyModelDTO {
 		Status:         status,
 		VerifyStatus:   "INCOMPLETE",
 		UpdatedAt:      failure.UpdatedAt,
+		Series:         failure.Series,
 		MissingFields:  []string{},
 		QuoteReadiness: readiness,
 		Permissions:    supplyModelPermissions{},

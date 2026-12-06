@@ -237,6 +237,7 @@ onBeforeUnmount(() => { active = false; detailRequest?.abort(); historyRequest?.
           <el-descriptions-item label="厂商">{{ current?.company || '尚未采集' }}</el-descriptions-item>
           <el-descriptions-item label="官方 Model ID">{{ current?.official_id || '尚未采集' }}</el-descriptions-item>
           <el-descriptions-item label="类型">{{ modelTypeLabels[current?.model_type || ''] || '尚未采集' }}</el-descriptions-item>
+          <el-descriptions-item label="系列">{{ current?.series || '尚未采集' }}</el-descriptions-item>
           <el-descriptions-item label="输入模态">{{ (current?.input_modalities ?? []).map(v => modelTypeLabels[v]).join('、') || '尚未采集' }}</el-descriptions-item>
           <el-descriptions-item label="输出模态">{{ (current?.output_modalities ?? []).map(v => modelTypeLabels[v]).join('、') || '尚未采集' }}</el-descriptions-item>
           <el-descriptions-item label="技术规格" :span="2">{{ technicalSpecText }}</el-descriptions-item>

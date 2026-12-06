@@ -37,12 +37,16 @@ type ModelFailure struct {
 	// （2026-12-04：降级行来源全空，用户看不到可跳转的官方文档）。
 	OfficialID string
 	Sources    []Source
+	Series     string
 }
 
 // ModelEntry 是列表里的一行：要么是完整模型，要么是读不出来的占位（两者必居其一）。
 type ModelEntry struct {
 	Model   *StandardModel
 	Failure *ModelFailure
+	// Series 是标准模型的「系列」，只存在于扁平列（standard_model.series），
+	// 不进 ModelData 也就不会进快照——否则会改变快照序列化，让历史快照全部判为不一致。
+	Series string
 }
 
 type ModelPage struct {
