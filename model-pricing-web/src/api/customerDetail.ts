@@ -374,6 +374,20 @@ export const customerDetailApi = {
     }),
 
   /**
+   * 取消办理（15-ux §79）：把本次开通里某个**还没开通**的模型置为 CANCELED 并留原因。
+   *
+   * 与「确认开通时少勾选」那条路径的区别：那条要等下一次提交才生效，这里当场就能撤。
+   * 后端只在 PENDING 上放行；已开通的模型返回 409「该模型已开通或已取消，不能再取消办理」，
+   * 调用方直接展示即可（已开通要走客户模型的停用，不是撤单）。
+   */
+  cancelOnboardingModel: (customerId: string, standardModelId: number, reason: string) =>
+    apiRequest<OnboardingFlowDTO>({
+      url: `${basePath}/${customerIdParam(customerId)}/onboarding/models/${idParam(standardModelId, "标准模型 ID ")}/cancel`,
+      method: "POST", data: { reason },
+      idempotency: { scope: `customer:onboarding:${customerId}:cancel:${standardModelId}`, payload: { reason } },
+    }),
+
+  /**
    * 发起开通的候选来源：**已准入（ADMITTED）且与客户同部署节点**的资源。
    *
    * 数据源刻意用 `GET /internal/resources`（供应域只要求「内部员工」，不挂功能权限点），

@@ -28,6 +28,7 @@ func TestCustomerOnboardingErrorMapping(t *testing.T) {
 		{"节点已完成 409", customer.ErrOnboardingNodeCompleted, apperr.ErrConflict.Code, 409},
 		{"前序未完成 409", customer.ErrOnboardingNodeNotReady, apperr.ErrConflict.Code, 409},
 		{"合同授信资料未齐 409", customer.ErrOnboardingContractDocs, apperr.ErrConflict.Code, 409},
+		{"已开通不能取消 409", customer.ErrOnboardingModelNotCancelable, apperr.ErrConflict.Code, 409},
 		{"绑定撞唯一索引 409", customer.ErrLinkModelAlreadyActive, apperr.ErrConflict.Code, 409},
 		{"同资源已绑定 409", customer.ErrLinkDuplicateResource, apperr.ErrConflict.Code, 409},
 		{"流程不存在 404", customer.ErrOnboardingFlowNotFound, apperr.ErrNotFound.Code, 404},
@@ -69,9 +70,16 @@ func TestRouterCustomerOnboardingMounts(t *testing.T) {
 	require.Equal(t, "M8Edit", mountOf("POST", "/customers/:id/onboarding"), "发起开通必须 M8:E")
 	require.Equal(t, "M8View", mountOf("GET", "/customers/:id/onboarding"), "读进度必须 M8:V")
 	require.Equal(t, "M8Edit", mountOf("POST", "/customer-nodes/:id/complete"), "完成节点必须 M8:E")
+	// 取消办理是写动作（落 CANCELED + 审计），权限点必须与「确认开通」同一档；
+	// 给它更宽的权限等于让只读角色能撤单。
+	require.Equal(t, "M8Edit", mountOf("POST", "/customers/:id/onboarding/models/:modelId/cancel"), "取消办理必须 M8:E")
 
 	// 两条写接口必须挂幂等（红线 5）。
-	for _, route := range []string{"/customers/:id/onboarding", "/customer-nodes/:id/complete"} {
+	for _, route := range []string{
+		"/customers/:id/onboarding",
+		"/customer-nodes/:id/complete",
+		"/customers/:id/onboarding/models/:modelId/cancel",
+	} {
 		re := regexp.MustCompile(`(?s)protected\.POST\("` + regexp.QuoteMeta(route) + `",\s*` +
 			`middleware\.RequirePerm\(perm\.\w+\),\s*middleware\.Idempotency\(`)
 		require.NotNilf(t, re.FindString(text), "POST %s 必须挂 middleware.Idempotency", route)
@@ -112,6 +120,9 @@ func TestRegisterTradeRoutesWithOnboardingDoesNotConflict(t *testing.T) {
 		"POST /api/internal/customers/:id/onboarding",
 		"GET /api/internal/customers/:id/onboarding",
 		"POST /api/internal/customer-nodes/:id/complete",
+		// 「/models」是静态叶子、「/models/:modelId/cancel」是它下面的通配子节点：
+		// 这种共存是 gin 启动期 panic 的高发点，必须用真实注册证明。
+		"POST /api/internal/customers/:id/onboarding/models/:modelId/cancel",
 	} {
 		require.Truef(t, registered[want], "%s 未注册", want)
 	}

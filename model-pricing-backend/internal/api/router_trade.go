@@ -95,6 +95,13 @@ func registerTradeRoutes(g *gin.RouterGroup, protected *gin.RouterGroup, portal 
 			middleware.Idempotency(deps.IdemStore, middleware.DefaultBizKey),
 			coh.AddOnboardingModels,
 		)
+		// 取消办理（15-ux §79）：只撤本次开通里还没开通的模型，并留原因。
+		// 独立入口而不是靠「确认开通时少勾选」——那条要等下一次提交才能生效。
+		protected.POST("/customers/:id/onboarding/models/:modelId/cancel",
+			middleware.RequirePerm(perm.M8Edit),
+			middleware.Idempotency(deps.IdemStore, middleware.DefaultBizKey),
+			coh.CancelOnboardingModel,
+		)
 		// 兜底：审批已派活但历史客户没有流程时，按待办责任人补建（000063 之前的单）。
 		protected.POST("/customers/:id/onboarding/ensure",
 			middleware.RequirePerm(perm.M8Edit),

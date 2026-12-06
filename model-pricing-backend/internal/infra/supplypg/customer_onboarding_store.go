@@ -313,6 +313,92 @@ ON CONFLICT (flow_id, resource_id) DO NOTHING`, s.table("customer_onboarding_mod
 	return nil
 }
 
+// CancelFlowModel 取消本次开通里一个「还没开通」的模型（单事务 + 审计）。
+//
+// 两条判断都必须串在同一把行锁后面：先锁流程再锁模型明细，
+// 否则「完成 CONFIG 写绑定」和「取消某个模型」并发时可能把已经写成 OPENED 的行改回 CANCELED。
+//
+// 全部取消要顺手收口流程（对齐 06-state §127「全取消不显示全成功」，与 CompleteConfig
+// 里 opened==0 的分支同口径）：否则这条流程会永远停在 PROCESSING，
+// 而 uk_flow_customer_processing 又不允许同客户同报价再来一条，客户就被卡死了。
+func (s *CustomerOnboardingStore) CancelFlowModel(ctx context.Context, customerProfileID, flowID, standardModelID int64, reason string, operatorID int64, requestID string) error {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return mapOnboardingError(err)
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	var ownerID int64
+	var flowStatus string
+	if err := tx.QueryRowContext(ctx, fmt.Sprintf(`
+SELECT owner_id, status FROM %s WHERE id = $1 AND kind = 'CUSTOMER' FOR UPDATE`,
+		s.table("onboarding_flow")), flowID).Scan(&ownerID, &flowStatus); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return customer.ErrOnboardingFlowNotFound
+		}
+		return mapOnboardingError(err)
+	}
+	// 越权与不存在同一个错误：不能靠报错文案探出「这个流程是谁的」。
+	if ownerID != customerProfileID {
+		return customer.ErrOnboardingFlowNotFound
+	}
+	if flowStatus != customer.OnboardingFlowProcessing {
+		return customer.ErrOnboardingConfigDone
+	}
+
+	var modelStatus string
+	if err := tx.QueryRowContext(ctx, fmt.Sprintf(`
+SELECT status FROM %s WHERE flow_id = $1 AND standard_model_id = $2 ORDER BY id LIMIT 1 FOR UPDATE`,
+		s.table("customer_onboarding_model")), flowID, standardModelID).Scan(&modelStatus); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return customer.ErrOnboardingFlowNotFound
+		}
+		return mapOnboardingError(err)
+	}
+	if modelStatus != "PENDING" {
+		return customer.ErrOnboardingModelNotCancelable
+	}
+
+	if _, err := tx.ExecContext(ctx, fmt.Sprintf(`
+UPDATE %s SET status = 'CANCELED', cancel_reason = $3 WHERE flow_id = $1 AND standard_model_id = $2 AND status = 'PENDING'`,
+		s.table("customer_onboarding_model")), flowID, standardModelID, reason); err != nil {
+		return mapOnboardingError(err)
+	}
+
+	// 全取消：CONFIG 节点与流程一起按取消收口，别留一条走不下去的 PROCESSING 流程。
+	var pending int
+	if err := tx.QueryRowContext(ctx, fmt.Sprintf(`
+SELECT count(*) FROM %s WHERE flow_id = $1 AND status = 'PENDING'`,
+		s.table("customer_onboarding_model")), flowID).Scan(&pending); err != nil {
+		return mapOnboardingError(err)
+	}
+	after := map[string]any{"standard_model_id": standardModelID, "status": "CANCELED", "cancel_reason": reason}
+	if pending == 0 {
+		now := time.Now().UTC()
+		if _, err := tx.ExecContext(ctx, fmt.Sprintf(`
+UPDATE %s SET status = 'CANCELED', completed_at = $2, note = $3
+ WHERE flow_id = $1 AND node_key = 'CONFIG' AND enabled AND status <> 'COMPLETED'`,
+			s.table("onboarding_node")), flowID, now, reason); err != nil {
+			return mapOnboardingError(err)
+		}
+		if _, err := tx.ExecContext(ctx, fmt.Sprintf(`
+UPDATE %s SET status = 'CANCELED', current_node = NULL, updated_at = $2 WHERE id = $1`,
+			s.table("onboarding_flow")), flowID, now); err != nil {
+			return mapOnboardingError(err)
+		}
+		after["flow_status"] = "CANCELED"
+	}
+	if err := s.auditFlow(ctx, tx, flowID, operatorID, "CANCEL_MODEL",
+		map[string]any{"standard_model_id": standardModelID, "status": modelStatus},
+		after, reason, requestID); err != nil {
+		return mapOnboardingError(err)
+	}
+	if err := tx.Commit(); err != nil {
+		return mapOnboardingError(err)
+	}
+	return nil
+}
+
 // AutoConfigReady 判断「本次申请是否已经配齐」，供 AddFlowModels 之后自动完成 CONFIG。
 //
 // 口径刻意与「接入模型」页的待配置行（customer_resource_link_store.go 的 pending 分支）一致：

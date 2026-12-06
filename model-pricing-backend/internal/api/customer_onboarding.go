@@ -4,6 +4,7 @@
 //
 //	POST /internal/customers/:id/onboarding   M8:E + 幂等  发起开通（首单先合同后配置）
 //	GET  /internal/customers/:id/onboarding   M8:V         读流程进度（含 deeplink，前端直接用）
+//	POST /internal/customers/:id/onboarding/models/:modelId/cancel M8:E + 幂等 取消单个未开通模型
 //	POST /internal/customer-nodes/:id/complete M8:E + 幂等  完成节点（CONFIG 完成=写客户来源绑定）
 //
 // 与供应商流程的关系：表结构、唯一索引、审计写法共用；建流程/推进逻辑另写（路线 B），
@@ -14,6 +15,7 @@ import (
 	"errors"
 	"fmt"
 	"strconv"
+	"strings"
 
 	"github.com/gin-gonic/gin"
 
@@ -46,6 +48,9 @@ func customerOnboardingErrToAppErr(err error) apperr.Error {
 		errors.Is(err, customer.ErrOnboardingNodeNotReady),
 		// 资料未齐属于「换个状态就能过」的业务冲突：先去档案与办理补齐资料。
 		errors.Is(err, customer.ErrOnboardingContractDocs),
+		// 已开通的模型不能取消（要走客户模型停用/下架）、已取消的不重复取消：
+		// 都是「换个对象或换个时间就能过」的状态冲突。
+		errors.Is(err, customer.ErrOnboardingModelNotCancelable),
 		errors.Is(err, customer.ErrOnboardingConfigDone):
 		return apperr.New(apperr.ErrConflict.Code, err.Error(), apperr.ErrConflict.Status) // 409
 	case errors.Is(err, customer.ErrOnboardingFlowNotFound),
@@ -126,6 +131,67 @@ func (h *CustomerOnboardingHandler) AddOnboardingModels(c *gin.Context) {
 		return
 	}
 	flow, err := h.svc.AddModels(c.Request.Context(), id, body.Models, body.Operation, op.OperatorID, requestIDOf(c))
+	if err != nil {
+		response.Error(c, customerOnboardingErrToAppErr(err))
+		return
+	}
+	middleware.SetIdempotencyResult(c, flow)
+	response.Success(c, flow)
+}
+
+// cancelOnboardingModelBody 取消办理请求体。
+//
+// 只有原因：取消的对象由路径上的 :modelId 决定，取消后能撤销的只有「重新申请」，
+// 不需要额外的目标状态字段（多一个字段就多一种和库里对不上的可能）。
+type cancelOnboardingModelBody struct {
+	Reason string `json:"reason"`
+}
+
+// CancelOnboardingModel 取消本次开通里某个还没开通的模型（M8:E + 幂等）。
+//
+// @Summary 取消办理单个模型（M8:E）
+// @Description 依据 15-ux §79「取消只针对未开通模型并留原因」：把本次开通里某个 PENDING 的模型置为 CANCELED 并留原因（落审计 CANCEL_MODEL）。已开通（OPENED）的模型不允许取消（409），已取消的也不重复取消。全部模型都取消时流程与 CONFIG 节点按取消收口（06-state §127「全取消不显示全成功」），否则流程会停在 PROCESSING 且同客户同报价无法再发起开通。
+// @Tags 客户报价
+// @Accept json
+// @Produce json
+// @Security BearerAuth
+// @Param id path int64 true "customer_profile.id"
+// @Param modelId path int64 true "standard_model.id"
+// @Param Idempotency-Key header string true "幂等键"
+// @Param body body cancelOnboardingModelBody true "reason 必填"
+// @Success 200 {object} api.APIResponse "code=0；data=OnboardingFlow"
+// @Failure 400 {object} api.APIResponse "code=10001 缺少取消原因 / 模型 ID 非法"
+// @Failure 401 {object} api.APIResponse "code=10002 未认证"
+// @Failure 403 {object} api.APIResponse "code=10003 无 M8:E"
+// @Failure 404 {object} api.APIResponse "code=10004 客户/流程/该模型不在本次开通里"
+// @Failure 409 {object} api.APIResponse "code=10008 该模型已开通（不能取消）/ 流程已结束"
+// @Router /api/internal/customers/{id}/onboarding/models/{modelId}/cancel [post]
+func (h *CustomerOnboardingHandler) CancelOnboardingModel(c *gin.Context) {
+	op := middleware.OperatorFrom(c)
+	if op == nil {
+		response.Error(c, apperr.ErrUnauthorized)
+		return
+	}
+	id, err := strconv.ParseInt(c.Param("id"), 10, 64)
+	if err != nil || id <= 0 {
+		response.Error(c, apperr.New(apperr.ErrInvalidParams.Code, "customer id 非法", apperr.ErrInvalidParams.Status))
+		return
+	}
+	modelID, err := strconv.ParseInt(c.Param("modelId"), 10, 64)
+	if err != nil || modelID <= 0 {
+		response.Error(c, apperr.New(apperr.ErrInvalidParams.Code, "standard model id 非法", apperr.ErrInvalidParams.Status))
+		return
+	}
+	var body cancelOnboardingModelBody
+	if err := c.ShouldBindJSON(&body); err != nil {
+		response.Error(c, apperr.New(apperr.ErrInvalidParams.Code, "JSON 解析失败：请提供 reason", apperr.ErrInvalidParams.Status))
+		return
+	}
+	if strings.TrimSpace(body.Reason) == "" {
+		response.Error(c, apperr.New(apperr.ErrInvalidParams.Code, "请填写取消原因", apperr.ErrInvalidParams.Status))
+		return
+	}
+	flow, err := h.svc.CancelModel(c.Request.Context(), id, modelID, body.Reason, op.StaffID, requestIDOf(c))
 	if err != nil {
 		response.Error(c, customerOnboardingErrToAppErr(err))
 		return

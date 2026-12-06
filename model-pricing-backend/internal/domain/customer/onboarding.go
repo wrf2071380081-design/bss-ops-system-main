@@ -67,6 +67,9 @@ var (
 	ErrOnboardingContractDocs = errors.New("客户合同与授信资料未齐：请先在「档案与办理」归档合同并登记授信额度")
 	// ErrOnboardingConfigDone 对齐原型：资源配置完成后，本批就不能再往里加模型/换来源了。
 	ErrOnboardingConfigDone = errors.New("本次开通的资源配置已完成，不能再追加模型或更换来源")
+	// ErrOnboardingModelNotCancelable 对齐 15-ux §79「取消只针对未开通模型」：
+	// 已经真正开通（OPENED）的模型不能从这里撤销，要走客户模型的停用/下架。
+	ErrOnboardingModelNotCancelable = errors.New("该模型已开通或已取消，不能再取消办理")
 	// ErrOnboardingOperationInvalid 是「操作登记」超长（只做长度校验，不做语义解析）。
 	ErrOnboardingOperationInvalid = errors.New("操作登记内容过长：操作时间 ≤32 字、操作人员 ≤64 字、完成依据 ≤500 字")
 )
@@ -254,6 +257,9 @@ type OnboardingStore interface {
 	// AddFlowModels 把「模型 × 资源」追加到进行中的流程（不改节点状态）。
 	// op 是可选的操作登记（生产侧时间/人员/依据），只进审计，不参与业务判断。
 	AddFlowModels(ctx context.Context, flowID int64, models []OnboardingModelInput, op *OperationRecord, operatorID int64, requestID string) error
+	// CancelFlowModel 取消本次开通里某个「还没开通」的模型，并留原因。
+	// 只允许 PENDING → CANCELED；已开通（OPENED）不允许取消。
+	CancelFlowModel(ctx context.Context, customerProfileID, flowID, standardModelID int64, reason string, operatorID int64, requestID string) error
 	// AutoConfigReady 判断本次申请的批准模型是否已全部配上来源。
 	// 配齐即自动完成 CONFIG（对齐原型「绑完即生效」），所以判据必须和「接入模型」页的
 	// 待配置行同口径，否则会出现「界面已经没有待配置行、节点却还挂着」。
@@ -419,6 +425,51 @@ func (s *OnboardingService) AddModels(ctx context.Context, customerProfileID int
 		return nil, err
 	}
 	return s.autoCompleteConfigIfReady(ctx, next, record, operatorID, requestID)
+}
+
+// CancelModel 取消本次开通里某个「还没开通」的模型（独立入口，15-ux §79）。
+//
+// 与「确认开通时少勾选」那条隐式路径的区别：那条是整批提交的副产物，勾错了只能等下一次申请；
+// 这里让办理人在 CONFIG 完成之前就能把某个模型单独撤下来并留下原因（客户改主意、
+// 报价谈崩、来源撤了都属这类）。所以语义必须是「只撤没开通的」：
+//   - 流程必须还在办理中（CONFIG 已完成 = 已开通/已取消都定了，不能再动）；
+//   - 模型明细必须是 PENDING；OPENED 要走客户模型停用/下架，CANCELED 无需重复取消。
+func (s *OnboardingService) CancelModel(ctx context.Context, customerProfileID, standardModelID int64, reason string, operatorID int64, requestID string) (*OnboardingFlow, error) {
+	if err := s.available(); err != nil {
+		return nil, err
+	}
+	if customerProfileID <= 0 {
+		return nil, ErrCustomerProfileNotFound
+	}
+	if standardModelID <= 0 {
+		return nil, ErrOnboardingModelInvalid
+	}
+	reason = strings.TrimSpace(reason)
+	if reason == "" {
+		return nil, ErrOnboardingReasonRequired
+	}
+	flow, err := s.store.GetFlow(ctx, customerProfileID)
+	if err != nil {
+		return nil, err
+	}
+	if flow == nil {
+		return nil, ErrOnboardingFlowNotFound
+	}
+	if flow.Status != OnboardingFlowProcessing {
+		return nil, ErrOnboardingConfigDone
+	}
+	if err := s.store.CancelFlowModel(ctx, customerProfileID, flow.ID, standardModelID, reason, operatorID, requestID); err != nil {
+		return nil, err
+	}
+	// 返回最新流程：前端拿它刷新节点/模型状态，不用再打一次 GET。
+	next, err := s.store.GetFlow(ctx, customerProfileID)
+	if err != nil {
+		return nil, err
+	}
+	if next == nil {
+		return nil, ErrOnboardingFlowNotFound
+	}
+	return next, nil
 }
 
 // autoConfigReason 是自动完成 CONFIG 写进节点说明/审计的文案。

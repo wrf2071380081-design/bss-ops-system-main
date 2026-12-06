@@ -36,6 +36,9 @@ type fakeOnboardingStore struct {
 	addedModels []OnboardingModelInput
 	addedOp     *OperationRecord
 	addErr      error
+	// cancelCalls 记每次取消的入参，供断言「取消用的是哪条流程、哪个模型」。
+	cancelCalls []cancelCall
+	cancelErr   error
 	// autoReady 模拟「本次申请的批准模型已全部配上来源」。
 	autoReady bool
 
@@ -57,6 +60,24 @@ func (f *fakeOnboardingStore) AddFlowModels(_ context.Context, flowID int64, mod
 		return f.addErr
 	}
 	return nil
+}
+
+// cancelCall 是假仓储记下的取消入参。
+type cancelCall struct {
+	customerProfileID int64
+	flowID            int64
+	standardModelID   int64
+	reason            string
+	operatorID        int64
+	requestID         string
+}
+
+func (f *fakeOnboardingStore) CancelFlowModel(_ context.Context, customerProfileID, flowID, standardModelID int64, reason string, operatorID int64, requestID string) error {
+	f.cancelCalls = append(f.cancelCalls, cancelCall{
+		customerProfileID: customerProfileID, flowID: flowID, standardModelID: standardModelID,
+		reason: reason, operatorID: operatorID, requestID: requestID,
+	})
+	return f.cancelErr
 }
 
 func (f *fakeOnboardingStore) OpenCustomerTaskAssignees(context.Context, int64) (int64, int64, error) {
@@ -605,6 +626,66 @@ func TestOnboardingAddModelsOperationRecord(t *testing.T) {
 		}
 		if len(store.addedModels) != 0 {
 			t.Fatal("校验失败不得写库")
+		}
+	})
+}
+
+// TestOnboardingCancelModel 取消办理：入参/状态守卫 + 成功后回到最新流程。
+//
+// 这里的「不能取消已开通的模型」由仓储判定（要真库行锁才准），
+// 领域层只负责把原因、目标流程与操作人组织好，并把仓储的错误原样上抛。
+func TestOnboardingCancelModel(t *testing.T) {
+	processing := &OnboardingFlow{ID: 7, CustomerProfileID: 5, Status: OnboardingFlowProcessing}
+	cases := []struct {
+		name       string
+		customerID int64
+		modelID    int64
+		reason     string
+		flow       *OnboardingFlow
+		cancelErr  error
+		want       error
+	}{
+		{"客户 ID 非法", 0, 11, "客户改主意", processing, nil, ErrCustomerProfileNotFound},
+		{"模型 ID 非法", 5, 0, "客户改主意", processing, nil, ErrOnboardingModelInvalid},
+		{"缺取消原因", 5, 11, "   ", processing, nil, ErrOnboardingReasonRequired},
+		{"没有流程", 5, 11, "客户改主意", nil, nil, ErrOnboardingFlowNotFound},
+		{"流程已结束", 5, 11, "客户改主意",
+			&OnboardingFlow{ID: 7, Status: OnboardingFlowCompleted}, nil, ErrOnboardingConfigDone},
+		{"已开通不能取消", 5, 11, "客户改主意", processing, ErrOnboardingModelNotCancelable, ErrOnboardingModelNotCancelable},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			store := &fakeOnboardingStore{flow: c.flow, cancelErr: c.cancelErr}
+			svc := newOnboardingServiceWith(store, nil)
+			_, err := svc.CancelModel(context.Background(), c.customerID, c.modelID, c.reason, 42, "req")
+			if !errors.Is(err, c.want) {
+				t.Fatalf("期望 %v，got %v", c.want, err)
+			}
+		})
+	}
+
+	t.Run("正常取消透传流程与原因", func(t *testing.T) {
+		store := &fakeOnboardingStore{flow: processing}
+		svc := newOnboardingServiceWith(store, nil)
+		flow, err := svc.CancelModel(context.Background(), 5, 11, "  客户改主意  ", 42, "req-9")
+		if err != nil {
+			t.Fatalf("unexpected: %v", err)
+		}
+		if flow == nil || flow.ID != 7 {
+			t.Fatalf("应返回最新流程，got %+v", flow)
+		}
+		if len(store.cancelCalls) != 1 {
+			t.Fatalf("应调用一次仓储，got %d", len(store.cancelCalls))
+		}
+		got := store.cancelCalls[0]
+		if got.customerProfileID != 5 || got.flowID != 7 || got.standardModelID != 11 {
+			t.Fatalf("目标对象不对：%+v", got)
+		}
+		if got.reason != "客户改主意" {
+			t.Fatalf("原因应去首尾空格，got %q", got.reason)
+		}
+		if got.operatorID != 42 || got.requestID != "req-9" {
+			t.Fatalf("操作员/请求号未透传：%+v", got)
 		}
 	})
 }
