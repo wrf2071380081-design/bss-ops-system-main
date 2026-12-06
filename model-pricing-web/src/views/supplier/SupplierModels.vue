@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, ref } from "vue";
 import { useRouter } from "vue-router";
+import { ElMessage } from "element-plus";
 import { supplierModelsApi } from "../../api/supplierModels";
 import { supplierSubmissionsApi } from "../../api/supplierSubmissions";
 import type { SupplierSubmissionDTO } from "../../api/supplierSubmissions.types";
@@ -38,6 +39,10 @@ const keyword = ref("");
 let request: AbortController | undefined;
 let active = true;
 const message = (value: unknown) => value instanceof ApiError || value instanceof Error ? value.message : "模型资料暂时无法加载，请重试。";
+
+/** 申报类型中文名（未知值原样显示，不吞掉后端的新类型）。 */
+const kindLabel = (kind: string) =>
+  ({ MODEL_NEW: "模型新增", PRICE_CHANGE: "价格变更", OFFLINE: "申请下架", ONLINE: "申请上架" } as Record<string, string>)[kind] || kind;
 
 const rows = computed(() => data.value?.list || []);
 const regionLabel = (region: string) => region === "CN" ? "国内" : region === "OVERSEAS" ? "海外" : region;
@@ -124,6 +129,59 @@ function priceChange(row: SupplierModelResourceDTO) {
   });
 }
 function openDetail(row: SupplierModelResourceDTO) { selected.value = row; detailOpen.value = true; }
+
+/**
+ * 上下架申请（v0.2.3：资源维度「申请下架 / 申请上架」）。
+ *
+ * 原型规则（opOperationForm 前置校验）：只有「已接入」能申请下架、「已下架」能申请上架，
+ * 原因必填；提交后进领导审批，审批时指定办理人，办理人登记实际完成才真正改状态。
+ * 所以这里只负责「提交申请」，不要在前端直接改任何状态。
+ */
+const stateApplyOpen = ref(false);
+const stateApplyKind = ref<"OFFLINE" | "ONLINE">("OFFLINE");
+const stateApplyRow = ref<SupplierModelResourceDTO>();
+const stateApplyReason = ref("");
+const stateApplyError = ref("");
+const stateApplySubmitting = ref(false);
+
+/** 只有「已接入 / 已下架」且已准入过的资源能发起上下架申请。 */
+const canApplyState = (row: SupplierModelResourceDTO) =>
+  row.ever_admitted && (row.state === "ADMITTED" || row.state === "OFFLINE");
+
+function openStateApply(row: SupplierModelResourceDTO) {
+  if (!canApplyState(row)) return;
+  stateApplyKind.value = row.state === "OFFLINE" ? "ONLINE" : "OFFLINE";
+  stateApplyRow.value = row;
+  stateApplyReason.value = "";
+  stateApplyError.value = "";
+  stateApplyOpen.value = true;
+}
+
+async function submitStateApply() {
+  const row = stateApplyRow.value;
+  if (!row || stateApplySubmitting.value) return;
+  const reason = stateApplyReason.value.trim();
+  if (!reason) { stateApplyError.value = "请填写申请原因。"; return; }
+  stateApplySubmitting.value = true;
+  stateApplyError.value = "";
+  try {
+    const lifecycle = crypto.randomUUID();
+    const created = await supplierSubmissionsApi.create({
+      kind: stateApplyKind.value,
+      reason,
+      rows: [{ resource_id: row.id }],
+    }, lifecycle);
+    await supplierSubmissionsApi.submit(created.id, created.revision, reason, lifecycle);
+    stateApplyOpen.value = false;
+    ElMessage.success(stateApplyKind.value === "OFFLINE" ? "下架申请已提交，等待审批。" : "上架申请已提交，等待审批。");
+    history.value = [];
+    if (activeTab.value === "history") void loadHistory();
+  } catch (value) {
+    stateApplyError.value = message(value);
+  } finally {
+    stateApplySubmitting.value = false;
+  }
+}
 function rowClass({ row }: { row: SupplierModelResourceDTO }) { return row.state === "OFFLINE" ? "row-muted" : ""; }
 // 原型 vPortalModels：vTab('portalModels',['模型管理','申报记录'])
 const activeTab = ref<"models" | "history">("models");
@@ -184,9 +242,16 @@ onBeforeUnmount(() => { active = false; request?.abort(); });
       <el-table-column label="状态" width="110" sortable :sort-method="(a: SupplierModelResourceDTO, b: SupplierModelResourceDTO) => stateLabel(a.state).localeCompare(stateLabel(b.state), 'zh-CN')">
         <template #default="{ row }"><el-tag :type="stateType(row.state)">{{ stateLabel(row.state) }}</el-tag></template>
       </el-table-column>
+      <el-table-column label="下架 / 上架" width="120" align="center">
+        <template #default="{ row }">
+          <el-button v-if="row.state === 'OFFLINE'" link type="primary" @click="openStateApply(row)">申请上架</el-button>
+          <el-button v-else-if="row.state === 'ADMITTED'" link type="warning" @click="openStateApply(row)">申请下架</el-button>
+          <span v-else class="muted">—</span>
+        </template>
+      </el-table-column>
       <el-table-column label="价格变更" width="120" align="center">
         <template #default="{ row }">
-          <el-button link type="primary" :disabled="row.state === 'OFFLINE'" @click="priceChange(row)">价格变更</el-button>
+          <el-button link type="primary" :disabled="!['ADMITTED','OFFLINE'].includes(row.state)" @click="priceChange(row)">价格变更</el-button>
         </template>
       </el-table-column>
 
@@ -213,7 +278,7 @@ onBeforeUnmount(() => { active = false; request?.abort(); });
         <el-table :data="history" size="small" empty-text="暂无申报记录">
           <el-table-column label="申报编号" min-width="160" prop="submission_no" />
           <el-table-column label="类型" width="110">
-            <template #default="{ row }">{{ row.kind === "PRICE_CHANGE" ? "价格变更" : "模型新增" }}</template>
+            <template #default="{ row }">{{ kindLabel(row.kind) }}</template>
           </el-table-column>
           <el-table-column label="模型数" width="90" prop="row_count" />
           <el-table-column label="状态" width="120" prop="status" />
@@ -222,6 +287,24 @@ onBeforeUnmount(() => { active = false; request?.abort(); });
       </section>
     </el-tab-pane>
   </el-tabs>
+
+  <el-dialog v-model="stateApplyOpen" :title="stateApplyKind === 'OFFLINE' ? '申请下架' : '申请上架'" width="min(520px, 94vw)" :close-on-click-modal="false">
+    <p class="muted">
+      模型：{{ stateApplyRow?.model_name || "—" }} · 接口模型 ID：{{ stateApplyRow?.supplier_model_id || "—" }}。
+      提交后进入领导审批，审批时指定办理人；办理人登记实际完成后状态才会变更。
+    </p>
+    <el-form label-position="top" :disabled="stateApplySubmitting">
+      <el-form-item label="申请原因（必填）">
+        <el-input v-model="stateApplyReason" type="textarea" :rows="3" maxlength="500" show-word-limit
+          aria-label="申请原因" placeholder="例如：上游停止服务 / 带宽维护 / 恢复上线" />
+      </el-form-item>
+    </el-form>
+    <el-alert v-if="stateApplyError" :title="stateApplyError" type="error" :closable="false" />
+    <template #footer>
+      <el-button :disabled="stateApplySubmitting" @click="stateApplyOpen = false">取消</el-button>
+      <el-button type="primary" :loading="stateApplySubmitting" @click="submitStateApply">提交审批</el-button>
+    </template>
+  </el-dialog>
 
   <el-drawer v-model="detailOpen" title="模型详情" size="min(720px, 94vw)">
     <template v-if="selected">

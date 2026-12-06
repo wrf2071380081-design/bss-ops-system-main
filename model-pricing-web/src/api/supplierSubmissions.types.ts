@@ -1,4 +1,4 @@
-export type SupplierSubmissionKind = "MODEL_NEW" | "PRICE_CHANGE";
+export type SupplierSubmissionKind = "MODEL_NEW" | "PRICE_CHANGE" | "OFFLINE" | "ONLINE";
 export type SupplierTestCategory = "CONNECTIVITY" | "STRESS";
 
 export interface SupplierModelOptionDTO {
@@ -103,11 +103,16 @@ export interface SupplierSubmissionPageDTO {
 export interface SupplierSubmissionWriteRow {
   id?: string;
   participate_test?: boolean;
-  interface_model_id: string;
-  standard_model_id: string;
-  coefficient: string;
-  /** 必填：该行使用的准入配置组（000052）。 */
-  test_config_group_id: string;
+  /**
+   * 改价 / 上下架申请指向的已接入资源（后端按登录主体校验归属）。
+   * 模型新增不需要它：资源要等审批通过才建。
+   */
+  resource_id?: string;
+  interface_model_id?: string;
+  standard_model_id?: string;
+  coefficient?: string;
+  /** 模型新增必填：该行使用的准入配置组（000052）。改价/上下架不需要。 */
+  test_config_group_id?: string;
   /**
    * @deprecated 000052 起 URL/Key 由「准入配置组」带出（`/supplier/test-config-groups`），
    * 行级 URL/Key 已废弃；服务端收到也会忽略，仅旧客户端兼容保留字段。

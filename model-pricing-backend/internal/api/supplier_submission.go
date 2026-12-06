@@ -12,6 +12,8 @@ import (
 	"time"
 
 	"github.com/gin-gonic/gin"
+	"github.com/shopspring/decimal"
+
 	"model_bss/internal/api/middleware"
 	"model_bss/internal/domain/supply"
 	tpdomain "model_bss/internal/domain/testplatform"
@@ -38,7 +40,21 @@ const (
 	submissionKindModelNew = "MODEL_NEW"
 	// submissionKindPriceChange 是价格变更申报：只调采购系数，不换受测目标，不跑门禁。
 	submissionKindPriceChange = "PRICE_CHANGE"
+	// submissionKindOffline / submissionKindOnline 是资源上下架申报（v0.2.3 恢复供应商侧发起）：
+	// 一个申请可以选多条已接入资源，审批通过后由指定办理人登记执行（生成并执行 plan）。
+	// 与模型新增/改价共用同一套申报 + 审批，差异只在「审批通过后落到什么」。
+	submissionKindOffline = "OFFLINE"
+	submissionKindOnline  = "ONLINE"
 )
+
+// appliedSubmissionKinds 是「针对已接入资源」的申报类型：行里必须给 resource_id。
+func appliedSubmissionKinds(kind string) bool {
+	switch kind {
+	case submissionKindPriceChange, submissionKindOffline, submissionKindOnline:
+		return true
+	}
+	return false
+}
 
 // SupplierSubmissionService 组合申报的读写与测试发起。
 //
@@ -175,6 +191,8 @@ type submissionWriteRow struct {
 	Coefficient      string `json:"coefficient"`
 	// TestConfigGroupID 是必填的准入配置组（000052）。URL/Key 由服务端按组回填。
 	TestConfigGroupID string `json:"test_config_group_id"`
+	// ResourceID 是改价 / 上下架申请指向的已接入资源（供应商门户只认自己名下的）。
+	ResourceID string `json:"resource_id"`
 	// 旧前端仍会带这两个字段，服务端忽略（保留字段名只为不 400）。
 	TestBaseURL string `json:"test_base_url"`
 	TestAPIKey  string `json:"test_api_key"`
@@ -359,7 +377,7 @@ func (h *supplierSubmissionHandler) filterOptions(c *gin.Context) {
 		"regions": option.Regions, "submitters": option.Submitters,
 		"statuses": []string{submissionDraft, submissionPendingTest, submissionPending,
 			submissionApproved, submissionRejected, submissionWithdrawn},
-		"kinds": []string{submissionKindModelNew, submissionKindPriceChange},
+		"kinds": []string{submissionKindModelNew, submissionKindPriceChange, submissionKindOffline, submissionKindOnline},
 	})
 }
 
@@ -374,29 +392,35 @@ func (h *supplierSubmissionHandler) create(c *gin.Context) {
 		return
 	}
 	kind := strings.TrimSpace(body.Kind)
-	if kind != submissionKindModelNew && kind != submissionKindPriceChange {
-		response.Error(c, apperr.New(apperr.ErrInvalidParams.Code, "kind 只支持 MODEL_NEW / PRICE_CHANGE", 400))
-		return
-	}
-	if kind == submissionKindPriceChange {
-		// 2026-11：供应商门户退出「采购改价」入口（改价由内部发起、内部审批、内部登记生效）。
-		// 按原型「已退出的旧入口不得恢复」的口径，这里直接 404，不做兼容分支。
-		response.Error(c, apperr.New(apperr.ErrNotFound.Code, "供应商门户不再支持采购改价申报", 404))
-		return
-	}
-	rows, ok := h.buildRows(c, supplierID, body.Rows)
-	if !ok {
+	switch kind {
+	case submissionKindModelNew, submissionKindPriceChange, submissionKindOffline, submissionKindOnline:
+	default:
+		response.Error(c, apperr.New(apperr.ErrInvalidParams.Code, "kind 只支持 MODEL_NEW / PRICE_CHANGE / OFFLINE / ONLINE", 400))
 		return
 	}
 	// 部署节点由本次申报决定；没传才回落到主体区域（历史数据兼容）。
 	region := strings.ToUpper(strings.TrimSpace(body.Region))
-	if region == "" {
-		fallback, err := h.svc.store.SupplierRegion(c.Request.Context(), supplierID)
-		if err != nil {
-			writeSubmissionError(c, err)
+	var rows []supplypg.SubmissionRowInput
+	if appliedSubmissionKinds(kind) {
+		// 改价 / 上下架：行是「已接入资源」，节点由资源决定（同一申请必须同节点）。
+		var builtRegion string
+		var built bool
+		if rows, builtRegion, built = h.buildAppliedRows(c, supplierID, kind, body.Rows); !built {
 			return
 		}
-		region = fallback
+		region = builtRegion
+	} else {
+		if rows, ok = h.buildRows(c, supplierID, body.Rows); !ok {
+			return
+		}
+		if region == "" {
+			fallback, err := h.svc.store.SupplierRegion(c.Request.Context(), supplierID)
+			if err != nil {
+				writeSubmissionError(c, err)
+				return
+			}
+			region = fallback
+		}
 	}
 	if region != "CN" && region != "OVERSEAS" {
 		response.Error(c, apperr.New(apperr.ErrInvalidParams.Code, "region 只支持 CN / OVERSEAS", 400))
@@ -413,6 +437,136 @@ func (h *supplierSubmissionHandler) create(c *gin.Context) {
 	}
 }
 
+// buildAppliedRows 构建「针对已接入资源」的申报行（改价 / 下架 / 上架）。
+//
+// 为什么这些类型不能复用 buildRows：那条路径要求每行挂准入配置组、按组回填 URL/Key，
+// 是给「模型新增」跑连通性测试用的；改价与上下架沿用资源已有的测试记录，不重新测试，
+// 强塞配置组只会逼供应商去建一个不相关的组。
+//
+// 归属校验在这里做（供应商门户不挂 RequirePerm）：resource_id 只能落在本主体名下，
+// 别人的资源一律按「不存在」处理，不给出「存在但不是你的」这种可探测的差异。
+func (h *supplierSubmissionHandler) buildAppliedRows(c *gin.Context, supplierID int64, kind string, input []submissionWriteRow) ([]supplypg.SubmissionRowInput, string, bool) {
+	ctx := c.Request.Context()
+	if len(input) == 0 {
+		response.Error(c, apperr.New(apperr.ErrInvalidParams.Code, "请至少选择一个已接入资源", 400))
+		return nil, "", false
+	}
+	rows := make([]supplypg.SubmissionRowInput, 0, len(input))
+	resourceIDs := make([]int64, 0, len(input))
+	seen := make(map[int64]bool, len(input))
+	region := ""
+	for _, item := range input {
+		resourceID, err := positiveID(strings.TrimSpace(item.ResourceID))
+		if err != nil {
+			response.Error(c, apperr.New(apperr.ErrInvalidParams.Code, "resource_id 必填（改价/上下架只能针对已接入资源）", 400))
+			return nil, "", false
+		}
+		if seen[resourceID] {
+			response.Error(c, apperr.New(apperr.ErrInvalidParams.Code, "同一个资源不能在本次申请里重复出现", 400))
+			return nil, "", false
+		}
+		seen[resourceID] = true
+		fact, err := h.svc.store.ResourceFact(ctx, supplierID, resourceID)
+		if err != nil {
+			writeSubmissionError(c, err)
+			return nil, "", false
+		}
+		if !fact.EverAdmitted {
+			response.Error(c, apperr.New(apperr.ErrInvalidParams.Code,
+				fmt.Sprintf("资源 #%d 尚未成功接入，不能发起申请", resourceID), 400))
+			return nil, "", false
+		}
+		switch kind {
+		case submissionKindPriceChange:
+			// 原型 b4PortalPriceAvailable：只有正常/已下架的资源能改价。
+			if fact.State != "ADMITTED" && fact.State != "OFFLINE" {
+				response.Error(c, apperr.New(apperr.ErrIdempotency.Code,
+					fmt.Sprintf("资源 #%d 当前状态不支持改价", resourceID), 409))
+				return nil, "", false
+			}
+		case submissionKindOffline:
+			if fact.State != "ADMITTED" {
+				response.Error(c, apperr.New(apperr.ErrIdempotency.Code,
+					fmt.Sprintf("资源 #%d 不是正常状态，不能申请下架", resourceID), 409))
+				return nil, "", false
+			}
+		case submissionKindOnline:
+			if fact.State != "OFFLINE" {
+				response.Error(c, apperr.New(apperr.ErrIdempotency.Code,
+					fmt.Sprintf("资源 #%d 不是已下架状态，不能申请上架", resourceID), 409))
+				return nil, "", false
+			}
+		}
+		if region == "" {
+			region = fact.Region
+		} else if fact.Region != region {
+			response.Error(c, apperr.New(apperr.ErrInvalidParams.Code,
+				"同一次申请的资源必须部署在同一节点（CN / OVERSEAS）", 400))
+			return nil, "", false
+		}
+		supplierModel := fact.SupplierModelID
+		if v := strings.TrimSpace(item.InterfaceModelID); v != "" {
+			supplierModel = v
+		}
+		if supplierModel == "" {
+			response.Error(c, apperr.New(apperr.ErrInvalidParams.Code, "接口模型 ID 不能为空", 400))
+			return nil, "", false
+		}
+		coefficient := fact.Coefficient
+		if kind == submissionKindPriceChange {
+			amount, err := parsePurchaseCoefficient(item.Coefficient)
+			if err != nil {
+				response.Error(c, apperr.New(apperr.ErrInvalidParams.Code,
+					"新采购系数必须是大于 0 且不超过 1 的数字，最多 4 位小数", 400))
+				return nil, "", false
+			}
+			coefficient = amount
+		}
+		rows = append(rows, supplypg.SubmissionRowInput{
+			StandardModelID: fact.StandardModelID, SupplierModelName: supplierModel,
+			Coefficient: coefficient, ResourceID: resourceID,
+		})
+		resourceIDs = append(resourceIDs, resourceID)
+	}
+	// 未结申请互斥（原型 b4Conflict）：改价只跟改价互斥，上下架两种互斥。
+	conflictKinds := []string{submissionKindPriceChange}
+	if kind != submissionKindPriceChange {
+		conflictKinds = []string{submissionKindOffline, submissionKindOnline}
+	}
+	open, err := h.svc.store.OpenAppliedResourceIDs(ctx, supplierID, conflictKinds, resourceIDs)
+	if err != nil {
+		writeSubmissionError(c, err)
+		return nil, "", false
+	}
+	if len(open) > 0 {
+		conflicts := make([]string, 0, len(open))
+		for id := range open {
+			conflicts = append(conflicts, "#"+strconv.FormatInt(id, 10))
+		}
+		sort.Strings(conflicts)
+		response.Error(c, apperr.New(apperr.ErrIdempotency.Code,
+			"所选资源还有未办结的同类申请（资源 "+strings.Join(conflicts, "、")+"），请等原申请办完后再提交", 409))
+		return nil, "", false
+	}
+	return rows, region, true
+}
+
+// parsePurchaseCoefficient 校验并规范化采购系数：>0、≤1、最多 4 位小数（numeric(8,4)）。
+func parsePurchaseCoefficient(raw string) (string, error) {
+	value := strings.TrimSpace(raw)
+	if value == "" {
+		return "", errors.New("empty")
+	}
+	amount, err := decimal.NewFromString(value)
+	if err != nil || amount.LessThanOrEqual(decimal.Zero) || amount.GreaterThan(decimal.NewFromInt(1)) {
+		return "", errors.New("out of range")
+	}
+	if amount.Exponent() < -4 {
+		return "", errors.New("too precise")
+	}
+	return amount.StringFixed(4), nil
+}
+
 func (h *supplierSubmissionHandler) update(c *gin.Context) {
 	supplierID, ok := h.supplierID(c)
 	if !ok {
@@ -421,6 +575,12 @@ func (h *supplierSubmissionHandler) update(c *gin.Context) {
 	id, err := positiveID(c.Param("id"))
 	if err != nil {
 		response.Error(c, apperr.ErrInvalidParams)
+		return
+	}
+	// 改价 / 上下架是「一次性申请」：被驳回或撤回后重新发起，不在原单上改
+	// （原型 b4Resubmit 对这类单子也是重开表单，不是原地编辑）。
+	if header, err := h.svc.store.Get(c.Request.Context(), supplierID, id); err == nil && appliedSubmissionKinds(header.Kind) {
+		response.Error(c, apperr.New(apperr.ErrInvalidParams.Code, "该类型申请不支持修改，请撤回后重新提交", 400))
 		return
 	}
 	var body submissionWrite

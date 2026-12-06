@@ -56,5 +56,17 @@ export const submissionFlowsApi={
   if(!current.can_handle_contract||!reason.trim())throw new Error('只有当前合同授信办理人可以登记，请填写完成说明。');
   const data={expected_flow_revision:standardModelVersion(current.flow_revision),reason:reason.trim()};
   return apiRequest<{node_id:string;status:string}>({method:'POST',url:`/internal/flows/nodes/${standardModelVersion(current.selected_node_id)}/complete-contract`,data,idempotency:{scope:`contract-complete:${current.selected_node_id}`,payload:data,lifecycle}});
+ },
+ /**
+  * 上下架申请的实际完成登记（kind=OFFLINE/ONLINE 专用）。
+  *
+  * 只有审批时指定的办理人能调（后端按 CONFIG 节点 assignee 校验）；后端会为每条已批准
+  * 的资源生成一条 plan 并当场执行，所以资源状态是真的变了，不是只改申报单状态。
+  * completion_note 是「已完成操作」的依据，必填（与计划页的登记完成同口径）。
+  */
+ async completeStateChange(current:SubmissionFlowView,reason:string,note:string,lifecycle:string){
+  if(!current.can_handle||!reason.trim()||!note.trim())throw new Error('只有当前办理人可以登记，且需填写办理说明与完成依据。');
+  const body={reason:reason.trim(),completion_note:note.trim()};
+  return apiRequest<{id:string;status:string;kind:string;handled:number}>({method:'POST',url:`/internal/submissions/${standardModelVersion(current.id)}/state-change`,data:body,idempotency:{scope:`submission-state-change:${current.id}`,payload:body,lifecycle}});
  }
 };
