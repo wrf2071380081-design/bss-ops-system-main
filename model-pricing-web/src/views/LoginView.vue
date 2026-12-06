@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import BrandLogo from "../components/BrandLogo.vue";
 import { computed, onBeforeUnmount, ref, watch } from "vue";
 import { useRoute, useRouter } from "vue-router";
 import { ElMessage } from "element-plus";
@@ -227,8 +228,8 @@ async function submitSupplierRegister() {
       license_name: licenseName.value,
       agreement: agreement.value,
     });
-    // 提示要与门户里的实际状态一致：注册不等于可用，还要等平台认领（v2 任务 08）。
-    ElMessage.success("注册成功，等待平台认领后即可维护资料与提交申报");
+    // 2026-12-03「待认领」概念取消（文档与原型均无此流程）：注册后等运营开通即可用。
+    ElMessage.success("注册成功，请等待运营开通后即可维护资料与提交申报");
     await finish(result, companyName.value.trim());
   } catch (cause) {
     const candidates = subjectConflictsFrom(cause);
@@ -249,8 +250,8 @@ async function submitSupplierRegister() {
   <main class="login-page">
     <section class="login-card">
       <div class="login-brand">
-        <span class="login-brand__mark">M</span>
-        <span>模型与定价中心<small>MODEL OPERATIONS</small></span>
+        <BrandLogo :size="34" />
+        <span class="login-brand__name">Token Operation Platform</span>
       </div>
 
       <header class="login-head">
@@ -414,4 +415,14 @@ async function submitSupplierRegister() {
 .demo-accounts button { padding: 4px 9px; border: 1px solid var(--app-border); border-radius: 999px; background: var(--app-surface); color: var(--app-text-secondary); cursor: pointer; font-size: 11px; }
 .demo-accounts button:hover { border-color: var(--app-accent); color: var(--app-accent); }
 @media (max-width: 560px) { .login-page { padding: 16px; }.login-card { padding: 26px 20px; }.login-roles { grid-template-columns: 1fr; }.form-grid { grid-template-columns: 1fr; } }
+
+/* 登录页品牌名对齐原型：两行粗体 */
+.login-brand__name {
+  font-size: 17px;
+  font-weight: 800;
+  line-height: 1.2;
+  letter-spacing: 0.2px;
+  color: #17171f;
+  max-width: 170px;
+}
 </style>
