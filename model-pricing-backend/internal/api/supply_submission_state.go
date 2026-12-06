@@ -136,15 +136,20 @@ func (h *submissionStateChangeHandler) execute(c *gin.Context) {
 	now := time.Now().UTC()
 	done := 0
 	for _, row := range rows[id] {
-		// 只办「审批通过且还没办完」的行：未决策/被驳回的行不生成计划，
-		// 否则一条审批没通过的资源也会被改动状态。
-		if row.Decision != "APPROVED" || row.RowStatus == "COMPLETED" || row.RowStatus == "CANCELED" || row.ResourceID <= 0 {
+		if row.RowStatus == "COMPLETED" || row.RowStatus == "CANCELED" || row.ResourceID <= 0 {
 			continue
 		}
 		if len(wanted) > 0 && !wanted[row.ID] {
 			continue
 		}
-		revision := expected[row.ID]
+		// 「审批通过」的判据是**审批信封里有没有这一行**：RecordNativeApproval 只把
+		// decision <> REJECTED 的行写进信封，被驳回/未决策的行根本不在里面。
+		// 不要用 Rows() 的 decision 字段——那条查询不取 decision，永远是空串
+		// （2026-12-07 实测：用它做判据会让整个办理登记返回「没有可登记的资源」）。
+		revision, approved := expected[row.ID]
+		if !approved {
+			continue
+		}
 		if revision == 0 {
 			response.Error(c, apperr.New(apperr.ErrIdempotency.Code,
 				"审批记录里缺少该资源的版本依据，请让审批人重新审批后再办理", 409))

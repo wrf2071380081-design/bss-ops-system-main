@@ -51,12 +51,12 @@ type appliedFixture struct {
 
 // newAppliedFixture 造一套「供应商 + 已准入资源」。
 //
-// ⚠️ 这里用裸 INSERT 写 resource，而不是 ResourceStateStore.Insert：
-// 本地库 152 个标准模型的快照与扁平列**全部不一致**（12-04 快照事故的残留），
-// Insert 一律返回 ErrReadContract（应用自己现在也建不了资源）。
-// 裸行足够验证本文件要验的仓储 SQL（ResourceFact / 在途互斥 / 行 resource_id /
-// 收口），但不能拿它去跑 RecordNativeApproval —— 那条路要走资源规范信封校验，
-// 必须等标准模型快照修好之后才能真库验证。
+// 这里用裸 INSERT 写 resource，而不是 ResourceStateStore.Insert，只为了让夹具
+// 不依赖「标准模型 + 申报行」这条更长的链；**不是**因为 Insert 不可用：
+// 2026-12-07 已证明 Insert 只校验 Resource 自身字段（OriginRowID 必填），
+// 与标准模型快照无关（见 resource_canonical_guard_test.go 与 cmd/seedchain）。
+// 裸行足够验证本文件要验的仓储 SQL（ResourceFact / 在途互斥 / 行 resource_id / 收口）；
+// 真库端到端（审批 → 执行 → 系数/状态变化）走的是 seedchain 造出的规范资源。
 func newAppliedFixture(t *testing.T, db *sql.DB) *appliedFixture {
 	t.Helper()
 	ctx := context.Background()

@@ -128,6 +128,9 @@ type submissionRowDTO struct {
 	TestConfigGroupEnabled bool   `json:"test_config_group_enabled"`
 	// ParticipateTest 是压力测试勾选（原型「压力测试」列）。
 	ParticipateTest bool `json:"participate_test"`
+	// ResourceID 是该行指向的已接入资源（改价/上下架申请）；模型新增审批前为空串。
+	// 供应商侧要能对上「这条申请改的是哪个已接入模型」，不给前端就只能靠模型名猜。
+	ResourceID string `json:"resource_id"`
 	// SupplementRequired 表示该行已提交但仍未通过（原型「待补」）。
 	SupplementRequired bool   `json:"supplement_required"`
 	RowStatus          string `json:"row_status"`
@@ -471,31 +474,13 @@ func (h *supplierSubmissionHandler) buildAppliedRows(c *gin.Context, supplierID 
 			writeSubmissionError(c, err)
 			return nil, "", false
 		}
-		if !fact.EverAdmitted {
-			response.Error(c, apperr.New(apperr.ErrInvalidParams.Code,
-				fmt.Sprintf("资源 #%d 尚未成功接入，不能发起申请", resourceID), 400))
+		if status, msg := appliedResourceRejection(kind, fact); status != 0 {
+			code := apperr.ErrIdempotency.Code // 409：状态/资料类冲突，换状态或补齐后能过
+			if status == 400 {
+				code = apperr.ErrInvalidParams.Code
+			}
+			response.Error(c, apperr.New(code, msg, status))
 			return nil, "", false
-		}
-		switch kind {
-		case submissionKindPriceChange:
-			// 原型 b4PortalPriceAvailable：只有正常/已下架的资源能改价。
-			if fact.State != "ADMITTED" && fact.State != "OFFLINE" {
-				response.Error(c, apperr.New(apperr.ErrIdempotency.Code,
-					fmt.Sprintf("资源 #%d 当前状态不支持改价", resourceID), 409))
-				return nil, "", false
-			}
-		case submissionKindOffline:
-			if fact.State != "ADMITTED" {
-				response.Error(c, apperr.New(apperr.ErrIdempotency.Code,
-					fmt.Sprintf("资源 #%d 不是正常状态，不能申请下架", resourceID), 409))
-				return nil, "", false
-			}
-		case submissionKindOnline:
-			if fact.State != "OFFLINE" {
-				response.Error(c, apperr.New(apperr.ErrIdempotency.Code,
-					fmt.Sprintf("资源 #%d 不是已下架状态，不能申请上架", resourceID), 409))
-				return nil, "", false
-			}
 		}
 		if region == "" {
 			region = fact.Region
@@ -549,6 +534,49 @@ func (h *supplierSubmissionHandler) buildAppliedRows(c *gin.Context, supplierID 
 		return nil, "", false
 	}
 	return rows, region, true
+}
+
+// appliedResourceRejection 判定「这条资源能不能发起该类申请」，返回 (HTTP 状态, 原因)。
+// 返回 0 表示放行。
+//
+// 原型 b4PortalPriceAvailable 是四段：未归档 + 状态 + 有采购价 + 无未结同类申请。
+// 前两段与「有采购价」在这里判（只依赖资源事实），最后一段要查库，在调用方随后做。
+//
+// 「未归档」在目标模型里的等价物：resource 没有 archived 列，客户侧的归档在
+// customer_resource_link.archived。口径取保守的一侧——**该资源名下的客户绑定如果
+// 全都已归档**，说明这个来源在客户侧已经退役（客户不再用它），此时再提改价/下架
+// 只会产生一条无人承接的申请，直接拒掉让人重新接入；从未绑定过客户的资源照常放行。
+func appliedResourceRejection(kind string, fact *supplypg.SubmissionResourceFact) (int, string) {
+	if fact == nil {
+		return 400, "资源不存在"
+	}
+	id := fact.ID
+	if !fact.EverAdmitted {
+		return 400, fmt.Sprintf("资源 #%d 尚未成功接入，不能发起申请", id)
+	}
+	if fact.OpenLinks == 0 && fact.ArchivedLinks > 0 {
+		return 409, fmt.Sprintf("资源 #%d 的客户绑定已全部归档，来源已退役，请重新接入后再申请", id)
+	}
+	amount, err := decimal.NewFromString(strings.TrimSpace(fact.Coefficient))
+	if err != nil || amount.LessThanOrEqual(decimal.Zero) {
+		return 409, fmt.Sprintf("资源 #%d 没有有效采购价，改价/上下架都无意义，请先维护采购系数", id)
+	}
+	switch kind {
+	case submissionKindPriceChange:
+		// 只有正常/已下架的资源能改价。
+		if fact.State != "ADMITTED" && fact.State != "OFFLINE" {
+			return 409, fmt.Sprintf("资源 #%d 当前状态不支持改价", id)
+		}
+	case submissionKindOffline:
+		if fact.State != "ADMITTED" {
+			return 409, fmt.Sprintf("资源 #%d 不是正常状态，不能申请下架", id)
+		}
+	case submissionKindOnline:
+		if fact.State != "OFFLINE" {
+			return 409, fmt.Sprintf("资源 #%d 不是已下架状态，不能申请上架", id)
+		}
+	}
+	return 0, ""
 }
 
 // parsePurchaseCoefficient 校验并规范化采购系数：>0、≤1、最多 4 位小数（numeric(8,4)）。
@@ -1882,6 +1910,9 @@ func buildSubmissionDTO(header supplypg.SubmissionHeader, rows []supplypg.Submis
 		}
 		item.ConnectivityStatus = strings.ToUpper(strings.TrimSpace(row.RowConnectivityStatus))
 		item.ProbeNote = row.RowConnectivityNote
+		if row.ResourceID > 0 {
+			item.ResourceID = strconv.FormatInt(row.ResourceID, 10)
+		}
 		item.RowStatus = deriveRowStatus(row, submitted)
 		item.SupplementRequired = submitted && item.RowStatus != rowPassed
 		if item.SupplementRequired {

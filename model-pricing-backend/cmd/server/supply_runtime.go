@@ -72,15 +72,19 @@ func newSupplyRuntimeDeps(db *gorm.DB, idem middleware.IdempotencyStore, workflo
 			return api.SupplyDeps{}, err
 		}
 		deps.SupplierQualificationFiles = supply.NewSupplierQualificationService(supplierStore, qualificationFiles, time.Now)
-		cleaner, err := supplypg.NewSupplierQualificationAttachmentCleaner(raw, "public", qualificationFiles)
-		if err != nil {
-			log.Printf("supplier qualification orphan cleanup unavailable: %v", err)
-		} else {
-			cleanupCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-			if _, cleanupErr := cleaner.CleanupUnreferenced(cleanupCtx); cleanupErr != nil {
-				log.Printf("supplier qualification orphan cleanup skipped: %v", cleanupErr)
+		// 启动期不自动清理孤儿附件（见 orphanCleanupEnabled 的说明）：资质文件同样是
+		// 「库里没引用 ≠ 文件该删」，上一次库回滚就会把真文件删光。
+		if orphanCleanupEnabled() {
+			cleaner, err := supplypg.NewSupplierQualificationAttachmentCleaner(raw, "public", qualificationFiles)
+			if err != nil {
+				log.Printf("supplier qualification orphan cleanup unavailable: %v", err)
+			} else {
+				cleanupCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+				if _, cleanupErr := cleaner.CleanupUnreferenced(cleanupCtx); cleanupErr != nil {
+					log.Printf("supplier qualification orphan cleanup skipped: %v", cleanupErr)
+				}
+				cancel()
 			}
-			cancel()
 		}
 	}
 
@@ -157,8 +161,14 @@ func newSupplyRuntimeDeps(db *gorm.DB, idem middleware.IdempotencyStore, workflo
 			return api.SupplyDeps{}, err
 		}
 		deps.F12Attachments = f12Attachments
-		if _, cleanupErr := f12Attachments.CleanupUnreferenced(context.Background()); cleanupErr != nil {
-			log.Printf("F12 attachment orphan cleanup skipped: %v", cleanupErr)
+		// 启动期不自动清理孤儿附件（见 orphanCleanupEnabled 的说明）。
+		// 2026-12-07 事故：本地 data/attachments 下 4 组合同附件在起服务时被删——
+		// 它们对应的 contract 行在 12-04 清库时没了，于是一次重启就把文件判成"孤儿"删掉，
+		// 文件本身只在 git 里，最终要靠 git checkout 才救回来。
+		if orphanCleanupEnabled() {
+			if _, cleanupErr := f12Attachments.CleanupUnreferenced(context.Background()); cleanupErr != nil {
+				log.Printf("F12 attachment orphan cleanup skipped: %v", cleanupErr)
+			}
 		}
 	}
 	state, err := supplypg.NewResourceStateStore("public", appendSupplyResourceLog)

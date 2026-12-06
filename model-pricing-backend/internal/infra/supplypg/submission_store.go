@@ -922,16 +922,25 @@ type SubmissionResourceFact struct {
 	Coefficient     string
 	State           string
 	EverAdmitted    bool
+	// OpenLinks / ArchivedLinks 是该资源名下客户绑定的状态分布（原型「未归档」的等价物）：
+	// 全部已归档 = 这个来源在客户侧已经退役，不该再在它上面发起改价/上下架。
+	OpenLinks     int
+	ArchivedLinks int
 }
 
 // ResourceFact 读一条资源的申报校验事实；不属于该供应商时返回 supply.ErrNotFound。
 func (s *SubmissionStore) ResourceFact(ctx context.Context, supplierID, resourceID int64) (*SubmissionResourceFact, error) {
 	var fact SubmissionResourceFact
-	err := s.db.QueryRowContext(ctx, `SELECT id, supplier_id, standard_model_id, COALESCE(supplier_model_name,''), region,
-       COALESCE(coefficient::text,''), state, ever_admitted
-  FROM `+s.table("resource")+` WHERE id=$1 AND supplier_id=$2`, resourceID, supplierID).
+	err := s.db.QueryRowContext(ctx, `SELECT r.id, r.supplier_id, r.standard_model_id, COALESCE(r.supplier_model_name,''), r.region,
+       COALESCE(r.coefficient::text,''), r.state, r.ever_admitted,
+       count(l.id) FILTER (WHERE l.archived = FALSE),
+       count(l.id) FILTER (WHERE l.archived = TRUE)
+  FROM `+s.table("resource")+` r
+  LEFT JOIN `+s.table("customer_resource_link")+` l ON l.resource_id = r.id
+ WHERE r.id=$1 AND r.supplier_id=$2
+ GROUP BY r.id`, resourceID, supplierID).
 		Scan(&fact.ID, &fact.SupplierID, &fact.StandardModelID, &fact.SupplierModelID, &fact.Region,
-			&fact.Coefficient, &fact.State, &fact.EverAdmitted)
+			&fact.Coefficient, &fact.State, &fact.EverAdmitted, &fact.OpenLinks, &fact.ArchivedLinks)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, supply.ErrNotFound
 	}
