@@ -41,9 +41,9 @@ type Deps struct {
 	Health          Pinger
 	AuthService     *auth.Service
 	// OTP 是供应商短信验证码服务；nil 时不注册发码路由（登录退回固定码）。
-	OTP *auth.OTPService
-	SessionReader   auth.SessionReader
-	IdemStore       middleware.IdempotencyStore
+	OTP           *auth.OTPService
+	SessionReader auth.SessionReader
+	IdemStore     middleware.IdempotencyStore
 	// SupplyRoutes contains A-owned handlers assembled over the current schema.
 	// It stays nil in environments where the A module is not configured.
 	SupplyRoutes *SupplyDeps
@@ -108,6 +108,8 @@ type Deps struct {
 	CustomerExportSvc  *customer.ExportService
 	// 2026-11-05：报价单审批（原型「提交审批 → 超管逐模型批准」，迁移 000057）。
 	CustomerQuoteApprovalSvc *customer.QuoteApprovalService
+	// 2026-12-07：商业基准（01 §54–56，迁移 000102）。nil 时两条路由不注册。
+	CommercialBasis *CommercialBasisRuntime
 	// 阶段 9c：客户门户（09-customer-quote.md §6）。
 	CustomerPortalSvc *customer.PortalService
 	// 阶段 10a：工作台（10-workbench-audit.md §2/§3）。
@@ -598,6 +600,20 @@ func registerPortal(api *gin.RouterGroup, portal string, deps Deps) {
 		protected.GET("/customers/:id/models/:modelId/sale-basis",
 			middleware.RequirePerm(perm.M8View),
 			func(c *gin.Context) { cwh.rt.SaleBasis(c, middleware.OperatorFrom(c)) },
+		)
+	}
+
+	// 商业基准（01 §54–56）：读给「有效商业计价依据」，写是人工核对后的确认/换版。
+	// 权限沿用模型域：读 M1:V、写 M1:E（确认人同时是资料录入人的情况先只记审计，不拦）。
+	if portal == "internal" && deps.CommercialBasis != nil {
+		protected.GET("/standard-models/:id/commercial-basis",
+			middleware.RequirePerm(perm.M1View),
+			deps.CommercialBasis.GetHandler,
+		)
+		protected.POST("/standard-models/:id/commercial-basis",
+			middleware.RequirePerm(perm.M1Edit),
+			middleware.Idempotency(deps.IdemStore, middleware.DefaultBizKey),
+			deps.CommercialBasis.ConfirmHandler,
 		)
 	}
 
