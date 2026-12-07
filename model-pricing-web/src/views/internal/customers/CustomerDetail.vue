@@ -22,6 +22,7 @@ import {
   type CustomerProfileDTO,
   type OnboardingFlowDTO,
   type OnboardingNodeDTO,
+  type SaleBasisDTO,
 } from "../../../api/customerDetail";
 import { customerWorkspaceApi, type CustomerApprovalRow, type CustomerQuoteRow } from "../../../api/customerWorkspace";
 import { changeRequestsApi } from "../../../api/changeRequests";
@@ -779,6 +780,31 @@ function quoteCoefficientText(value: string) {
   return (Math.ceil(amount * 1000) / 1000).toFixed(3);
 }
 
+// ---------------- 销售计费明细（原型 d2OpenCustomerPrice） ----------------
+//
+// 弹的是「冻结点」：倍率与逐项单价都取自那份报价，不是实时重算。
+// 本期只给「倍率 + 价格表」，计价基准用官方计费占位并明确写「商业基准尚未确认」。
+const saleBasisVisible = ref(false);
+const saleBasisLoading = ref(false);
+const saleBasisError = ref("");
+const saleBasisData = ref<SaleBasisDTO>();
+const saleBasisRow = ref<CustomerModelServiceRow>();
+
+async function openSaleBasis(row: CustomerModelServiceRow) {
+  saleBasisRow.value = row;
+  saleBasisVisible.value = true;
+  saleBasisLoading.value = true;
+  saleBasisError.value = "";
+  saleBasisData.value = undefined;
+  try {
+    saleBasisData.value = await customerDetailApi.saleBasis(customerId.value, row.standard_model_id);
+  } catch (value) {
+    saleBasisError.value = message(value);
+  } finally {
+    saleBasisLoading.value = false;
+  }
+}
+
 const onboardingStatusText = (status?: string) =>
   ({ PENDING: "待开通", OPENED: "已开通", CANCELED: "已取消" } as Record<string, string>)[String(status || "")] || "未申请";
 const onboardingStatusType = (status?: string) =>
@@ -1294,8 +1320,12 @@ function backToList() {
              采购系数是内部成本口径，不在这张客户视图里出现，避免「卖价买价混为一谈」。 -->
         <el-table-column label="客户报价系数" width="130" sortable :sort-by="sortByCoefficient">
           <template #default="{ row }">
-            <span v-if="row.quote_coefficient" class="mono">{{ quoteCoefficientText(row.quote_coefficient) }}</span>
-            <span v-else class="hint">—</span>
+            <!-- 原型：系数可算显示数字，并在旁边给「销售计费明细」小按钮；算不出来显示「待核对」 -->
+            <template v-if="row.quote_coefficient">
+              <span class="mono">{{ quoteCoefficientText(row.quote_coefficient) }}</span>
+              <el-button link type="primary" size="small" class="sale-basis-btn" @click="openSaleBasis(row)">销售计费明细</el-button>
+            </template>
+            <span v-else class="hint">待核对</span>
           </template>
         </el-table-column>
         <el-table-column label="操作" width="200" fixed="right">
@@ -1549,6 +1579,45 @@ function backToList() {
       </el-table>
       <div class="hint foot" v-if="logTotal > logRows.length">仅显示最近 {{ logRows.length }} 条（共 {{ logTotal }} 条）。</div>
     </template>
+
+    <!-- 销售计费明细（原型 d2OpenCustomerPrice，第一期：倍率 + 价格表，计价基准用官方计费占位） -->
+    <el-dialog v-model="saleBasisVisible" :title="`客户销售计费明细 · ${saleBasisData?.model_name || saleBasisRow?.model_name || ''}`" width="min(880px, 96vw)">
+      <div v-loading="saleBasisLoading">
+        <el-alert v-if="saleBasisError" :title="saleBasisError" type="error" show-icon :closable="false" />
+        <template v-else-if="saleBasisData">
+          <el-alert v-if="!saleBasisData.available" type="info" show-icon :closable="false"
+            :title="`这个模型暂时没有可展示的销售计费依据${saleBasisData.reason ? `（${saleBasisData.reason}）` : ''}`" />
+          <template v-else>
+            <h4 class="detail-title">当前销售倍率</h4>
+            <p class="sale-coefficient">{{ quoteCoefficientText(saleBasisData.coefficient) }}</p>
+            <p class="hint">
+              来自报价单 #{{ saleBasisData.quote_id }} V{{ saleBasisData.quote_version_no }}<span v-if="saleBasisData.quote_exported_at">（已导出 {{ formatDateTime(saleBasisData.quote_exported_at) }}）</span>
+              ｜{{ saleBasisData.price_source === "QUOTE_FROZEN" ? "单价为报价时冻结值" : "单价取标准模型当前官方计费（该报价单没有逐项明细）" }}
+            </p>
+
+            <h4 class="detail-title">计价依据</h4>
+            <p class="hint">
+              {{ saleBasisData.basis_note }}<template v-if="saleBasisData.checked_at">｜官方资料核验日期 {{ saleBasisData.checked_at }}</template>
+              <span v-if="saleBasisData.currency">｜币种 {{ saleBasisData.currency }}</span>
+            </p>
+            <p v-if="saleBasisData.sources.length" class="sale-sources">
+              <a v-for="(source, index) in saleBasisData.sources" :key="source.url" :href="source.url" target="_blank" rel="noopener noreferrer">{{ source.label || `官方来源${index + 1}` }} ↗</a>
+            </p>
+            <p v-else class="hint">官方来源尚未采集</p>
+
+            <h4 class="detail-title">价格表</h4>
+            <el-table :data="saleBasisData.items" size="small" row-key="usage_key" empty-text="没有可展示的计费项">
+              <el-table-column label="计费项目" min-width="150"><template #default="{ row }">{{ row.label || "—" }}</template></el-table-column>
+              <el-table-column label="Usage Key" min-width="200"><template #default="{ row }"><span class="mono">{{ row.usage_key }}</span></template></el-table-column>
+              <el-table-column label="计量/计价基数" width="150"><template #default="{ row }">{{ row.measure || "—" }}</template></el-table-column>
+              <el-table-column label="币种" width="80"><template #default="{ row }">{{ row.currency || "—" }}</template></el-table-column>
+              <el-table-column label="适用规则" min-width="160"><template #default="{ row }">{{ row.condition || "—" }}</template></el-table-column>
+              <el-table-column label="单价" width="130" align="right"><template #default="{ row }"><span class="mono">{{ row.unit_price }}</span></template></el-table-column>
+            </el-table>
+          </template>
+        </template>
+      </div>
+    </el-dialog>
 
     <!-- 历次版本（原型：历史报价记录的操作之一）。报价单按版本倒序，可继续编辑任一版本。 -->
     <el-dialog v-model="quoteVersionsVisible" title="历次版本" width="min(760px, 94vw)">
@@ -1919,6 +1988,12 @@ function backToList() {
 .selected-title { font-size: 13px; font-weight: 600; margin-bottom: 8px; }
 .note { white-space: pre-wrap; word-break: break-word; }
 .hint { color: var(--app-text-muted); font-size: 12px; }
+/* 销售计费明细弹窗：倍率是主信息，字号放大；来源链接并排 */
+.sale-coefficient { margin: 4px 0 2px; font-size: 22px; font-weight: 600; font-family: var(--app-font-mono, monospace); }
+.sale-basis-btn { margin-left: 4px; }
+.sale-sources { display: flex; flex-wrap: wrap; gap: 12px; margin: 2px 0 8px; font-size: 12px; }
+.sale-sources a { color: var(--el-color-primary); text-decoration: none; }
+.detail-title { margin: 16px 0 6px; font-size: 13px; font-weight: 600; }
 .foot { margin-top: 10px; }
 .block-gap { margin: 8px 0; }
 .json-block { margin-top: 14px; }

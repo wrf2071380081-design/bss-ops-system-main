@@ -59,6 +59,44 @@ export interface CustomerProfileDTO {
 }
 
 /**
+ * 客户「销售计费明细」（GET /internal/customers/:id/models/:modelId/sale-basis）。
+ *
+ * 弹窗回答的是「当时按什么定的」：倍率取自最新一条报价明细，
+ * 逐项单价优先用报价时的冻结值（price_source=QUOTE_FROZEN），
+ * 没有冻结明细时退回官方计费（price_source=OFFICIAL），前端不得自行猜测来源。
+ */
+export interface SaleBasisItemDTO {
+  label: string;
+  usage_key: string;
+  /** 计量/计价基数，例如 "1000000 TOKEN"。 */
+  measure: string;
+  currency: string;
+  condition: string;
+  unit_price: string;
+}
+export interface SaleBasisDTO {
+  /** false 时前端不显示「销售计费明细」按钮（原型：没有有效价格依据就不给入口）。 */
+  available: boolean;
+  reason?: string;
+  standard_model_id: string;
+  model_name: string;
+  coefficient: string;
+  /** 本期恒为 OFFICIAL；商业基准上线后加 COMMERCIAL。 */
+  basis_kind: string;
+  /** 给人看的基准说明，已包含「商业基准尚未确认」。 */
+  basis_note: string;
+  /** QUOTE_FROZEN（报价冻结值）/ OFFICIAL（标准模型当前官方价）。 */
+  price_source: string;
+  currency: string;
+  checked_at: string;
+  sources: Array<{ label: string; url: string }>;
+  items: SaleBasisItemDTO[];
+  quote_id: string;
+  quote_version_no: number;
+  quote_exported_at: string;
+}
+
+/**
  * 接入模型投影行（GET /internal/customers/:id/resource-links）。
  *
  * `service_state` 取值：服务中 / 已禁用 / 来源待处理 / 无可用来源。
@@ -297,6 +335,13 @@ export const customerDetailApi = {
     apiRequest<{ list: CustomerModelServiceRow[] }>({
       url: `${basePath}/${customerIdParam(customerId)}/resource-links`, method: "GET", signal,
     }).then(data => ({ list: data?.list ?? [] })),
+
+  /** 客户销售计费明细（原型 d2OpenCustomerPrice）：倍率 + 冻结单价表。 */
+  saleBasis: (customerId: string, modelId: string | number, signal?: AbortSignal) =>
+    apiRequest<SaleBasisDTO>({
+      url: `${basePath}/${customerIdParam(customerId)}/models/${encodeURIComponent(String(modelId))}/sale-basis`,
+      method: "GET", signal,
+    }),
 
   /** 没有流程时后端返回 404（不是空对象），调用方按「尚未发起开通」处理。 */
   onboarding: (customerId: string, signal?: AbortSignal) =>

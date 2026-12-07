@@ -593,6 +593,12 @@ func registerPortal(api *gin.RouterGroup, portal string, deps Deps) {
 		protected.GET("/customer-workspace/customers", middleware.RequirePerm(perm.M8View), cwh.ListCustomers)
 		protected.GET("/customer-workspace/quotes", middleware.RequirePerm(perm.M9View), cwh.ListQuotes)
 		protected.GET("/customer-workspace/approvals", middleware.RequirePerm(perm.M9View), cwh.ListApprovals)
+		// 客户「销售计费明细」弹窗（原型 d2OpenCustomerPrice，第一期：倍率 + 价格表）。
+		// 权限沿用客户域读口径（M8:V），数据域在 runtime 内按客户归属销售过滤。
+		protected.GET("/customers/:id/models/:modelId/sale-basis",
+			middleware.RequirePerm(perm.M8View),
+			func(c *gin.Context) { cwh.rt.SaleBasis(c, middleware.OperatorFrom(c)) },
+		)
 	}
 
 	// 报价单审批（原型「提交审批 → 超管逐模型批准/驳回」，迁移 000057）。
