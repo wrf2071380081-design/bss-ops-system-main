@@ -143,8 +143,19 @@ func scanRawModel(source interface{ Scan(...any) error }) (rawModelRow, error) {
 	return raw, err
 }
 
-// model 把原始行解析成领域模型。任一处不合契约都返回错误——调用方决定是
-// 「整页失败」（单条读取/写前加锁）还是「单行降级」（列表）。
+// model 把原始行解析成领域模型，校验分两级（2026-12-07 事故后调整）。
+//
+// **严格拦截**只留给「结构真坏」：快照 JSON 解不开、缺 model.id/version_no、
+// 平面列字段类型不对、违反领域不变量（NewStandardModel 失败）。这类行确实读不出
+// 可用内容，继续降级是对的。
+//
+// **不再拒绝**的三类「无害差异」（它们曾经把 152 个模型全判成「资料异常」）：
+//   - status：状态是**行级当前值**，快照里的那份可能落后；筛选/排序也按表列走，直接用列值；
+//   - created_at / updated_at：同理，时间戳以表列为准（快照里的时间只是写入那一刻）；
+//   - Data 与平面列的差异：按产品口径（01 §51/§55/§67「缺失据实标注、留空，保留有效旧值」）
+//     继续返回快照值，只记一条 warn 便于定位漂移来源。
+//
+// 调用方仍按返回值分派：严格读取（单条/写前锁）拿错误，列表走 entry() 单行降级。
 func (raw rawModelRow) model() (*supply.StandardModel, error) {
 	row := raw.row
 	if !raw.version.Valid || raw.version.Int64 <= 0 {
@@ -171,10 +182,30 @@ func (raw rawModelRow) model() (*supply.StandardModel, error) {
 	if err != nil {
 		return nil, err
 	}
-	if !reflect.DeepEqual(m.Data, canonical.Data) || m.Status != raw.status || !m.CreatedAt.Truncate(time.Microsecond).Equal(raw.createdAt.Truncate(time.Microsecond)) || !m.UpdatedAt.Truncate(time.Microsecond).Equal(raw.updatedAt.Truncate(time.Microsecond)) {
-		return nil, supply.ErrReadContract
+	// 状态与时间戳以**表列**为准：它们是行的当前事实，快照只是写入那一刻的副本。
+	m.Status = raw.status
+	m.CreatedAt = raw.createdAt.UTC().Truncate(time.Microsecond)
+	m.UpdatedAt = raw.updatedAt.UTC().Truncate(time.Microsecond)
+	// 快照与平面列不一致不再判死：快照是历史版本，平面列可能被后续维护改过。
+	// 返回快照值（尊重写入时的完整快照），同时留一条 warn 供排查漂移来源。
+	// canonical 仍然要算——它的作用从「判定拒绝」变成「发现差异」。
+	if !reflect.DeepEqual(m.Data, canonical.Data) {
+		log.Printf("standard model snapshot drift: model_id=%s fields=%v", m.ID, diffModelDataKeys(canonical.Data, m.Data))
 	}
 	return m, nil
+}
+
+// diffModelDataKeys 只给出「哪些字段漂移」，不做元素级 diff：
+// 排查时要的是「上下文长度变了」而不是逐条 JSON 路径，后者噪声大且不稳定。
+func diffModelDataKeys(left, right supply.ModelData) []string {
+	lv, rv := reflect.ValueOf(left), reflect.ValueOf(right)
+	keys := make([]string, 0, 4)
+	for i := 0; i < lv.NumField(); i++ {
+		if !reflect.DeepEqual(lv.Field(i).Interface(), rv.Field(i).Interface()) {
+			keys = append(keys, lv.Type().Field(i).Name)
+		}
+	}
+	return keys
 }
 
 // entry 把原始行转成列表中的一行：解析成功就是完整模型，失败就降级成占位行，

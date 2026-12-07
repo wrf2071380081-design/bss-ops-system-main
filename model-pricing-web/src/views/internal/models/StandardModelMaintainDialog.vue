@@ -67,6 +67,15 @@ const detailMode = ref(true);
 const factText = (facts?: StandardModelDTO["capacity"]) =>
   (facts ?? []).map(fact => `${fact.label || modelParameterLabel(fact.key)}：${modelFactText(fact)}`).join('；');
 const technicalSpecText = computed(() => factText(current.value?.capacity) || '尚未采集');
+/**
+ * 上下文长度单独一栏（任务要求「任何单字段缺失只影响它自己那一格」）：
+ * 上下文是最常被问的一个值，混在「技术规格」整段里会让缺失看起来像整块没有。
+ * 取不到就给「尚未采集」，不影响同排的其它字段。
+ */
+const contextText = computed(() => {
+  const fact = (current.value?.capacity ?? []).find(item => ['context_window', 'context_length', 'context'].includes(item.key));
+  return fact ? modelFactText(fact) : '尚未采集';
+});
 const abilityText = computed(() => (current.value?.abilities ?? []).map(a => `${modelParameterLabel(a.key)}：${abilityLabels[a.state] || a.state}`).join('；') || '尚未采集');
 const apiText = computed(() => factText(current.value?.api_access) || '尚未采集');
 const lifecycleText = computed(() => factText(current.value?.lifecycle) || '尚未采集');
@@ -240,7 +249,8 @@ onBeforeUnmount(() => { active = false; detailRequest?.abort(); historyRequest?.
           <el-descriptions-item label="系列">{{ current?.series || '尚未采集' }}</el-descriptions-item>
           <el-descriptions-item label="输入模态">{{ (current?.input_modalities ?? []).map(v => modelTypeLabels[v]).join('、') || '尚未采集' }}</el-descriptions-item>
           <el-descriptions-item label="输出模态">{{ (current?.output_modalities ?? []).map(v => modelTypeLabels[v]).join('、') || '尚未采集' }}</el-descriptions-item>
-          <el-descriptions-item label="技术规格" :span="2">{{ technicalSpecText }}</el-descriptions-item>
+          <el-descriptions-item label="上下文">{{ contextText }}</el-descriptions-item>
+          <el-descriptions-item label="技术规格">{{ technicalSpecText }}</el-descriptions-item>
           <el-descriptions-item label="官方能力" :span="2">{{ abilityText }}</el-descriptions-item>
           <el-descriptions-item label="API 与访问条件" :span="2">{{ apiText }}</el-descriptions-item>
           <el-descriptions-item label="官方生命周期" :span="2">{{ lifecycleText }}</el-descriptions-item>
@@ -260,7 +270,7 @@ onBeforeUnmount(() => { active = false; detailRequest?.abort(); historyRequest?.
         <p class="muted">官方计费是外部事实；商业基准需内部核对后单独确认，官方更新不会自动改写。</p>
 
         <h4 class="detail-title">官方来源</h4>
-        <p v-if="!current?.sources?.length" class="unknown">待补齐</p>
+        <p v-if="!current?.sources?.length" class="unknown">尚未采集</p>
         <p v-else><a v-for="(source, index) in current.sources" :key="source.url" class="source-link" :href="source.url" target="_blank" rel="noopener noreferrer">官方来源{{ index + 1 }} ↗</a></p>
       </div>
 
