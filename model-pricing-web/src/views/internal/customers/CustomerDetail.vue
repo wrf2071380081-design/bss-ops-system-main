@@ -22,22 +22,16 @@ import {
   type CustomerProfileDTO,
   type OnboardingFlowDTO,
   type OnboardingNodeDTO,
+  type SaleBasisDTO,
 } from "../../../api/customerDetail";
 import { customerWorkspaceApi, type CustomerApprovalRow, type CustomerQuoteRow } from "../../../api/customerWorkspace";
 import { changeRequestsApi } from "../../../api/changeRequests";
 import type { ChangeRequestDetailDTO } from "../../../api/changeRequests.types";
-import {
-  APPROVAL_STATUS_LABELS,
-  APPROVAL_STATUS_TYPES,
-  quoteApprovalApi,
-  type ApprovalDecisionInput,
-  type QuoteApprovalDTO,
-  type QuoteApprovalSummaryDTO,
-} from "../../../api/customerQuoteApproval";
 import { modelTypeLabels } from "../../../api/standardModels.contract";
 import { ApiError } from "../../../domain/common";
 import { formatDateTime } from "../../../domain/date";
 import { formatSupplierTaxRate } from "../../../domain/supplierTax";
+import { SERVICE_SPEC, serviceBlockReason } from "../../../domain/customerLinkService";
 import { PERMISSIONS } from "../../../domain/permissions";
 import { usePermissionStore } from "../../../stores/permission";
 import { useSessionStore } from "../../../stores/session";
@@ -385,10 +379,22 @@ type BatchServiceKind = "disable" | "restore";
  * 顺序不能省：ACTIVE --DISABLE_REQUEST--> DISABLE_PENDING --DISABLE_CONFIRM--> DISABLED，
  * 恢复同理。已经停在「待确认」的绑定直接做第二步就行，所以第二段的判据仍用 from。
  */
-const BATCH_SERVICE_SPEC: Record<BatchServiceKind, { first: string; second: string; from: string[]; label: string }> = {
-  disable: { first: "DISABLE_REQUEST", second: "DISABLE_CONFIRM", from: ["ACTIVE", "DISABLE_PENDING"], label: "禁用" },
-  restore: { first: "RESTORE_REQUEST", second: "RESTORE_CONFIRM", from: ["DISABLED", "RESTORE_PENDING"], label: "启用" },
-};
+// 规格表落在 domain/customerLinkService（纯函数 + 单测守护），这里只做别名。
+// 文案对齐原型 v0.2.3：停用 / 恢复（不要写成"禁用/启用"）。
+const BATCH_SERVICE_SPEC = SERVICE_SPEC;
+
+/**
+ * 恢复模型还要多看一条：上游资源必须当前可用。
+ *
+ * 原型是 `c4ServiceReason` 里判 `opAvailable(r)`——供应商把资源下架后不该给"恢复"入口，
+ * 否则点下去客户看到"恢复成功"，实际调用的还是已下架来源。
+ * 后端状态机会把这种情况推进 SUPPLY_OFFLINE_PENDING（那时 state 已经不是 DISABLED），
+ * 但事件到达前存在窗口期，所以按 resource_state 再挡一层。
+ */
+function linkServiceable(link: CustomerLinkDetailDTO, kind: BatchServiceKind) {
+  // 「恢复」才需要上游可用；停用只要状态允许就放行（与原型一致）。
+  return kind === "restore" ? serviceBlockReason(link, "restore") === "" : true;
+}
 
 interface BatchServiceItem { model: string; state: string; link: CustomerLinkDetailDTO; }
 interface BatchResult { model: string; result: string; detail: string; }
@@ -417,12 +423,13 @@ function openBatchService(kind: BatchServiceKind) {
     const name = row.model_name || `标准模型 #${row.standard_model_id}`;
     // 待配置行没有来源，禁用/启用对它没有意义；跳过并在弹窗里说明。
     const links = row.links.filter(link => spec.from.includes(link.state)
+      && linkServiceable(link, kind)
       && (link.available_actions.includes(spec.first) || link.available_actions.includes(spec.second)));
     if (!links.length) { skipped.push(name); continue; }
     for (const link of links) items.push({ model: name, state: link.state_label, link });
   }
   if (!items.length) {
-    ElMessage.warning(`所选模型当前没有可${spec.label}的来源（只有「服务中」可禁用、「已禁用」可启用）`);
+    ElMessage.warning(`所选模型当前没有可${spec.label}的来源（只有「已接入」可停用、「已禁用」且上游可用时可恢复）`);
     return;
   }
   batchServiceKind.value = kind;
@@ -529,10 +536,11 @@ async function prepareConfigAccess() {
   openComplete(config);
 }
 
-/** 某行是否有可执行的服务动作（禁用/启用），判据与批量完全一致。 */
+/** 某行是否有可执行的服务动作（停用/恢复），判据与批量完全一致。 */
 function rowHasServiceState(row: CustomerModelServiceRow, kind: BatchServiceKind) {
   const spec = BATCH_SERVICE_SPEC[kind];
   return row.links.some(link => spec.from.includes(link.state)
+    && linkServiceable(link, kind)
     && (link.available_actions.includes(spec.first) || link.available_actions.includes(spec.second)));
 }
 const canDisableRow = (row: CustomerModelServiceRow) => canEdit.value && rowHasServiceState(row, "disable");
@@ -787,6 +795,31 @@ function quoteCoefficientText(value: string) {
   return (Math.ceil(amount * 1000) / 1000).toFixed(3);
 }
 
+// ---------------- 销售计费明细（原型 d2OpenCustomerPrice） ----------------
+//
+// 弹的是「冻结点」：倍率与逐项单价都取自那份报价，不是实时重算。
+// 本期只给「倍率 + 价格表」，计价基准用官方计费占位并明确写「商业基准尚未确认」。
+const saleBasisVisible = ref(false);
+const saleBasisLoading = ref(false);
+const saleBasisError = ref("");
+const saleBasisData = ref<SaleBasisDTO>();
+const saleBasisRow = ref<CustomerModelServiceRow>();
+
+async function openSaleBasis(row: CustomerModelServiceRow) {
+  saleBasisRow.value = row;
+  saleBasisVisible.value = true;
+  saleBasisLoading.value = true;
+  saleBasisError.value = "";
+  saleBasisData.value = undefined;
+  try {
+    saleBasisData.value = await customerDetailApi.saleBasis(customerId.value, row.standard_model_id);
+  } catch (value) {
+    saleBasisError.value = message(value);
+  } finally {
+    saleBasisLoading.value = false;
+  }
+}
+
 const onboardingStatusText = (status?: string) =>
   ({ PENDING: "待开通", OPENED: "已开通", CANCELED: "已取消" } as Record<string, string>)[String(status || "")] || "未申请";
 const onboardingStatusType = (status?: string) =>
@@ -856,8 +889,6 @@ async function loadQuotes(force = false) {
       const ids = new Set(result.list.map(row => row.id));
       approvalRows.value = all.filter(row => ids.has(row.quote_id));
     } catch { approvalRows.value = []; }
-    // 报价单审批（000057）与上面的特价审批是两套，列表分别拉。
-    await loadQuoteApprovals();
     quoteLoaded.value = true;
   } catch (value) {
     quoteError.value = message(value);
@@ -876,112 +907,22 @@ function newQuote() {
   void router.push({ path: "/internal/customers", query: { tab: "quote", customer_id: customerId.value } });
 }
 
-// ---------------- Tab3 报价单审批（原型：销售提交 → 超管逐模型批准/驳回） ----------------
-//
-// 与下面「特价审批」的区别：特价批的是「允许破线」（change_request[SPECIAL_PRICE]，两步角色链），
-// 这里批的是「这张报价单这批模型可以对外」（迁移 000057，一步、M9:A、逐模型）。
-// 两者并存，所以这个页签里是两块表，标题分开写，别混成一张。
-const quoteApprovalRows = ref<QuoteApprovalSummaryDTO[]>([]);
-const quoteApprovalError = ref("");
-const quoteApprovalLoading = ref(false);
-/** 当前打开的审批单；弹窗自身负责取详情与决策（与客户报价单页签共用同一组件）。 */
-/** 提交中/撤回中的报价单 ID，避免连点。 */
-const quoteApprovalActing = ref<number>(0);
-
-// 审批状态词与弹窗共用一份字典：000063 之后多了「部分批准」，不能再各写各的。
-const approvalStatusLabel = (status: string) => APPROVAL_STATUS_LABELS[status] ?? status;
-const approvalStatusType = (status: string) => APPROVAL_STATUS_TYPES[status] ?? "info";
-
-async function loadQuoteApprovals(signal?: AbortSignal) {
-  quoteApprovalLoading.value = true;
-  quoteApprovalError.value = "";
-  try {
-    quoteApprovalRows.value = await quoteApprovalApi.list({ customerID: customerId.value }, signal);
-  } catch (value) {
-    quoteApprovalError.value = message(value);
-  } finally {
-    quoteApprovalLoading.value = false;
-  }
-}
-
-/** 某张报价单当前的待审批单（同一报价单同时只会有一个）。 */
-function pendingApprovalOf(quoteID: number) {
-  return quoteApprovalRows.value.find(row => row.quote_id === quoteID && row.status === "PENDING");
-}
-
-// 回源原审批（2026-11）：报价记录只要有过审批，就能点回那张单（不限状态）。
-// 取最近一次：同一报价可能被驳回后重新提交，旧单保留可查。
-function latestApprovalOf(quoteID: number) {
-  const list = quoteApprovalRows.value.filter(row => row.quote_id === quoteID);
-  if (!list.length) return undefined;
-  return [...list].sort((a, b) => Number(b.id) - Number(a.id))[0];
-}
-
-function staffId(): number {
-  return session.user?.staffId ? Number(session.user.staffId) : 0;
-}
-
-/**
- * 看审批详情：跳到「客户报价单 → 报价审批」的详情页。
- *
- * 原型的详情是一个页面（带「返回报价审批」），不是弹窗；而且详情页里还要能开
- * 「逐模型审批」表单。这两个层次只在客户报价单页签里实现一份，详情页不再复制。
- */
-function openQuoteApproval(row: QuoteApprovalSummaryDTO) {
+/** 继续编辑（原型）：带着单号去报价编辑器，编辑器会把模型与报价带出来，保存即生成新版本。 */
+function editQuote(row: CustomerQuoteRow) {
   void router.push({
     path: "/internal/customers",
-    query: { tab: "quote", approval: String(row.id), customer_id: String(customerId.value) },
+    query: { tab: "quote", customer_id: String(customerId.value), quote: String(row.id) },
   });
 }
 
-async function submitQuoteForApproval(row: CustomerQuoteRow) {
-  if (quoteApprovalActing.value) return;
-  quoteApprovalActing.value = row.id;
-  try {
-    await ElMessageBox.confirm(
-      `把报价单 #${row.id} V${row.version_no}（${row.item_count} 个价项）提交审批？提交后销售不能再改，需超管逐模型批准。`,
-      "提交报价审批",
-      { confirmButtonText: "提交", cancelButtonText: "取消" },
-    );
-    await quoteApprovalApi.submit(row.id, crypto.randomUUID());
-    ElMessage.success("已提交审批");
-    await loadQuoteApprovals();
-    await loadQuotes(true);
-  } catch (value) {
-    if (value !== "cancel" && value !== "close") ElMessage.error(message(value));
-  } finally {
-    quoteApprovalActing.value = 0;
-  }
+/** 历次版本（原型）：同一客户的全部报价单，按版本倒序。 */
+const quoteVersionsVisible = ref(false);
+const quoteVersionsRow = ref<CustomerQuoteRow>();
+function openQuoteVersions(row: CustomerQuoteRow) {
+  quoteVersionsRow.value = row;
+  quoteVersionsVisible.value = true;
 }
-
-async function withdrawQuoteApproval(target: { id: number; quote_id: number }) {
-  if (quoteApprovalActing.value) return;
-  const approvalID = target.id;
-  let reason = "";
-  try {
-    const result = await ElMessageBox.prompt("撤回后报价单回到草稿，审批单作废。请说明撤回原因。", "撤回客户报价审批", {
-      confirmButtonText: "提交撤回",
-      cancelButtonText: "取消",
-      inputPlaceholder: "撤回原因（必填）",
-      inputValidator: (value: string) => (value && value.trim() ? true : "请填写撤回原因"),
-      inputType: "textarea",
-    });
-    reason = String(result.value || "").trim();
-  } catch {
-    return;
-  }
-  quoteApprovalActing.value = approvalID;
-  try {
-    await quoteApprovalApi.withdraw(approvalID, reason, crypto.randomUUID());
-    ElMessage.success("已撤回");
-    await loadQuoteApprovals();
-    await loadQuotes(true);
-  } catch (value) {
-    ElMessage.error(message(value));
-  } finally {
-    quoteApprovalActing.value = 0;
-  }
-}
+const quoteVersions = computed(() => [...quoteRows.value].sort((a, b) => b.version_no - a.version_no));
 
 // ---------------- Tab3 报价审批（特价审批链，可操作） ----------------
 //
@@ -1394,8 +1335,12 @@ function backToList() {
              采购系数是内部成本口径，不在这张客户视图里出现，避免「卖价买价混为一谈」。 -->
         <el-table-column label="客户报价系数" width="130" sortable :sort-by="sortByCoefficient">
           <template #default="{ row }">
-            <span v-if="row.quote_coefficient" class="mono">{{ quoteCoefficientText(row.quote_coefficient) }}</span>
-            <span v-else class="hint">—</span>
+            <!-- 原型：系数可算显示数字，并在旁边给「销售计费明细」小按钮；算不出来显示「待核对」 -->
+            <template v-if="row.quote_coefficient">
+              <span class="mono">{{ quoteCoefficientText(row.quote_coefficient) }}</span>
+              <el-button link type="primary" size="small" class="sale-basis-btn" @click="openSaleBasis(row)">销售计费明细</el-button>
+            </template>
+            <span v-else class="hint">待核对</span>
           </template>
         </el-table-column>
         <el-table-column label="操作" width="200" fixed="right">
@@ -1408,9 +1353,13 @@ function backToList() {
               <el-button v-if="row.pending_config" link type="primary" @click="prepareConfigAccessFromRow(row)">确认开通</el-button>
               <!-- 取消办理：只给「已确认开通、还没真正开通」的行（PENDING）。已开通要走停用/下架。 -->
               <el-button v-if="canEdit && row.onboarding_status === 'PENDING'" link type="danger" @click="openCancelModel(row)">取消办理</el-button>
-              <!-- 停用/恢复是「客户模型服务」的能力（01 §21），原型接入模型页不提供该动作；
-                   之前放在这里与「取消办理」混为一谈，已移除。 -->
-              <span v-if="!row.pending_config && row.onboarding_status !== 'PENDING'" class="hint">展开查看来源</span>
+              <!-- 停用 / 恢复模型：原型 v0.2.3 就在这一列（b7Form）。
+                   显示条件严格照原型：已接入 → 停用模型；已禁用且上游资源可用 → 恢复模型；
+                   待开通 / 已取消 / 来源已下架待处理 都不给入口。
+                   087ae5f 曾以"不属于接入办理"为由移除，用户要求按原型恢复。 -->
+              <el-button v-if="canDisableRow(row)" link type="danger" @click="openRowService(row, 'disable')">停用模型</el-button>
+              <el-button v-if="canRestoreRow(row)" link type="primary" @click="openRowService(row, 'restore')">恢复模型</el-button>
+              <span v-if="!row.pending_config && row.onboarding_status !== 'PENDING' && !canDisableRow(row) && !canRestoreRow(row)" class="hint">展开查看来源</span>
             </template>
           </template>
         </el-table-column>
@@ -1556,11 +1505,11 @@ function backToList() {
           <el-table-column label="类型" width="130">
             <template #default="{ row }">{{ quoteTypeText(row.quote_type) }}</template>
           </el-table-column>
-          <el-table-column label="状态" width="110">
+          <!-- 原型口径「导出即定稿」：报价单不再有审批状态，只显示版本与最后导出时间 -->
+          <el-table-column label="最后导出时间" width="180">
             <template #default="{ row }">
-              <el-tag size="small" :type="row.status === 'EFFECTIVE' ? 'success' : row.status === 'REJECTED' ? 'danger' : 'info'">
-                {{ quoteStatusText(row.status) }}
-              </el-tag>
+              <span v-if="row.exported_at">{{ formatDateTime(row.exported_at) }}</span>
+              <span v-else class="hint">未导出</span>
             </template>
           </el-table-column>
           <el-table-column label="价目表版本" width="110" align="right">
@@ -1576,79 +1525,15 @@ function backToList() {
           <el-table-column label="创建时间" min-width="180">
             <template #default="{ row }">{{ formatDateTime(row.created_at) }}</template>
           </el-table-column>
-          <el-table-column label="操作" width="150" fixed="right">
+          <!-- 原型：历史报价记录的操作只有「继续编辑 / 历次版本」 -->
+          <el-table-column label="操作" width="180" fixed="right">
             <template #default="{ row }">
-              <template v-if="pendingApprovalOf(row.id)">
-                <el-button
-                  v-if="canQuoteEdit && pendingApprovalOf(row.id)?.submitted_by === staffId()"
-                  link type="warning"
-                  :loading="quoteApprovalActing === pendingApprovalOf(row.id)?.id"
-                  @click="withdrawQuoteApproval(pendingApprovalOf(row.id)!)"
-                >撤回审批</el-button>
-                <span v-else class="hint">审批中</span>
-              </template>
-              <el-button
-                v-else-if="latestApprovalOf(row.id)"
-                link type="primary"
-                @click="openQuoteApproval(latestApprovalOf(row.id)!)"
-              >查看审批</el-button>
-              <el-button
-                v-else-if="canQuoteEdit && row.status === 'DRAFT'"
-                link type="primary"
-                :loading="quoteApprovalActing === row.id"
-                @click="submitQuoteForApproval(row)"
-              >提交审批</el-button>
-              <span v-else class="hint">—</span>
+              <el-button link type="primary" @click="editQuote(row)">继续编辑</el-button>
+              <el-button link type="primary" @click="openQuoteVersions(row)">历次版本</el-button>
             </template>
           </el-table-column>
         </el-table>
         <div class="hint foot">报价编辑器在「客户管理 → 客户报价单」，这里点「新建报价」会带着本客户跳过去。</div>
-
-        <!-- 报价审批（原型）：销售提交 → 超管逐模型批准/驳回 -->
-        <div class="card-head sub-block">
-          <div class="card-head-left">
-            <h3 class="card-title">报价审批</h3>
-            <span class="hint">销售提交报价单后，超管逐模型批准/驳回；驳回需填原因</span>
-          </div>
-        </div>
-        <el-alert v-if="quoteApprovalError" :title="quoteApprovalError" type="error" show-icon :closable="false" class="block-gap" />
-        <el-table
-          v-loading="quoteApprovalLoading"
-          :data="quoteApprovalRows"
-          size="small"
-          class="grid"
-          row-key="id"
-          empty-text="暂无报价审批（在报价单行点「提交审批」后产生）"
-        >
-          <el-table-column label="报价单" width="150">
-            <template #default="{ row }">#{{ row.quote_id }}</template>
-          </el-table-column>
-          <el-table-column label="模型数" width="90" align="right">
-            <template #default="{ row }"><span class="mono">{{ row.model_count }}</span></template>
-          </el-table-column>
-          <el-table-column label="提交人" width="120">
-            <template #default="{ row }">{{ row.submitted_name || staffText(`staff:${row.submitted_by}`) }}</template>
-          </el-table-column>
-          <el-table-column label="提交时间" width="180">
-            <template #default="{ row }">{{ formatDateTime(row.submitted_at) }}</template>
-          </el-table-column>
-          <el-table-column label="状态" width="110">
-            <template #default="{ row }">
-              <el-tag size="small" :type="approvalStatusType(row.status)">{{ approvalStatusLabel(row.status) }}</el-tag>
-            </template>
-          </el-table-column>
-          <el-table-column label="处理人 / 处理时间" min-width="200">
-            <template #default="{ row }">
-              {{ row.decided_name || (row.decided_by ? staffText(`staff:${row.decided_by}`) : "—") }}
-              · {{ row.decided_at ? formatDateTime(row.decided_at) : "—" }}
-            </template>
-          </el-table-column>
-          <el-table-column label="操作" width="100" fixed="right">
-            <template #default="{ row }">
-              <el-button link type="primary" @click="openQuoteApproval(row)">{{ row.status === "PENDING" ? "审批" : "查看" }}</el-button>
-            </template>
-          </el-table-column>
-        </el-table>
 
         <!-- 特价审批（破线）：与上面的报价审批不是同一件事，单独一块 -->
         <div class="card-head sub-block">
@@ -1713,6 +1598,66 @@ function backToList() {
       </el-table>
       <div class="hint foot" v-if="logTotal > logRows.length">仅显示最近 {{ logRows.length }} 条（共 {{ logTotal }} 条）。</div>
     </template>
+
+    <!-- 销售计费明细（原型 d2OpenCustomerPrice，第一期：倍率 + 价格表，计价基准用官方计费占位） -->
+    <el-dialog v-model="saleBasisVisible" :title="`客户销售计费明细 · ${saleBasisData?.model_name || saleBasisRow?.model_name || ''}`" width="min(880px, 96vw)">
+      <div v-loading="saleBasisLoading">
+        <el-alert v-if="saleBasisError" :title="saleBasisError" type="error" show-icon :closable="false" />
+        <template v-else-if="saleBasisData">
+          <el-alert v-if="!saleBasisData.available" type="info" show-icon :closable="false"
+            :title="`这个模型暂时没有可展示的销售计费依据${saleBasisData.reason ? `（${saleBasisData.reason}）` : ''}`" />
+          <template v-else>
+            <h4 class="detail-title">当前销售倍率</h4>
+            <p class="sale-coefficient">{{ quoteCoefficientText(saleBasisData.coefficient) }}</p>
+            <p class="hint">
+              来自报价单 #{{ saleBasisData.quote_id }} V{{ saleBasisData.quote_version_no }}<span v-if="saleBasisData.quote_exported_at">（已导出 {{ formatDateTime(saleBasisData.quote_exported_at) }}）</span>
+              ｜{{ saleBasisData.price_source === "QUOTE_FROZEN" ? "单价为报价时冻结值" : "单价取标准模型当前官方计费（该报价单没有逐项明细）" }}
+            </p>
+
+            <h4 class="detail-title">计价依据</h4>
+            <p class="hint">
+              {{ saleBasisData.basis_note }}<template v-if="saleBasisData.checked_at">｜官方资料核验日期 {{ saleBasisData.checked_at }}</template>
+              <span v-if="saleBasisData.currency">｜币种 {{ saleBasisData.currency }}</span>
+            </p>
+            <p v-if="saleBasisData.sources.length" class="sale-sources">
+              <a v-for="(source, index) in saleBasisData.sources" :key="source.url" :href="source.url" target="_blank" rel="noopener noreferrer">{{ source.label || `官方来源${index + 1}` }} ↗</a>
+            </p>
+            <p v-else class="hint">官方来源尚未采集</p>
+
+            <h4 class="detail-title">价格表</h4>
+            <el-table :data="saleBasisData.items" size="small" row-key="usage_key" empty-text="没有可展示的计费项">
+              <el-table-column label="计费项目" min-width="150"><template #default="{ row }">{{ row.label || "—" }}</template></el-table-column>
+              <el-table-column label="Usage Key" min-width="200"><template #default="{ row }"><span class="mono">{{ row.usage_key }}</span></template></el-table-column>
+              <el-table-column label="计量/计价基数" width="150"><template #default="{ row }">{{ row.measure || "—" }}</template></el-table-column>
+              <el-table-column label="币种" width="80"><template #default="{ row }">{{ row.currency || "—" }}</template></el-table-column>
+              <el-table-column label="适用规则" min-width="160"><template #default="{ row }">{{ row.condition || "—" }}</template></el-table-column>
+              <el-table-column label="单价" width="130" align="right"><template #default="{ row }"><span class="mono">{{ row.unit_price }}</span></template></el-table-column>
+            </el-table>
+          </template>
+        </template>
+      </div>
+    </el-dialog>
+
+    <!-- 历次版本（原型：历史报价记录的操作之一）。报价单按版本倒序，可继续编辑任一版本。 -->
+    <el-dialog v-model="quoteVersionsVisible" title="历次版本" width="min(760px, 94vw)">
+      <p class="hint">客户：{{ quoteVersionsRow?.customer_name || "—" }}。同一客户的历史报价按版本倒序；「继续编辑」会以该版本为基础保存成新版本。</p>
+      <el-table :data="quoteVersions" size="small" row-key="id" empty-text="该客户还没有报价">
+        <el-table-column label="版本" width="80"><template #default="{ row }">V{{ row.version_no }}</template></el-table-column>
+        <el-table-column label="报价编号" width="110"><template #default="{ row }">#{{ row.id }}</template></el-table-column>
+        <el-table-column label="最后导出时间" width="190">
+          <template #default="{ row }">
+            <span v-if="row.exported_at">{{ formatDateTime(row.exported_at) }}</span>
+            <span v-else class="hint">未导出</span>
+          </template>
+        </el-table-column>
+        <el-table-column label="创建时间" min-width="190"><template #default="{ row }">{{ formatDateTime(row.created_at) }}</template></el-table-column>
+        <el-table-column label="操作" width="110">
+          <template #default="{ row }">
+            <el-button link type="primary" @click="quoteVersionsVisible = false; editQuote(row)">继续编辑</el-button>
+          </template>
+        </el-table-column>
+      </el-table>
+    </el-dialog>
 
     <!-- 取消办理（只针对还没开通的模型，15-ux §79） -->
     <el-dialog v-model="cancelModelVisible" title="取消办理" width="min(560px, 94vw)" :close-on-click-modal="false">
@@ -2062,6 +2007,12 @@ function backToList() {
 .selected-title { font-size: 13px; font-weight: 600; margin-bottom: 8px; }
 .note { white-space: pre-wrap; word-break: break-word; }
 .hint { color: var(--app-text-muted); font-size: 12px; }
+/* 销售计费明细弹窗：倍率是主信息，字号放大；来源链接并排 */
+.sale-coefficient { margin: 4px 0 2px; font-size: 22px; font-weight: 600; font-family: var(--app-font-mono, monospace); }
+.sale-basis-btn { margin-left: 4px; }
+.sale-sources { display: flex; flex-wrap: wrap; gap: 12px; margin: 2px 0 8px; font-size: 12px; }
+.sale-sources a { color: var(--el-color-primary); text-decoration: none; }
+.detail-title { margin: 16px 0 6px; font-size: 13px; font-weight: 600; }
 .foot { margin-top: 10px; }
 .block-gap { margin: 8px 0; }
 .json-block { margin-top: 14px; }

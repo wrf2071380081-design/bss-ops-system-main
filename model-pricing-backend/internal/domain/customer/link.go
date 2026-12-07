@@ -87,11 +87,13 @@ var (
 	ErrLinkResourceNotFound      = errors.New("供应资源不存在")
 	// ErrLinkReferenceMissing 是外键冲突无法定位到具体约束时的兜底文案：
 	// 宁可说「引用的对象不存在」，也不要把资源/模型缺失误报成「客户不存在」。
-	ErrLinkReferenceMissing     = errors.New("客户绑定引用的对象不存在（客户 / 标准模型 / 供应资源已被删除）")
-	ErrLinkResourceNotAdmitted  = errors.New("供应资源当前不是已准入状态，不能作为客户来源")
-	ErrLinkModelMismatch        = errors.New("供应资源与标准模型不匹配")
-	ErrLinkDuplicateResource    = errors.New("该客户已绑定此供应资源")
-	ErrLinkModelAlreadyActive   = errors.New("该客户此模型已有生效来源，请先归档旧绑定")
+	ErrLinkReferenceMissing    = errors.New("客户绑定引用的对象不存在（客户 / 标准模型 / 供应资源已被删除）")
+	ErrLinkResourceNotAdmitted = errors.New("供应资源当前不是已准入状态，不能作为客户来源")
+	ErrLinkModelMismatch       = errors.New("供应资源与标准模型不匹配")
+	ErrLinkDuplicateResource   = errors.New("该客户已绑定此供应资源")
+	ErrLinkModelAlreadyActive  = errors.New("该客户此模型已有生效来源，请先归档旧绑定")
+	// ErrLinkReasonRequired：停用/恢复/确认停用这类"改服务状态"的动作必须留原因（审计要求）。
+	ErrLinkReasonRequired       = errors.New("请填写原因（会写入审计）")
 	ErrLinkRevisionConflict     = errors.New("客户绑定已被其他人修改，请刷新后重试")
 	ErrLinkArchived             = errors.New("客户绑定已归档，不能再变更")
 	ErrLinkTransitionInvalid    = errors.New("客户绑定的状态迁移不合法")

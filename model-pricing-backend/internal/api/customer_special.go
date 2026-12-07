@@ -44,6 +44,7 @@ func specialErrToAppErr(err error) apperr.Error {
 	case errors.Is(err, customer.ErrQuoteNotDraft),
 		errors.Is(err, customer.ErrQuoteAlreadyPending),
 		errors.Is(err, customer.ErrQuoteTerminal),
+		errors.Is(err, customer.ErrRefreshResourceQuoteUnsupported),
 		errors.Is(err, customer.ErrQuoteExpired):
 		return apperr.New(apperr.ErrIdempotency.Code, err.Error(), apperr.ErrIdempotency.Status) // 409 业务冲突
 	case errors.Is(err, customer.ErrCustomerOutOfScope):
@@ -195,6 +196,12 @@ func (h *CustomerSpecialHandler) ExportQuote(c *gin.Context) {
 
 	data, err := h.export.GenerateXLSX(c.Request.Context(), scopeOf(op), id, format)
 	if err != nil {
+		response.Error(c, specialErrToAppErr(err))
+		return
+	}
+	// 原型「导出即定稿」：文件生成成功即视为这一版对外发出，落定稿标记。
+	// 标记失败必须报错——否则界面说"已导出"、客户接入页却没有候选。
+	if err := h.export.MarkExported(c.Request.Context(), id, op.OperatorID, requestIDOf(c)); err != nil {
 		response.Error(c, specialErrToAppErr(err))
 		return
 	}

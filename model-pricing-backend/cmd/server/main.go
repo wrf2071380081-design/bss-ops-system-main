@@ -239,6 +239,8 @@ func main() {
 		log.Fatal("get sql db", zap.Error(err))
 	}
 	customerWorkspace := api.NewCustomerWorkspaceRuntime(rawDB)
+	// 商业基准（01 §54–56）：独立表 + 独立事务，与标准模型快照互不影响。
+	commercialBasis := api.NewCommercialBasisRuntime(rawDB)
 	// D8-b：演示域名白名单（只跳过「公网可解析」一项）。演示环境由配置显式打开，
 	// **生产必须把 formal_config.demo_allowed_hosts 清空**。
 	supplysecurity.SetDemoAllowedHosts(cfg.FormalConfig.DemoAllowedHosts)
@@ -360,6 +362,7 @@ func main() {
 		UploadDir:                cfg.Uploads.Dir,
 		SupplyChain:              supplyChain,
 		CustomerWorkspace:        customerWorkspace,
+		CommercialBasis:          commercialBasis,
 		ModelSvc:                 modelSvc,
 		SupplierSvc:              supplier.NewService(repo.NewSupplierRepo(dbClient.DB)),
 		SupplierProfileSvc:       supplier.NewProfileService(repo.NewSupplierRepo(dbClient.DB)),

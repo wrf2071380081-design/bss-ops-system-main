@@ -79,6 +79,9 @@ type CustomerQuoteRow struct {
 	ItemCount        int    `json:"item_count"`
 	// OurCompany 我方签约主体：报价记录里回填「继续编辑」时要用它，不能丢。
 	OurCompany string `json:"our_company"`
+	// ExportedAt 最后导出时间（原型：导出即定稿）。空串 = 还没导出过，
+	// 客户「接入模型」的可开通候选只认导出的单。
+	ExportedAt string `json:"exported_at"`
 	CreatedAt  string `json:"created_at"`
 }
 
@@ -287,7 +290,7 @@ func (rt *CustomerWorkspaceRuntime) ListQuotes(ctx context.Context, op *middlewa
 		          FROM customer_quote_item i
 		          JOIN resource r ON r.id = i.resource_id
 		         WHERE i.customer_quote_id = cq.id),
-		       cq.our_company, cq.created_at`+from+`
+		       cq.our_company, cq.exported_at, cq.created_at`+from+`
 		 ORDER BY cq.created_at DESC, cq.id DESC
 		 LIMIT $`+strconv.Itoa(len(args)-1)+` OFFSET $`+strconv.Itoa(len(args)),
 		args...)
@@ -299,13 +302,13 @@ func (rt *CustomerWorkspaceRuntime) ListQuotes(ctx context.Context, op *middlewa
 	list := make([]CustomerQuoteRow, 0, size)
 	for rows.Next() {
 		var row CustomerQuoteRow
-		var validUntil sql.NullTime
-		var created sql.NullTime
+		var validUntil, exported, created sql.NullTime
 		if err := rows.Scan(&row.ID, &row.CustomerID, &row.CustomerName, &row.VersionNo, &row.QuoteType,
-			&row.Status, &row.PriceBookVersion, &validUntil, &row.OwnerName, &row.ItemCount, &row.OurCompany, &created); err != nil {
+			&row.Status, &row.PriceBookVersion, &validUntil, &row.OwnerName, &row.ItemCount, &row.OurCompany, &exported, &created); err != nil {
 			return nil, 0, err
 		}
 		row.ValidUntil = timeText(validUntil)
+		row.ExportedAt = timeText(exported)
 		row.CreatedAt = timeText(created)
 		list = append(list, row)
 	}

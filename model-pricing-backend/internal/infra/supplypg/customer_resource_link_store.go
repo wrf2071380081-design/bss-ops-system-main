@@ -442,27 +442,33 @@ pending_raw AS (
                           AND l2.resource_id = m.resource_id
                           AND l2.archived = FALSE)
     UNION ALL
-    -- b) 报价审批已批准、但还没配来源的模型（取每张报价单最新那次审批的批准行）
-    SELECT r.standard_model_id,
-           COALESCE(cp.region, '') AS region,
-           ''::text                AS coefficient,
-           min(r.price_min)::text  AS quote_price_min,
-           max(r.price_max)::text  AS quote_price_max
-      FROM %s r
-      JOIN %s a ON a.id = r.approval_id
-      JOIN %s q ON q.id = a.customer_quote_id
-      JOIN %s cp ON cp.id = q.customer_id
-     WHERE q.customer_id = $1
-       AND r.standard_model_id > 0
-       AND r.result = 'APPROVED'
-       AND a.status IN ('APPROVED', 'PARTIAL')
-       AND a.id = (SELECT max(a2.id) FROM %s a2
-                    WHERE a2.customer_quote_id = q.id AND a2.status IN ('APPROVED', 'PARTIAL'))
+    -- b1) 已定稿报价（导出过）的明细行：这是 2026-12-07 之后的主路径。
+    --     原型「导出即定稿」：不再有报价审批，所以候选来自"外发过的那一版"。
+    SELECT lq.standard_model_id,
+           COALESCE((SELECT cp.region FROM %s cp WHERE cp.id = $1), '') AS region,
+           ''::text                          AS coefficient,
+           min(qi.unit_price)::text          AS quote_price_min,
+           max(qi.unit_price)::text          AS quote_price_max
+      FROM (SELECT DISTINCT ON (res.standard_model_id)
+                   res.standard_model_id,
+                   q.id AS quote_id
+              FROM %s q
+              JOIN %s qi0 ON qi0.customer_quote_id = q.id
+              JOIN %s res ON res.id = qi0.resource_id
+             WHERE q.customer_id = $1
+               AND q.exported_at IS NOT NULL
+               AND qi0.resource_id IS NOT NULL
+               AND res.standard_model_id > 0
+             -- 同一模型多次报价，取最新那一版（version_no 最大，其次 id 最大）
+             ORDER BY res.standard_model_id, q.version_no DESC, q.id DESC) lq
+      JOIN %s qi ON qi.customer_quote_id = lq.quote_id AND qi.resource_id IS NOT NULL
+      JOIN %s res2 ON res2.id = qi.resource_id
+     WHERE res2.standard_model_id = lq.standard_model_id
        AND NOT EXISTS (SELECT 1 FROM %s l3
                         WHERE l3.customer_profile_id = $1
-                          AND l3.standard_model_id = r.standard_model_id
+                          AND l3.standard_model_id = lq.standard_model_id
                           AND l3.archived = FALSE)
-     GROUP BY r.standard_model_id, cp.region
+     GROUP BY lq.standard_model_id
 ),
 pending AS (
     SELECT standard_model_id,
@@ -525,12 +531,19 @@ SELECT b.standard_model_id,
           ORDER BY qi.id DESC
           LIMIT 1), '') AS quote_coefficient
   FROM merged b
-  LEFT JOIN %s sm ON sm.id = b.standard_model_id
+  -- 用 INNER JOIN：标准模型已删除的行（历史审批残留的"幽灵模型"）不再出现在接入模型页。
+  -- 这些行只有 standard_model_id、没有名称/官方 ID，展示出来就是一片空白，
+  -- 而它们也不承担任何业务职责（不能开通、不能报价），
+  -- 历史证据留在 customer_quote_approval(_row) 里，不需要在这个投影里露脸。
+  JOIN %s sm ON sm.id = b.standard_model_id
  ORDER BY COALESCE(sm.name, '') ASC, b.standard_model_id ASC`,
 		s.table("customer_resource_link"), s.table("resource"),
 		s.table("customer_onboarding_model"), s.table("onboarding_flow"), s.table("resource"), s.table("customer_resource_link"),
-		s.table("customer_quote_approval_row"), s.table("customer_quote_approval"), s.table("customer_quote"), s.table("customer_profile"),
-		s.table("customer_quote_approval"), s.table("customer_resource_link"),
+		// pending 的唯一来源（2026-12-07 删掉 b2 之后的顺序，务必与上面 %s 出现顺序一致）：
+		// customer_profile / customer_quote / customer_quote_item(取最新版) / resource(定位标准模型) /
+		// customer_quote_item / resource(过滤同模型明细) / customer_resource_link
+		s.table("customer_profile"), s.table("customer_quote"), s.table("customer_quote_item"), s.table("resource"),
+		s.table("customer_quote_item"), s.table("resource"), s.table("customer_resource_link"),
 		// 顺序必须与 SQL 里 %s 的出现顺序一致：
 		// available_count 的 resource → onboarding_status 的 m2/f2 →
 		// quote_coefficient 的 qi/q2/r4 → 最后才是 LEFT JOIN 的 standard_model。

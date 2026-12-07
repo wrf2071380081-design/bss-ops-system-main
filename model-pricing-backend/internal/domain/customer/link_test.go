@@ -274,7 +274,7 @@ func activeLink() *ResourceLink {
 func TestResourceLinkActRequiresRevision(t *testing.T) {
 	store := &fakeLinkStore{link: activeLink()}
 	svc := NewResourceLinkService(store)
-	_, err := svc.Act(context.Background(), LinkActionInput{ID: 5, Action: LinkActionDisableRequest}, 1, "req")
+	_, err := svc.Act(context.Background(), LinkActionInput{ID: 5, Action: LinkActionDisableRequest, Reason: "测试原因"}, 1, "req")
 	if !errors.Is(err, ErrLinkRevisionRequired) {
 		t.Fatalf("got %v", err)
 	}
@@ -286,7 +286,7 @@ func TestResourceLinkActRequiresRevision(t *testing.T) {
 func TestResourceLinkActRejectsRevisionMismatch(t *testing.T) {
 	store := &fakeLinkStore{link: activeLink()} // revision = 3
 	svc := NewResourceLinkService(store)
-	_, err := svc.Act(context.Background(), LinkActionInput{ID: 5, Action: LinkActionDisableRequest, ExpectedRevision: 2}, 1, "req")
+	_, err := svc.Act(context.Background(), LinkActionInput{ID: 5, Action: LinkActionDisableRequest, ExpectedRevision: 2, Reason: "测试原因"}, 1, "req")
 	if !errors.Is(err, ErrLinkRevisionConflict) {
 		t.Fatalf("got %v", err)
 	}
@@ -306,7 +306,7 @@ func TestResourceLinkActSequentialReplayReturnsConflict(t *testing.T) {
 	svc := NewResourceLinkService(store)
 	ctx := context.Background()
 
-	first, err := svc.Act(ctx, LinkActionInput{ID: 5, Action: LinkActionDisableRequest, ExpectedRevision: 3}, 1, "req-1")
+	first, err := svc.Act(ctx, LinkActionInput{ID: 5, Action: LinkActionDisableRequest, ExpectedRevision: 3, Reason: "测试原因"}, 1, "req-1")
 	if err != nil {
 		t.Fatalf("首次提交应成功：%v", err)
 	}
@@ -315,7 +315,7 @@ func TestResourceLinkActSequentialReplayReturnsConflict(t *testing.T) {
 	}
 
 	// 同一 revision 重放：必须 409 语义，而不是「非法迁移」。
-	_, err = svc.Act(ctx, LinkActionInput{ID: 5, Action: LinkActionDisableRequest, ExpectedRevision: 3}, 1, "req-1")
+	_, err = svc.Act(ctx, LinkActionInput{ID: 5, Action: LinkActionDisableRequest, ExpectedRevision: 3, Reason: "测试原因"}, 1, "req-1")
 	if errors.Is(err, ErrLinkTransitionInvalid) {
 		t.Fatalf("重复提交被误判成非法迁移（会被映射成 400）：%v", err)
 	}
@@ -334,7 +334,7 @@ func TestResourceLinkActSequentialReplayReturnsConflict(t *testing.T) {
 	}
 
 	// 用最新 revision 继续操作必须成功（证明只是并发保护，不是把人锁死）。
-	if _, err := svc.Act(ctx, LinkActionInput{ID: 5, Action: LinkActionDisableConfirm, ExpectedRevision: 4}, 1, "req-2"); err != nil {
+	if _, err := svc.Act(ctx, LinkActionInput{ID: 5, Action: LinkActionDisableConfirm, ExpectedRevision: 4, Reason: "测试原因"}, 1, "req-2"); err != nil {
 		t.Fatalf("用最新 revision 继续操作应成功：%v", err)
 	}
 }
@@ -361,7 +361,7 @@ func TestResourceLinkActRejectsSystemAndUnknownActions(t *testing.T) {
 	store := &fakeLinkStore{link: activeLink()}
 	svc := NewResourceLinkService(store)
 	for _, action := range []string{LinkActionSupplyOffline, LinkActionSupplyRestored, "WHATEVER"} {
-		_, err := svc.Act(context.Background(), LinkActionInput{ID: 5, Action: action, ExpectedRevision: 3}, 1, "req")
+		_, err := svc.Act(context.Background(), LinkActionInput{ID: 5, Action: action, ExpectedRevision: 3, Reason: "测试原因"}, 1, "req")
 		if !errors.Is(err, ErrLinkActionUnsupported) {
 			t.Fatalf("%s：got %v", action, err)
 		}
@@ -372,7 +372,7 @@ func TestResourceLinkActRejectsArchivedLink(t *testing.T) {
 	archived := activeLink()
 	archived.Archived = true
 	svc := NewResourceLinkService(&fakeLinkStore{link: archived})
-	_, err := svc.Act(context.Background(), LinkActionInput{ID: 5, Action: LinkActionDisableRequest, ExpectedRevision: 3}, 1, "req")
+	_, err := svc.Act(context.Background(), LinkActionInput{ID: 5, Action: LinkActionDisableRequest, ExpectedRevision: 3, Reason: "测试原因"}, 1, "req")
 	if !errors.Is(err, ErrLinkArchived) {
 		t.Fatalf("got %v", err)
 	}

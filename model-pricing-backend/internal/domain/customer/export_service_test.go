@@ -25,6 +25,12 @@ type fakeExportStore struct {
 	itemsErr  error
 	legalName string
 	legalErr  error
+	// 导出定稿标记（MarkExported）的调用记录。
+	markCalls      int
+	markQuoteID    int64
+	markOperatorID int64
+	markRequestID  string
+	markErr        error
 
 	// 数据域校验（红线 7 / 批次 2b）：默认在域内；越域用例显式置 scopeOutOfScope=true。
 	scopeOutOfScope  bool
@@ -32,6 +38,15 @@ type fakeExportStore struct {
 	scopeLastQuoteID int64
 	itemsCalls       int
 	legalNameCalls   int
+}
+
+// MarkQuoteExported 记录导出（原型「导出即定稿」）：fake 只记调用，供断言。
+func (f *fakeExportStore) MarkQuoteExported(_ context.Context, quoteID, operatorID int64, requestID string) error {
+	f.markCalls++
+	f.markQuoteID = quoteID
+	f.markOperatorID = operatorID
+	f.markRequestID = requestID
+	return f.markErr
 }
 
 func (f *fakeExportStore) CheckQuoteOwnerScope(_ context.Context, quoteID int64, _ OwnerScope) (bool, bool, error) {
@@ -405,5 +420,25 @@ func TestExport_InScopeStillChecksScope(t *testing.T) {
 	}
 	if f.scopeLastQuoteID != 2 {
 		t.Fatalf("scopeLastQuoteID=%d，want 2", f.scopeLastQuoteID)
+	}
+}
+
+// MarkExported 是「导出即定稿」的落点：文件生成成功后由 handler 调用。
+// 这里钉两件事——参数原样透传给仓储、仓储报错要能冒泡（不能静默当成功）。
+func TestExportMarkExported(t *testing.T) {
+	store := &fakeExportStore{}
+	svc := NewExportService(store, nil, nil)
+	if err := svc.MarkExported(context.Background(), 42, 7, "req-1"); err != nil {
+		t.Fatalf("unexpected: %v", err)
+	}
+	if store.markCalls != 1 || store.markQuoteID != 42 || store.markOperatorID != 7 || store.markRequestID != "req-1" {
+		t.Fatalf("参数未透传：%+v", store)
+	}
+	store.markErr = ErrQuoteForExportNotFound
+	if err := svc.MarkExported(context.Background(), 42, 7, "req-2"); !errors.Is(err, ErrQuoteForExportNotFound) {
+		t.Fatalf("仓储错误必须冒泡，got %v", err)
+	}
+	if err := (&ExportService{}).MarkExported(context.Background(), 42, 7, "req-3"); err == nil {
+		t.Fatal("没接仓储时必须报错")
 	}
 }

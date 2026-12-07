@@ -258,7 +258,7 @@ func TestPortal_AcceptQuote_HappyPath(t *testing.T) {
 	}
 	f := &fakePortalStore{
 		quoteRow: &QuoteRow{
-			ID: 2, CustomerID: 1, VersionNo: 1, Status: QuoteStatusApproved,
+			ID: 2, CustomerID: 1, VersionNo: 1, Status: QuoteStatusApproved, ExportedAt: &now,
 			QuoteType: "APPLY", ValidUntil: nil, OwnerSalesID: 7,
 		},
 		quoteItems:   items,
@@ -315,7 +315,8 @@ func TestPortal_AcceptQuote_EffectiveSpecialPriceCannotRepeat(t *testing.T) {
 	if !errors.Is(err, ErrPortalQuoteNotApprovable) || f.gotCustomerIDForAccept != 0 {
 		t.Fatalf("effective quote was submitted again: err=%v, customer=%d", err, f.gotCustomerIDForAccept)
 	}
-	if CanAcceptQuote(QuoteStatusEffective, &sp, nil, time.Now()) {
+	exported := time.Now()
+	if CanAcceptQuote(QuoteStatusEffective, &sp, &exported, nil, time.Now()) {
 		t.Fatal("effective quote must have can_accept=false")
 	}
 }
@@ -323,7 +324,7 @@ func TestPortal_AcceptQuote_EffectiveSpecialPriceCannotRepeat(t *testing.T) {
 func TestPortal_AcceptQuote_NotFound_OtherCustomer(t *testing.T) {
 	// 行级过滤命中：他人报价 → 404。
 	f := &fakePortalStore{
-		quoteRow: &QuoteRow{ID: 9, CustomerID: 99, Status: QuoteStatusApproved},
+		quoteRow: &QuoteRow{ID: 9, CustomerID: 99, Status: QuoteStatusApproved, ExportedAt: exportedAt()},
 	}
 	svc := NewPortalService(f, nil)
 	_, err := svc.AcceptQuote(context.Background(), 9, 1, 1, "req")
@@ -357,7 +358,7 @@ func TestPortal_AcceptQuote_Expired(t *testing.T) {
 	yesterday := now.Add(-24 * time.Hour)
 	f := &fakePortalStore{
 		quoteRow: &QuoteRow{
-			ID: 3, CustomerID: 1, Status: QuoteStatusApproved,
+			ID: 3, CustomerID: 1, Status: QuoteStatusApproved, ExportedAt: &now,
 			QuoteType: "TEMP", ValidUntil: &yesterday,
 		},
 	}
@@ -373,7 +374,7 @@ func TestPortal_AcceptQuote_NotExpired_NoValidUntil(t *testing.T) {
 	now := time.Now().UTC()
 	f := &fakePortalStore{
 		quoteRow: &QuoteRow{
-			ID: 2, CustomerID: 1, Status: QuoteStatusApproved,
+			ID: 2, CustomerID: 1, Status: QuoteStatusApproved, ExportedAt: &now,
 			QuoteType: "APPLY", ValidUntil: nil,
 		},
 		quoteItems:   []QuoteItemDetail{{SKUID: 40, Currency: "CNY", UnitPrice: decimal.RequireFromString("3.5")}},
@@ -558,5 +559,31 @@ func TestPortal_GetHome_CommonModels_NoCostFields(t *testing.T) {
 	// 且只有这 3 个字段（防未来添加 cost 而不改测试）
 	if len(cm) != 3 {
 		t.Fatalf("PortalHomeCommonModel 应只有 3 字段，实际 %d：%v", len(cm), cm)
+	}
+}
+
+// exportedAt 造一个"已导出"的时间点：2026-12-07 起"定稿"只认 exported_at。
+func exportedAt() *time.Time {
+	at := time.Date(2026, 12, 7, 10, 0, 0, 0, time.UTC)
+	return &at
+}
+
+// 2026-12-07（报价去审批）：定稿只看 exported_at。
+// 这条用例守着最容易退化的地方——把判据改回 status='APPROVED' 时它立刻会红。
+func TestCanAcceptQuoteUsesExportedAt(t *testing.T) {
+	exported := exportedAt()
+	if !CanAcceptQuote(QuoteStatusDraft, nil, exported, nil, time.Now()) {
+		t.Fatal("已导出（exported_at 非空）的 DRAFT 报价应可接受")
+	}
+	if CanAcceptQuote(QuoteStatusDraft, nil, nil, nil, time.Now()) {
+		t.Fatal("没导出的 DRAFT 不可接受")
+	}
+	// 特价单没有导出时间也可以接受（special_price_status='APPROVED'）。
+	sp := SpecialPriceApproved
+	if !CanAcceptQuote(QuoteStatusDraft, &sp, nil, nil, time.Now()) {
+		t.Fatal("特价已批准的单应可接受")
+	}
+	if CanAcceptQuote(QuoteStatusEffective, nil, exported, nil, time.Now()) {
+		t.Fatal("已生效的报价不可再接受")
 	}
 }

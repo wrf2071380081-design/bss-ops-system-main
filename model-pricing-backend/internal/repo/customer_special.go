@@ -47,6 +47,34 @@ func (r *CustomerSpecialRepo) txOf(ctx context.Context) *gorm.DB {
 	return r.base
 }
 
+// MarkQuoteExported 记录「这份报价已经对外导出」——原型口径「导出即定稿」。
+//
+// 单独落一个时间戳而不是改 status：去掉报价审批后 status 不再表达"能不能对外"，
+// 历史报价表要显示的是「最后导出时间」；客户「接入模型」的可开通候选也据此取。
+// 重复导出只更新导出时间（同一份报价可以多次下载，定稿仍是同一版）。
+func (r *CustomerSpecialRepo) MarkQuoteExported(ctx context.Context, quoteID, operatorID int64, requestID string) error {
+	if quoteID <= 0 || operatorID <= 0 {
+		return customer.ErrQuoteForExportNotFound
+	}
+	tx := r.txOf(ctx)
+	result := tx.Exec(`UPDATE customer_quote
+   SET exported_at = now(), exported_by = $1, updated_by = $1, request_id = NULLIF($2,'')
+ WHERE id = $3`, operatorID, requestID, quoteID)
+	if result.Error != nil {
+		return result.Error
+	}
+	if result.RowsAffected == 0 {
+		return customer.ErrQuoteForExportNotFound
+	}
+	// 导出是「对外发出价目」的动作，必须留痕（红线 10）。
+	return r.audit.Record(db.WithDB(ctx, tx), AuditEntry{
+		OperatorID: operatorID, OperatorRole: "STAFF",
+		Action: "QUOTE_EXPORTED", TargetType: "CUSTOMER_QUOTE", TargetID: quoteID,
+		SourceType: "HUMAN", RequestID: requestID,
+		AfterValue: map[string]any{"quote_id": quoteID, "exported_at": time.Now().UTC().Format(time.RFC3339Nano)},
+	})
+}
+
 // ============================================================
 // 行级过滤 Scope（红线 7）
 // ============================================================
@@ -117,10 +145,12 @@ type quoteRowFull struct {
 	QuoteType          string     `gorm:"column:quote_type"`
 	SpecialPriceStatus *string    `gorm:"column:special_price_status"`
 	ValidUntil         *time.Time `gorm:"column:valid_until"`
-	PriceBookVersion   int        `gorm:"column:price_book_version"`
-	OwnerSalesID       int64      `gorm:"column:owner_sales_operator_id"`
-	OriginOwnerID      *int64     `gorm:"column:origin_owner_id"`
-	OurCompany         string     `gorm:"column:our_company"`
+	// ExportedAt 导出即定稿时间（000101）。空 = 还没导出过。
+	ExportedAt       *time.Time `gorm:"column:exported_at"`
+	PriceBookVersion int        `gorm:"column:price_book_version"`
+	OwnerSalesID     int64      `gorm:"column:owner_sales_operator_id"`
+	OriginOwnerID    *int64     `gorm:"column:origin_owner_id"`
+	OurCompany       string     `gorm:"column:our_company"`
 }
 
 func (quoteRowFull) TableName() string { return "customer_quote" }
@@ -130,7 +160,7 @@ func (r *CustomerSpecialRepo) LoadQuote(ctx context.Context, quoteID int64) (*cu
 	var row quoteRowFull
 	if err := r.txOf(ctx).Table("customer_quote").
 		Select("id", "customer_id", "version_no", "status", "quote_type",
-			"special_price_status", "valid_until", "price_book_version",
+			"special_price_status", "valid_until", "exported_at", "price_book_version",
 			"owner_sales_operator_id", "origin_owner_id", "our_company").
 		Where("id = ?", quoteID).
 		Take(&row).Error; err != nil {
@@ -147,6 +177,7 @@ func (r *CustomerSpecialRepo) LoadQuote(ctx context.Context, quoteID int64) (*cu
 		QuoteType:          row.QuoteType,
 		SpecialPriceStatus: row.SpecialPriceStatus,
 		ValidUntil:         row.ValidUntil,
+		ExportedAt:         row.ExportedAt,
 		PriceBookVersion:   row.PriceBookVersion,
 		OwnerSalesID:       row.OwnerSalesID,
 		OurCompany:         row.OurCompany,

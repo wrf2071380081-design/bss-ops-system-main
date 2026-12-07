@@ -77,6 +77,21 @@ type ExportStore interface {
 	LoadCustomerLegalName(ctx context.Context, customerID int64) (string, error)
 	// LoadQuoteHeaderInfo 读详单表头：客户名 / 税率 / 报价人姓名。
 	LoadQuoteHeaderInfo(ctx context.Context, customerID, ownerSalesID int64) (QuoteHeaderInfo, error)
+	// MarkQuoteExported 记录「这份报价已对外导出」（原型：导出即定稿）。
+	// 客户「接入模型」的可开通候选、历史报价表的「最后导出时间」都读这个标记。
+	MarkQuoteExported(ctx context.Context, quoteID, operatorID int64, requestID string) error
+}
+
+// MarkExported 把本次导出落成定稿标记。
+//
+// 为什么和 GenerateXLSX 分开：导出文件必须生成成功才算"发出去了"，
+// 所以由调用方在拿到字节之后再落标记；标记失败要报错（否则界面显示已导出、
+// 客户接入页却没有候选，排查成本极高）。
+func (s *ExportService) MarkExported(ctx context.Context, quoteID, operatorID int64, requestID string) error {
+	if s == nil || s.store == nil {
+		return ErrExportFormatUnsupported
+	}
+	return s.store.MarkQuoteExported(ctx, quoteID, operatorID, requestID)
 }
 
 // QuoteHeaderInfo 是报价详单表头的补充信息（报价单行里没有这些）。

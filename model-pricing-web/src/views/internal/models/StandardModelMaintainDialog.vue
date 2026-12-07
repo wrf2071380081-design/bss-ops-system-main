@@ -4,6 +4,7 @@ import { onBeforeRouteLeave } from "vue-router";
 import { ElMessage, ElMessageBox } from "element-plus";
 import { ApiError } from "../../../domain/common";
 import { standardModelsApi } from "../../../api/standardModels";
+import { commercialBasisApi, type CommercialBasisDTO, type CommercialBasisItem } from "../../../api/commercialBasis";
 import { abilityLabels, copyStandardModel, emptyStandardModel, formatStandardPrice, factLabels, modelTypeLabels, shanghaiToday, sourceLabels, standardFieldLabel, validateStandardModel } from "../../../api/standardModels.contract";
 import type { StandardModelDTO, StandardModelPage } from "../../../api/standardModels.types";
 import { applyModelNotes, modelNotes } from "../../../api/standardModelEditor";
@@ -67,9 +68,116 @@ const detailMode = ref(true);
 const factText = (facts?: StandardModelDTO["capacity"]) =>
   (facts ?? []).map(fact => `${fact.label || modelParameterLabel(fact.key)}：${modelFactText(fact)}`).join('；');
 const technicalSpecText = computed(() => factText(current.value?.capacity) || '尚未采集');
+/**
+ * 上下文长度单独一栏（任务要求「任何单字段缺失只影响它自己那一格」）：
+ * 上下文是最常被问的一个值，混在「技术规格」整段里会让缺失看起来像整块没有。
+ * 取不到就给「尚未采集」，不影响同排的其它字段。
+ */
+const contextText = computed(() => {
+  const fact = (current.value?.capacity ?? []).find(item => ['context_window', 'context_length', 'context'].includes(item.key));
+  return fact ? modelFactText(fact) : '尚未采集';
+});
 const abilityText = computed(() => (current.value?.abilities ?? []).map(a => `${modelParameterLabel(a.key)}：${abilityLabels[a.state] || a.state}`).join('；') || '尚未采集');
 const apiText = computed(() => factText(current.value?.api_access) || '尚未采集');
 const lifecycleText = computed(() => factText(current.value?.lifecycle) || '尚未采集');
+// ---------------- 有效商业计价依据（01 §54–56） ----------------
+//
+// 一期只做「能确认、能看、官方变动只提示」：确认基准不改官方计费，也不参与报价取价。
+// 数据独立于标准模型快照（独立表 + 独立接口），官方资料更新不会自动改写基准。
+const basis = ref<CommercialBasisDTO>();
+const basisLoading = ref(false);
+const basisError = ref("");
+
+async function loadBasis(modelID?: string) {
+  const id = modelID || current.value?.id || props.id;
+  if (!id) { basis.value = undefined; return; }
+  basisLoading.value = true; basisError.value = "";
+  try {
+    basis.value = await commercialBasisApi.get(id);
+  } catch (value) {
+    basisError.value = message(value);
+  } finally {
+    basisLoading.value = false;
+  }
+}
+
+const basisCurrent = computed(() => basis.value?.current ?? null);
+const basisOfficialChanged = computed(() => Boolean(basis.value?.official_changed));
+
+/** 确认 / 换版弹窗：行来自「当前基准」（换版）或「官方计费」（首次），可改展示名、分类、单价。 */
+const basisFormVisible = ref(false);
+const basisFormMode = ref<"FIRST" | "NEW">("FIRST");
+const basisRows = ref<CommercialBasisItem[]>([]);
+const basisSource = ref("");
+const basisReason = ref("");
+const basisSaving = ref(false);
+const basisFormError = ref("");
+const basisHistoryVisible = ref(false);
+
+/** 官方计费行 → 基准行（首次确认的默认值，不伪造任何价格）。 */
+function basisRowsFromOfficial(): CommercialBasisItem[] {
+  return (current.value?.price_items ?? []).map(item => ({
+    usage_key: item.item_key,
+    label: item.label || item.item_key,
+    display_name: item.label || item.item_key,
+    category: /CACHE/.test(item.task_type) ? "CACHE" : /OUTPUT/.test(item.task_type) ? "OUTPUT" : /INPUT/.test(item.task_type) ? "INPUT" : "OTHER",
+    currency: item.currency,
+    unit_price: item.amount,
+    unit_quantity: item.unit_quantity,
+    unit_code: item.unit_code,
+    condition: item.condition,
+    source_url: item.source_url || "",
+    reason: "",
+  }));
+}
+
+/** 官方单价（用于提示"这一行改过价"）。 */
+function officialAmount(key: string) {
+  return (current.value?.price_items ?? []).find(item => item.item_key === key)?.amount ?? "";
+}
+/** 与官方不同 = 必须填理由（后端也会拦，这里让提示早点出现）。 */
+const basisRepricedKeys = computed(() =>
+  basisRows.value.filter(row => officialAmount(row.usage_key) !== "" && row.unit_price.trim() !== officialAmount(row.usage_key).trim()).map(row => row.usage_key));
+
+function openBasisForm() {
+  if (!current.value) return;
+  basisFormMode.value = basisCurrent.value ? "NEW" : "FIRST";
+  basisRows.value = basisCurrent.value
+    ? basisCurrent.value.items.map(item => ({ ...item, reason: "" }))
+    : basisRowsFromOfficial();
+  basisSource.value = basisCurrent.value?.basis_source || current.value.sources?.[0]?.url || "";
+  basisReason.value = basisCurrent.value ? "官方调价后核对" : "首次确认";
+  basisFormError.value = "";
+  basisFormVisible.value = true;
+}
+
+async function submitBasis() {
+  const model = current.value;
+  if (!model || basisSaving.value) return;
+  if (!basisRows.value.length) { basisFormError.value = "没有可确认的计价行。"; return; }
+  if (!basisSource.value.trim()) { basisFormError.value = "请填写依据来源（官方文档 URL / 合同编号 / 内部核定单号）。"; return; }
+  const missing = basisRows.value.find(row => basisRepricedKeys.value.includes(row.usage_key) && !String(row.reason || "").trim());
+  if (missing) { basisFormError.value = `${missing.usage_key} 的单价与官方计费不同，必须填写改价理由。`; return; }
+  basisSaving.value = true; basisFormError.value = "";
+  try {
+    const result = await commercialBasisApi.confirm(model.id, {
+      items: basisRows.value.map(row => ({ ...row, unit_price: row.unit_price.trim() })),
+      basis_source: basisSource.value.trim(),
+      expected_revision: String(basisCurrent.value?.version_no ?? 0),
+      reason: basisReason.value.trim(),
+    }, crypto.randomUUID());
+    basis.value = result;
+    basisFormVisible.value = false;
+    ElMessage.success(`商业基准已确认到 v${result.current?.version_no ?? 1}`);
+  } catch (value) {
+    basisFormError.value = message(value);
+  } finally {
+    basisSaving.value = false;
+  }
+}
+
+const basisCategoryOptions = ["INPUT", "OUTPUT", "CACHE", "OTHER"];
+
 const detailPriceGroups = computed(() => modelPriceGroups(current.value?.price_items ?? []));
 const dirty = computed(() => JSON.stringify(draft.value) !== baseline.value || JSON.stringify(notes.value) !== initialNotes.value || sourceURL.value !== (draft.value.sources[0]?.url || "") || !!priceEditor.value?.dirty || !!reason.value.trim());
 function formData() {
@@ -104,7 +212,7 @@ async function load() {
   if (!id) return;
   detailRequest?.abort(); const request = detailRequest = new AbortController();
   loading.value = true; error.value = "";
-  try { const result = await standardModelsApi.get(id, request.signal); if (active && !request.signal.aborted) { apply(result); conflict.value = false; } }
+  try { const result = await standardModelsApi.get(id, request.signal); if (active && !request.signal.aborted) { apply(result); conflict.value = false; void loadBasis(result.id); } }
   catch (value) { if (active && !request.signal.aborted) error.value = message(value); }
   finally { if (active && !request.signal.aborted) loading.value = false; }
 }
@@ -240,7 +348,8 @@ onBeforeUnmount(() => { active = false; detailRequest?.abort(); historyRequest?.
           <el-descriptions-item label="系列">{{ current?.series || '尚未采集' }}</el-descriptions-item>
           <el-descriptions-item label="输入模态">{{ (current?.input_modalities ?? []).map(v => modelTypeLabels[v]).join('、') || '尚未采集' }}</el-descriptions-item>
           <el-descriptions-item label="输出模态">{{ (current?.output_modalities ?? []).map(v => modelTypeLabels[v]).join('、') || '尚未采集' }}</el-descriptions-item>
-          <el-descriptions-item label="技术规格" :span="2">{{ technicalSpecText }}</el-descriptions-item>
+          <el-descriptions-item label="上下文">{{ contextText }}</el-descriptions-item>
+          <el-descriptions-item label="技术规格">{{ technicalSpecText }}</el-descriptions-item>
           <el-descriptions-item label="官方能力" :span="2">{{ abilityText }}</el-descriptions-item>
           <el-descriptions-item label="API 与访问条件" :span="2">{{ apiText }}</el-descriptions-item>
           <el-descriptions-item label="官方生命周期" :span="2">{{ lifecycleText }}</el-descriptions-item>
@@ -256,11 +365,46 @@ onBeforeUnmount(() => { active = false; detailRequest?.abort(); historyRequest?.
         </div>
 
         <h4 class="detail-title">有效商业计价依据</h4>
-        <p class="unknown">暂无商业计价依据</p>
-        <p class="muted">官方计费是外部事实；商业基准需内部核对后单独确认，官方更新不会自动改写。</p>
+        <div v-loading="basisLoading" class="basis-block">
+          <el-alert v-if="basisError" :title="basisError" type="error" :closable="false" show-icon />
+          <template v-else-if="basisCurrent">
+            <p class="basis-head">
+              <strong>基准 v{{ basisCurrent.version_no }}</strong>
+              <span class="muted">· {{ basisCurrent.currency }} · 确认人 {{ basisCurrent.confirmed_by }} · {{ formatDateTime(basisCurrent.confirmed_at) }}</span>
+            </p>
+            <p class="muted">
+              依据来源：
+              <a v-if="/^https?:/i.test(basisCurrent.basis_source)" :href="basisCurrent.basis_source" target="_blank" rel="noopener noreferrer">{{ basisCurrent.basis_source }} ↗</a>
+              <span v-else>{{ basisCurrent.basis_source }}</span>
+            </p>
+            <el-table :data="basisCurrent.items" size="small" row-key="usage_key" class="basis-table">
+              <el-table-column label="计费项目" min-width="150"><template #default="{ row }">{{ row.display_name || row.label || "—" }}</template></el-table-column>
+              <el-table-column label="Usage Key" min-width="190"><template #default="{ row }"><span class="mono">{{ row.usage_key }}</span></template></el-table-column>
+              <el-table-column label="分类" width="90"><template #default="{ row }">{{ row.category || "—" }}</template></el-table-column>
+              <el-table-column label="计量/计价基数" width="130"><template #default="{ row }">{{ [row.unit_quantity, row.unit_code].filter(Boolean).join(' ') || "—" }}</template></el-table-column>
+              <el-table-column label="币种" width="70"><template #default="{ row }">{{ row.currency || "—" }}</template></el-table-column>
+              <el-table-column label="适用条件" min-width="140"><template #default="{ row }">{{ row.condition || "—" }}</template></el-table-column>
+              <el-table-column label="单价" width="120" align="right"><template #default="{ row }"><span class="mono">{{ row.unit_price }}</span></template></el-table-column>
+            </el-table>
+            <el-alert v-if="basisOfficialChanged" type="warning" :closable="false" show-icon class="basis-alert"
+              title="官方计费有变动，待核对（基准不会自动变）">
+              <p>{{ (basis?.official_change_summary || []).join('；') }}</p>
+              <p class="muted">确认过的依据继续有效；需要采用新口径请点「换版核对」。</p>
+            </el-alert>
+            <div class="basis-actions">
+              <el-button size="small" :disabled="!(basis?.history || []).length" @click="basisHistoryVisible = true">查看历史版本</el-button>
+              <el-button v-if="!readonly" size="small" type="primary" plain @click="openBasisForm">换版核对</el-button>
+            </div>
+          </template>
+          <template v-else>
+            <p class="unknown">暂无商业计价依据</p>
+            <p class="muted">官方计费是外部事实；商业基准需内部核对后单独确认，官方更新不会自动改写。</p>
+            <el-button v-if="!readonly" size="small" type="primary" plain @click="openBasisForm">确认商业基准</el-button>
+          </template>
+        </div>
 
         <h4 class="detail-title">官方来源</h4>
-        <p v-if="!current?.sources?.length" class="unknown">待补齐</p>
+        <p v-if="!current?.sources?.length" class="unknown">尚未采集</p>
         <p v-else><a v-for="(source, index) in current.sources" :key="source.url" class="source-link" :href="source.url" target="_blank" rel="noopener noreferrer">官方来源{{ index + 1 }} ↗</a></p>
       </div>
 
@@ -279,8 +423,9 @@ onBeforeUnmount(() => { active = false; detailRequest?.abort(); historyRequest?.
              先按原型形态占位，显示「暂无」，不编造数据。 -->
         <el-form-item label="有效商业计价依据" class="full">
           <div class="commercial-basis">
-            <p class="unknown">暂无商业计价依据</p>
-            <p class="muted">官方计费是外部事实；商业基准需内部核对后单独确认，官方更新不会自动改写。</p>
+            <p v-if="basisCurrent"><strong>基准 v{{ basisCurrent.version_no }}</strong> · {{ basisCurrent.currency }} · {{ basisCurrent.confirmed_by }} · {{ formatDateTime(basisCurrent.confirmed_at) }}</p>
+            <p v-else class="unknown">暂无商业计价依据</p>
+            <p class="muted">商业基准在「详情」里核对与换版；这里只读，保存模型资料不会改动基准。</p>
           </div>
         </el-form-item>
         <el-form-item label="原厂官方资料 URL" class="full"><el-input v-model="sourceURL" placeholder="https:// 原厂官网或原厂模型卡" /></el-form-item>
@@ -313,6 +458,63 @@ onBeforeUnmount(() => { active = false; detailRequest?.abort(); historyRequest?.
   </el-dialog>
 
   <!-- 补充资料线索（原型同名弹窗）：涉及资料 + 官方链接/可回查线索 + 补充说明 -->
+  <!-- 确认 / 换版商业基准：先让人看清"确认的是什么"，再提交（不做一步点完） -->
+  <el-dialog v-model="basisFormVisible" :title="basisFormMode === 'FIRST' ? '确认商业基准' : '换版核对商业基准'" width="min(1040px, 96vw)" append-to-body :close-on-click-modal="false">
+    <el-alert type="info" :closable="false" show-icon
+      title="确认的是「内部认可的商业计价依据」：行来自官方计费，展示名/分类可改；改单价必须写理由。确认不会改动官方资料，也不会影响现有报价。" />
+    <p class="muted">单价与官方不同时，该行必须填写改价理由（后端会拦）。共 {{ basisRows.length }} 行，其中 {{ basisRepricedKeys.length }} 行改过价。</p>
+    <el-table :data="basisRows" size="small" row-key="usage_key" max-height="380" class="basis-form-table">
+      <el-table-column label="Usage Key" min-width="190"><template #default="{ row }"><span class="mono">{{ row.usage_key }}</span></template></el-table-column>
+      <el-table-column label="展示名" min-width="150"><template #default="{ row }"><el-input v-model="row.display_name" size="small" /></template></el-table-column>
+      <el-table-column label="分类" width="110">
+        <template #default="{ row }">
+          <el-select v-model="row.category" size="small">
+            <el-option v-for="option in basisCategoryOptions" :key="option" :label="option" :value="option" />
+          </el-select>
+        </template>
+      </el-table-column>
+      <el-table-column label="单价" width="150">
+        <template #default="{ row }">
+          <el-input v-model="row.unit_price" size="small" />
+          <p v-if="basisRepricedKeys.includes(row.usage_key)" class="muted">官方 {{ officialAmount(row.usage_key) }}</p>
+        </template>
+      </el-table-column>
+      <el-table-column label="改价理由（改价必填）" min-width="170">
+        <template #default="{ row }">
+          <el-input v-model="row.reason" size="small" :disabled="!basisRepricedKeys.includes(row.usage_key)" placeholder="例如：合同议价 / 官方页面未更新" />
+        </template>
+      </el-table-column>
+      <el-table-column label="适用条件" min-width="140"><template #default="{ row }">{{ row.condition || "—" }}</template></el-table-column>
+    </el-table>
+    <el-form label-position="top" class="basis-form">
+      <el-form-item label="依据来源（必填：官方文档 URL / 合同编号 / 内部核定单号）">
+        <el-input v-model="basisSource" placeholder="https://… 或 HT-2026-001" />
+      </el-form-item>
+      <el-form-item label="确认说明">
+        <el-input v-model="basisReason" placeholder="首次确认 / 官方调价后核对 …" />
+      </el-form-item>
+    </el-form>
+    <el-alert v-if="basisFormError" :title="basisFormError" type="error" :closable="false" show-icon />
+    <template #footer>
+      <el-button :disabled="basisSaving" @click="basisFormVisible = false">取消</el-button>
+      <el-button type="primary" :loading="basisSaving" @click="submitBasis">确认并落版本</el-button>
+    </template>
+  </el-dialog>
+
+  <!-- 历史版本：只读，回答"上一版是什么、什么时候被替换" -->
+  <el-dialog v-model="basisHistoryVisible" title="商业基准历史版本" width="min(900px, 96vw)" append-to-body>
+    <el-table :data="basis?.history || []" size="small" row-key="version_no" empty-text="还没有更早的版本">
+      <el-table-column label="版本" width="80"><template #default="{ row }">v{{ row.version_no }}</template></el-table-column>
+      <el-table-column label="币种" width="80"><template #default="{ row }">{{ row.currency }}</template></el-table-column>
+      <el-table-column label="确认人 / 时间" min-width="200">
+        <template #default="{ row }">{{ row.confirmed_by }} · {{ formatDateTime(row.confirmed_at) }}</template>
+      </el-table-column>
+      <el-table-column label="被替换时间" width="180"><template #default="{ row }">{{ row.superseded_at ? formatDateTime(row.superseded_at) : "当前有效" }}</template></el-table-column>
+      <el-table-column label="行数" width="80" align="right"><template #default="{ row }">{{ row.items.length }}</template></el-table-column>
+      <el-table-column label="依据来源" min-width="200" show-overflow-tooltip><template #default="{ row }">{{ row.basis_source }}</template></el-table-column>
+    </el-table>
+  </el-dialog>
+
   <el-dialog v-if="clueOpen" :model-value="true" title="补充资料线索" width="min(720px, 95vw)" append-to-body :close-on-click-modal="false" @close="clueOpen = false">
     <el-alert v-if="clueError" :title="clueError" type="error" :closable="false" show-icon />
     <el-form label-position="top" :disabled="clueBusy">
@@ -359,4 +561,6 @@ onBeforeUnmount(() => { active = false; detailRequest?.abort(); historyRequest?.
 :global(.standard-model-dialog){--el-color-primary:#315ee8;--el-color-primary-dark-2:#284fc4;padding:0;border-radius:10px;overflow:hidden}:global(.standard-model-dialog .el-dialog__header){padding:20px 22px;border-bottom:1px solid #e3e6eb;margin:0}:global(.standard-model-dialog .el-dialog__title){font-size:15px;font-weight:600;color:#30343b}:global(.standard-model-dialog .el-dialog__headerbtn){top:10px;right:12px}:global(.standard-model-dialog .el-dialog__body){max-height:calc(90vh - 142px);overflow-y:auto;padding:20px}:global(.standard-model-dialog .el-dialog__footer){padding:12px 20px;border-top:1px solid #e3e6eb;background:#fafbfc}
 .model-maintenance{min-height:250px;color:#30343b}.maintenance-note{background:#f8f9fb;border:1px solid #e8ebef;color:#6e747e;padding:12px;border-radius:6px;font-size:12px;line-height:1.6;margin-bottom:0}.missing-fields{margin-bottom:16px}.model-form{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:14px 16px}.model-form>.full{grid-column:1/-1}.model-form:deep(.el-form-item){margin-bottom:0;min-width:0}.model-form:deep(.el-form-item__label){padding:0;margin-bottom:6px;line-height:18px;height:auto;font-size:12px;color:#69707c}.model-form:deep(.el-select),.model-form:deep(.el-date-editor){width:100%}.model-form:deep(.el-textarea__inner){font-family:inherit;font-size:12px;line-height:19px;min-height:75px;padding:8px 10px;resize:vertical}.model-form:deep(.el-input__inner){font-size:12px}.trace-links{display:flex;align-items:center;gap:10px;flex-wrap:wrap;margin-top:14px;font-size:12px;color:#8b9098}.trace-links .el-button{margin:0}.source-extra{font-size:12px;color:#8b9098}.source-extra summary{cursor:pointer}.source-row{display:grid;grid-template-columns:1fr 110px 2fr auto;gap:8px;margin:10px 0}.validation-hint{font-size:12px;color:#b45309}.dialog-actions{display:flex;justify-content:flex-end;gap:8px}.dialog-actions .el-button{margin:0}.history-snapshot{padding:18px;background:#f8f9fb;margin-top:18px;font-size:13px}.history-snapshot dt{font-weight:600;margin-top:14px}.history-snapshot dd{margin:7px 0;overflow-wrap:anywhere}.hint{font-size:12px;color:#8b9098}@media(max-width:600px){.model-form{grid-template-columns:minmax(0,1fr)}.model-form>div:empty{display:none}.source-row{grid-template-columns:1fr}.model-form>.full{grid-column:auto}:global(.standard-model-dialog .el-dialog__body){padding:14px}}
 :global(.standard-model-dialog .el-dialog__header){padding:20px;border-color:#e2e6ed}:global(.standard-model-dialog .el-dialog__title){font-size:16px}:global(.standard-model-dialog .el-dialog__headerbtn){top:14px;right:20px;width:36px;height:34px;border:1px solid #e2e6ed;border-radius:6px}:global(.standard-model-dialog .el-dialog__headerbtn .el-dialog__close){font-size:12px}:global(.standard-model-dialog .el-dialog__body){padding:20px;max-height:calc(90vh - 128px)}:global(.standard-model-dialog .el-dialog__footer){padding:12px 20px;background:#fafbfc}.maintenance-note{margin-bottom:20px}.model-form{gap:20px 16px}.model-form:deep(.el-form-item__label){font-size:12px;margin-bottom:8px;color:#778391}.model-form:deep(.el-input__wrapper),.model-form:deep(.el-select__wrapper){min-height:34px}.model-form:deep(.el-textarea__inner){min-height:76px}.verification-date{box-sizing:border-box;display:block;width:100%;min-width:0;height:34px;padding:0 10px;border:1px solid #dfe4ed;border-radius:5px;background:#fff;color:#263b57;font:inherit;font-size:12px;color-scheme:light}.verification-date:focus{outline:2px solid #315ee8;outline-offset:-1px}.verification-date:disabled{background:#f5f7fa;color:#a8abb2}.supplementary-sources{width:100%}.dialog-actions .el-button{height:30px;padding:0 12px;font-size:12px;border-radius:5px}.dialog-actions .el-button--primary{font-weight:600}@media(max-width:600px){:global(.standard-model-dialog .el-dialog__header){padding:18px 16px}:global(.standard-model-dialog .el-dialog__body){padding:16px}:global(.standard-model-dialog .el-dialog__footer){padding:12px 16px}}
+/* 商业基准：版本头 + 价格表 + 官方变动提示 + 动作按钮 */
+.basis-block{margin-bottom:6px}.basis-head{margin:0 0 4px;font-size:13px}.basis-table{margin:8px 0}.basis-alert{margin:10px 0}.basis-alert p{margin:2px 0}.basis-actions{display:flex;gap:8px;margin-top:8px}.basis-form{margin-top:12px}.basis-form-table{margin-top:8px}
 </style>
