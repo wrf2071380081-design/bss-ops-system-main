@@ -730,6 +730,10 @@ SELECT count(*) FROM %s WHERE flow_id = $1 AND enabled AND status NOT IN ('COMPL
 		return nil, mapOnboardingError(err)
 	}
 	after := map[string]any{"node_key": "CONFIG", "node_status": "COMPLETED"}
+	// 本节点没有办理人（历史/补建）：放行了，但审计要能看出「这不是本人办的」。
+	if in.UnassignedNode {
+		after["unassigned_node"] = true
+	}
 	if remaining == 0 {
 		if _, err := tx.ExecContext(ctx, fmt.Sprintf(`
 UPDATE %s SET status = 'COMPLETED', current_node = NULL, updated_at = $2 WHERE id = $1`,
@@ -834,6 +838,9 @@ UPDATE %s SET current_node = 'CONFIG', updated_at = $2 WHERE id = $1`,
 	after := map[string]any{
 		"node_key": "CONTRACT", "node_status": "COMPLETED", "current_node": nextNode,
 		"confirmation": "合同与授信已归档（办理人确认，客户侧不走 F12 就绪快照）",
+	}
+	if in.UnassignedNode {
+		after["unassigned_node"] = true
 	}
 	if in.F12Reference != "" {
 		after["f12_reference"] = in.F12Reference

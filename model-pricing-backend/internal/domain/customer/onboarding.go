@@ -68,6 +68,8 @@ var (
 	ErrOnboardingNodeCompleted       = errors.New("该开通节点已完成，不能重复提交")
 	ErrOnboardingNodeNotReady        = errors.New("前序节点尚未完成，暂不能办理该节点")
 	ErrOnboardingReasonRequired      = errors.New("请填写本次操作说明")
+	// ErrNotAssignee 节点只能由被分派的那个人完成（01 §127：已分派不可改派、超管不代办理）。
+	ErrNotAssignee = errors.New("只有本节点的办理人可以完成该节点")
 	// ErrOnboardingContractDocs 对齐原型：商务完成不是"点一下确认"，而是两份资料真的在档。
 	ErrOnboardingContractDocs = errors.New("客户合同与授信资料未齐：请先在「档案与办理」归档合同并登记授信额度")
 	// ErrOnboardingConfigDone 对齐原型：资源配置完成后，本批就不能再往里加模型/换来源了。
@@ -218,6 +220,9 @@ type CompleteConfigRecord struct {
 	Reason     string
 	// ModelIDs 为空 = 整批开通；非空 = 只开通这些，其余标记取消。
 	ModelIDs []int64
+	// UnassignedNode 标记「本节点没有办理人」（历史/补建流程）。
+	// 这类节点放行持 M8:E 的人办，但必须在审计里留痕，便于事后追。
+	UnassignedNode bool
 }
 
 // CompleteContractRecord 是 CONTRACT 节点完成的落库参数。
@@ -230,6 +235,8 @@ type CompleteContractRecord struct {
 	RequestID    string
 	Reason       string
 	F12Reference string
+	// UnassignedNode 同 CompleteConfigRecord：本节点没有办理人时放行并留痕。
+	UnassignedNode bool
 }
 
 // OnboardingNodeContext 是完成节点前需要读到的上下文。
@@ -559,6 +566,17 @@ func (s *OnboardingService) CompleteNode(ctx context.Context, in CompleteNodeInp
 		return nil, ErrOnboardingNodeCompleted
 	}
 
+	// 节点必须由**被分派的那个人**完成（01 §127：「已分派不可改派、转交或重新分派」，
+	// 超管也「不代接入 Flow 普通办理」）。只挂 M8:E 是不够的——销售也持 M8:E，
+	// 那样审批流就能被绕过前端直接调接口推过去。
+	//
+	// assignee_id = 0 的节点（历史数据/补建流程没写办理人）仍然放行持 M8:E 的人，
+	// 否则这些流程会永久卡死；但会在审计 after 里记 unassigned_node=true 留痕。
+	unassigned := node.NodeAssigneeID <= 0
+	if !unassigned && node.NodeAssigneeID != in.Operator {
+		return nil, ErrNotAssignee
+	}
+
 	switch node.NodeKey {
 	case OnboardingNodeConfig:
 		if node.NodeStatus != OnboardingNodeInProgress {
@@ -566,7 +584,7 @@ func (s *OnboardingService) CompleteNode(ctx context.Context, in CompleteNodeInp
 		}
 		return s.store.CompleteConfig(ctx, CompleteConfigRecord{
 			FlowID: node.FlowID, OperatorID: in.Operator, RequestID: in.Request, Reason: reason,
-			ModelIDs: in.ModelIDs,
+			ModelIDs: in.ModelIDs, UnassignedNode: unassigned,
 		})
 	case OnboardingNodeContract:
 		if node.NodeStatus != OnboardingNodeInProgress {
@@ -587,7 +605,8 @@ func (s *OnboardingService) CompleteNode(ctx context.Context, in CompleteNodeInp
 		return s.store.CompleteContract(ctx, CompleteContractRecord{
 			FlowID: node.FlowID, NodeID: node.NodeID, OperatorID: in.Operator,
 			RequestID: in.Request, Reason: reason,
-			F12Reference: strings.TrimSpace(in.F12Reference),
+			F12Reference:   strings.TrimSpace(in.F12Reference),
+			UnassignedNode: unassigned,
 		})
 	default:
 		return nil, ErrOnboardingNodeNotFound

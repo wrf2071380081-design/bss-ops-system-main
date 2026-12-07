@@ -53,6 +53,9 @@ func customerOnboardingErrToAppErr(err error) apperr.Error {
 		errors.Is(err, customer.ErrOnboardingModelNotCancelable),
 		errors.Is(err, customer.ErrOnboardingConfigDone):
 		return apperr.New(apperr.ErrConflict.Code, err.Error(), apperr.ErrConflict.Status) // 409
+	case errors.Is(err, customer.ErrNotAssignee):
+		// 权限问题不是参数问题：换个人/换个时间都不会过，用 403。
+		return apperr.New(apperr.ErrForbidden.Code, err.Error(), apperr.ErrForbidden.Status)
 	case errors.Is(err, customer.ErrOnboardingFlowNotFound),
 		errors.Is(err, customer.ErrOnboardingNodeNotFound),
 		errors.Is(err, customer.ErrCustomerProfileNotFound),

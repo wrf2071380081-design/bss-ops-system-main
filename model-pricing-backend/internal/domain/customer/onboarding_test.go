@@ -345,6 +345,57 @@ func TestOnboardingCompleteNodeGuards(t *testing.T) {
 	}
 }
 
+// TestOnboardingCompleteNodeRequiresAssignee 节点只能由被分派的人完成（01 §127）。
+//
+// 只挂 M8:E 不够：销售也持 M8:E，那样他能绕开前端直接调接口把审批流推过去。
+// assignee_id=0 的历史/补建节点仍然放行（否则永久卡死），但审计要留痕。
+func TestOnboardingCompleteNodeRequiresAssignee(t *testing.T) {
+	node := func(assignee int64) *OnboardingNodeContext {
+		return &OnboardingNodeContext{
+			NodeID: 31, NodeKey: OnboardingNodeConfig, NodeStatus: OnboardingNodeInProgress,
+			NodeAssigneeID: assignee,
+			FlowID:         7, FlowStatus: OnboardingFlowProcessing, CustomerProfileID: 5,
+		}
+	}
+
+	t.Run("他人代办被拒", func(t *testing.T) {
+		store := &fakeOnboardingStore{nodeCtx: node(9)}
+		svc := newOnboardingServiceWith(store, nil)
+		_, err := svc.CompleteNode(context.Background(), CompleteNodeInput{NodeID: 31, Reason: "完成", Operator: 42, Request: "req"})
+		if !errors.Is(err, ErrNotAssignee) {
+			t.Fatalf("期望 ErrNotAssignee，got %v", err)
+		}
+		if len(store.configCalls)+len(store.contractCalls) != 0 {
+			t.Fatal("非办理人不得写库")
+		}
+	})
+
+	t.Run("本人完成", func(t *testing.T) {
+		store := &fakeOnboardingStore{nodeCtx: node(42)}
+		svc := newOnboardingServiceWith(store, nil)
+		if _, err := svc.CompleteNode(context.Background(), CompleteNodeInput{NodeID: 31, Reason: "完成", Operator: 42, Request: "req"}); err != nil {
+			t.Fatalf("unexpected: %v", err)
+		}
+		if len(store.configCalls) != 1 {
+			t.Fatalf("应调用 CompleteConfig，got %d", len(store.configCalls))
+		}
+		if store.configCalls[0].UnassignedNode {
+			t.Fatal("有办理人的节点不该被标记 unassigned")
+		}
+	})
+
+	t.Run("没有办理人的历史节点放行并留痕", func(t *testing.T) {
+		store := &fakeOnboardingStore{nodeCtx: node(0)}
+		svc := newOnboardingServiceWith(store, nil)
+		if _, err := svc.CompleteNode(context.Background(), CompleteNodeInput{NodeID: 31, Reason: "完成", Operator: 42, Request: "req"}); err != nil {
+			t.Fatalf("unexpected: %v", err)
+		}
+		if len(store.configCalls) != 1 || !store.configCalls[0].UnassignedNode {
+			t.Fatalf("无办理人节点应在记录上标记 UnassignedNode，got %+v", store.configCalls)
+		}
+	})
+}
+
 // TestOnboardingCompleteConfigDispatches CONFIG 完成走 CompleteConfig，不需要就绪校验。
 func TestOnboardingCompleteConfigDispatches(t *testing.T) {
 	store := &fakeOnboardingStore{nodeCtx: &OnboardingNodeContext{
