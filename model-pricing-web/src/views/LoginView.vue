@@ -44,13 +44,6 @@ const contact = ref("");
 const licenseName = ref("");
 const agreement = ref(false);
 
-const demoSuppliers = [
-  { name: "云桥算力", phone: "13800000001", region: "国内" },
-  { name: "远帆智能", phone: "13800000002", region: "海外" },
-  { name: "青禾云", phone: "13800000003", region: "国内" },
-  { name: "星河算力", phone: "13800000004", region: "海外" },
-];
-
 // 演示人员（迁移 000053 种下）：只有「领导 / 员工」两级。
 // 领导 = LEADER 角色 + can_approve_supplier=true；员工 = STAFF 角色（无审批权）。
 const demoStaff = [
@@ -122,11 +115,6 @@ function otpErrorMessage(cause: unknown) {
     if (cause.code === 10001) return "手机号格式不正确，请检查后重试。";
   }
   return cause instanceof Error ? cause.message : "验证码发送失败，请重试。";
-}
-
-function fillSupplier(item: { name: string; phone: string }) {
-  mobile.value = item.phone;
-  error.value = "";
 }
 
 function onLicense(event: Event) {
@@ -305,12 +293,6 @@ async function submitSupplierRegister() {
               <el-button type="primary" native-type="submit" :loading="busy">登录</el-button>
             </form>
 
-            <div class="demo-accounts">
-              <span>演示账号（点击填入）：</span>
-              <button v-for="item in demoSuppliers" :key="item.phone" type="button" @click="fillSupplier(item)">
-                {{ item.name }} · {{ item.region }} · {{ item.phone }}
-              </button>
-            </div>
           </el-tab-pane>
 
           <el-tab-pane label="注册" name="register">
