@@ -33,6 +33,9 @@ type fakeOnboardingStore struct {
 	docsMissing bool
 	docsErr     error
 
+	// quoteModels 是「该客户已导出报价里的模型」：补建流程（EnsureFlowFromTasks）从这里取。
+	quoteModels []OnboardingModelInput
+
 	addedModels []OnboardingModelInput
 	addedOp     *OperationRecord
 	addErr      error
@@ -82,6 +85,24 @@ func (f *fakeOnboardingStore) CancelFlowModel(_ context.Context, customerProfile
 
 func (f *fakeOnboardingStore) OpenCustomerTaskAssignees(context.Context, int64) (int64, int64, error) {
 	return f.modelsAssignee, f.contractTaskAssignee, nil
+}
+
+// QuoteAppliedModels 补建流程时读「已导出报价里的模型」：默认空，用例按需塞 quoteModels。
+func (f *fakeOnboardingStore) QuoteAppliedModels(_ context.Context, _ int64, modelIDs []int64) ([]OnboardingModelInput, error) {
+	if len(modelIDs) == 0 {
+		return f.quoteModels, nil
+	}
+	wanted := make(map[int64]bool, len(modelIDs))
+	for _, id := range modelIDs {
+		wanted[id] = true
+	}
+	out := make([]OnboardingModelInput, 0, len(f.quoteModels))
+	for _, model := range f.quoteModels {
+		if wanted[model.StandardModelID] {
+			out = append(out, model)
+		}
+	}
+	return out, nil
 }
 
 func (f *fakeOnboardingStore) AutoConfigReady(context.Context, int64, int64) (bool, error) {
@@ -688,4 +709,37 @@ func TestOnboardingCancelModel(t *testing.T) {
 			t.Fatalf("操作员/请求号未透传：%+v", got)
 		}
 	})
+}
+
+// TestEnsureFlowFromTasksWritesQuoteModels 补建流程必须带模型明细（2026-12-07 修根）。
+//
+// 之前只建 flow + node，customer_onboarding_model 是 0 行，于是「完成配置」从流程里
+// 读不到模型，无论界面勾几个都报「请至少选择一个模型」。
+func TestEnsureFlowFromTasksWritesQuoteModels(t *testing.T) {
+	store := &fakeOnboardingStore{
+		region:      "CN",
+		quoteModels: []OnboardingModelInput{{StandardModelID: 11, ResourceID: 21}, {StandardModelID: 12, ResourceID: 22}},
+	}
+	svc := newOnboardingServiceWith(store, nil)
+	if _, err := svc.EnsureFlowFromTasks(context.Background(), 5, 42, "req-ensure"); err != nil {
+		t.Fatalf("unexpected: %v", err)
+	}
+	if len(store.started) != 1 {
+		t.Fatalf("应补建一张流程，got %d", len(store.started))
+	}
+	if got := len(store.started[0].Models); got != 2 {
+		t.Fatalf("补建流程必须写入 2 个模型明细，got %d", got)
+	}
+}
+
+// TestEnsureFlowFromTasksRejectsEmptyQuote 客户没有已导出报价时不建空流程。
+func TestEnsureFlowFromTasksRejectsEmptyQuote(t *testing.T) {
+	store := &fakeOnboardingStore{region: "CN"}
+	svc := newOnboardingServiceWith(store, nil)
+	if _, err := svc.EnsureFlowFromTasks(context.Background(), 5, 42, "req-ensure"); !errors.Is(err, ErrOnboardingQuoteRequired) {
+		t.Fatalf("期望 ErrOnboardingQuoteRequired，got %v", err)
+	}
+	if len(store.started) != 0 {
+		t.Fatal("没有报价明细时不得建空流程")
+	}
 }

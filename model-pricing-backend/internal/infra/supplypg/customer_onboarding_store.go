@@ -495,6 +495,64 @@ SELECT n.id, n.node_key, n.status, COALESCE(n.assignee_id, 0),
 }
 
 // CompleteConfig 写绑定 + 完成 CONFIG + 推进/收尾流程（单事务）。
+// QuoteAppliedModels 读该客户最近一张已导出报价的「模型 × 资源」，按模型去重。
+//
+// 为什么以「已导出报价」为准：报价没导出就等于还没定稿（2026-12-07 口径），
+// 拿它开通会把还在改的模型开给客户。deselected == nil 时返回全部，非空时只返回这些模型。
+func (s *CustomerOnboardingStore) QuoteAppliedModels(ctx context.Context, customerProfileID int64, modelIDs []int64) ([]customer.OnboardingModelInput, error) {
+	if customerProfileID <= 0 {
+		return nil, customer.ErrCustomerProfileNotFound
+	}
+	return quoteAppliedModels(ctx, s.db, s.table, customerProfileID, modelIDs)
+}
+
+// quoteApplicableQuerier 是 *sql.DB 与 *sql.Tx 的公共读能力（补建流程与完成配置都用它）。
+type quoteApplicableQuerier interface {
+	QueryContext(ctx context.Context, query string, args ...any) (*sql.Rows, error)
+}
+
+// quoteAppliedModels 从最近一张已导出报价里取「标准模型 × 资源」，每个模型只留一条（资源 id 最小）。
+//
+// 同一模型可能挂多条来源（多资源），但开通流程的模型明细**一个模型一行**
+// （uk_com_flow_resource 是 flow+resource 唯一，模型维度去重交给这里）。
+func quoteAppliedModels(ctx context.Context, q quoteApplicableQuerier, table func(string) string, customerProfileID int64, modelIDs []int64) ([]customer.OnboardingModelInput, error) {
+	args := []any{customerProfileID}
+	filter := ""
+	if len(modelIDs) > 0 {
+		args = append(args, modelIDs)
+		filter = " AND res.standard_model_id = ANY($2)"
+	}
+	rows, err := q.QueryContext(ctx, fmt.Sprintf(`
+SELECT DISTINCT ON (res.standard_model_id) res.standard_model_id, res.id
+  FROM %s cq
+  JOIN %s i ON i.customer_quote_id = cq.id
+  JOIN %s res ON res.id = i.resource_id
+ WHERE cq.customer_id = $1
+   AND cq.exported_at IS NOT NULL
+   AND i.resource_id IS NOT NULL%s
+   AND cq.id = (SELECT id FROM %s
+                 WHERE customer_id = $1 AND exported_at IS NOT NULL
+                 ORDER BY exported_at DESC, id DESC LIMIT 1)
+ ORDER BY res.standard_model_id, res.id`,
+		table("customer_quote"), table("customer_quote_item"), table("resource"), filter, table("customer_quote")), args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := make([]customer.OnboardingModelInput, 0, 4)
+	for rows.Next() {
+		var model customer.OnboardingModelInput
+		if err := rows.Scan(&model.StandardModelID, &model.ResourceID); err != nil {
+			return nil, err
+		}
+		out = append(out, model)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
 func (s *CustomerOnboardingStore) CompleteConfig(ctx context.Context, in customer.CompleteConfigRecord) (*customer.OnboardingFlow, error) {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
@@ -555,8 +613,43 @@ SELECT standard_model_id, resource_id FROM %s WHERE flow_id = $1 ORDER BY id`,
 		return nil, mapOnboardingError(err)
 	}
 	_ = rows.Close()
+	// 2026-12-07（防御）：历史上已经存在的「空壳流程」（customer_onboarding_model 0 行）
+	// 靠界面勾选救回来 —— 请求里带 model_ids 就按「已导出报价明细 → 资源 → 标准模型」反查补齐。
+	// 必须校验：请求的模型必须在客户的已导出报价里出现过，否则 400（防越权开模型）。
 	if len(models) == 0 {
-		return nil, customer.ErrOnboardingModelsRequired
+		if len(in.ModelIDs) == 0 {
+			return nil, customer.ErrOnboardingModelsRequired
+		}
+		recovered, rerr := quoteAppliedModels(ctx, tx, s.table, ownerID, in.ModelIDs)
+		if rerr != nil {
+			return nil, mapOnboardingError(rerr)
+		}
+		if len(recovered) == 0 {
+			return nil, customer.ErrOnboardingModelNotInQuote
+		}
+		wanted := make(map[int64]bool, len(in.ModelIDs))
+		for _, id := range in.ModelIDs {
+			if id > 0 {
+				wanted[id] = true
+			}
+		}
+		if len(recovered) != len(wanted) {
+			// 请求里混了不在报价里的模型：整体拒绝，不"忽略多余的那几个"——
+			// 静默忽略会让操作人以为都开了。
+			return nil, customer.ErrOnboardingModelNotInQuote
+		}
+		models = make([]modelRow, 0, len(recovered))
+		for _, item := range recovered {
+			// 顺手把明细补进流程：否则流程仍是空壳（后续「取消办理」「进度展示」都看不到模型），
+			// 而且下面把 status 置 OPENED 的 UPDATE 会命中 0 行。
+			if _, err := tx.ExecContext(ctx, fmt.Sprintf(`
+INSERT INTO %s (flow_id, standard_model_id, resource_id, status) VALUES ($1, $2, $3, 'PENDING')
+ON CONFLICT DO NOTHING`, s.table("customer_onboarding_model")),
+				in.FlowID, item.StandardModelID, item.ResourceID); err != nil {
+				return nil, mapOnboardingError(err)
+			}
+			models = append(models, modelRow{standardModelID: item.StandardModelID, resourceID: item.ResourceID})
+		}
 	}
 
 	// 逐条写绑定：任何一条撞唯一索引（该资源已绑定）都整体回滚。

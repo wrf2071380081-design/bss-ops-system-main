@@ -49,8 +49,13 @@ const (
 )
 
 var (
-	ErrOnboardingUnavailable         = errors.New("客户开通能力不可用")
-	ErrOnboardingModelsRequired      = errors.New("请至少选择一个模型与供应资源")
+	ErrOnboardingUnavailable    = errors.New("客户开通能力不可用")
+	ErrOnboardingModelsRequired = errors.New("请至少选择一个模型与供应资源")
+	// ErrOnboardingQuoteRequired 「补建流程」时该客户没有已导出的报价明细，无从确定开通范围。
+	// 这时**不建空流程**：空壳流程会让「完成配置」永远报「请至少选择一个模型」。
+	ErrOnboardingQuoteRequired = errors.New("该客户还没有已导出的报价，无法确认开通")
+	// ErrOnboardingModelNotInQuote 请求里的模型不在该客户的已导出报价里（防越权开模型）。
+	ErrOnboardingModelNotInQuote     = errors.New("所选模型不在该客户的已导出报价里，不能开通")
 	ErrOnboardingModelInvalid        = errors.New("开通模型参数非法")
 	ErrOnboardingModelDuplicated     = errors.New("同一个供应资源不能在本次开通里重复出现")
 	ErrOnboardingResourceNotAdmitted = errors.New("供应资源不是已准入状态，不能开通给客户")
@@ -264,6 +269,9 @@ type OnboardingStore interface {
 	// 配齐即自动完成 CONFIG（对齐原型「绑完即生效」），所以判据必须和「接入模型」页的
 	// 待配置行同口径，否则会出现「界面已经没有待配置行、节点却还挂着」。
 	AutoConfigReady(ctx context.Context, customerProfileID, flowID int64) (bool, error)
+	// QuoteAppliedModels 读该客户**最近一张已导出报价**里的「模型 × 资源」，按模型去重。
+	// modelIDs 为空时返回全部；非空时只返回这些模型（用于「完成配置」的兜底与越权校验）。
+	QuoteAppliedModels(ctx context.Context, customerProfileID int64, modelIDs []int64) ([]OnboardingModelInput, error)
 	// OpenCustomerTaskAssignees 读审批派发但还没办完的两类待办责任人
 	// （CUSTOMER_MODELS / CUSTOMER_CONTRACT）。用于「审批已派活但历史上没建流程」的补偿。
 	OpenCustomerTaskAssignees(ctx context.Context, customerProfileID int64) (modelsAssignee, contractAssignee int64, err error)
@@ -625,6 +633,17 @@ func (s *OnboardingService) EnsureFlowFromTasks(ctx context.Context, customerPro
 	if current != nil && current.Status == OnboardingFlowProcessing {
 		return current, nil
 	}
+	// 2026-12-07（修根）：补建流程必须**同时写模型明细**。
+	// 之前这里只建 flow + node，customer_onboarding_model 是 0 行，
+	// 于是「完成配置」从流程里读不到模型，无论界面勾几个都报「请至少选择一个模型」。
+	// 模型来自该客户最近一张已导出报价（与「接入模型」候选同源），拿不到就不建流程。
+	models, err := s.store.QuoteAppliedModels(ctx, customerProfileID, nil)
+	if err != nil {
+		return nil, err
+	}
+	if len(models) == 0 {
+		return nil, ErrOnboardingQuoteRequired
+	}
 	modelsAssignee, contractAssignee, err := s.store.OpenCustomerTaskAssignees(ctx, customerProfileID)
 	if err != nil {
 		return nil, err
@@ -646,5 +665,6 @@ func (s *OnboardingService) EnsureFlowFromTasks(ctx context.Context, customerPro
 		OperatorID:         operatorID,
 		RequestID:          requestID,
 		Reason:             "审批已派单但缺少接入流程，按待办责任人补建",
+		Models:             models,
 	})
 }

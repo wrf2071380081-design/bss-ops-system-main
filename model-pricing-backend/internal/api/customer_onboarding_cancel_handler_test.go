@@ -76,6 +76,10 @@ func (s *cancelHandlerStore) OpenCustomerTaskAssignees(context.Context, int64) (
 	panic("unexpected OpenCustomerTaskAssignees")
 }
 
+func (s *cancelHandlerStore) QuoteAppliedModels(context.Context, int64, []int64) ([]customer.OnboardingModelInput, error) {
+	panic("unexpected QuoteAppliedModels")
+}
+
 func (s *cancelHandlerStore) CustomerBusinessDocsReady(context.Context, int64) (bool, error) {
 	panic("unexpected CustomerBusinessDocsReady")
 }

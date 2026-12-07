@@ -59,6 +59,8 @@ func customerOnboardingErrToAppErr(err error) apperr.Error {
 		errors.Is(err, customer.ErrLinkResourceNotFound):
 		return apperr.New(apperr.ErrNotFound.Code, err.Error(), apperr.ErrNotFound.Status) // 404
 	case errors.Is(err, customer.ErrOnboardingModelsRequired),
+		errors.Is(err, customer.ErrOnboardingQuoteRequired),
+		errors.Is(err, customer.ErrOnboardingModelNotInQuote),
 		errors.Is(err, customer.ErrOnboardingModelInvalid),
 		errors.Is(err, customer.ErrOnboardingModelDuplicated),
 		errors.Is(err, customer.ErrOnboardingResourceNotAdmitted),
