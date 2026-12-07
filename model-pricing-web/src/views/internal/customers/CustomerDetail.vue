@@ -34,6 +34,7 @@ import { ApiError } from "../../../domain/common";
 import { formatDateTime } from "../../../domain/date";
 import { formatSupplierTaxRate } from "../../../domain/supplierTax";
 import { SERVICE_SPEC, serviceBlockReason } from "../../../domain/customerLinkService";
+import { canConfirmOpen } from "../../../domain/customerOpeningActions";
 import { PERMISSIONS } from "../../../domain/permissions";
 import { usePermissionStore } from "../../../stores/permission";
 import { useSessionStore } from "../../../stores/session";
@@ -649,6 +650,29 @@ async function prepareConfigAccess() {
     return;
   }
   openComplete(config);
+}
+
+/**
+ * 行内「确认开通」（2026-12-07 恢复；a2c2271 误删过）。
+ *
+ * 它其实是**技术办理完成配置的入口**（原型 UI 上就叫「确认开通」，点开是
+ * 勾模型 + 两个前置确认 + 操作说明的完成弹窗），不是"二次确认业务动作"。
+ * 判定收在 domain/customerOpeningActions（有单测）：销售即使有 M8:E 也看不到，
+ * 除非他正好是这一单 CONFIG 的办理人。
+ */
+const isSalesRole = computed(() => (session.user?.roleCodes || []).includes("SALES"));
+function canConfirmOpenRow(row: CustomerModelServiceRow) {
+  return canConfirmOpen(row, {
+    canEdit: canEdit.value,
+    isSales: isSalesRole.value,
+    staffId: session.user?.staffId,
+    nodes: flow.value?.nodes,
+  });
+}
+/** 行内入口：勾中这一行后走既有的「配置资源 → 完成节点」链路（补流程 + 弹窗 + 审计）。 */
+function confirmOpenRow(row: CustomerModelServiceRow) {
+  batchSelected.value = [row];
+  void prepareConfigAccess();
 }
 
 /** 某行是否有可执行的服务动作（停用/恢复），判据与批量完全一致。 */
@@ -1527,6 +1551,8 @@ function backToList() {
               <!-- 2026-12-07：删掉「确认开通」——原型没有这个动作（cOpenModels 明确"无需二次开通确认"）。
                    现在开通走审批：勾模型 → 提交开通申请 → 领导批准 → 技术配置完成即自动写绑定/置已开通。 -->
               <!-- 取消办理：只给「已确认开通、还没真正开通」的行（PENDING）。已开通要走停用/下架。 -->
+              <!-- 确认开通：技术办理完成配置的入口（原型就在这一列）。销售看不到（判定在 domain）。 -->
+              <el-button v-if="canConfirmOpenRow(row)" link type="primary" @click="confirmOpenRow(row)">确认开通</el-button>
               <el-button v-if="canEdit && row.onboarding_status === 'PENDING'" link type="danger" @click="openCancelModel(row)">取消办理</el-button>
               <!-- 停用 / 恢复模型：原型 v0.2.3 就在这一列（b7Form）。
                    显示条件严格照原型：已接入 → 停用模型；已禁用且上游资源可用 → 恢复模型；
