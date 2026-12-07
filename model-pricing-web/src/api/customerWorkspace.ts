@@ -52,6 +52,8 @@ export interface CustomerQuoteRow {
   item_count: number;
   /** 我方签约主体：报价时手填的那个，用于「继续编辑」回填（老单可能为空串）。 */
   our_company?: string;
+  /** 最后导出时间（原型「导出即定稿」）：空串 = 还没导出过。 */
+  exported_at?: string;
   created_at: string;
 }
 

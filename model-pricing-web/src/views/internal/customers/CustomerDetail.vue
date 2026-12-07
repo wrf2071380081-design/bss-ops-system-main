@@ -26,14 +26,6 @@ import {
 import { customerWorkspaceApi, type CustomerApprovalRow, type CustomerQuoteRow } from "../../../api/customerWorkspace";
 import { changeRequestsApi } from "../../../api/changeRequests";
 import type { ChangeRequestDetailDTO } from "../../../api/changeRequests.types";
-import {
-  APPROVAL_STATUS_LABELS,
-  APPROVAL_STATUS_TYPES,
-  quoteApprovalApi,
-  type ApprovalDecisionInput,
-  type QuoteApprovalDTO,
-  type QuoteApprovalSummaryDTO,
-} from "../../../api/customerQuoteApproval";
 import { modelTypeLabels } from "../../../api/standardModels.contract";
 import { ApiError } from "../../../domain/common";
 import { formatDateTime } from "../../../domain/date";
@@ -856,8 +848,6 @@ async function loadQuotes(force = false) {
       const ids = new Set(result.list.map(row => row.id));
       approvalRows.value = all.filter(row => ids.has(row.quote_id));
     } catch { approvalRows.value = []; }
-    // 报价单审批（000057）与上面的特价审批是两套，列表分别拉。
-    await loadQuoteApprovals();
     quoteLoaded.value = true;
   } catch (value) {
     quoteError.value = message(value);
@@ -876,112 +866,22 @@ function newQuote() {
   void router.push({ path: "/internal/customers", query: { tab: "quote", customer_id: customerId.value } });
 }
 
-// ---------------- Tab3 报价单审批（原型：销售提交 → 超管逐模型批准/驳回） ----------------
-//
-// 与下面「特价审批」的区别：特价批的是「允许破线」（change_request[SPECIAL_PRICE]，两步角色链），
-// 这里批的是「这张报价单这批模型可以对外」（迁移 000057，一步、M9:A、逐模型）。
-// 两者并存，所以这个页签里是两块表，标题分开写，别混成一张。
-const quoteApprovalRows = ref<QuoteApprovalSummaryDTO[]>([]);
-const quoteApprovalError = ref("");
-const quoteApprovalLoading = ref(false);
-/** 当前打开的审批单；弹窗自身负责取详情与决策（与客户报价单页签共用同一组件）。 */
-/** 提交中/撤回中的报价单 ID，避免连点。 */
-const quoteApprovalActing = ref<number>(0);
-
-// 审批状态词与弹窗共用一份字典：000063 之后多了「部分批准」，不能再各写各的。
-const approvalStatusLabel = (status: string) => APPROVAL_STATUS_LABELS[status] ?? status;
-const approvalStatusType = (status: string) => APPROVAL_STATUS_TYPES[status] ?? "info";
-
-async function loadQuoteApprovals(signal?: AbortSignal) {
-  quoteApprovalLoading.value = true;
-  quoteApprovalError.value = "";
-  try {
-    quoteApprovalRows.value = await quoteApprovalApi.list({ customerID: customerId.value }, signal);
-  } catch (value) {
-    quoteApprovalError.value = message(value);
-  } finally {
-    quoteApprovalLoading.value = false;
-  }
-}
-
-/** 某张报价单当前的待审批单（同一报价单同时只会有一个）。 */
-function pendingApprovalOf(quoteID: number) {
-  return quoteApprovalRows.value.find(row => row.quote_id === quoteID && row.status === "PENDING");
-}
-
-// 回源原审批（2026-11）：报价记录只要有过审批，就能点回那张单（不限状态）。
-// 取最近一次：同一报价可能被驳回后重新提交，旧单保留可查。
-function latestApprovalOf(quoteID: number) {
-  const list = quoteApprovalRows.value.filter(row => row.quote_id === quoteID);
-  if (!list.length) return undefined;
-  return [...list].sort((a, b) => Number(b.id) - Number(a.id))[0];
-}
-
-function staffId(): number {
-  return session.user?.staffId ? Number(session.user.staffId) : 0;
-}
-
-/**
- * 看审批详情：跳到「客户报价单 → 报价审批」的详情页。
- *
- * 原型的详情是一个页面（带「返回报价审批」），不是弹窗；而且详情页里还要能开
- * 「逐模型审批」表单。这两个层次只在客户报价单页签里实现一份，详情页不再复制。
- */
-function openQuoteApproval(row: QuoteApprovalSummaryDTO) {
+/** 继续编辑（原型）：带着单号去报价编辑器，编辑器会把模型与报价带出来，保存即生成新版本。 */
+function editQuote(row: CustomerQuoteRow) {
   void router.push({
     path: "/internal/customers",
-    query: { tab: "quote", approval: String(row.id), customer_id: String(customerId.value) },
+    query: { tab: "quote", customer_id: String(customerId.value), quote: String(row.id) },
   });
 }
 
-async function submitQuoteForApproval(row: CustomerQuoteRow) {
-  if (quoteApprovalActing.value) return;
-  quoteApprovalActing.value = row.id;
-  try {
-    await ElMessageBox.confirm(
-      `把报价单 #${row.id} V${row.version_no}（${row.item_count} 个价项）提交审批？提交后销售不能再改，需超管逐模型批准。`,
-      "提交报价审批",
-      { confirmButtonText: "提交", cancelButtonText: "取消" },
-    );
-    await quoteApprovalApi.submit(row.id, crypto.randomUUID());
-    ElMessage.success("已提交审批");
-    await loadQuoteApprovals();
-    await loadQuotes(true);
-  } catch (value) {
-    if (value !== "cancel" && value !== "close") ElMessage.error(message(value));
-  } finally {
-    quoteApprovalActing.value = 0;
-  }
+/** 历次版本（原型）：同一客户的全部报价单，按版本倒序。 */
+const quoteVersionsVisible = ref(false);
+const quoteVersionsRow = ref<CustomerQuoteRow>();
+function openQuoteVersions(row: CustomerQuoteRow) {
+  quoteVersionsRow.value = row;
+  quoteVersionsVisible.value = true;
 }
-
-async function withdrawQuoteApproval(target: { id: number; quote_id: number }) {
-  if (quoteApprovalActing.value) return;
-  const approvalID = target.id;
-  let reason = "";
-  try {
-    const result = await ElMessageBox.prompt("撤回后报价单回到草稿，审批单作废。请说明撤回原因。", "撤回客户报价审批", {
-      confirmButtonText: "提交撤回",
-      cancelButtonText: "取消",
-      inputPlaceholder: "撤回原因（必填）",
-      inputValidator: (value: string) => (value && value.trim() ? true : "请填写撤回原因"),
-      inputType: "textarea",
-    });
-    reason = String(result.value || "").trim();
-  } catch {
-    return;
-  }
-  quoteApprovalActing.value = approvalID;
-  try {
-    await quoteApprovalApi.withdraw(approvalID, reason, crypto.randomUUID());
-    ElMessage.success("已撤回");
-    await loadQuoteApprovals();
-    await loadQuotes(true);
-  } catch (value) {
-    ElMessage.error(message(value));
-  } finally {
-    quoteApprovalActing.value = 0;
-  }
-}
+const quoteVersions = computed(() => [...quoteRows.value].sort((a, b) => b.version_no - a.version_no));
 
 // ---------------- Tab3 报价审批（特价审批链，可操作） ----------------
 //
@@ -1556,11 +1456,11 @@ function backToList() {
           <el-table-column label="类型" width="130">
             <template #default="{ row }">{{ quoteTypeText(row.quote_type) }}</template>
           </el-table-column>
-          <el-table-column label="状态" width="110">
+          <!-- 原型口径「导出即定稿」：报价单不再有审批状态，只显示版本与最后导出时间 -->
+          <el-table-column label="最后导出时间" width="180">
             <template #default="{ row }">
-              <el-tag size="small" :type="row.status === 'EFFECTIVE' ? 'success' : row.status === 'REJECTED' ? 'danger' : 'info'">
-                {{ quoteStatusText(row.status) }}
-              </el-tag>
+              <span v-if="row.exported_at">{{ formatDateTime(row.exported_at) }}</span>
+              <span v-else class="hint">未导出</span>
             </template>
           </el-table-column>
           <el-table-column label="价目表版本" width="110" align="right">
@@ -1576,79 +1476,15 @@ function backToList() {
           <el-table-column label="创建时间" min-width="180">
             <template #default="{ row }">{{ formatDateTime(row.created_at) }}</template>
           </el-table-column>
-          <el-table-column label="操作" width="150" fixed="right">
+          <!-- 原型：历史报价记录的操作只有「继续编辑 / 历次版本」 -->
+          <el-table-column label="操作" width="180" fixed="right">
             <template #default="{ row }">
-              <template v-if="pendingApprovalOf(row.id)">
-                <el-button
-                  v-if="canQuoteEdit && pendingApprovalOf(row.id)?.submitted_by === staffId()"
-                  link type="warning"
-                  :loading="quoteApprovalActing === pendingApprovalOf(row.id)?.id"
-                  @click="withdrawQuoteApproval(pendingApprovalOf(row.id)!)"
-                >撤回审批</el-button>
-                <span v-else class="hint">审批中</span>
-              </template>
-              <el-button
-                v-else-if="latestApprovalOf(row.id)"
-                link type="primary"
-                @click="openQuoteApproval(latestApprovalOf(row.id)!)"
-              >查看审批</el-button>
-              <el-button
-                v-else-if="canQuoteEdit && row.status === 'DRAFT'"
-                link type="primary"
-                :loading="quoteApprovalActing === row.id"
-                @click="submitQuoteForApproval(row)"
-              >提交审批</el-button>
-              <span v-else class="hint">—</span>
+              <el-button link type="primary" @click="editQuote(row)">继续编辑</el-button>
+              <el-button link type="primary" @click="openQuoteVersions(row)">历次版本</el-button>
             </template>
           </el-table-column>
         </el-table>
         <div class="hint foot">报价编辑器在「客户管理 → 客户报价单」，这里点「新建报价」会带着本客户跳过去。</div>
-
-        <!-- 报价审批（原型）：销售提交 → 超管逐模型批准/驳回 -->
-        <div class="card-head sub-block">
-          <div class="card-head-left">
-            <h3 class="card-title">报价审批</h3>
-            <span class="hint">销售提交报价单后，超管逐模型批准/驳回；驳回需填原因</span>
-          </div>
-        </div>
-        <el-alert v-if="quoteApprovalError" :title="quoteApprovalError" type="error" show-icon :closable="false" class="block-gap" />
-        <el-table
-          v-loading="quoteApprovalLoading"
-          :data="quoteApprovalRows"
-          size="small"
-          class="grid"
-          row-key="id"
-          empty-text="暂无报价审批（在报价单行点「提交审批」后产生）"
-        >
-          <el-table-column label="报价单" width="150">
-            <template #default="{ row }">#{{ row.quote_id }}</template>
-          </el-table-column>
-          <el-table-column label="模型数" width="90" align="right">
-            <template #default="{ row }"><span class="mono">{{ row.model_count }}</span></template>
-          </el-table-column>
-          <el-table-column label="提交人" width="120">
-            <template #default="{ row }">{{ row.submitted_name || staffText(`staff:${row.submitted_by}`) }}</template>
-          </el-table-column>
-          <el-table-column label="提交时间" width="180">
-            <template #default="{ row }">{{ formatDateTime(row.submitted_at) }}</template>
-          </el-table-column>
-          <el-table-column label="状态" width="110">
-            <template #default="{ row }">
-              <el-tag size="small" :type="approvalStatusType(row.status)">{{ approvalStatusLabel(row.status) }}</el-tag>
-            </template>
-          </el-table-column>
-          <el-table-column label="处理人 / 处理时间" min-width="200">
-            <template #default="{ row }">
-              {{ row.decided_name || (row.decided_by ? staffText(`staff:${row.decided_by}`) : "—") }}
-              · {{ row.decided_at ? formatDateTime(row.decided_at) : "—" }}
-            </template>
-          </el-table-column>
-          <el-table-column label="操作" width="100" fixed="right">
-            <template #default="{ row }">
-              <el-button link type="primary" @click="openQuoteApproval(row)">{{ row.status === "PENDING" ? "审批" : "查看" }}</el-button>
-            </template>
-          </el-table-column>
-        </el-table>
 
         <!-- 特价审批（破线）：与上面的报价审批不是同一件事，单独一块 -->
         <div class="card-head sub-block">
@@ -1713,6 +1549,27 @@ function backToList() {
       </el-table>
       <div class="hint foot" v-if="logTotal > logRows.length">仅显示最近 {{ logRows.length }} 条（共 {{ logTotal }} 条）。</div>
     </template>
+
+    <!-- 历次版本（原型：历史报价记录的操作之一）。报价单按版本倒序，可继续编辑任一版本。 -->
+    <el-dialog v-model="quoteVersionsVisible" title="历次版本" width="min(760px, 94vw)">
+      <p class="hint">客户：{{ quoteVersionsRow?.customer_name || "—" }}。同一客户的历史报价按版本倒序；「继续编辑」会以该版本为基础保存成新版本。</p>
+      <el-table :data="quoteVersions" size="small" row-key="id" empty-text="该客户还没有报价">
+        <el-table-column label="版本" width="80"><template #default="{ row }">V{{ row.version_no }}</template></el-table-column>
+        <el-table-column label="报价编号" width="110"><template #default="{ row }">#{{ row.id }}</template></el-table-column>
+        <el-table-column label="最后导出时间" width="190">
+          <template #default="{ row }">
+            <span v-if="row.exported_at">{{ formatDateTime(row.exported_at) }}</span>
+            <span v-else class="hint">未导出</span>
+          </template>
+        </el-table-column>
+        <el-table-column label="创建时间" min-width="190"><template #default="{ row }">{{ formatDateTime(row.created_at) }}</template></el-table-column>
+        <el-table-column label="操作" width="110">
+          <template #default="{ row }">
+            <el-button link type="primary" @click="quoteVersionsVisible = false; editQuote(row)">继续编辑</el-button>
+          </template>
+        </el-table-column>
+      </el-table>
+    </el-dialog>
 
     <!-- 取消办理（只针对还没开通的模型，15-ux §79） -->
     <el-dialog v-model="cancelModelVisible" title="取消办理" width="min(560px, 94vw)" :close-on-click-modal="false">

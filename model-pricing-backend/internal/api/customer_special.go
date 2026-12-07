@@ -198,6 +198,12 @@ func (h *CustomerSpecialHandler) ExportQuote(c *gin.Context) {
 		response.Error(c, specialErrToAppErr(err))
 		return
 	}
+	// 原型「导出即定稿」：文件生成成功即视为这一版对外发出，落定稿标记。
+	// 标记失败必须报错——否则界面说"已导出"、客户接入页却没有候选。
+	if err := h.export.MarkExported(c.Request.Context(), id, op.OperatorID, requestIDOf(c)); err != nil {
+		response.Error(c, specialErrToAppErr(err))
+		return
+	}
 	c.Data(http.StatusOK,
 		"application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
 		data)
