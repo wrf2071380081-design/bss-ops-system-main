@@ -82,33 +82,52 @@ func seedSKU(t *testing.T, tx *gorm.DB, tag string) int64 {
 		VALUES (900001, 'COMPANY', ?, 'VERIFIED', ?, ?)
 		ON CONFLICT (id) DO NOTHING`,
 		"6B4-测试主体-"+tag, now, now).Error, "seed legal_subject")
+	// owner_procurement_operator_id 外键指向 internal_staff：不要写死 id（清库/换库会断），
+	// 取当前库里真实存在的最小员工 id；没有员工就显式失败，比外键 23503 好定位。
+	var staffID int64
+	require.NoError(t, tx.Raw(`SELECT id FROM internal_staff ORDER BY id LIMIT 1`).Scan(&staffID).Error,
+		"seed supplier_profile: 库里至少要有一个内部员工")
+	require.NotZero(t, staffID, "seed supplier_profile: 内部员工 id 不能为空")
 	require.NoError(t, tx.Exec(`INSERT INTO supplier_profile (id, subject_id, channel_type, owner_procurement_operator_id, created_at, updated_at)
 		OVERRIDING SYSTEM VALUE
-		VALUES (1, 900001, 'DIRECT', 1, ?, ?)
+		VALUES (1, 900001, 'DIRECT', ?, ?, ?)
 		ON CONFLICT (id) DO NOTHING`,
-		now, now).Error, "seed supplier_profile")
+		staffID, now, now).Error, "seed supplier_profile")
 
-	// model_family：vendor_id=1 来自 000003 种子；name 全局唯一由 vendor_id 决定。
+	// model_family：vendor 取库里真实存在的（见上），name 全局唯一由 vendor_id 决定。
 	// 用 ON CONFLICT 让重复跑同测试也过（不污染真实名字空间）。
+	// vendor 同样不要依赖种子（清库后 vendor 可能为空）：取真实存在的最小 id，
+	// 没有就插一条事务内的临时厂商（回滚后不留）。
+	var vendorID int64
+	_ = tx.Raw(`SELECT id FROM vendor ORDER BY id LIMIT 1`).Scan(&vendorID).Error
+	if vendorID == 0 {
+		require.NoError(t, tx.Exec(`INSERT INTO vendor (id, code, name, created_at, updated_at)
+			OVERRIDING SYSTEM VALUE
+			VALUES (900002, ?, ?, ?, ?)
+			ON CONFLICT (id) DO NOTHING`,
+			"6B4-V-"+tag, "测试厂商-"+tag, now, now).Error, "seed vendor")
+		vendorID = 900002
+	}
+
 	var famID int64
 	require.NoError(t, tx.Raw(`INSERT INTO model_family (vendor_id, name, created_at, updated_at, created_by, updated_by)
-		VALUES (1, ?, ?, ?, 1, 1)
+		VALUES (?, ?, ?, ?, 1, 1)
 		ON CONFLICT (vendor_id, name) DO NOTHING
 		RETURNING id`,
-		"6B4-fam-"+tag, now, now).Scan(&famID).Error)
+		vendorID, "6B4-fam-"+tag, now, now).Scan(&famID).Error)
 	if famID == 0 {
 		// 冲突即已存在：取回既有家族 id，不新增名字。
-		require.NoError(t, tx.Raw(`SELECT id FROM model_family WHERE vendor_id=1 AND name=?`,
-			"6B4-fam-"+tag).Scan(&famID).Error, "lookup existing family")
+		require.NoError(t, tx.Raw(`SELECT id FROM model_family WHERE vendor_id=? AND name=?`,
+			vendorID, "6B4-fam-"+tag).Scan(&famID).Error, "lookup existing family")
 	}
 
 	// model_sku：tags 是 NOT NULL 且有默认 '[]'，显式给上，确保兼容。
 	var skuID int64
 	require.NoError(t, tx.Raw(`INSERT INTO model_sku
 		(family_id, vendor_id, sku_code, model_type, native_currency, tags, created_at, updated_at, created_by, updated_by)
-		VALUES (?, 1, ?, 'chat', 'USD', '[]'::jsonb, ?, ?, 1, 1)
+		VALUES (?, ?, ?, 'chat', 'USD', '[]'::jsonb, ?, ?, 1, 1)
 		RETURNING id`,
-		famID, "SKU-6B4-"+tag, now, now).Scan(&skuID).Error,
+		famID, vendorID, "SKU-6B4-"+tag, now, now).Scan(&skuID).Error,
 		"seed model_sku")
 	return skuID
 }
