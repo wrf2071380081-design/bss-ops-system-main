@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"github.com/jackc/pgx/v5/pgconn"
+	"log"
 	"math"
 	"model_bss/internal/domain/supply"
 	appdb "model_bss/internal/infra/db"
@@ -117,7 +118,7 @@ func modelVersionValue(table, expression string) string {
 }
 func modelProjection(versions string) string {
 	return `m.id::text,m.status,m.created_at,m.updated_at,
- m.company,m.name,m.official_id,m.model_type,to_json(m.input_modalities),to_json(m.output_modalities),m.capacity,m.abilities,m.price_items,m.api_access,m.lifecycle,m.sources,m.checked_at,` + modelVersionValue(versions, "v.version_no") + `,` + modelVersionValue(versions, "v.snapshot")
+ m.company,m.name,m.official_id,m.model_type,to_json(m.input_modalities),to_json(m.output_modalities),m.capacity,m.abilities,m.price_items,m.api_access,m.lifecycle,m.sources,m.checked_at,m.series,` + modelVersionValue(versions, "v.version_no") + `,` + modelVersionValue(versions, "v.snapshot")
 }
 
 // rawModelRow 是列表投影未经解析的原始值。Scan 只做类型映射、不做契约校验，
@@ -128,13 +129,14 @@ type rawModelRow struct {
 	row                  ModelDataRow
 	inputs, outputs      []byte
 	version              sql.NullInt64
+	series               sql.NullString
 	snapshot             []byte
 }
 
 func scanRawModel(source interface{ Scan(...any) error }) (rawModelRow, error) {
 	var raw rawModelRow
 	err := source.Scan(&raw.id, &raw.status, &raw.createdAt, &raw.updatedAt,
-		&raw.row.Company, &raw.row.Name, &raw.row.OfficialID, &raw.row.ModelType, &raw.inputs, &raw.outputs, &raw.row.Capacity, &raw.row.Abilities, &raw.row.PriceItems, &raw.row.APIAccess, &raw.row.Lifecycle, &raw.row.Sources, &raw.row.CheckedAt, &raw.version, &raw.snapshot)
+		&raw.row.Company, &raw.row.Name, &raw.row.OfficialID, &raw.row.ModelType, &raw.inputs, &raw.outputs, &raw.row.Capacity, &raw.row.Abilities, &raw.row.PriceItems, &raw.row.APIAccess, &raw.row.Lifecycle, &raw.row.Sources, &raw.row.CheckedAt, &raw.series, &raw.version, &raw.snapshot)
 	if errors.Is(err, sql.ErrNoRows) {
 		return raw, supply.ErrNotFound
 	}
@@ -152,6 +154,7 @@ func (raw rawModelRow) model() (*supply.StandardModel, error) {
 	if err != nil {
 		return nil, err
 	}
+	m.Series = raw.series.String
 	if row.InputModalities, err = modelModalities(raw.inputs, "input_modalities"); err != nil {
 		return nil, err
 	}
@@ -181,10 +184,21 @@ func (raw rawModelRow) entry() supply.ModelEntry {
 	if err == nil {
 		return supply.ModelEntry{Model: m}
 	}
-	return supply.ModelEntry{Failure: &supply.ModelFailure{
+	// 降级原因只进日志、不进界面（界面用固定文案），排查时必须能看到真实 err。
+	log.Printf("standard model degraded: model_id=%s reason=%v", raw.id, err)
+	failure := &supply.ModelFailure{
 		ID: raw.id, Name: raw.row.Name, Company: raw.row.Company, ModelType: raw.row.ModelType,
 		Status: raw.status, UpdatedAt: raw.updatedAt, Reason: err.Error(),
-	}}
+		OfficialID: raw.row.OfficialID, Series: raw.series.String,
+	}
+	// 来源是平面列上的 JSONB，与快照无关：降级也带出去，保证官方文档可跳转。
+	if len(raw.row.Sources) > 0 {
+		var sources []supply.Source
+		if json.Unmarshal(raw.row.Sources, &sources) == nil {
+			failure.Sources = sources
+		}
+	}
+	return supply.ModelEntry{Failure: failure}
 }
 
 // scanStandardModel 是严格版本：单条读取与写前加锁用它，一行不合格就是错误。

@@ -9,6 +9,7 @@ import type { StandardModelDTO, StandardModelPage } from "../../../api/standardM
 import { applyModelNotes, modelNotes } from "../../../api/standardModelEditor";
 import StandardPriceEditor from "./StandardPriceEditor.vue";
 import { formatDateTime } from "../../../domain/date";
+import { modelFactText, modelParameterLabel, modelPriceGroups } from "../../../api/standardModelPresentation";
 
 const props = defineProps<{ id?: string; initialPanel?: 'profile' | 'history' | 'records' | 'advanced' }>();
 const emit = defineEmits<{ close: []; saved: [] }>();
@@ -56,6 +57,20 @@ const versions = ref<StandardModelPage>(), selectedHistory = ref<StandardModelDT
 const historyLoading = ref(false), historyError = ref("");
 const records = ref<Awaited<ReturnType<typeof standardModelsApi.records>>>([]), recordsLoading = ref(false), recordsError = ref("");
 const readonly = computed(() => current.value ? !current.value.permissions.can_edit : !!props.id);
+/**
+ * 详情/编辑两态（对齐原型）：进入先是只读详情，编辑走底部「手动更新」。
+ * 原型详情页底部只有 关闭 / 手动更新 / 补充资料线索，没有直接的编辑控件。
+ */
+const detailMode = ref(true);
+
+// 只读详情的文本拼装：与列表页同一套口径（事实写成「参数：值 · 语义」）。
+const factText = (facts?: StandardModelDTO["capacity"]) =>
+  (facts ?? []).map(fact => `${fact.label || modelParameterLabel(fact.key)}：${modelFactText(fact)}`).join('；');
+const technicalSpecText = computed(() => factText(current.value?.capacity) || '尚未采集');
+const abilityText = computed(() => (current.value?.abilities ?? []).map(a => `${modelParameterLabel(a.key)}：${abilityLabels[a.state] || a.state}`).join('；') || '尚未采集');
+const apiText = computed(() => factText(current.value?.api_access) || '尚未采集');
+const lifecycleText = computed(() => factText(current.value?.lifecycle) || '尚未采集');
+const detailPriceGroups = computed(() => modelPriceGroups(current.value?.price_items ?? []));
 const dirty = computed(() => JSON.stringify(draft.value) !== baseline.value || JSON.stringify(notes.value) !== initialNotes.value || sourceURL.value !== (draft.value.sources[0]?.url || "") || !!priceEditor.value?.dirty || !!reason.value.trim());
 function formData() {
   const result = applyModelNotes(draft.value, notes.value);
@@ -214,7 +229,42 @@ onBeforeUnmount(() => { active = false; detailRequest?.abort(); historyRequest?.
       <el-alert v-if="readonly && !loading" title="当前为只读查看；仅绑定维护人可以补全资料并保存核验记录。" type="info" :closable="false" />
       <div class="maintenance-note">资料完整后直接保存，所有修改留痕。官方未披露参数明确填写“未披露”。价格及计费条件必须可核验；自动获取失败时手动补全。</div>
       <el-alert v-if="current?.missing_fields.length" class="missing-fields" type="warning" :closable="false" title="资料不完整时可先保存；补齐并由维护人核对后才能报价。"><p>{{ current.missing_fields.map(standardFieldLabel).join('、') }}</p></el-alert>
-      <el-form label-position="top" :disabled="blocked" class="model-form">
+      <!-- 只读详情（对齐原型「标准模型详情」）：有值就给值，没有就写「尚未采集」 -->
+      <div v-if="detailMode" class="model-detail">
+        <h4 class="detail-title">基本信息</h4>
+        <el-descriptions :column="2" border size="small">
+          <el-descriptions-item label="标准模型名称">{{ current?.name || '尚未采集' }}</el-descriptions-item>
+          <el-descriptions-item label="厂商">{{ current?.company || '尚未采集' }}</el-descriptions-item>
+          <el-descriptions-item label="官方 Model ID">{{ current?.official_id || '尚未采集' }}</el-descriptions-item>
+          <el-descriptions-item label="类型">{{ modelTypeLabels[current?.model_type || ''] || '尚未采集' }}</el-descriptions-item>
+          <el-descriptions-item label="系列">{{ current?.series || '尚未采集' }}</el-descriptions-item>
+          <el-descriptions-item label="输入模态">{{ (current?.input_modalities ?? []).map(v => modelTypeLabels[v]).join('、') || '尚未采集' }}</el-descriptions-item>
+          <el-descriptions-item label="输出模态">{{ (current?.output_modalities ?? []).map(v => modelTypeLabels[v]).join('、') || '尚未采集' }}</el-descriptions-item>
+          <el-descriptions-item label="技术规格" :span="2">{{ technicalSpecText }}</el-descriptions-item>
+          <el-descriptions-item label="官方能力" :span="2">{{ abilityText }}</el-descriptions-item>
+          <el-descriptions-item label="API 与访问条件" :span="2">{{ apiText }}</el-descriptions-item>
+          <el-descriptions-item label="官方生命周期" :span="2">{{ lifecycleText }}</el-descriptions-item>
+        </el-descriptions>
+
+        <h4 class="detail-title">官方计费</h4>
+        <p v-if="!current?.price_items?.length" class="unknown">官方计费待补充</p>
+        <div v-else class="detail-price">
+          <p v-for="group in detailPriceGroups" :key="group.key" class="spec-line">
+            <span v-if="group.condition" class="price-condition">{{ group.condition }}：</span>{{ group.lines.join(' / ') }}
+          </p>
+          <p class="spec-line">{{ detailPriceGroups[0]?.unit }}</p>
+        </div>
+
+        <h4 class="detail-title">有效商业计价依据</h4>
+        <p class="unknown">暂无商业计价依据</p>
+        <p class="muted">官方计费是外部事实；商业基准需内部核对后单独确认，官方更新不会自动改写。</p>
+
+        <h4 class="detail-title">官方来源</h4>
+        <p v-if="!current?.sources?.length" class="unknown">待补齐</p>
+        <p v-else><a v-for="(source, index) in current.sources" :key="source.url" class="source-link" :href="source.url" target="_blank" rel="noopener noreferrer">官方来源{{ index + 1 }} ↗</a></p>
+      </div>
+
+      <el-form v-else label-position="top" :disabled="blocked" class="model-form">
         <el-form-item label="厂商"><el-select v-model="draft.company" filterable allow-create default-first-option aria-label="厂商"><el-option v-for="company in companies" :key="company" :label="company" :value="company" /></el-select></el-form-item>
         <el-form-item label="模型类型"><el-select v-model="draft.model_type" clearable aria-label="模型类型"><el-option v-for="(text, key) in modelTypeLabels" :key="key" :label="text" :value="key" /></el-select></el-form-item>
         <el-form-item label="官方标准名称"><el-input v-model="draft.name" /></el-form-item><el-form-item label="官方 Model ID／版本"><el-input v-model="draft.official_id" /></el-form-item>
@@ -239,10 +289,15 @@ onBeforeUnmount(() => { active = false; detailRequest?.abort(); historyRequest?.
       <p v-if="issues.length && !readonly" class="validation-hint">{{ issues.length }} 处已填写内容需修正：{{ issues[0]!.path ? standardFieldLabel(issues[0]!.path) + '，' : '' }}{{ issues[0]!.message }}</p>
     </div>
     <template #footer><div class="dialog-actions">
-      <el-button :disabled="saving" @click="close">{{ readonly ? '关闭' : '取消' }}</el-button>
-      <el-button v-if="readonly" @click="updateScopeOpen = true">手动更新</el-button>
-      <el-button v-if="readonly" type="primary" @click="openClue">补充资料线索</el-button>
-      <el-button v-if="!readonly" type="primary" :disabled="blocked" :loading="saving" @click="save">保存并留痕</el-button>
+      <el-button :disabled="saving" @click="detailMode ? close() : (detailMode = true)">{{ detailMode ? '关闭' : '取消' }}</el-button>
+      <!-- 原型：详情态底部三个动作。手动更新=进入编辑（自动拉取接入后由它触发更新流程）。 -->
+      <!-- 手动更新：原型行为是打开「更新范围」（自动拉取接入前只记录意图）。 -->
+      <el-button v-if="detailMode" @click="updateScopeOpen = true">手动更新</el-button>
+      <!-- 编辑资料：原型详情页没有这个按钮，但异常/缺失资料必须有人工补齐的入口，
+           否则「异常了不能改」的死锁会重现。仅对有维护权限的人显示。 -->
+      <el-button v-if="detailMode && !readonly" type="primary" plain @click="detailMode = false">编辑资料</el-button>
+      <el-button v-if="detailMode" type="primary" @click="openClue">补充资料线索</el-button>
+      <el-button v-if="!detailMode" type="primary" :disabled="blocked" :loading="saving" @click="save">保存并留痕</el-button>
     </div></template>
   </el-dialog>
   <!-- 手动更新（原型同名弹窗）：更新范围 → 开始更新；自动拉取能力待接入，先留入口 -->

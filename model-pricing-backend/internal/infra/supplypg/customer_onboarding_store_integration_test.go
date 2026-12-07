@@ -565,3 +565,115 @@ SELECT COALESCE(biz_object,''), COALESCE(region,''), state
 	}
 	t.Logf("视图修复实证：biz_object=%q region=%q state %q → %q", afterName, afterRegion, beforeState, afterState)
 }
+
+// TestCustomerOnboardingCancelFlowModel 取消办理（15-ux §79）：PENDING 可撤、OPENED 不可撤。
+//
+// 三条都是只有真库能证明的：
+//   - PENDING → CANCELED 且 cancel_reason 落库、审计动作是 CANCEL_MODEL；
+//   - 最后一个 PENDING 撤掉后，流程与 CONFIG 节点一起按取消收口（否则同客户同报价再也发不起新单）；
+//   - OPENED 的模型不能从这里撤（必须走客户模型停用），而且失败不留痕（不写 cancel_reason）。
+func TestCustomerOnboardingCancelFlowModel(t *testing.T) {
+	links, store, db := openOnboardingTestStore(t)
+	f := newOnboardingFixture(t, db)
+	svc := customer.NewOnboardingService(store, links)
+	ctx := context.Background()
+
+	flow, err := svc.Start(ctx, customer.StartOnboardingInput{
+		CustomerProfileID: f.customerID, ConfigAssigneeID: f.staffB,
+		Models: f.models(f.resA, f.resC), Reason: "两模型开通",
+	}, f.staffB, "qa-cancel-start")
+	if err != nil {
+		t.Fatalf("start: %v", err)
+	}
+
+	readModel := func(modelID int64) (status string, reason sql.NullString) {
+		t.Helper()
+		if err := db.QueryRowContext(ctx, `
+SELECT status, cancel_reason FROM public.customer_onboarding_model
+ WHERE flow_id = $1 AND standard_model_id = $2`, flow.ID, modelID).Scan(&status, &reason); err != nil {
+			t.Fatalf("load model %d: %v", modelID, err)
+		}
+		return status, reason
+	}
+
+	// 1) 撤一个：只这一条变 CANCELED，流程仍在办理（另一个模型还是 PENDING）。
+	if _, err := svc.CancelModel(ctx, f.customerID, f.modelID, "客户暂缓该模型", f.staffB, "qa-cancel-1"); err != nil {
+		t.Fatalf("cancel model 甲: %v", err)
+	}
+	status, reason := readModel(f.modelID)
+	if status != "CANCELED" || !reason.Valid || reason.String != "客户暂缓该模型" {
+		t.Fatalf("模型甲应 CANCELED 并留原因，got status=%s reason=%v", status, reason)
+	}
+	if other, _ := readModel(f.modelBID); other != "PENDING" {
+		t.Fatalf("模型乙不应被连带取消，got %s", other)
+	}
+	var flowStatus, nodeStatus string
+	if err := db.QueryRowContext(ctx, `SELECT status FROM public.onboarding_flow WHERE id=$1`, flow.ID).Scan(&flowStatus); err != nil {
+		t.Fatalf("load flow: %v", err)
+	}
+	if err := db.QueryRowContext(ctx, `SELECT status FROM public.onboarding_node WHERE flow_id=$1 AND node_key='CONFIG'`, flow.ID).Scan(&nodeStatus); err != nil {
+		t.Fatalf("load config node: %v", err)
+	}
+	if flowStatus != customer.OnboardingFlowProcessing || nodeStatus != customer.OnboardingNodeInProgress {
+		t.Fatalf("还有待开通模型时不应收口：flow=%s node=%s", flowStatus, nodeStatus)
+	}
+
+	// 审计：CANCEL_MODEL 一行，带模型 id 与取消原因。
+	var auditCount int
+	if err := db.QueryRowContext(ctx, `
+SELECT count(*) FROM public.operation_log
+ WHERE entity_type='onboarding_flow' AND entity_id=$1 AND action='CANCEL_MODEL' AND reason=$2`,
+		flow.ID, "客户暂缓该模型").Scan(&auditCount); err != nil {
+		t.Fatalf("count audit: %v", err)
+	}
+	if auditCount != 1 {
+		t.Fatalf("应恰好 1 条 CANCEL_MODEL 审计，got %d", auditCount)
+	}
+
+	// 2) 撤最后一个：流程与 CONFIG 节点一起按取消收口（06-state §127）。
+	canceled, err := svc.CancelModel(ctx, f.customerID, f.modelBID, "客户整体取消", f.staffB, "qa-cancel-2")
+	if err != nil {
+		t.Fatalf("cancel model 乙: %v", err)
+	}
+	if canceled.Status != "CANCELED" {
+		t.Fatalf("全取消后流程应 CANCELED，got %s", canceled.Status)
+	}
+	if node := findNode(canceled, "CONFIG"); node == nil || node.Status != "CANCELED" {
+		t.Fatalf("全取消后 CONFIG 节点应 CANCELED，got %+v", node)
+	}
+
+	// 3) OPENED 不能取消：再开一单，把其中一个模型手工置 OPENED（模拟已开通但流程还挂着），
+	//    然后尝试取消——必须被拒绝，且不留 cancel_reason、不改状态。
+	openedFlow, err := svc.Start(ctx, customer.StartOnboardingInput{
+		CustomerProfileID: f.customerID, ConfigAssigneeID: f.staffB,
+		Models: f.models(f.resA), Reason: "已开通后尝试撤销",
+	}, f.staffB, "qa-cancel-opened")
+	if err != nil {
+		t.Fatalf("start second flow: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, `
+UPDATE public.customer_onboarding_model SET status='OPENED'
+ WHERE flow_id=$1 AND standard_model_id=$2`, openedFlow.ID, f.modelID); err != nil {
+		t.Fatalf("mark opened: %v", err)
+	}
+	if _, err := svc.CancelModel(ctx, f.customerID, f.modelID, "想撤已开通的", f.staffB, "qa-cancel-opened"); !errors.Is(err, customer.ErrOnboardingModelNotCancelable) {
+		t.Fatalf("已开通的模型应返回不能取消，got %v", err)
+	}
+	var afterStatus string
+	var afterReason sql.NullString
+	if err := db.QueryRowContext(ctx, `
+SELECT status, cancel_reason FROM public.customer_onboarding_model
+ WHERE flow_id=$1 AND standard_model_id=$2`, openedFlow.ID, f.modelID).Scan(&afterStatus, &afterReason); err != nil {
+		t.Fatalf("reload opened model: %v", err)
+	}
+	if afterStatus != "OPENED" || afterReason.Valid {
+		t.Fatalf("拒绝后不得改动：status=%s reason=%v", afterStatus, afterReason)
+	}
+
+	// 4) 串号：用别人的 customerProfileID 撤这条流程，只能拿到「流程不存在」。
+	if _, err := svc.CancelModel(ctx, f.customerID+987654, f.modelID, "越权试撤", f.staffB, "qa-cancel-cross"); !errors.Is(err, customer.ErrOnboardingFlowNotFound) {
+		t.Fatalf("跨客户取消应返回流程不存在，got %v", err)
+	}
+	t.Logf("实测：customer_profile=%d 模型甲=%d 模型乙=%d 首条流程=%d 复开流程=%d",
+		f.customerID, f.modelID, f.modelBID, flow.ID, openedFlow.ID)
+}

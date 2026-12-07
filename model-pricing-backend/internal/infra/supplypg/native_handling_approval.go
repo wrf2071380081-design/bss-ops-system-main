@@ -74,7 +74,29 @@ func RecordNativeApproval(ctx context.Context, tx *sql.Tx, state *ResourceStateS
 	meta := supply.WriteMeta{ActorID: actor, Reason: reason, RequestID: requestID}
 	for i := range a.Rows {
 		r := &a.Rows[i]
-		if a.Kind == "PRICE_CHANGE" {
+		if a.Kind == "OFFLINE" || a.Kind == "ONLINE" {
+			// 上下架申请只针对**已存在且已准入**的资源：审批不建资源、不改状态，
+			// 只把当前版本钉进审批信封，执行时必须仍基于这个版本（防审批后资源被改过）。
+			if r.ResourceID == "" {
+				if err := tx.QueryRowContext(ctx, `SELECT id::text FROM `+state.table("resource")+` WHERE supplier_id=$1 AND standard_model_id=$2 AND region=$3`, a.SupplierID, r.ModelID, a.Region).Scan(&r.ResourceID); err != nil {
+					return err
+				}
+			}
+			current, err := state.ForUpdate(ctx, tx, r.ResourceID)
+			if err != nil {
+				return err
+			}
+			if !current.EverAdmitted || current.SupplierID != a.SupplierID || current.StandardModelID != r.ModelID || current.Region != a.Region {
+				return supply.ErrRevisionConflict
+			}
+			if a.Kind == "OFFLINE" && current.State != "ADMITTED" {
+				return supply.ErrRevisionConflict
+			}
+			if a.Kind == "ONLINE" && current.State != "OFFLINE" {
+				return supply.ErrRevisionConflict
+			}
+			r.ExpectedRevision = current.Revision
+		} else if a.Kind == "PRICE_CHANGE" {
 			if r.ResourceID == "" {
 				if err := tx.QueryRowContext(ctx, `SELECT id::text FROM `+state.table("resource")+` WHERE supplier_id=$1 AND standard_model_id=$2 AND region=$3`, a.SupplierID, r.ModelID, a.Region).Scan(&r.ResourceID); err != nil {
 					return err

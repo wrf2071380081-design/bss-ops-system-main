@@ -83,6 +83,8 @@ type SubmissionRowRecord struct {
 	// 申报行上的连通性结论（数据库字段，最终权威）
 	RowConnectivityStatus string
 	RowConnectivityNote   string
+	// ResourceID 是该行指向的已接入资源（改价/上下架申请有值；模型新增审批前为 0）。
+	ResourceID int64
 	// 审批决定（供应商侧展示用）：PENDING / APPROVED / REJECTED。
 	Decision      string
 	DecidedAt     *time.Time
@@ -150,6 +152,9 @@ type SubmissionRowInput struct {
 	SealedAPIKey      string
 	// TestConfigGroupID 是该行挂的准入配置组（000052，必填）。
 	TestConfigGroupID int64
+	// ResourceID 是「针对已接入资源」的申请（改价 / 下架 / 上架）所指向的资源。
+	// 模型新增的竞态正相反：资源要到审批通过才建，所以这里是 0，落库写 NULL。
+	ResourceID int64
 	// ParticipateTest 表示该行参与压力测试。
 	ParticipateTest bool
 }
@@ -292,7 +297,8 @@ SELECT r.submission_id, r.id, r.standard_model_id, m.name, COALESCE(m.official_i
        sj.status, srep.id, srep.verdict, srep.rps::text, srep.tps::text, sj.target_fingerprint, COALESCE(sj.failure_reason,''),
        r.test_config_group_id, COALESCE(g.name,''), COALESCE(g.enabled, false),
        COALESCE(r.connectivity_fingerprint,''), COALESCE(r.stress_fingerprint,''),
-       COALESCE(r.connectivity_status,''), COALESCE(r.connectivity_note,'')
+       COALESCE(r.connectivity_status,''), COALESCE(r.connectivity_note,''),
+       COALESCE(r.resource_id,0)
 FROM `+s.table("submission_row")+` r
 JOIN `+s.table("standard_model")+` m ON m.id = r.standard_model_id
 LEFT JOIN `+s.table("test_job")+` cj ON cj.id = r.test_job_id
@@ -326,7 +332,7 @@ ORDER BY r.submission_id, r.id`, args...)
 			&stressStatus, &stressReportID, &stressVerdict, &rps, &tps, &stressFP, &item.StressFailure,
 			&groupID, &item.TestConfigGroupName, &item.TestConfigGroupEnabled,
 			&item.ConnectivityFingerprint, &item.StressFingerprint,
-			&item.RowConnectivityStatus, &item.RowConnectivityNote); err != nil {
+			&item.RowConnectivityStatus, &item.RowConnectivityNote, &item.ResourceID); err != nil {
 			return nil, err
 		}
 		if groupID.Valid {
@@ -604,6 +610,158 @@ func (s *SubmissionStore) Transition(ctx context.Context, supplierID, id, expect
 	return revision, nil
 }
 
+// CompleteStateRow 把一条「上下架申请」的行置为已完成，并在整单办完时收口流程。
+//
+// 为什么收口动作放在仓储：审批已经建了 onboarding_flow + CONFIG 节点（办理人=执行人），
+// 上下架申请的"办完"就是这一行执行完；只有全部行都办完才算本批办结（与模型新增的
+// NativeHandling.complete 同一口径），否则办理待办会一直挂在收件箱里。
+//
+// 返回剩余未完成行数（>0 表示本批还有别的资源要办）。
+func (s *SubmissionStore) CompleteStateRow(ctx context.Context, submissionID, rowID, actorID int64, requestID, note string) (int, error) {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return 0, err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	// 只认本单的行；已驳回的行不参与办理。
+	res, err := tx.ExecContext(ctx, `UPDATE `+s.table("submission_row")+`
+   SET row_status='COMPLETED'
+ WHERE id=$1 AND submission_id=$2 AND row_status NOT IN ('COMPLETED','CANCELED') AND decision <> 'REJECTED'`, rowID, submissionID)
+	if err != nil {
+		return 0, err
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return 0, supply.ErrRevisionConflict
+	}
+	var remaining int
+	if err := tx.QueryRowContext(ctx, `SELECT count(*) FROM `+s.table("submission_row")+`
+ WHERE submission_id=$1 AND row_status NOT IN ('COMPLETED','CANCELED') AND decision <> 'REJECTED'`, submissionID).Scan(&remaining); err != nil {
+		return 0, err
+	}
+	if _, err := tx.ExecContext(ctx, `INSERT INTO `+s.table("operation_log")+`
+(entity_type, entity_id, action, operator_id, operator_name_snapshot, "after", reason, request_id, created_at)
+VALUES ('submission', $1, 'STATE_CHANGE', $2, (SELECT name FROM `+s.table("internal_staff")+` WHERE id=$2), $3::jsonb, $4, NULLIF($5,''), now())`,
+		submissionID, actorID, fmt.Sprintf(`{"row_id":%d,"status":"COMPLETED","remaining":%d}`, rowID, remaining),
+		note, requestID); err != nil {
+		return 0, err
+	}
+	if remaining > 0 {
+		return remaining, tx.Commit()
+	}
+	if _, err := tx.ExecContext(ctx, `UPDATE `+s.table("submission")+`
+   SET status='COMPLETED', completed_at=now(), revision=revision+1, updated_at=now()
+ WHERE id=$1 AND status='PROCESSING'`, submissionID); err != nil {
+		return 0, err
+	}
+	// 本批的办理流程：审批时写入 operation_log 的 flow_id 是唯一权威来源
+	// （resource.flow_id 是「最近一批」的指针，多批并行时会指错）。
+	var flowID int64
+	err = tx.QueryRowContext(ctx, `SELECT NULLIF("after"->>'flow_id','')::bigint
+  FROM `+s.table("operation_log")+`
+ WHERE entity_type='submission' AND entity_id=$1 AND action='APPROVE'
+   AND "after"->>'contract'='supply.handling_approval'
+ ORDER BY id DESC LIMIT 1`, submissionID).Scan(&flowID)
+	if errors.Is(err, sql.ErrNoRows) {
+		return 0, tx.Commit()
+	}
+	if err != nil {
+		return 0, err
+	}
+	if _, err := tx.ExecContext(ctx, `UPDATE `+s.table("onboarding_node")+`
+   SET status='COMPLETED', completed_at=now(), note=$2
+ WHERE flow_id=$1 AND node_key='CONFIG' AND status='IN_PROGRESS'`, flowID, note); err != nil {
+		return 0, err
+	}
+	var remainingNodes int
+	if err := tx.QueryRowContext(ctx, `SELECT count(*) FROM `+s.table("onboarding_node")+`
+ WHERE flow_id=$1 AND enabled AND status NOT IN ('COMPLETED','DONE','CANCELED')`, flowID).Scan(&remainingNodes); err != nil {
+		return 0, err
+	}
+	if remainingNodes == 0 {
+		if _, err := tx.ExecContext(ctx, `UPDATE `+s.table("onboarding_flow")+`
+   SET status='COMPLETED', current_node=NULL, updated_at=now() WHERE id=$1`, flowID); err != nil {
+			return 0, err
+		}
+	}
+	return 0, tx.Commit()
+}
+
+// GetByID 按主键取申报单（内部办理侧用：办理人手里只有申报号，没有 supplier_id）。
+func (s *SubmissionStore) GetByID(ctx context.Context, id int64) (*SubmissionHeader, error) {
+	var item SubmissionHeader
+	var submitted sql.NullTime
+	err := s.db.QueryRowContext(ctx, `SELECT id, COALESCE(submission_no,''), COALESCE(submitter_name,''), supplier_id, kind, region, status, COALESCE(reason,''), revision,
+created_at, updated_at, submitted_at FROM `+s.table("submission")+` WHERE id=$1`, id).
+		Scan(&item.ID, &item.SubmissionNo, &item.SubmitterName, &item.SupplierID, &item.Kind, &item.Region, &item.Status, &item.Reason,
+			&item.Revision, &item.CreatedAt, &item.UpdatedAt, &submitted)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, supply.ErrNotFound
+	}
+	if err != nil {
+		return nil, err
+	}
+	if submitted.Valid {
+		item.SubmittedAt = &submitted.Time
+	}
+	return &item, nil
+}
+
+// FlowAssigneeForSubmission 读该申报审批时建立的办理流程与办理人。
+//
+// 权威来源是审批那一刻写下的 operation_log.after.flow_id（不是 resource.flow_id：
+// 那是「最近一批」的指针，多批并行时会指到别的批次），再用它取 CONFIG 节点的办理人。
+func (s *SubmissionStore) FlowAssigneeForSubmission(ctx context.Context, submissionID int64) (flowID, nodeID, assigneeID int64, err error) {
+	err = s.db.QueryRowContext(ctx, `SELECT NULLIF("after"->>'flow_id','')::bigint
+  FROM `+s.table("operation_log")+`
+ WHERE entity_type='submission' AND entity_id=$1 AND action='APPROVE'
+   AND "after"->>'contract'='supply.handling_approval'
+ ORDER BY id DESC LIMIT 1`, submissionID).Scan(&flowID)
+	if errors.Is(err, sql.ErrNoRows) {
+		return 0, 0, 0, supply.ErrNotFound
+	}
+	if err != nil {
+		return 0, 0, 0, err
+	}
+	err = s.db.QueryRowContext(ctx, `SELECT id, COALESCE(assignee_id,0) FROM `+s.table("onboarding_node")+`
+ WHERE flow_id=$1 AND node_key='CONFIG' AND enabled ORDER BY id DESC LIMIT 1`, flowID).Scan(&nodeID, &assigneeID)
+	if errors.Is(err, sql.ErrNoRows) {
+		return flowID, 0, 0, supply.ErrNotFound
+	}
+	return flowID, nodeID, assigneeID, err
+}
+
+// ApprovalExpectedRevisions 读审批信封里逐行钉住的资源版本（row_id → resource revision）。
+//
+// 上下架执行必须基于「审批时的资源版本」：审批后资源又被改过（改价、接入变更）时，
+// 拿旧版本去执行会得到 BLOCKED，而不是把审批内容悄悄落到新事实上。
+func (s *SubmissionStore) ApprovalExpectedRevisions(ctx context.Context, submissionID int64) (map[int64]uint64, error) {
+	var raw []byte
+	err := s.db.QueryRowContext(ctx, `SELECT "after" FROM `+s.table("operation_log")+`
+ WHERE entity_type='submission' AND entity_id=$1 AND action='APPROVE'
+   AND "after"->>'contract'='supply.handling_approval'
+ ORDER BY id DESC LIMIT 1`, submissionID).Scan(&raw)
+	if errors.Is(err, sql.ErrNoRows) {
+		return map[int64]uint64{}, supply.ErrNotFound
+	}
+	if err != nil {
+		return nil, err
+	}
+	var approval NativeApproval
+	if err := json.Unmarshal(raw, &approval); err != nil {
+		return nil, supply.ErrReadContract
+	}
+	out := make(map[int64]uint64, len(approval.Rows))
+	for _, row := range approval.Rows {
+		rowID, convErr := strconv.ParseInt(row.ID, 10, 64)
+		if convErr != nil || rowID <= 0 {
+			return nil, supply.ErrReadContract
+		}
+		out[rowID] = row.ExpectedRevision
+	}
+	return out, nil
+}
+
 // SupplierRegion 取供应商主体区域（申报单的 region 由主体决定）。
 func (s *SubmissionStore) SupplierRegion(ctx context.Context, supplierID int64) (string, error) {
 	var region string
@@ -739,14 +897,94 @@ VALUES ($1,$2,$3,$4::numeric,NULLIF($5,''),NULLIF($6,''),$8,'PENDING',$7,$9) RET
 func insertRows(ctx context.Context, tx *sql.Tx, table, groupTable string, submissionID int64, rows []SubmissionRowInput) error {
 	for _, row := range rows {
 		if _, err := tx.ExecContext(ctx, `INSERT INTO `+table+`
-(submission_id, standard_model_id, supplier_model_name, coefficient, test_base_url, test_api_key_enc, participate_test, row_status, test_config_group_id)
-VALUES ($1,$2,$3,$4::numeric,NULLIF($5,''),NULLIF($6,''),$7,'PENDING',$8)`,
+(submission_id, standard_model_id, supplier_model_name, coefficient, test_base_url, test_api_key_enc, participate_test, row_status, test_config_group_id, resource_id)
+VALUES ($1,$2,$3,$4::numeric,NULLIF($5,''),NULLIF($6,''),$7,'PENDING',$8,NULLIF($9::bigint,0))`,
 			submissionID, row.StandardModelID, row.SupplierModelName, row.Coefficient, row.TestBaseURL, row.SealedAPIKey,
-			row.ParticipateTest, nullableTestConfigGroupID(row.TestConfigGroupID)); err != nil {
+			row.ParticipateTest, nullableTestConfigGroupID(row.TestConfigGroupID), row.ResourceID); err != nil {
 			return err
 		}
 	}
 	return nil
+}
+
+// SubmissionResourceFact 是「已接入资源」的申报校验事实（改价 / 下架 / 上架共用）。
+//
+// 只取判定需要的列：归属、模型、节点、当前系数与状态、是否准入过。
+// 资源版本不在这一列里（resource 表没有 revision 列，版本在规范信封里），
+// 上下架执行时用的是「审批信封钉住的版本」，见 ApprovalExpectedRevisions。
+// 供应商门户不挂 RequirePerm，所以归属校验必须在这一层做，不能靠请求参数。
+type SubmissionResourceFact struct {
+	ID              int64
+	SupplierID      int64
+	StandardModelID int64
+	SupplierModelID string
+	Region          string
+	Coefficient     string
+	State           string
+	EverAdmitted    bool
+	// OpenLinks / ArchivedLinks 是该资源名下客户绑定的状态分布（原型「未归档」的等价物）：
+	// 全部已归档 = 这个来源在客户侧已经退役，不该再在它上面发起改价/上下架。
+	OpenLinks     int
+	ArchivedLinks int
+}
+
+// ResourceFact 读一条资源的申报校验事实；不属于该供应商时返回 supply.ErrNotFound。
+func (s *SubmissionStore) ResourceFact(ctx context.Context, supplierID, resourceID int64) (*SubmissionResourceFact, error) {
+	var fact SubmissionResourceFact
+	err := s.db.QueryRowContext(ctx, `SELECT r.id, r.supplier_id, r.standard_model_id, COALESCE(r.supplier_model_name,''), r.region,
+       COALESCE(r.coefficient::text,''), r.state, r.ever_admitted,
+       count(l.id) FILTER (WHERE l.archived = FALSE),
+       count(l.id) FILTER (WHERE l.archived = TRUE)
+  FROM `+s.table("resource")+` r
+  LEFT JOIN `+s.table("customer_resource_link")+` l ON l.resource_id = r.id
+ WHERE r.id=$1 AND r.supplier_id=$2
+ GROUP BY r.id`, resourceID, supplierID).
+		Scan(&fact.ID, &fact.SupplierID, &fact.StandardModelID, &fact.SupplierModelID, &fact.Region,
+			&fact.Coefficient, &fact.State, &fact.EverAdmitted, &fact.OpenLinks, &fact.ArchivedLinks)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, supply.ErrNotFound
+	}
+	if err != nil {
+		return nil, err
+	}
+	return &fact, nil
+}
+
+// OpenAppliedResourceIDs 返回这些资源里「已有未结申请」的那部分。
+//
+// kinds 由调用方给：改价只跟改价互斥（可以同时挂一条下架申请），
+// 上下架则把两种上下架一起算，避免同一资源既申请下架又申请上架。
+func (s *SubmissionStore) OpenAppliedResourceIDs(ctx context.Context, supplierID int64, kinds []string, resourceIDs []int64) (map[int64]struct{}, error) {
+	out := map[int64]struct{}{}
+	if len(kinds) == 0 || len(resourceIDs) == 0 {
+		return out, nil
+	}
+	kindPlaceholders := make([]string, 0, len(kinds))
+	args := []any{supplierID}
+	for i, kind := range kinds {
+		args = append(args, kind)
+		kindPlaceholders = append(kindPlaceholders, "$"+itoa(i+2))
+	}
+	args = append(args, resourceIDs)
+	query := `SELECT DISTINCT r.resource_id
+  FROM ` + s.table("submission") + ` s
+  JOIN ` + s.table("submission_row") + ` r ON r.submission_id = s.id
+ WHERE s.supplier_id = $1 AND s.kind IN (` + strings.Join(kindPlaceholders, ",") + `)
+   AND s.status IN ('PENDING_APPROVAL','PROCESSING')
+   AND r.resource_id = ANY($` + itoa(len(args)) + `::bigint[])`
+	rows, err := s.db.QueryContext(ctx, query, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = rows.Close() }()
+	for rows.Next() {
+		var id int64
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		out[id] = struct{}{}
+	}
+	return out, rows.Err()
 }
 
 // groupProtocolSignature 取配置组的协议签名，供指纹使用。

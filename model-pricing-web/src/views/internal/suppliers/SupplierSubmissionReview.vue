@@ -51,6 +51,37 @@ async function submitManualTest() {
   } finally { manualTestSaving.value = false; }
 }
 
+// 上下架申请的「登记完成」：办理人在这里确认外部平台已操作，并留依据。
+const stateChangeOpen = ref(false);
+const stateChangeReason = ref("");
+const stateChangeNote = ref("");
+const stateChangeBusy = ref(false);
+const stateChangeError = ref("");
+const canCompleteStateChange = computed(() =>
+  isStateChange.value && view.value?.status === "PROCESSING" && Boolean(view.value?.can_handle));
+function openStateChange() {
+  stateChangeReason.value = "";
+  stateChangeNote.value = "";
+  stateChangeError.value = "";
+  stateChangeOpen.value = true;
+}
+async function submitStateChange() {
+  const current = view.value;
+  if (!current || stateChangeBusy.value) return;
+  stateChangeBusy.value = true;
+  stateChangeError.value = "";
+  try {
+    const receipt = await submissionFlowsApi.completeStateChange(current, stateChangeReason.value, stateChangeNote.value, crypto.randomUUID());
+    ElMessage.success(receipt.status === "COMPLETED" ? "本批已全部登记完成。" : `已登记 ${receipt.handled} 条，剩余资源仍在办理中。`);
+    stateChangeOpen.value = false;
+    await load();
+  } catch (value) {
+    stateChangeError.value = value instanceof Error ? value.message : "登记失败，请重试。";
+  } finally {
+    stateChangeBusy.value = false;
+  }
+}
+
 const view = ref<SubmissionFlowView>();
 const people = ref<WorkbenchPersonDTO[]>([]);
 const loading = ref(false);
@@ -84,7 +115,9 @@ const filteredRows = computed(() => {
 });
 function resetFilters() { filters.value = { company: "", modelType: "", keyword: "" }; }
 
-const kindLabel = computed(() => (view.value?.kind === "PRICE_CHANGE" ? "价格变更" : "模型新增"));
+const kindLabel = computed(() => ({ MODEL_NEW: "模型新增", PRICE_CHANGE: "价格变更", OFFLINE: "下架", ONLINE: "上架" } as Record<string, string>)[view.value?.kind || ""] || "模型新增");
+/** 上下架申请：审批只决定「同意不同意」，真正改状态由办理人登记执行（现场已完成操作）。 */
+const isStateChange = computed(() => view.value?.kind === "OFFLINE" || view.value?.kind === "ONLINE");
 /**
  * 价格变更单只调整采购系数，模型其余信息（接口模型 ID、测试结论、接入状态）沿用既有资源；
  * 审批页因此要把「原系数 → 新系数」并排摆出来，指标与报告取的是那份既有数据。
@@ -431,6 +464,17 @@ onBeforeUnmount(() => { active = false; controller?.abort(); });
           <p v-if="view.approver">审批人：{{ view.approver }}<span v-if="view.approved_at"> · {{ formatDateTime(view.approved_at) }}</span></p>
         </div>
 
+        <div v-if="canCompleteStateChange" class="card approval">
+          <h2>办理登记（{{ view.kind === "OFFLINE" ? "下架" : "上架" }}）</h2>
+          <p class="muted">
+            供应商申请的是「{{ kindLabel }}」。请先在外部平台完成实际操作，再回来登记：
+            系统会为每条已批准的资源生成一条{{' '}}{{ view.kind === "OFFLINE" ? "下架" : "上架" }}计划并当场执行，资源状态随之变化。
+          </p>
+          <div class="actions">
+            <el-button type="primary" @click="openStateChange">登记{{ view.kind === "OFFLINE" ? "下架" : "上架" }}完成</el-button>
+          </div>
+        </div>
+
         <div v-if="view.nodes.length" class="card">
           <h2>办理进度</h2>
           <el-table :data="view.nodes" size="small">
@@ -450,6 +494,23 @@ onBeforeUnmount(() => { active = false; controller?.abort(); });
       </div>
     </el-drawer>
   </section>
+
+    <!-- 上下架办理登记：实际完成依据必填（与计划页的「登记完成」同口径）。 -->
+    <el-dialog v-model="stateChangeOpen" :title="view?.kind === 'OFFLINE' ? '登记下架完成' : '登记上架完成'" width="min(560px, 94vw)" :close-on-click-modal="false">
+      <el-form label-position="top" :disabled="stateChangeBusy">
+        <el-form-item label="办理说明（必填）">
+          <el-input v-model="stateChangeReason" type="textarea" :rows="2" maxlength="500" aria-label="办理说明" placeholder="说明本次办理依据" />
+        </el-form-item>
+        <el-form-item label="实际完成依据（必填）">
+          <el-input v-model="stateChangeNote" type="textarea" :rows="2" maxlength="500" aria-label="完成依据" placeholder="如：已在生产网关下架 / 工单号 / 操作截图链接" />
+        </el-form-item>
+      </el-form>
+      <el-alert v-if="stateChangeError" :title="stateChangeError" type="error" :closable="false" />
+      <template #footer>
+        <el-button :disabled="stateChangeBusy" @click="stateChangeOpen = false">取消</el-button>
+        <el-button type="primary" :loading="stateChangeBusy" @click="submitStateChange">确认登记</el-button>
+      </template>
+    </el-dialog>
 
     <!-- 手工登记测试结果（临时：测试平台未接入）。产出的报告标记 MANUAL_SIMULATED，
          准入门禁据此放行；等平台接入后这条通道应退役。 -->

@@ -75,6 +75,9 @@ type StandardModel struct {
 	Status       string    `json:"status"`
 	VerifyStatus string    `json:"verify_status"`
 	CheckedBy    string    `json:"checked_by"`
+	// Series 只存在于扁平列，json:"-" 明确排除在快照序列化之外：
+	// 一旦进快照，历史快照会因缺少该键被 DeepEqual 判为不一致，整行降级。
+	Series string `json:"-"`
 	VersionNo    uint64    `json:"version_no,string"`
 	Revision     uint64    `json:"revision,string"`
 	CreatedAt    time.Time `json:"created_at"`

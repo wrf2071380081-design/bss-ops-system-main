@@ -993,11 +993,12 @@ async function submitPriceChange() {
   try {
     // 价格变更走申报主链路（kind=PRICE_CHANGE），不再依赖不存在的
     // /supplier/models/:id/price-change：创建 + 提交，后端对这类单子不做测试门禁。
+    // 2026-12-07：行改成以 resource_id 为准（后端按登录主体校验「这条资源是不是你的、
+    // 是否已准入、状态是否允许改价」），坐标/配置组都不再参与改价判定。
     const created = await supplierSubmissionsApi.create({
       kind: "PRICE_CHANGE",
       reason: reason.value.trim(),
-      // 000052：行必须有准入配置组。价格变更不走准入测试，这里取第一个启用组作为留痕归属。
-      rows: [{ interface_model_id: supplierModelID.value, standard_model_id: standardModelID.value, coefficient: coefficient.value.trim(), test_config_group_id: defaultGroupID.value }],
+      rows: [{ resource_id: resourceID.value, interface_model_id: supplierModelID.value, standard_model_id: standardModelID.value, coefficient: coefficient.value.trim() }],
     }, lifecycle.value);
     await supplierSubmissionsApi.submit(created.id, created.revision, reason.value.trim(), lifecycle.value);
     if (!active) return;

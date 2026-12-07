@@ -549,6 +549,54 @@ function prepareConfigAccessFromRow(row: CustomerModelServiceRow) {
   void prepareConfigAccess();
 }
 
+/**
+ * 行内「取消办理」（15-ux §79「取消只针对未开通模型并留原因」）。
+ *
+ * 只对 onboarding_status=PENDING 的行开放：OPENED 撤不了（要走客户模型的停用/下架），
+ * CANCELED 不必再撤。所以判据写在前端一处，后端也有同一道闸（已开通返回 409），
+ * 前端这层只是别让用户点出一个必然失败的按钮。
+ */
+const cancelModelVisible = ref(false);
+const cancelModelRow = ref<CustomerModelServiceRow>();
+const cancelModelReason = ref("");
+const cancelModelSubmitting = ref(false);
+const cancelModelError = ref("");
+
+function openCancelModel(row: CustomerModelServiceRow) {
+  if (!canEdit.value || row.onboarding_status !== "PENDING") return;
+  cancelModelRow.value = row;
+  cancelModelReason.value = "";
+  cancelModelError.value = "";
+  cancelModelVisible.value = true;
+}
+
+async function submitCancelModel() {
+  const row = cancelModelRow.value;
+  if (!row || cancelModelSubmitting.value) return;
+  const reason = cancelModelReason.value.trim();
+  if (!reason) {
+    cancelModelError.value = "请填写取消原因（会写入审计）。";
+    return;
+  }
+  cancelModelSubmitting.value = true;
+  cancelModelError.value = "";
+  try {
+    flow.value = await customerDetailApi.cancelOnboardingModel(customerId.value, row.standard_model_id, reason);
+    flowMissing.value = false;
+    flowLoaded.value = true;
+    cancelModelVisible.value = false;
+    ElMessage.success("已取消该模型的本次办理。");
+    // 行状态是投影（onboarding_status 来自开通流程明细），必须整表重拉，不能只改这一行。
+    modelLoaded.value = false;
+    void loadModels(true);
+    if (logLoaded.value) { logLoaded.value = false; void loadLogs(true); }
+  } catch (value) {
+    cancelModelError.value = message(value);
+  } finally {
+    cancelModelSubmitting.value = false;
+  }
+}
+
 // ---------------- Tab2 开通流程 ----------------
 const flow = ref<OnboardingFlowDTO>();
 const flowLoading = ref(false);
@@ -1350,17 +1398,19 @@ function backToList() {
             <span v-else class="hint">—</span>
           </template>
         </el-table-column>
-        <el-table-column label="操作" width="170" fixed="right">
+        <el-table-column label="操作" width="200" fixed="right">
           <template #default="{ row }">
             <!-- 文案对齐原型：这一列对「待开通」的行叫「确认开通」。
                  已取消的行不再给「确认开通」——本批次已收口，节点完成后再点必然报错，
                  按 04 §82「一份已接受报价允许先后多次部分模型申请」，应走新的申请。 -->
             <span v-if="row.onboarding_status === 'CANCELED'" class="hint">已取消，需重新申请</span>
-            <el-button v-else-if="row.pending_config" link type="primary" @click="prepareConfigAccessFromRow(row)">确认开通</el-button>
-            <!-- 停用/恢复是「客户模型服务」的能力（01 §21），原型接入模型页不提供该动作；
-                 之前放在这里与「取消办理」混为一谈，已移除。 -->
             <template v-else>
-              <span class="hint">展开查看来源</span>
+              <el-button v-if="row.pending_config" link type="primary" @click="prepareConfigAccessFromRow(row)">确认开通</el-button>
+              <!-- 取消办理：只给「已确认开通、还没真正开通」的行（PENDING）。已开通要走停用/下架。 -->
+              <el-button v-if="canEdit && row.onboarding_status === 'PENDING'" link type="danger" @click="openCancelModel(row)">取消办理</el-button>
+              <!-- 停用/恢复是「客户模型服务」的能力（01 §21），原型接入模型页不提供该动作；
+                   之前放在这里与「取消办理」混为一谈，已移除。 -->
+              <span v-if="!row.pending_config && row.onboarding_status !== 'PENDING'" class="hint">展开查看来源</span>
             </template>
           </template>
         </el-table-column>
@@ -1663,6 +1713,32 @@ function backToList() {
       </el-table>
       <div class="hint foot" v-if="logTotal > logRows.length">仅显示最近 {{ logRows.length }} 条（共 {{ logTotal }} 条）。</div>
     </template>
+
+    <!-- 取消办理（只针对还没开通的模型，15-ux §79） -->
+    <el-dialog v-model="cancelModelVisible" title="取消办理" width="min(560px, 94vw)" :close-on-click-modal="false">
+      <p class="hint">
+        模型：{{ cancelModelRow?.model_name || `标准模型 #${cancelModelRow?.standard_model_id ?? ""}` }}
+        · 当前状态：待开通。取消后本次不再开通该模型，需重新申请才可再次接入。
+      </p>
+      <el-form label-position="top" :disabled="cancelModelSubmitting">
+        <el-form-item label="取消原因（必填）">
+          <el-input
+            v-model="cancelModelReason"
+            type="textarea"
+            :rows="3"
+            maxlength="200"
+            show-word-limit
+            aria-label="取消原因"
+            placeholder="例如：客户暂缓该模型 / 需求变更 / 报价未达成一致（会写入操作记录与审计）"
+          />
+        </el-form-item>
+      </el-form>
+      <el-alert v-if="cancelModelError" :title="cancelModelError" type="error" :closable="false" />
+      <template #footer>
+        <el-button :disabled="cancelModelSubmitting" @click="cancelModelVisible = false">关闭</el-button>
+        <el-button type="danger" :loading="cancelModelSubmitting" @click="submitCancelModel">确认取消办理</el-button>
+      </template>
+    </el-dialog>
 
     <!-- 批量禁用 / 启用（原型「禁用 / 启用」） -->
     <el-dialog v-model="batchServiceVisible" :title="`批量${BATCH_SERVICE_SPEC[batchServiceKind].label}客户模型`" width="min(680px, 94vw)" :close-on-click-modal="false">

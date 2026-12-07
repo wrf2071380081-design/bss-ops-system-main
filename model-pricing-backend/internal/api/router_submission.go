@@ -138,6 +138,22 @@ func registerSubmissionRoutes(g *gin.RouterGroup, protected *gin.RouterGroup, po
 	}
 	// 一期只开放内部触发：供应商侧自助发起要等申报多行（M3）。
 	if portal == "internal" {
+		// 供应商「申请下架 / 申请上架」的办理登记：审批指定的办理人在这里把申请落成
+		// plan 并当场执行（复用计划域的写入/执行端口），随后收口申报行与流程。
+		// 依赖缺一就不挂载（同既有纪律：没接能力就不暴露）。
+		if deps.SupplierSubmissions != nil && deps.SupplyRoutes != nil &&
+			deps.SupplyRoutes.PlanWriter != nil && deps.SupplyRoutes.PlanExecutor != nil && deps.IdemStore != nil {
+			sch := &submissionStateChangeHandler{
+				svc:      deps.SupplierSubmissions,
+				plans:    deps.SupplyRoutes.PlanWriter,
+				executor: deps.SupplyRoutes.PlanExecutor,
+			}
+			protected.POST("/submissions/:id/state-change",
+				requireSupplyInternalStaff,
+				middleware.Idempotency(deps.IdemStore, middleware.DefaultBizKey),
+				sch.execute,
+			)
+		}
 		handler := &submissionTestHandler{starter: deps.TestJobs, targets: deps.ResourceTestTargets}
 		protected.GET("/resources/:id/tests/options", handler.options)
 		// 测试平台未接入前的临时通道：内部登记一次测试结果，报告标记 MANUAL_SIMULATED。

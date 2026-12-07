@@ -81,8 +81,12 @@ async function load(reset = false) {
 }
 function reset() { clearTimeout(keywordTimer); Object.assign(query, { page: 1, size: 100, keyword: "", companies: [], model_types: [], supplier_ids: [], regions: [], verify_status: "", sort_by: "updated_at", order: "desc" }); void load(); void loadOptions(); }
 function open(model?: StandardModelDTO, panel: 'profile' | 'history' | 'records' | 'advanced' = 'profile') {
-  // 读不出来的行没有可信资料，进详情只会再失败一次：直接提示原因，别让用户点进空白页。
-  if (model?.load_error) { ElMessage.warning(model.load_error); return; }
+  // 读不出来的行也必须能进详情：否则「资料异常 → 需要维护人重新保存 → 但保存要先打开详情」
+  // 形成死锁，异常永远修不好（2026-12-04 反馈）。
+  // 这里放行并在详情里标明是降级编辑，保存即覆盖异常资料。
+  if (model?.load_error) {
+    ElMessage.warning(`${model.load_error}（本次为降级编辑，保存后会覆盖这条异常资料）`);
+  }
   editID.value = model?.id; editorPanel.value = panel; editorOpen.value = true;
 }
 function openMore(model: StandardModelDTO, panel: unknown) {

@@ -247,7 +247,7 @@ onBeforeUnmount(() => { active = false; listRequest?.abort(); window.removeEvent
             <template #dropdown>
               <el-dropdown-menu>
                 <!-- 「变更归属」只有 PLATFORM_ADMIN 能用；收进下拉也要保留权限判断，别把 403 提前变成可点。 -->
-                <el-dropdown-item command="buyer" :disabled="!canChangeBuyer">{{ row.pending_claim ? "认领" : "变更归属采购人" }}</el-dropdown-item>
+                <el-dropdown-item command="buyer" :disabled="!canChangeBuyer">变更归属采购人</el-dropdown-item>
                 <el-dropdown-item command="merge">合并预览</el-dropdown-item>
               </el-dropdown-menu>
             </template>
