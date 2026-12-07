@@ -145,10 +145,12 @@ type quoteRowFull struct {
 	QuoteType          string     `gorm:"column:quote_type"`
 	SpecialPriceStatus *string    `gorm:"column:special_price_status"`
 	ValidUntil         *time.Time `gorm:"column:valid_until"`
-	PriceBookVersion   int        `gorm:"column:price_book_version"`
-	OwnerSalesID       int64      `gorm:"column:owner_sales_operator_id"`
-	OriginOwnerID      *int64     `gorm:"column:origin_owner_id"`
-	OurCompany         string     `gorm:"column:our_company"`
+	// ExportedAt 导出即定稿时间（000101）。空 = 还没导出过。
+	ExportedAt       *time.Time `gorm:"column:exported_at"`
+	PriceBookVersion int        `gorm:"column:price_book_version"`
+	OwnerSalesID     int64      `gorm:"column:owner_sales_operator_id"`
+	OriginOwnerID    *int64     `gorm:"column:origin_owner_id"`
+	OurCompany       string     `gorm:"column:our_company"`
 }
 
 func (quoteRowFull) TableName() string { return "customer_quote" }
@@ -158,7 +160,7 @@ func (r *CustomerSpecialRepo) LoadQuote(ctx context.Context, quoteID int64) (*cu
 	var row quoteRowFull
 	if err := r.txOf(ctx).Table("customer_quote").
 		Select("id", "customer_id", "version_no", "status", "quote_type",
-			"special_price_status", "valid_until", "price_book_version",
+			"special_price_status", "valid_until", "exported_at", "price_book_version",
 			"owner_sales_operator_id", "origin_owner_id", "our_company").
 		Where("id = ?", quoteID).
 		Take(&row).Error; err != nil {
@@ -175,6 +177,7 @@ func (r *CustomerSpecialRepo) LoadQuote(ctx context.Context, quoteID int64) (*cu
 		QuoteType:          row.QuoteType,
 		SpecialPriceStatus: row.SpecialPriceStatus,
 		ValidUntil:         row.ValidUntil,
+		ExportedAt:         row.ExportedAt,
 		PriceBookVersion:   row.PriceBookVersion,
 		OwnerSalesID:       row.OwnerSalesID,
 		OurCompany:         row.OurCompany,

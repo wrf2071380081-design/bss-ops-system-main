@@ -413,18 +413,38 @@ func (s *CustomerOnboardingStore) AutoConfigReady(ctx context.Context, customerP
 	if customerProfileID <= 0 || flowID <= 0 {
 		return false, nil
 	}
+	// 2026-12-07（报价去审批）：判"配齐"的模型来源必须与接入模型页的候选**同一口径**，
+	// 否则会出现「界面已经没有待配置行了，节点却还挂着不让完成」。
+	//   ① 已定稿（导出过）报价的明细行 —— 新主路径；
+	//   ② 存量兜底：明细已丢失的历史定稿单，仍读当年审批行（与 resource_link_store 的 b2 同源）。
 	approvalScope := fmt.Sprintf(`
-      FROM %s r
-      JOIN %s a ON a.id = r.approval_id
-      JOIN %s q ON q.id = a.customer_quote_id
-     WHERE q.customer_id = $1
-       AND r.standard_model_id > 0
-       AND r.result = 'APPROVED'
-       AND a.status IN ('APPROVED','PARTIAL')
-       AND a.id = (SELECT max(a2.id) FROM %s a2
-                    WHERE a2.customer_quote_id = q.id AND a2.status IN ('APPROVED','PARTIAL'))`,
+      FROM (
+        SELECT res.standard_model_id
+          FROM %s q
+          JOIN %s i ON i.customer_quote_id = q.id
+          JOIN %s res ON res.id = i.resource_id
+         WHERE q.customer_id = $1
+           AND q.exported_at IS NOT NULL
+           AND i.resource_id IS NOT NULL
+           AND res.standard_model_id > 0
+           AND EXISTS (SELECT 1 FROM %s sm WHERE sm.id = res.standard_model_id)
+        UNION
+        SELECT r.standard_model_id
+          FROM %s r
+          JOIN %s a ON a.id = r.approval_id
+          JOIN %s q ON q.id = a.customer_quote_id
+         WHERE q.customer_id = $1
+           AND r.standard_model_id > 0
+           AND r.result = 'APPROVED'
+           AND a.status IN ('APPROVED','PARTIAL')
+           AND a.id = (SELECT max(a2.id) FROM %s a2
+                        WHERE a2.customer_quote_id = q.id AND a2.status IN ('APPROVED','PARTIAL'))
+           AND NOT EXISTS (SELECT 1 FROM %s i2 WHERE i2.customer_quote_id = q.id)
+           AND EXISTS (SELECT 1 FROM %s sm WHERE sm.id = r.standard_model_id)
+      ) r`,
+		s.table("customer_quote"), s.table("customer_quote_item"), s.table("resource"), s.table("standard_model"),
 		s.table("customer_quote_approval_row"), s.table("customer_quote_approval"), s.table("customer_quote"),
-		s.table("customer_quote_approval"))
+		s.table("customer_quote_approval"), s.table("customer_quote_item"), s.table("standard_model"))
 
 	query := fmt.Sprintf(`
 SELECT

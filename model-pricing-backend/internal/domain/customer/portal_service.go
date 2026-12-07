@@ -26,8 +26,9 @@ import (
 var (
 	// ErrPortalQuoteNotFound 报价不存在 / 不属于当前客户（行级过滤命中）。
 	ErrPortalQuoteNotFound = errors.New("报价不存在")
-	// ErrPortalQuoteNotApprovable 报价非 APPROVED 状态，不能接受。
-	ErrPortalQuoteNotApprovable = errors.New("报价非 APPROVED 状态，不能接受")
+	// ErrPortalQuoteNotApprovable 报价未定稿（没导出过、也不是已批准特价单），不能接受。
+	// 2026-12-07 口径：定稿判据是 exported_at，不再是 status='APPROVED'。
+	ErrPortalQuoteNotApprovable = errors.New("报价未定稿（未导出），不能接受")
 	// ErrPortalQuoteExpired 报价已过 valid_until，不能接受。
 	ErrPortalQuoteExpired = errors.New("报价已过期，不能接受")
 	// ErrPortalNoEffectivePriceBook 客户等级无生效价目表。
@@ -237,19 +238,27 @@ func (s *PortalService) ListQuotes(ctx context.Context, customerID int64, q Port
 	return s.store.ListPortalQuotes(ctx, customerID, q)
 }
 
-// isQuoteApproved 报价是否已获批：APPROVED，或特价单 special_price_status='APPROVED'
-// （特价单的 status 可能仍是 DRAFT，靠 sps 表达"可接受"）。
-func isQuoteApproved(status string, specialPriceStatus *string) bool {
+// isQuoteFinalized 报价是否已定稿（可对外使用）。
+//
+// 2026-12-07 口径调整（报价去审批，「导出即定稿」）：
+//   - 定稿判据从 `status='APPROVED'` 改成 **`exported_at IS NOT NULL`**；
+//   - 特价单继续靠 special_price_status='APPROVED' 表达"允许破线、可接受"
+//     （它的 status 可能仍是 DRAFT）；
+//   - 已生效（EFFECTIVE，已经转成合同价）不再走"接受"这条路。
+//
+// 保留旧名的注释是为了后来人知道这条判据改过、改在哪：任何"按 status='APPROVED'
+// 找已定稿报价"的写法，在去审批之后都查不到新数据。
+func isQuoteFinalized(status string, specialPriceStatus *string, exportedAt *time.Time) bool {
 	return status != QuoteStatusEffective &&
-		(status == QuoteStatusApproved || specialPriceStatus != nil && *specialPriceStatus == SpecialPriceApproved)
+		(exportedAt != nil || specialPriceStatus != nil && *specialPriceStatus == SpecialPriceApproved)
 }
 
 // CanAcceptQuote 报价是否可被客户接受 = 已获批 且 未过期。
 //
 // 联调 P1-8：客户 Portal 列表需要权威的 can_accept，前端不能只靠 status 猜。
 // 口径与 AcceptQuote 的校验链**同源**——否则会出现"列表显示可接受、点击却 409"。
-func CanAcceptQuote(status string, specialPriceStatus *string, validUntil *time.Time, now time.Time) bool {
-	if !isQuoteApproved(status, specialPriceStatus) {
+func CanAcceptQuote(status string, specialPriceStatus *string, exportedAt, validUntil *time.Time, now time.Time) bool {
+	if !isQuoteFinalized(status, specialPriceStatus, exportedAt) {
 		return false
 	}
 	return validUntil == nil || !now.After(*validUntil)
@@ -259,7 +268,7 @@ func CanAcceptQuote(status string, specialPriceStatus *string, validUntil *time.
 //
 // 校验链（任一失败即返回对应错误）：
 //  1. 报价存在且属于当前客户（行级过滤）→ 否则 ErrPortalQuoteNotFound
-//  2. 报价状态是 APPROVED（含 special_price_status='APPROVED' 的特价单）→ 否则 ErrPortalQuoteNotApprovable
+//  2. 报价已定稿（exported_at 非空，或特价单 special_price_status='APPROVED'）→ 否则 ErrPortalQuoteNotApprovable
 //  3. 若报价有 valid_until，未过期 → 否则 ErrPortalQuoteExpired
 func (s *PortalService) AcceptQuote(ctx context.Context, quoteID, customerID int64, operatorID int64, requestID string) (*PortalAcceptResult, error) {
 	quote, items, err := s.store.LoadQuoteForAccept(ctx, quoteID)
@@ -270,7 +279,7 @@ func (s *PortalService) AcceptQuote(ctx context.Context, quoteID, customerID int
 		return nil, ErrPortalQuoteNotFound
 	}
 	// 状态校验（与 CanAcceptQuote 同源，见上）。
-	if !isQuoteApproved(quote.Status, quote.SpecialPriceStatus) {
+	if !isQuoteFinalized(quote.Status, quote.SpecialPriceStatus, quote.ExportedAt) {
 		return nil, ErrPortalQuoteNotApprovable
 	}
 	// 过期校验（只对 TEMP 报价；APPLY/CLONE 无 valid_until）。

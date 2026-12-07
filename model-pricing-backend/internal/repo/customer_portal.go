@@ -160,6 +160,8 @@ func (r *CustomerPortalRepo) ListPortalQuotes(ctx context.Context, customerID in
 		TotalAmount        string     `gorm:"column:total_amount"`
 		Currency           string     `gorm:"column:currency"`
 		SpecialPriceStatus *string    `gorm:"column:special_price_status"`
+		// ExportedAt 导出即定稿时间：门户"可接受"判据要用它（不再看 status）。
+		ExportedAt *time.Time `gorm:"column:exported_at"`
 	}
 	var totalQ int64
 	if wantQuote {
@@ -174,7 +176,7 @@ func (r *CustomerPortalRepo) ListPortalQuotes(ctx context.Context, customerID in
 			qy = qy.Where("cq.status = ?", strings.ToUpper(s))
 		}
 		if err := qy.
-			Select(`cq.id, cq.version_no, cq.status, cq.quote_type, cq.valid_until, cq.special_price_status,
+			Select(`cq.id, cq.version_no, cq.status, cq.quote_type, cq.valid_until, cq.special_price_status, cq.exported_at,
 			agg.cnt AS item_count, agg.total AS total_amount, agg.cur AS currency`).
 			Order("cq.id DESC").
 			Offset(offset).Limit(q.Size).
@@ -235,7 +237,7 @@ func (r *CustomerPortalRepo) ListPortalQuotes(ctx context.Context, customerID in
 			Currency:    rw.Currency,
 			SourceKind:  "QUOTE",
 			// 联调 P1-8：权威的"可接受"标记，口径与 AcceptQuote 同源。
-			CanAccept: customer.CanAcceptQuote(rw.Status, rw.SpecialPriceStatus, rw.ValidUntil, now),
+			CanAccept: customer.CanAcceptQuote(rw.Status, rw.SpecialPriceStatus, rw.ExportedAt, rw.ValidUntil, now),
 		})
 	}
 	for _, rw := range contractRows {
@@ -293,6 +295,7 @@ func (r *CustomerPortalRepo) LoadQuoteForAccept(ctx context.Context, quoteID int
 		QuoteType:          row.QuoteType,
 		SpecialPriceStatus: row.SpecialPriceStatus,
 		ValidUntil:         row.ValidUntil,
+		ExportedAt:         row.ExportedAt,
 		PriceBookVersion:   row.PriceBookVersion,
 		OwnerSalesID:       row.OwnerSalesID,
 	}
@@ -413,7 +416,9 @@ func (r *CustomerPortalRepo) AcceptQuoteTx(ctx context.Context, quoteID, custome
 func updatePortalAcceptedQuote(tx *gorm.DB, quoteID, customerID, operatorID int64, requestID string, now time.Time) *gorm.DB {
 	return tx.Model(&quoteRowFull{}).
 		Where("id = ? AND customer_id = ?", quoteID, customerID).
-		Where("status <> 'EFFECTIVE' AND (status = 'APPROVED' OR special_price_status = 'APPROVED')").
+		// 定稿判据改成「导出过」：报价去审批后 status 恒为 DRAFT，
+		// 继续按 status='APPROVED' 判会让所有新报价永远不可接受（2026-12-07）。
+		Where("status <> 'EFFECTIVE' AND (exported_at IS NOT NULL OR special_price_status = 'APPROVED')").
 		Updates(map[string]any{
 			"status":     "EFFECTIVE",
 			"updated_at": now,

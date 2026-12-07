@@ -19,7 +19,9 @@ import (
 // 领域错误。
 var (
 	ErrQuoteForRefreshNotFound = errors.New("客户报价不存在")
-	ErrQuoteTerminal           = errors.New("仅 DRAFT/PENDING 可刷新；EFFECTIVE/EXPIRED/REJECTED 不可刷新")
+	// ErrRefreshResourceQuoteUnsupported 按资源报价的明细没有 sku_id，无法重算 floor。
+	ErrRefreshResourceQuoteUnsupported = errors.New("按资源报价的报价单不支持刷新（刷新只重算价目表口径的地板价）")
+	ErrQuoteTerminal                   = errors.New("仅未导出的草稿可刷新；已导出（定稿）/已生效/已过期/已驳回的报价不可刷新")
 )
 
 // RefreshInput 刷新入参。
@@ -101,6 +103,10 @@ func (s *RefreshService) Refresh(ctx context.Context, scope OwnerScope, in Refre
 	if err := checkQuoteOwnerScope(ctx, s.store, scope, in.QuoteID, ErrQuoteForRefreshNotFound); err != nil {
 		return nil, err
 	}
+	// 「导出即定稿」：导出的报价是外发版本，不能再被刷新改写（刷新会生成新版本）。
+	if quote.ExportedAt != nil {
+		return nil, ErrQuoteTerminal
+	}
 	switch quote.Status {
 	case QuoteStatusDraft, QuoteStatusPending:
 		// OK 可刷新
@@ -116,6 +122,12 @@ func (s *RefreshService) Refresh(ctx context.Context, scope OwnerScope, in Refre
 	}
 	skuIDs := make([]int64, 0, len(items))
 	for _, it := range items {
+		// 刷新只对「价目表口径」（sku_id 非空）的报价有意义：它重算的是 floor_price
+		// （成本基线 → 地板价）。按资源报价的明细没有 sku_id，硬跑会在查成本基线时
+		// 报 "sku=0 无当前成本基线" 并冒成 500（2026-12-07 实测）。这里提前给出可用文案。
+		if it.SKUID <= 0 {
+			return nil, ErrRefreshResourceQuoteUnsupported
+		}
 		skuIDs = append(skuIDs, it.SKUID)
 	}
 	unitCosts, err := s.store.LoadCurrentUnitCosts(ctx, skuIDs)

@@ -44,6 +44,7 @@ func specialErrToAppErr(err error) apperr.Error {
 	case errors.Is(err, customer.ErrQuoteNotDraft),
 		errors.Is(err, customer.ErrQuoteAlreadyPending),
 		errors.Is(err, customer.ErrQuoteTerminal),
+		errors.Is(err, customer.ErrRefreshResourceQuoteUnsupported),
 		errors.Is(err, customer.ErrQuoteExpired):
 		return apperr.New(apperr.ErrIdempotency.Code, err.Error(), apperr.ErrIdempotency.Status) // 409 业务冲突
 	case errors.Is(err, customer.ErrCustomerOutOfScope):

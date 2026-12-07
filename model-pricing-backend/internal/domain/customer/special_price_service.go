@@ -113,8 +113,11 @@ type QuoteRow struct {
 	QuoteType          string
 	SpecialPriceStatus *string    // 可空
 	ValidUntil         *time.Time // 可空
-	PriceBookVersion   int
-	OwnerSalesID       int64
+	// ExportedAt 「导出即定稿」的时间（迁移 000101）。非空 = 这份报价已经对外发过，
+	// 是**判"定稿"的唯一依据**——报价去审批后 status 永远是 DRAFT，不要再按 APPROVED 判。
+	ExportedAt       *time.Time
+	PriceBookVersion int
+	OwnerSalesID     int64
 	// OurCompany 我方签约主体（导出表头用；老单为空串）。
 	OurCompany string
 }

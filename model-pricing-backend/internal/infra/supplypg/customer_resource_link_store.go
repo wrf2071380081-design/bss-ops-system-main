@@ -473,6 +473,11 @@ pending_raw AS (
     -- b2) 存量兜底：明细已被清掉的历史定稿单（报价审批时代留下的数据）。
     --     这类单子没有 customer_quote_item，无法从明细推模型，只能读当年的审批行；
     --     一旦该单有明细（新数据），就走 b1，不会重复计数。
+    --
+    --     退场条件（2026-12-07 核对）：当前命中 4 张单 —— customer_quote id 6/7/8/9
+    --     （客户 7/6/5/8，均为 APPROVED、且 customer_quote_item 行数为 0）。
+    --     这批单补齐明细、或随审批历史一起作废后，本分支即可删除；
+    --     在那之前删了会让这 4 个客户的待配置模型（357、361 等）从接入模型页消失。
     SELECT r.standard_model_id,
            COALESCE((SELECT cp.region FROM %s cp WHERE cp.id = $1), '') AS region,
            ''::text                AS coefficient,
@@ -555,7 +560,11 @@ SELECT b.standard_model_id,
           ORDER BY qi.id DESC
           LIMIT 1), '') AS quote_coefficient
   FROM merged b
-  LEFT JOIN %s sm ON sm.id = b.standard_model_id
+  -- 用 INNER JOIN：标准模型已删除的行（历史审批残留的"幽灵模型"）不再出现在接入模型页。
+  -- 这些行只有 standard_model_id、没有名称/官方 ID，展示出来就是一片空白，
+  -- 而它们也不承担任何业务职责（不能开通、不能报价），
+  -- 历史证据留在 customer_quote_approval(_row) 里，不需要在这个投影里露脸。
+  JOIN %s sm ON sm.id = b.standard_model_id
  ORDER BY COALESCE(sm.name, '') ASC, b.standard_model_id ASC`,
 		s.table("customer_resource_link"), s.table("resource"),
 		s.table("customer_onboarding_model"), s.table("onboarding_flow"), s.table("resource"), s.table("customer_resource_link"),
