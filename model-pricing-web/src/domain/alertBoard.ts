@@ -18,6 +18,7 @@ export interface BoardAlert {
   platform: string;
   channel: string;
   model: string;
+  models?: string[];
   error_type: string;
   window_seconds: number;
   users: string[];
@@ -79,8 +80,13 @@ export function errorRate(window: AlertWindow) {
   return window.total && window.errors !== null ? window.errors / window.total * 100 : null;
 }
 export function isPinned(row: BoardAlert) { return row.severity === 'HIGH' && (row.kind === 'CHANNEL_ERROR' ? !isChannelClosed(row) : row.status !== 'RESOLVED'); }
+export function alertModels(row: BoardAlert): string[] {
+  const models = [...new Set((row.models || []).map(model => model.trim()).filter(Boolean))].sort();
+  return models.length ? models : row.model ? [row.model] : [];
+}
+export function alertModelLabel(row: BoardAlert) { return alertModels(row).join('、') || '—'; }
 export function matchesAlert(row: BoardAlert, query: BoardQuery, includeState = true) {
-  const haystack = [row.platform, row.channel, row.model, row.error_type, row.owner_name, row.uid, row.latest.request_id, ...row.users].join(' ').toLowerCase();
+  const haystack = [row.platform, row.channel, row.model, ...alertModels(row), row.error_type, row.owner_name, row.uid, row.latest.request_id, ...row.users].join(' ').toLowerCase();
   return row.kind === query.kind && (!query.platform || row.platform === query.platform)
     && (!query.q || haystack.includes(query.q.trim().toLowerCase()))
     && (!includeState || ((!query.severity || row.severity === query.severity) && (!query.status || row.status === query.status)));

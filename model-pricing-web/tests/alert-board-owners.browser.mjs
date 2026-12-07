@@ -20,6 +20,7 @@ try {
   const row = { row_no: 2, platform_id: 'platform', external_user_id: '000123', ops_staff_id: '7', owner_name: '运营甲', customer_profile_id: '81', customer_name: '客户甲', expected_revision: 0, action: 'CREATE', errors: [] };
   let previewFails = true;
   let confirmed = 0;
+  const saved = [];
   await page.route('**/api/internal/alert-board?**', route => fulfill(route, { as_of: new Date().toISOString(), source_watermark: null, data_status: 'empty', stats: { high: 0, low: 0, open: 0, handling: 0, resolved: 0 }, pinned: empty, others: empty, resolved: empty }));
   await page.route('**/api/internal/ops-alert-owner-options', route => fulfill(route, { list: [{ staff_id: '7', name: '运营甲' }], customers: [{ customer_profile_id: '81', name: '客户甲' }] }));
   await page.route('**/api/internal/ops-owner-bindings**', route => {
@@ -39,6 +40,7 @@ try {
     }
     if (route.request().method() === 'POST') {
       const input = route.request().postDataJSON();
+      saved.push(input);
       assert.equal(input.customer_profile_id, '81');
       assert.equal(input.ops_staff_id, '7');
       return fulfill(route, { id: '2', ...input, revision: 1 });
@@ -52,14 +54,27 @@ try {
   const panel = page.getByRole('region', { name: '用户运营归属', exact: true });
   await panel.getByRole('button', { name: '新增归属', exact: true }).waitFor();
   await panel.getByRole('button', { name: '导入 Excel', exact: true }).waitFor();
-  await panel.locator('select option').nth(1).waitFor({ state: 'attached' });
+  await panel.getByLabel('运营负责人', { exact: true }).locator('option').nth(1).waitFor({ state: 'attached' });
+  await panel.getByLabel('平台标识', { exact: true }).fill('platform');
+  await panel.getByLabel('平台用户名', { exact: true }).fill(' CaiH_ShuJiao ');
+  await panel.getByLabel('运营负责人', { exact: true }).selectOption('7');
+  await panel.getByRole('combobox', { name: 'BSS 客户（可选）' }).click();
+  await page.getByRole('option', { name: '客户甲（81）', exact: true }).click();
+  const usernameSaved = page.waitForResponse(response => response.request().method() === 'POST' && new URL(response.url()).pathname.endsWith('/ops-owner-bindings'));
+  await panel.getByRole('button', { name: '新增归属', exact: true }).click();
+  assert.equal((await usernameSaved).status(), 200);
+  assert.equal(saved[0].username, 'CaiH_ShuJiao');
+  assert.equal(saved[0].external_user_id, undefined);
+  await panel.getByLabel('标识类型', { exact: true }).selectOption('uid');
   await panel.getByLabel('平台标识', { exact: true }).fill('platform');
   await panel.getByLabel('平台 UID', { exact: true }).fill('000123');
   await panel.getByLabel('运营负责人', { exact: true }).selectOption('7');
   await panel.getByRole('combobox', { name: 'BSS 客户（可选）' }).click();
   await page.getByRole('option', { name: '客户甲（81）', exact: true }).click();
+  const uidSaved = page.waitForResponse(response => response.request().method() === 'POST' && new URL(response.url()).pathname.endsWith('/ops-owner-bindings'));
   await panel.getByRole('button', { name: '新增归属', exact: true }).click();
-  await page.getByText('已保存', { exact: true }).waitFor();
+  assert.equal((await uidSaved).status(), 200);
+  assert.equal(saved[1].external_user_id, '000123');
   const downloading = page.waitForEvent('download');
   await panel.getByRole('button', { name: '下载 Excel 模板', exact: true }).click();
   assert.equal((await downloading).suggestedFilename(), '用户运营归属模板.xlsx');
@@ -77,7 +92,7 @@ try {
   await preview.getByRole('button', { name: '确认导入' }).click();
   await preview.getByText('导入完成', { exact: true }).waitFor();
   assert.equal(confirmed, 1);
-  await panel.locator('td').getByText('000123', { exact: true }).waitFor();
+  await panel.locator('.owner-table:not(.preview-table) td').getByText('000123（旧 UID）', { exact: true }).waitFor();
   await panel.getByText('客户甲（81）', { exact: true }).waitFor();
   for (const role of ['LEADER', 'OPS_ADMIN', 'STAFF', 'AUDIT_READONLY', 'PLATFORM_ADMIN']) {
     await page.evaluate(role => {

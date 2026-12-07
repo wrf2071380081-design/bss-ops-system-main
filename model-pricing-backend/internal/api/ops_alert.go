@@ -490,11 +490,16 @@ func (store *OpsAlertStore) bindings(c *gin.Context) {
 		where += " AND b.platform_id=?"
 		args = append(args, platform)
 	}
-	if uid := c.Query("external_user_id"); uid != "" {
+	uid, err := opsBindingQueryIdentity(c)
+	if err != nil {
+		opsError(c, err)
+		return
+	}
+	if uid != "" {
 		where += " AND b.external_user_id=?"
 		args = append(args, uid)
 	}
-	result, err := opsRowsPage(store.database(c), `(to_jsonb(b) || jsonb_build_object('id',b.id::text,'ops_staff_id',b.ops_staff_id::text,'customer_profile_id',b.customer_profile_id::text,'owner_name',s.name,'customer_name',coalesce(ls.legal_name,'')))::text AS body `, where, "b.id DESC", args, size, offset)
+	result, err := opsRowsPage(store.database(c), `(to_jsonb(b) || jsonb_build_object('username',`+opsBindingUsernameSQL+`,'id',b.id::text,'ops_staff_id',b.ops_staff_id::text,'customer_profile_id',b.customer_profile_id::text,'owner_name',s.name,'customer_name',coalesce(ls.legal_name,'')))::text AS body `, where, "b.id DESC", args, size, offset)
 	if err != nil {
 		opsError(c, err)
 		return
@@ -505,12 +510,18 @@ func (store *OpsAlertStore) saveBinding(c *gin.Context) {
 	var input struct {
 		Platform string  `json:"platform_id"`
 		UID      string  `json:"external_user_id"`
+		Username *string `json:"username"`
 		Staff    string  `json:"ops_staff_id"`
 		Customer *string `json:"customer_profile_id"`
 		Revision int     `json:"expected_revision"`
 	}
-	if c.ShouldBindJSON(&input) != nil || strings.TrimSpace(input.Platform) == "" || strings.TrimSpace(input.UID) == "" || input.Revision < 0 {
+	if c.ShouldBindJSON(&input) != nil || strings.TrimSpace(input.Platform) == "" || input.Revision < 0 {
 		opsError(c, apperr.ErrInvalidParams)
+		return
+	}
+	uid, err := opsBindingIdentity(input.UID, input.Username)
+	if err != nil {
+		opsError(c, err)
 		return
 	}
 	staff, err := opsNumber(input.Staff)
@@ -541,11 +552,11 @@ func (store *OpsAlertStore) saveBinding(c *gin.Context) {
 				return apperr.ErrInvalidParams
 			}
 		}
-		id, err := opsPersistBinding(tx, input.Platform, input.UID, staff, customer, input.Revision, middleware.OperatorFrom(c).StaffID)
+		id, err := opsPersistBinding(tx, input.Platform, uid, staff, customer, input.Revision, middleware.OperatorFrom(c).StaffID)
 		if err != nil {
 			return err
 		}
-		return tx.Raw("SELECT (to_jsonb(b) || jsonb_build_object('id',id::text,'ops_staff_id',ops_staff_id::text,'customer_profile_id',customer_profile_id::text))::text AS body FROM ops_owner_binding b WHERE id=?", id).Scan(&saved).Error
+		return tx.Raw("SELECT (to_jsonb(b) || jsonb_build_object('username',"+opsBindingUsernameSQL+",'id',id::text,'ops_staff_id',ops_staff_id::text,'customer_profile_id',customer_profile_id::text))::text AS body FROM ops_owner_binding b WHERE id=?", id).Scan(&saved).Error
 	})
 	if err != nil {
 		opsError(c, err)

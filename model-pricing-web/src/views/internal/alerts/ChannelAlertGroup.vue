@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import type { AlertPage, AlertWindow, BoardAlert } from '../../../domain/alertBoard';
-import { alertDuration, isChannelClosed, recoveryName, stateNames } from '../../../domain/alertBoard';
+import { alertDuration, alertModelLabel, isChannelClosed, recoveryName, stateNames } from '../../../domain/alertBoard';
 
 defineProps<{
   row: BoardAlert; expanded: boolean; demo: boolean; busy: string; now: number;
@@ -23,6 +23,7 @@ function change(event: Event, row: BoardAlert) {
     <div class="group-head">
       <div class="group-meta head-meta">
         <span>受影响用户 <b>{{ row.users.join('、') || '—' }}</b></span>
+        <span class="model-collection">模型 <b>{{ alertModelLabel(row) }}</b></span>
         <span>供应商 <b>{{ row.supplier_name || '待接入' }}</b></span>
         <span>责任人 <b>{{ row.owner_name || '待分派' }}</b></span>
       </div>
@@ -39,7 +40,7 @@ function change(event: Event, row: BoardAlert) {
     </div>
     <div v-if="expanded" class="group-items">
       <h4>报错组明细 <span>按【等级-平台-渠道-模型-错误类型-统计窗口-受影响用户】归组 · 明细不展示处理状态与恢复状态</span></h4>
-      <div class="group-meta detail-meta"><span>平台 <b>{{ row.platform }}</b></span><span>渠道 <b>{{ row.channel }}</b></span><span>模型 <b>{{ row.model }}</b></span><span>错误类型 <b>{{ row.error_type }}</b></span><span>统计窗口 <b>最近 {{ row.window_seconds / 60 }} 分钟</b></span></div>
+      <div class="group-meta detail-meta"><span>平台 <b>{{ row.platform }}</b></span><span>渠道 <b>{{ row.channel }}</b></span><span>模型 <b>{{ alertModelLabel(row) }}</b></span><span>错误类型 <b>{{ row.error_type }}</b></span><span>统计窗口 <b>最近 {{ row.window_seconds / 60 }} 分钟</b></span></div>
       <div v-for="item in [row.latest,...history?.page?.items || []]" :key="item.id" class="group-observation">
         <div><span>错误预览</span><code :title="item.preview">{{ item.preview || '—' }}</code></div>
         <div><span>上游请求 ID</span><code :title="item.request_id">{{ item.request_id || '—' }}</code></div>
