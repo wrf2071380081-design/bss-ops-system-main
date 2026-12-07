@@ -6,6 +6,7 @@ import { supplierSubmissionsApi } from "../../api/supplierSubmissions";
 import type { SupplierSubmissionDTO, SupplierSubmissionFilterOptionsDTO, SupplierSubmissionListParams } from "../../api/supplierSubmissions.types";
 import { useSessionStore } from "../../stores/session";
 import { formatDateTime } from "../../domain/date";
+import { canEditSubmission, canWithdrawSubmission } from "../../domain/supplierSubmissionActions";
 import SupplierSubmissionDetailDialog from "./SupplierSubmissionDetailDialog.vue";
 import SupplierFilterSelect from "./SupplierFilterSelect.vue";
 
@@ -105,16 +106,13 @@ function statusType(value: string): "success" | "warning" | "danger" | "info" {
   if (value === "WITHDRAWN") return "info";
   return "info";
 }
-// 操作栏固定三个按钮，按状态决定能不能点（原型就是「都在，但灰掉」）：
+// 操作列按状态**渲染**（原型如此），不是三个按钮常驻置灰。
+// 判定收在 domain/supplierSubmissionActions.ts（纯函数 + 单测）：
 //   查看申报 —— 任何状态都能看，只读；
-//   撤回     —— 只有待审批（含等待测试补齐）且后端给了 can_withdraw 才能撤回；
-//   修改重提 —— 只有已撤回 / 不通过，且后端给了 can_edit 才能重新编辑。
-function canWithdraw(item: SupplierSubmissionDTO) {
-  return Boolean(item.permissions?.can_withdraw) && (item.status === "PENDING_APPROVAL" || item.status === "PENDING_TEST");
-}
-function canEdit(item: SupplierSubmissionDTO) {
-  return Boolean(item.permissions?.can_edit) && (item.status === "WITHDRAWN" || item.status === "REJECTED");
-}
+//   撤回     —— 待审批（含等待测试补齐）且后端 can_withdraw；
+//   编辑重提 —— 已撤回 / 不通过 且后端 can_edit。
+function canWithdraw(item: SupplierSubmissionDTO) { return canWithdrawSubmission(item.status, item.permissions); }
+function canEdit(item: SupplierSubmissionDTO) { return canEditSubmission(item.status, item.permissions); }
 /** 草稿 tab 的「继续编辑」只看后端给没给编辑权，不受申报记录的状态门禁影响。 */
 function canContinueDraft(item: SupplierSubmissionDTO) { return Boolean(item.permissions?.can_edit); }
 
@@ -245,10 +243,13 @@ onBeforeUnmount(() => { active = false; request?.abort(); });
           </el-table-column>
           <el-table-column label="操作" width="230">
             <template #default="{ row }">
-              <!-- 三个按钮常驻，按当前状态置灰（原型如此）：可看、待审批可撤、驳回/撤回可重提 -->
+              <!-- 对齐原型 v0.2.3：按状态**渲染**而不是置灰——
+                   查看申报常驻；撤回只在待审批（含待补测试）；编辑重提只在已撤回/不通过。
+                   之前三个按钮常驻 + :disabled，办理中的单也会渲染成蓝色按钮，点了没反应
+                   （用户实测反馈「他确实是蓝色按钮，但是点不动」）。 -->
               <el-button link type="primary" @click="openDetail(row)">查看申报</el-button>
-              <el-button link type="danger" :disabled="!canWithdraw(row)" @click="withdrawSubmission(row)">撤回</el-button>
-              <el-button link type="primary" :disabled="!canEdit(row)" @click="editDraft(row)">修改重提</el-button>
+              <el-button v-if="canWithdraw(row)" link type="danger" @click="withdrawSubmission(row)">撤回</el-button>
+              <el-button v-if="canEdit(row)" link type="primary" @click="editDraft(row)">编辑重提</el-button>
             </template>
           </el-table-column>
         </el-table>

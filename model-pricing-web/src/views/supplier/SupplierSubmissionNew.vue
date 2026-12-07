@@ -20,7 +20,7 @@ const savedCoefficient = computed(() => typeof route.query.coefficient === "stri
 const standardModelID = computed(() => typeof route.query.standard_model_id === "string" ? route.query.standard_model_id : "");
 const supplierModelID = computed(() => typeof route.query.supplier_model_id === "string" ? route.query.supplier_model_id : "");
 const coefficient = ref(savedCoefficient.value);
-// 申报说明是选填（2026-10-27 确认）：草稿和提交都不拦，详情里空值显示「无补充说明」。
+// 申报说明是选填（2026-10-27 确认）：测试和提交都不拦，详情里空值显示「无补充说明」。
 const reason = ref("");
 const error = ref("");
 const submitting = ref(false);
@@ -38,7 +38,7 @@ const modelLoading = ref(false);
 const modelError = ref("");
 const loadingDraft = ref(false);
 const savedBaseline = ref("");
-// 草稿并发编辑（409）：提示用户先取最新版本再重试，输入一律保留。
+// 并发编辑（409）：提示用户先取最新版本再重试，输入一律保留。
 const draftConflict = ref(false), draftRefreshed = ref(false), latestDraftReason = ref("");
 let savedRowIDs: string[] = [];
 const dirty = computed(() => !!savedBaseline.value && savedBaseline.value !== snapshot());
@@ -198,10 +198,10 @@ function groupLabel(id?: string) {
 
 /**
  * 「准入配置组」下拉的选项：启用中的组；若当前行挂着一个**不在启用列表里**的组
- * （被停用，或本地草稿里的历史 id），把当前组补到最前面，否则下拉会显示空白。
+ * （被停用，或历史单据里的旧 id），把当前组补到最前面，否则下拉会显示空白。
  *
  * 必须容忍 groupByID 返回 undefined（2026-11-24 修复）：
- * 行是 onMounted 里从 sessionStorage 草稿**同步**恢复的，而 groups 列表是异步拉的，
+ * 行是 onMounted 里由 `?id=` 回填（或新建空行）**同步**就位的，而 groups 列表是异步拉的，
  * 首屏渲染时列表还是空的。旧写法把 `groupByID(id)!` 直接展开进 v-for，
  * 渲染时读 `group.id` 抛 TypeError，Vue 的这次 patch 整体中断 →
  * 该行**后面的列（采购系数、操作）整格不渲染**，且后续更新一起哑掉（点导航没反应）。
@@ -453,9 +453,9 @@ const rowGroups = computed(() => {
  */
 async function ensureDraftSavedBeforeTest(): Promise<boolean> {
   if (submissionID.value && !dirty.value) return true;
-  const saved = await saveDraft();
+  const saved = await ensureSubmission();
   if (!saved || !submissionID.value) {
-    ElMessage.warning("请先补齐模型与准入配置组，保存草稿后再测试");
+    ElMessage.warning("请先补齐模型与准入配置组，再发起测试");
     return false;
   }
   return true;
@@ -567,7 +567,7 @@ async function loadDraft(id: string) {
     normalizeSaved(result);
     pruneUnknownGroups();
     deployRegion.value = result.region === "OVERSEAS" ? "OVERSEAS" : "CN";
-    // 重新打开一张还有任务在跑的草稿时接着盯，别让用户回来只看到「测试中」干等。
+    // 重新打开一张还有任务在跑的申报单时接着盯，别让用户回来只看到「测试中」干等。
     if (hasRunningTest.value) watchTestProgress();
   } catch (value) {
     if (active && !request.signal.aborted) error.value = value instanceof Error ? value.message : "申报详情暂时无法加载。";
@@ -597,7 +597,15 @@ function writePayload() {
   }));
   return { kind: "MODEL_NEW" as const, region: deployRegion.value, ...(submissionID.value ? { expected_revision: revision.value } : {}), reason: reason.value.trim(), rows: payloadRows };
 }
-async function saveDraft(): Promise<boolean> {
+/**
+ * 保证服务端有这张申报单的载体（新建或更新）。
+ *
+ * 2026-12-07 口径（01 §70）：供应商申报**没有草稿**概念——不提示、不落"草稿"字样、
+ * 离开页面后前端不再恢复内容。但连通性测试结果必须挂在 submission_row 上（后端按行存
+ * 测试任务与结论），所以发起测试/提交之前仍需一行载体；这一步因此是**静默**的：
+ * 成功不打 toast，失败才提示，且文案里不出现"草稿"。
+ */
+async function ensureSubmission(): Promise<boolean> {
   if (saving.value || submitting.value || loadingDraft.value || !canEdit.value || draftConflict.value) return false;
   const issue = validateRows();
   if (issue) { error.value = issue; return false; }
@@ -610,7 +618,7 @@ async function saveDraft(): Promise<boolean> {
       : await supplierSubmissionsApi.create(payload, lifecycle.value);
     if (!active) return false;
     normalizeSaved(result);
-    ElMessage.success("草稿已保存");
+    // 不提示"已保存草稿"：申报页没有草稿这个概念（§70），存的是测试/提交用的载体。
     return true;
   } catch (value) {
     if (active) {
@@ -620,14 +628,14 @@ async function saveDraft(): Promise<boolean> {
       if (value instanceof ApiError && value.httpStatus === 409 && value.message.includes("申报单已变化")) {
         draftConflict.value = true; draftRefreshed.value = false;
       }
-      showError(value, "草稿保存失败，输入内容已保留。");
+      showError(value, "保存失败，输入内容已保留。");
     }
     return false;
   } finally { if (active) saving.value = false; }
 }
 /**
- * 草稿被别人改过（409）时，只允许「取最新版本」而不是直接覆盖：
- * 先比对行 ID 集合，行结构变了就要求用户重新打开草稿核对，避免静默丢掉别人的改动。
+ * 申报单被别人改过（409）时，只允许「取最新版本」而不是直接覆盖：
+ * 先比对行 ID 集合，行结构变了就要求用户重新打开申报核对，避免静默丢掉别人的改动。
  */
 async function refreshDraftConflict() {
   if (!draftConflict.value || !submissionID.value || locked.value) return;
@@ -636,12 +644,12 @@ async function refreshDraftConflict() {
     const latest = await supplierSubmissionsApi.get(submissionID.value);
     if (!active) return;
     if (latest.id !== submissionID.value || latest.kind !== "MODEL_NEW" || !latest.permissions.can_edit) throw new Error("当前申报已不能编辑，请从申报记录重新打开；本次输入仍保留。");
-    if (JSON.stringify(latest.rows.map(row => row.id).sort()) !== JSON.stringify(savedRowIDs)) throw new Error("服务端模型行已变化，请复制本次输入并重新打开草稿核对，不能直接覆盖。当前输入已保留。");
+    if (JSON.stringify(latest.rows.map(row => row.id).sort()) !== JSON.stringify(savedRowIDs)) throw new Error("服务端模型行已变化，请复制本次输入后重新打开申报核对，不能直接覆盖。当前输入已保留。");
     revision.value = latest.revision;
     latestDraftReason.value = latest.reason || "未填写";
     lifecycle.value = crypto.randomUUID();
     draftConflict.value = false; draftRefreshed.value = true; error.value = "";
-  } catch (value) { if (active) showError(value, "刷新失败，草稿已保留。"); }
+  } catch (value) { if (active) showError(value, "刷新失败，你的输入已保留。"); }
   finally { if (active) loadingDraft.value = false; }
 }
 function applyTest(row: EditableRow, result: SupplierTestJobDTO) {
@@ -840,9 +848,9 @@ async function runBatch() {
     return;
   }
   if (!submissionID.value || dirty.value) {
-    if (!(await saveDraft())) return;
+    if (!(await ensureSubmission())) return;
   }
-  if (!submissionID.value) { error.value = "草稿尚未保存，请先保存后再测试。"; return; }
+  if (!submissionID.value) { error.value = "申报单尚未创建，请稍后重试。"; return; }
   batchBusy.value = "ALL";
   error.value = "";
   try {
@@ -946,7 +954,7 @@ function applyImport() {
   }
   importDialog.value = false;
   importPreview.value = null;
-  ElMessage.success(`已导入 ${mapped.length} 行，请核对后再保存草稿。`);
+  ElMessage.success(`已导入 ${mapped.length} 行，请核对后再提交申请。`);
 }
 
 async function submitDraft() {
@@ -957,7 +965,7 @@ async function submitDraft() {
   try {
     // 提交前先对齐服务端版本号。
     //
-    // 一键连通性测试会先保存草稿、再异步回写测试结果，这期间页面上持有的 revision
+    // 一键连通性测试会先落一张载体单、再异步回写测试结果，这期间页面上持有的 revision
     // 可能已经落后；此时 update 直接 409「申报单已变化」，用户只能刷新页面，
     // 而刷新会掉登录、供应商还要重新收短信（2026-12-03 反馈）。
     // 这里只取版本号，不动本地录入的行，避免覆盖用户正在编辑的内容。
@@ -967,7 +975,7 @@ async function submitDraft() {
         if (latest?.revision) revision.value = latest.revision;
       } catch { /* 取不到就按本地版本提交，让后端给出准确判断 */ }
     }
-    // 2026-11：不再有草稿。提交时一次性「创建 + 提交」：
+    // 提交时一次性「创建 + 提交」（没有草稿这一步）：
     // 服务端先做本地模拟连通检查，不通过则整单不落库、也不产生待审记录。
     const payload = writePayload();
     const saved = submissionID.value
@@ -976,7 +984,6 @@ async function submitDraft() {
     await supplierSubmissionsApi.submit(saved.id, saved.revision, reason.value, lifecycle.value);
     if (!active) return;
     submittedOnce.value = true;
-    clearLocal();
     stopPolling();
     ElMessage.success("申报已提交，后续状态以办理进度为准。");
     await router.replace({ path: "/supplier/home", query: { tab: "history" } });
@@ -1007,59 +1014,20 @@ async function submitPriceChange() {
   } catch (value) { if (active) showError(value, "价格变更申报未完成，请重试。"); }
   finally { if (active) submitting.value = false; }
 }
-// 2026-11：没有草稿概念，也没有「未保存就离开」的拦截。
-// 切换视图直接走；表单内容暂存在 sessionStorage，回来接着填。
-const LOCAL_KEY = "supplier-submission-draft-v1";
-function persistLocal() {
-  if (submittedOnce.value) return;
-  try {
-    // 只存用户输入：connectivity_status / connectivity_job / *_tested / *_passed
-    // 都是服务端派生结果，存下来会在换供应商时串数据（2026-11-25：1818 → 1919 串了）。
-    const rowsForCache = rows.value.map(row => ({
-      id: row.id, interface_model_id: row.interface_model_id,
-      standard_model_id: row.standard_model_id, standard_model_name: row.standard_model_name,
-      official_id: row.official_id, coefficient: row.coefficient,
-      test_config_group_id: row.test_config_group_id, row_status: row.row_status,
-    }));
-    sessionStorage.setItem(LOCAL_KEY, JSON.stringify({ rows: rowsForCache, reason: reason.value, deployRegion: deployRegion.value }));
-  } catch { /* 隐私模式/配额不足时忽略，不影响使用 */ }
-}
-function restoreLocal(): boolean {
-  try {
-    const raw = sessionStorage.getItem(LOCAL_KEY);
-    if (!raw) return false;
-    const data = JSON.parse(raw) as { rows?: EditableRow[]; reason?: string; deployRegion?: string };
-    if (!Array.isArray(data.rows) || !data.rows.length) return false;
-    // 派生字段一律重置：结果必须重新从服务端拿，不能继承上一位供应商的。
-    rows.value = data.rows.map(row => ({
-      ...row,
-      connectivity_status: "",
-      connectivity_job: undefined,
-      stress_job: undefined,
-      connectivity_tested: false,
-      connectivity_passed: false,
-      stress_tested: false,
-      stress_passed: false,
-    }));
-    reason.value = data.reason ?? "";
-    deployRegion.value = data.deployRegion === "OVERSEAS" ? "OVERSEAS" : "CN";
-    return true;
-  } catch { return false; }
-}
-function clearLocal() { try { sessionStorage.removeItem(LOCAL_KEY); } catch { /* ignore */ } }
-
+// 2026-12-07（01 §70）：申报没有草稿，也没有「未保存就离开」的拦截。
+// 页面内切换步骤靠组件状态保内容；**离开页面即为空白**，不再往 sessionStorage 里存恢复。
 onMounted(() => {
   void loadModelOptions();
   void loadGroups();
   const id = typeof route.query.id === "string" ? route.query.id : "";
   if (id && !isPriceChange.value) void loadDraft(id);
   else if (!isPriceChange.value) {
-    // 之前填过但没提交的内容接着填（sessionStorage，不经过服务端）
-    if (!restoreLocal()) rows.value = [blankRow()];
+    // 新建：一律从空白开始（§70「放弃离开后为空白」），不回读任何本地缓存。
+    rows.value = [blankRow()];
     savedBaseline.value = snapshot();
   }
 });
-onBeforeUnmount(() => { active = false; stopPolling(); optionRequest?.abort(); draftRequest?.abort(); persistLocal(); });
+onBeforeUnmount(() => { active = false; stopPolling(); optionRequest?.abort(); draftRequest?.abort(); });
 </script>
 
 <template>
@@ -1083,8 +1051,8 @@ onBeforeUnmount(() => { active = false; stopPolling(); optionRequest?.abort(); d
 
   <section v-else class="panel submission-panel" v-loading="loadingDraft">
     <el-alert v-if="error" :title="error" type="error" show-icon :closable="false" />
-    <el-alert v-if="draftConflict" title="草稿版本已变化，当前输入已保留。请先刷新最新版本，再核对后重试。" type="warning" :closable="false"><el-button text :disabled="locked" @click="refreshDraftConflict">刷新最新版本并保留草稿</el-button></el-alert>
-    <el-alert v-if="draftRefreshed" :title="`已取得最新版本 R${revision}；服务端说明：${latestDraftReason}。当前表单仍为本次草稿，请核对后重试。`" type="warning" :closable="false" />
+    <el-alert v-if="draftConflict" title="申报单已被其他人修改，当前输入已保留。请先刷新最新版本，再核对后重试。" type="warning" :closable="false"><el-button text :disabled="locked" @click="refreshDraftConflict">刷新最新版本</el-button></el-alert>
+    <el-alert v-if="draftRefreshed" :title="`已取得最新版本 R${revision}；服务端说明：${latestDraftReason}。当前表单仍是你本次填写的内容，请核对后重试。`" type="warning" :closable="false" />
     <el-alert v-if="modelError" :title="modelError" type="error" :closable="false" show-icon />
 
     <!-- 准入测试配置组（原型表单顶部：卡片式多组） -->
