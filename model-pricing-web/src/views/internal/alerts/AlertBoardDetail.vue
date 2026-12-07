@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed } from 'vue';
-import { alertDuration, isChannelClosed, recoveryName, stateNames, type AlertPage, type AlertWindow, type BoardAlert } from '../../../domain/alertBoard';
+import { alertDuration, alertModelLabel, isChannelClosed, recoveryName, stateNames, type AlertPage, type AlertWindow, type BoardAlert } from '../../../domain/alertBoard';
 
 const props = defineProps<{ row?: BoardAlert; demo?: boolean; history?: { page?: AlertPage<AlertWindow>; loading: boolean; error: string }; loading: boolean; error: string; timelineLoading?: boolean; timelineError?: string }>();
 const emit = defineEmits<{ close: []; timelineMore: []; historyMore: []; historyRetry: []; recover: [] }>();
@@ -13,7 +13,7 @@ const number = (value: number | null) => value === null ? '—' : value.toLocale
 const count = computed(() => props.row?.observation_count ?? (props.history?.page ? props.history.page.total + 1 : null));
 const groupKey = computed(() => {
   const row = props.row;
-  return row ? [row.severity === 'HIGH' ? '高' : row.severity === 'MEDIUM' ? '中' : '低', row.platform, row.channel, row.model, row.error_type, `最近 ${row.window_seconds / 60} 分钟`, [...row.users].sort().join('|')].join(' / ') : '';
+  return row ? [row.severity === 'HIGH' ? '高' : row.severity === 'MEDIUM' ? '中' : '低', row.platform, row.channel, alertModelLabel(row), row.error_type, `最近 ${row.window_seconds / 60} 分钟`, [...row.users].sort().join('|')].join(' / ') : '';
 });
 function notification(value?: string) {
   if (!value) return '未接入';
@@ -24,7 +24,7 @@ const subtitle = computed(() => {
   const row = props.row;
   if (!row) return '';
   return row.kind === 'CHANNEL_ERROR'
-    ? `${row.platform} / ${row.channel} / ${row.model} · 错误类型：${row.error_type}`
+    ? `${row.platform} / ${row.channel} / ${alertModelLabel(row)} · 错误类型：${row.error_type}`
     : `用户 ${row.users.join('、')} (id ${row.uid || '—'}) / ${row.platform} / ${row.channel}`;
 });
 const overview = computed(() => {
@@ -35,7 +35,7 @@ const overview = computed(() => {
   if (row.kind === 'CHANNEL_ERROR') {
     return [
       ['归组报错数', count.value === null ? '—' : count.value + ' 条'], ['组持续时间', alertDuration(row)],
-      ['平台', row.platform], ['渠道', row.channel], ['模型', row.model], ['错误类型', row.error_type],
+      ['平台', row.platform], ['渠道', row.channel], ['模型', alertModelLabel(row)], ['错误类型', row.error_type],
       ['统计窗口', window], ['受影响用户', row.users.join('、')], ['责任人', row.owner_name || '待分派'], ['供应商', row.supplier_name || '待接入'],
       ['处理状态', stateNames[row.status]], ['恢复状态', recoveryName(row) + (row.recovery_status === 'RECOVERED' ? '（系统自动）' : '')],
       ['企微通知', notification(row.wecom_status)], ['短信通知', notification(row.sms_status)], ['闭环状态', isChannelClosed(row) ? '已闭环' : '未闭环'],
@@ -44,7 +44,7 @@ const overview = computed(() => {
   return [
     ['告警等级', title.value], ['用户', `${row.users.join('、')} (id ${row.uid || '—'})`], ['平台', row.platform], ['渠道', row.channel],
     ['窗口 RPM', metric(row.latest.rpm, row.rpm_threshold)], ['窗口 TPM', metric(row.latest.tpm, row.tpm_threshold)],
-    ['主要模型', `${row.model}：${number(row.latest.rpm)} RPM`], ['统计窗口', window],
+    ['主要模型', `${alertModelLabel(row)}：${number(row.latest.rpm)} RPM`], ['统计窗口', window],
     ['上量起始', time(row.first_triggered_at)], ['时间', time(row.latest.observed_at)], ['责任人', row.owner_name], ['处理状态', stateNames[row.status]],
   ];
 });
@@ -87,7 +87,7 @@ const timeline = computed<{at:string;text:string;pending?:boolean}[]>(() => {
         <el-button v-if="row.timeline_next_cursor" :loading="timelineLoading" @click="emit('timelineMore')">{{ timelineError ? '重试加载时间线' : '加载更多时间线' }}</el-button>
         <section v-if="row.kind === 'CHANNEL_ERROR'" class="detail-section">
           <h4>报错组明细（不展示处理状态 / 恢复状态）</h4>
-          <div class="detail-meta">平台 <b>{{ row.platform }}</b> · 渠道 <b>{{ row.channel }}</b> · 模型 <b>{{ row.model }}</b> · 错误类型 <b>{{ row.error_type }}</b> · 统计窗口 <b>最近 {{ row.window_seconds / 60 }} 分钟</b></div>
+          <div class="detail-meta">平台 <b>{{ row.platform }}</b> · 渠道 <b>{{ row.channel }}</b> · 模型 <b>{{ alertModelLabel(row) }}</b> · 错误类型 <b>{{ row.error_type }}</b> · 统计窗口 <b>最近 {{ row.window_seconds / 60 }} 分钟</b></div>
           <div v-for="item in [row.latest,...history?.page?.items || []]" :key="item.id" class="detail-observation"><div><span>错误预览</span><code>{{ item.preview || '—' }}</code></div><div><span>上游请求 ID</span><code>{{ item.request_id || '—' }}</code></div><div><span>首次触发</span><time>{{ time(item.observed_at) }}</time></div></div>
           <p v-if="history?.loading">正在读取明细…</p><p v-if="history?.error" role="alert">{{ history.error }} <button @click="emit('historyRetry')">重试明细</button></p>
           <el-button v-if="history?.page?.next_cursor" :loading="history.loading" @click="emit('historyMore')">加载更多历史</el-button>

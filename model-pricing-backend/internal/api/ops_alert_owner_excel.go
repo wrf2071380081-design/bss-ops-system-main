@@ -20,12 +20,13 @@ import (
 const opsBindingSheet = "用户运营归属"
 const opsBindingMaxRows = 1000
 
-var opsBindingHeaders = []string{"平台标识", "平台UID", "运营员工ID", "运营姓名（核对）", "BSS客户ID（可选）", "客户名称（核对）", "版本号"}
+var opsBindingHeaders = []string{"平台标识", "平台UID", "运营员工ID", "运营姓名（核对）", "BSS客户ID（可选）", "客户名称（核对）", "版本号", "平台用户名"}
 
 type opsBindingImportRow struct {
 	Row      int      `json:"row_no"`
 	Platform string   `json:"platform_id"`
 	UID      string   `json:"external_user_id"`
+	Username *string  `json:"username,omitempty" gorm:"-"`
 	Staff    string   `json:"ops_staff_id"`
 	Owner    string   `json:"owner_name"`
 	Customer *string  `json:"customer_profile_id"`
@@ -86,18 +87,24 @@ func opsBindingWorkbook(database *gorm.DB, bindings []opsBindingImportRow) (*exc
 		if row.Customer != nil {
 			customer = *row.Customer
 		}
-		if err := write(opsBindingSheet, index+2, []string{row.Platform, row.UID, row.Staff, row.Owner, customer, row.Name, strconv.Itoa(row.Revision)}); err != nil {
+		uid, username := row.UID, ""
+		if value := opsBindingUsername(uid); value != nil {
+			uid, username = "", *value
+		} else if uid == "" && row.Username != nil {
+			username = *row.Username
+		}
+		if err := write(opsBindingSheet, index+2, []string{row.Platform, uid, row.Staff, row.Owner, customer, row.Name, strconv.Itoa(row.Revision), username}); err != nil {
 			return fail(err)
 		}
 	}
 	instructions := [][]string{
 		{"说明", "填写要求"},
-		{"必填项", "平台标识、平台UID、运营员工ID；客户ID可留空，以后补充"},
+		{"必填项", "平台标识、运营员工ID；推荐填写平台用户名，旧归属可填写平台UID；两者只填一项，客户ID可留空"},
 		{"标识格式", "所有ID保持文本格式，保留前导零；不要使用公式"},
 		{"新增", "版本号填0或留空；姓名用于核对，选填"},
 		{"修改", "先导出现有归属，保留版本号修改后导入；留空客户ID表示取消客户关联"},
 		{"导入", "仅支持.xlsx，每次最多1000条；先预览，校验全部通过后确认保存，不会部分导入"},
-		{"分派", "全部受影响UID对应同一在用运营才自动分派；不会覆盖已有负责人；缺失或不一致时待分派"},
+		{"分派", "用户名区分大小写，与旧UID分别匹配，不会自动互认；全部受影响用户对应同一在用运营才自动分派，不覆盖已有负责人"},
 		{"示例（非数据）", "platform-a / 000123 / 员工参考页中的员工ID / 可选客户ID / 版本0"},
 	}
 	for index, values := range instructions {
@@ -130,13 +137,13 @@ func opsBindingWorkbook(database *gorm.DB, bindings []opsBindingImportRow) (*exc
 		}
 	}
 	for _, sheet := range sheets {
-		if err := book.SetColStyle(sheet, "A:G", textStyle); err != nil {
+		if err := book.SetColStyle(sheet, "A:H", textStyle); err != nil {
 			return fail(err)
 		}
-		if err := book.SetCellStyle(sheet, "A1", "G1", headerStyle); err != nil {
+		if err := book.SetCellStyle(sheet, "A1", "H1", headerStyle); err != nil {
 			return fail(err)
 		}
-		if err := book.SetColWidth(sheet, "A", "G", 24); err != nil {
+		if err := book.SetColWidth(sheet, "A", "H", 24); err != nil {
 			return fail(err)
 		}
 	}
@@ -174,7 +181,12 @@ func (store *OpsAlertStore) bindingExport(c *gin.Context) {
 		query += " AND b.platform_id=?"
 		args = append(args, value)
 	}
-	if value := strings.TrimSpace(c.Query("external_user_id")); value != "" {
+	value, err := opsBindingQueryIdentity(c)
+	if err != nil {
+		opsError(c, err)
+		return
+	}
+	if value != "" {
 		query += " AND b.external_user_id=?"
 		args = append(args, value)
 	}
@@ -203,6 +215,7 @@ func opsParseBindingWorkbook(data []byte) ([]opsBindingImportRow, error) {
 	defer iterator.Close()
 	rows := []opsBindingImportRow{}
 	rowNo := 0
+	legacy := false
 	for iterator.Next() {
 		rowNo++
 		if rowNo > opsBindingMaxRows+1 {
@@ -218,7 +231,8 @@ func opsParseBindingWorkbook(data []byte) ([]opsBindingImportRow, error) {
 			values[index] = strings.TrimSpace(values[index])
 		}
 		if rowNo == 1 {
-			if strings.Join(values, "\t") != strings.Join(opsBindingHeaders, "\t") {
+			legacy = strings.Join(values[:7], "\t") == strings.Join(opsBindingHeaders[:7], "\t") && values[7] == ""
+			if !legacy && strings.Join(values, "\t") != strings.Join(opsBindingHeaders, "\t") {
 				return nil, apperr.New(10001, "Excel表头不匹配，请使用最新模板", 400)
 			}
 			continue
@@ -227,6 +241,19 @@ func opsParseBindingWorkbook(data []byte) ([]opsBindingImportRow, error) {
 			continue
 		}
 		row := opsBindingImportRow{Row: rowNo, Platform: values[0], UID: values[1], Staff: values[2], Owner: values[3], Name: values[5], Errors: []string{}}
+		if !legacy && values[7] != "" {
+			row.Username = &values[7]
+		}
+		if row.UID != "" && row.Username != nil {
+			row.Errors = append(row.Errors, "平台UID和平台用户名只填一项")
+		}
+		identity, identityErr := opsBindingIdentity(row.UID, row.Username)
+		if identityErr != nil {
+			row.Errors = append(row.Errors, "平台UID或平台用户名必填且不能包含控制字符")
+		} else {
+			row.UID = identity
+			row.Username = opsBindingUsername(identity)
+		}
 		if values[4] != "" {
 			row.Customer = &values[4]
 		}
@@ -247,12 +274,16 @@ func opsParseBindingWorkbook(data []byte) ([]opsBindingImportRow, error) {
 				break
 			}
 		}
-		uidType, err := book.GetCellType(opsBindingSheet, "B"+strconv.Itoa(rowNo))
+		identityColumn := "B"
+		if values[1] == "" && !legacy {
+			identityColumn = "H"
+		}
+		uidType, err := book.GetCellType(opsBindingSheet, identityColumn+strconv.Itoa(rowNo))
 		if err != nil {
 			return nil, err
 		}
 		if uidType != excelize.CellTypeSharedString && uidType != excelize.CellTypeInlineString {
-			row.Errors = append(row.Errors, "平台UID必须为文本格式，避免前导零或长数字丢失")
+			row.Errors = append(row.Errors, "平台UID或用户名必须为文本格式，避免前导零或长数字丢失")
 		}
 		rows = append(rows, row)
 	}
@@ -275,8 +306,12 @@ func opsValidateBindingRows(database *gorm.DB, rows []opsBindingImportRow) (opsB
 		if row.Errors == nil {
 			row.Errors = []string{}
 		}
-		if row.Platform == "" || row.UID == "" {
-			row.Errors = append(row.Errors, "平台标识和平台UID必填")
+		identity, identityErr := opsBindingIdentity(row.UID, row.Username)
+		if row.Platform == "" || identityErr != nil {
+			row.Errors = append(row.Errors, "平台标识和平台UID或用户名必填且有效")
+		} else {
+			row.UID = identity
+			row.Username = opsBindingUsername(identity)
 		}
 		key := row.Platform + "\x00" + row.UID
 		if prior, exists := keys[key]; exists {

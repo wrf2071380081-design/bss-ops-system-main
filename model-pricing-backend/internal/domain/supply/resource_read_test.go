@@ -72,6 +72,11 @@ func TestResourceSnapshotRequiresOwnCurrentEvidenceAndConfiguration(t *testing.T
 	if err != nil || !snapshot.QuoteReadiness.Eligible || snapshot.Coefficient != "0.6800" || snapshot.Test.CacheStats.HitPercent != "60.00" {
 		t.Fatalf("valid resource rejected: %+v %v", snapshot, err)
 	}
+	unverified := resourceRecord(t, "31", "21", "11", "CN", "0.68")
+	unverified.Model.VerifyStatus = "UNVERIFIED"
+	if view, err := BuildResourceSnapshot(unverified); err != nil || !view.QuoteReadiness.Eligible || len(view.QuoteReadiness.BlockedReasons) != 0 || len(view.QuoteReadiness.Warnings) != 1 || view.QuoteReadiness.Warnings[0] != "MODEL_NOT_READY" {
+		t.Fatalf("unverified model should warn without blocking: %+v %v", view, err)
+	}
 	// 压力未通过只作为事实保留，不再拦「能不能报价/接入」：
 	// 压测平台对 stress 不返回 verdict，pressure_passed 恒为 false。
 	pressureOnly := resourceRecord(t, "31", "21", "11", "CN", "0.68")

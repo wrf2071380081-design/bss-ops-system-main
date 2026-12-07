@@ -178,9 +178,15 @@ func TestResourceOnlineRechecksModelConfigAndOwnEvidence(t *testing.T) {
 			cmd := stateCommand()
 			cmd.Action = "ONLINE"
 			r, err := NewResourceStateService(f, nil).Change(context.Background(), stateMeta(), cmd)
-			if kind == "ready" {
-				if err != nil || r.State != "ADMITTED" || r.Revision != 3 || len(f.effects) != 1 || f.effects[0].EventType != "RESOURCE_ONLINED" {
+			if kind == "ready" || kind == "model" {
+				if err != nil || r == nil || r.State != "ADMITTED" || r.Revision != 3 || len(f.effects) != 1 || f.effects[0].EventType != "RESOURCE_ONLINED" {
 					t.Fatalf("failed ready online %+v %v", f, err)
+				}
+				if kind == "model" {
+					snapshot, snapshotErr := BuildResourceSnapshot(&f.record)
+					if snapshotErr != nil || !snapshot.QuoteReadiness.Eligible || len(snapshot.QuoteReadiness.Warnings) != 1 || snapshot.QuoteReadiness.Warnings[0] != "MODEL_NOT_READY" {
+						t.Fatalf("model readiness must remain a warning: %+v %v", snapshot, snapshotErr)
+					}
 				}
 			} else if err == nil || r != nil || f.record.Resource.State != "OFFLINE" || len(f.effects) != 0 {
 				t.Fatalf("ignored blocker %s %+v %v", kind, f, err)

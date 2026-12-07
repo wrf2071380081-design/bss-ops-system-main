@@ -2,9 +2,55 @@ package api
 
 import (
 	"encoding/json"
+	"strings"
+	"unicode"
 
+	"github.com/gin-gonic/gin"
 	"gorm.io/gorm"
+	"model_bss/pkg/apperr"
 )
+
+const opsBindingUsernameSQL = "CASE WHEN b.external_user_id LIKE 'username:%' THEN substring(b.external_user_id from 10) ELSE NULL END"
+
+func opsBindingIdentity(uid string, username *string) (string, error) {
+	uid = strings.TrimSpace(uid)
+	if username != nil {
+		value := strings.TrimSpace(*username)
+		if value == "" || strings.ContainsFunc(value, unicode.IsControl) {
+			return "", apperr.ErrInvalidParams
+		}
+		if uid == "" {
+			uid = "username:" + value
+		}
+	}
+	if uid == "" || uid == "username:" || strings.ContainsFunc(uid, unicode.IsControl) {
+		return "", apperr.ErrInvalidParams
+	}
+	return uid, nil
+}
+
+func opsBindingUsername(uid string) *string {
+	if !strings.HasPrefix(uid, "username:") {
+		return nil
+	}
+	value := strings.TrimPrefix(uid, "username:")
+	return &value
+}
+
+func opsBindingQueryIdentity(c *gin.Context) (string, error) {
+	uid := c.Query("external_user_id")
+	if values, exists := c.Request.URL.Query()["username"]; exists {
+		username := ""
+		if len(values) > 0 {
+			username = values[0]
+		}
+		return opsBindingIdentity(uid, &username)
+	}
+	if uid == "" {
+		return "", nil
+	}
+	return opsBindingIdentity(uid, nil)
+}
 
 type opsCustomerOption struct {
 	ID   string `json:"customer_profile_id"`

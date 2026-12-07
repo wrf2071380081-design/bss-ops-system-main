@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import type { AlertPage, AlertWindow, BoardAlert, AlertKind } from '../../../domain/alertBoard';
-import { errorRate, stateNames } from '../../../domain/alertBoard';
+import { alertModelLabel, errorRate, stateNames } from '../../../domain/alertBoard';
 
 defineProps<{
   rows: BoardAlert[]; kind: AlertKind; sort: string; ascending: boolean; busy: string;
@@ -53,7 +53,7 @@ function statusChange(event: Event, row: BoardAlert) {
             <td class="expand-cell"><button :aria-label="`${expanded.has(row.id) ? '收起' : '展开'} ${row.id} 历史`" :aria-expanded="expanded.has(row.id)" @click.stop="emit('expand', row)">{{ expanded.has(row.id) ? '▾' : '▸' }}</button></td>
             <td><span class="lamp" :class="row.status === 'RESOLVED' ? 'lamp-resolved' : row.severity === 'HIGH' ? 'lamp-high' : 'lamp-low'"></span><span class="severity-text">{{ row.severity === 'HIGH' ? '高' : '低' }}</span><span v-if="row.status === 'RESOLVED'" class="resolved-label">已办结</span></td>
             <td v-if="kind === 'CUSTOMER_SURGE'"><b>{{ row.users.join('、') }}</b><small class="uid">ID {{ row.uid || '—' }}</small></td>
-            <td>{{ row.platform }}</td><td>{{ row.channel }}</td><td><span class="model">{{ row.model }}</span></td>
+            <td>{{ row.platform }}</td><td>{{ row.channel }}</td><td><span class="model">{{ alertModelLabel(row) }}</span></td>
             <td v-if="kind === 'CHANNEL_ERROR'"><span class="tag">{{ row.error_type }}</span></td><td>最近 {{ row.window_seconds / 60 }} 分钟</td>
             <template v-if="kind === 'CHANNEL_ERROR'">
               <td class="num">{{ number(row.latest.total) }}</td><td class="num errors">{{ number(row.latest.errors) }}</td>

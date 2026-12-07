@@ -43,7 +43,7 @@ def fingerprint():
     return {table: query(main, "SELECT count(*)::text||':'||md5(coalesce(jsonb_agg(to_jsonb(t) ORDER BY to_jsonb(t)::text)::text,'[]')) FROM " + table + ' t').decode() for table in tables}
 
 before = fingerprint()
-assert query(main, 'SELECT version::text||dirty::text FROM schema_migrations') in [b'91false', b'92false', b'93false']
+assert query(main, 'SELECT version::text||dirty::text FROM schema_migrations') in [b'91false', b'92false', b'93false', b'99false']
 token = secrets.token_urlsafe(48)
 source = 'isolated-e2e-monitor'
 configuration = {
@@ -67,10 +67,10 @@ try:
     created_database = True
     run(['docker', 'exec', '-i', 'model_bss_pg', 'pg_restore', '-U', user, '-d', database], snapshot)
     if query(database, 'SELECT version FROM schema_migrations') == b'91':
-        migration = (repo / 'model-pricing-backend/migrations/000092_ops_alert_source_incident.up.sql').read_text(encoding='utf-8')
+        migration = (repo / 'model-pricing-backend/migrations/000098_ops_alert_source_incident.up.sql').read_text(encoding='utf-8')
         run(sql + [database, '-c', 'BEGIN;' + migration + 'UPDATE schema_migrations SET version=92;COMMIT;'])
     if query(database, 'SELECT version FROM schema_migrations') == b'92':
-        migration = (repo / 'model-pricing-backend/migrations/000093_ops_alert_source_groups.up.sql').read_text(encoding='utf-8')
+        migration = (repo / 'model-pricing-backend/migrations/000099_ops_alert_source_groups.up.sql').read_text(encoding='utf-8')
         run(sql + [database, '-c', 'BEGIN;' + migration + 'UPDATE schema_migrations SET version=93;COMMIT;'])
     run(sql + [database, '-c', 'TRUNCATE ops_alert_receipt,ops_alert_timeline,ops_alert_observation,ops_alert_incident,ops_alert_group,ops_owner_binding RESTART IDENTITY CASCADE'])
     config_file.write_text(json.dumps(configuration), encoding='utf-8')

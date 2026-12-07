@@ -22,10 +22,11 @@ type opsWindowUser struct {
 	Name string `json:"username"`
 }
 type opsWindowMetrics struct {
-	Total  *int64   `json:"total_requests"`
-	Errors *int64   `json:"error_requests"`
-	RPM    *float64 `json:"rpm"`
-	TPM    *float64 `json:"tpm"`
+	Total     *int64   `json:"total_requests"`
+	Errors    *int64   `json:"error_requests"`
+	RPM       *float64 `json:"rpm"`
+	TPM       *float64 `json:"tpm"`
+	Threshold *float64 `json:"threshold_percent,omitempty"`
 }
 type opsWindowThresholds struct {
 	Error *float64 `json:"error_rate_percent"`
@@ -48,6 +49,7 @@ type opsWindowInput struct {
 	SupplierName     string              `json:"supplier_name,omitempty"`
 	ModelID          string              `json:"model_id"`
 	ModelName        string              `json:"model_name"`
+	ModelNames       []string            `json:"model_names,omitempty"`
 	ErrorTypeCode    string              `json:"error_type_code"`
 	ErrorTypeName    string              `json:"error_type_name"`
 	WindowType       string              `json:"window_type"`
@@ -63,6 +65,41 @@ type opsWindowInput struct {
 	RequestID        string              `json:"request_id"`
 	Preview          string              `json:"error_preview"`
 	IncidentID       string              `json:"incident_id,omitempty"`
+}
+
+func (input *opsWindowInput) UnmarshalJSON(body []byte) error {
+	type windowAlias opsWindowInput
+	var decoded struct {
+		*windowAlias
+		Models json.RawMessage `json:"model_name"`
+	}
+	*input = opsWindowInput{}
+	decoded.windowAlias = (*windowAlias)(input)
+	if err := json.Unmarshal(body, &decoded); err != nil {
+		return err
+	}
+	input.ModelNames = nil
+	if len(decoded.Models) == 0 {
+		return nil
+	}
+	if decoded.Models[0] == '[' {
+		var models []json.RawMessage
+		if err := json.Unmarshal(decoded.Models, &models); err != nil {
+			return err
+		}
+		for _, model := range models {
+			if len(model) == 0 || model[0] != '"' {
+				return apperr.ErrInvalidParams
+			}
+			var name string
+			if err := json.Unmarshal(model, &name); err != nil {
+				return err
+			}
+			input.ModelNames = append(input.ModelNames, name)
+		}
+		return nil
+	}
+	return json.Unmarshal(decoded.Models, &input.ModelName)
 }
 
 func opsHash(value any) string {
@@ -81,7 +118,11 @@ func (input opsWindowInput) groupDefinition() any {
 		users = append(users, id)
 	}
 	sort.Strings(users)
-	return []any{input.Kind, input.Severity, input.PlatformID, input.ChannelID, input.ModelID, input.ErrorTypeCode, input.WindowType, input.WindowSeconds, users}
+	var model any = input.ModelID
+	if len(input.ModelNames) > 1 {
+		model = input.ModelNames
+	}
+	return []any{input.Kind, input.Severity, input.PlatformID, input.ChannelID, model, input.ErrorTypeCode, input.WindowType, input.WindowSeconds, users}
 }
 func (input opsWindowInput) groupKey() string { return opsHash(input.groupDefinition()) }
 func (input *opsWindowInput) normalize() error {
@@ -95,8 +136,30 @@ func (input *opsWindowInput) normalize() error {
 		input.Revision = 1
 	}
 	if input.Signal == "ALERT" && input.Kind == "CHANNEL_ERROR" {
+		if len(input.ModelNames) > 0 {
+			models := make(map[string]bool)
+			for _, value := range input.ModelNames {
+				name := strings.TrimSpace(value)
+				if name == "" {
+					return apperr.ErrInvalidParams
+				}
+				models[name] = true
+			}
+			input.ModelNames = make([]string, 0, len(models))
+			for name := range models {
+				input.ModelNames = append(input.ModelNames, name)
+			}
+			sort.Strings(input.ModelNames)
+			input.ModelName = strings.Join(input.ModelNames, "、")
+			if len(input.ModelNames) == 1 {
+				input.ModelNames = nil
+			}
+		}
 		if input.ModelID == "" {
 			input.ModelID = input.ModelName
+			if len(input.ModelNames) > 1 {
+				input.ModelID = "models:" + opsHash(input.ModelNames)
+			}
 		}
 		if input.ErrorTypeCode == "" {
 			input.ErrorTypeCode = input.ErrorTypeName
@@ -127,6 +190,13 @@ func (input *opsWindowInput) normalize() error {
 	if input.Signal != "ALERT" || input.IncidentID != "" || (input.Kind != "CHANNEL_ERROR" && input.Kind != "CUSTOMER_SURGE") || (input.Severity != "HIGH" && input.Severity != "LOW" && !(input.Kind == "CHANNEL_ERROR" && input.Severity == "MEDIUM")) || (input.WindowType != "ROLLING" && input.WindowType != "FIXED") {
 		return apperr.ErrInvalidParams
 	}
+	if input.Metrics.Threshold != nil {
+		if input.Thresholds.Error != nil && *input.Thresholds.Error != *input.Metrics.Threshold {
+			return apperr.ErrInvalidParams
+		}
+		input.Thresholds.Error = input.Metrics.Threshold
+		input.Metrics.Threshold = nil
+	}
 	if input.PlatformID == "" || input.PlatformName == "" || input.ChannelID == "" || input.ChannelName == "" || input.ModelID == "" || input.ModelName == "" || len(input.Users) == 0 {
 		return apperr.ErrInvalidParams
 	}
@@ -151,7 +221,12 @@ func (input *opsWindowInput) normalize() error {
 	users := map[string]string{}
 	for _, user := range input.Users {
 		if user.ID == "" {
-			return apperr.ErrInvalidParams
+			user.Name = strings.TrimSpace(user.Name)
+			identity, err := opsBindingIdentity("", &user.Name)
+			if err != nil {
+				return err
+			}
+			user.ID = identity
 		}
 		if name, ok := users[user.ID]; ok && name != user.Name {
 			return apperr.ErrInvalidParams
@@ -228,8 +303,11 @@ func opsSnapshot(input opsWindowInput) string {
 		uid = input.Users[0].ID
 	}
 	snapshot := map[string]any{"channel": input.ChannelName, "model": input.ModelName, "error_type": input.ErrorTypeName, "window_seconds": input.WindowSeconds, "users": users, "uid": uid, "platform_id": input.PlatformID, "channel_id": input.ChannelID, "model_id": input.ModelID, "affected_users": input.Users, "window_type": input.WindowType, "error_threshold": input.Thresholds.Error, "rpm_threshold": input.Thresholds.RPM, "tpm_threshold": input.Thresholds.TPM}
-	if input.SupplierName != "" {
-		snapshot["supplier_name"] = input.SupplierName
+	if supplier := opsSupplierName(input.SupplierName, input.ChannelName); supplier != "" {
+		snapshot["supplier_name"] = supplier
+	}
+	if len(input.ModelNames) > 1 {
+		snapshot["models"] = input.ModelNames
 	}
 	body, _ := json.Marshal(snapshot)
 	return string(body)

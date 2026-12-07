@@ -4,9 +4,9 @@ import type { AlertPage, AlertWindow, BoardAlert, BoardQuery, BoardResult } from
 export const alertBoardApi = {
   receipts: (params: { source_id: string; source_event_id: string; incident_id: string; outcome: string; cursor: string; size: number }) => apiRequest<AlertPage<AlertReceipt>>({ url: '/internal/ops-alert-receipts', params }),
   owners: () => apiRequest<{ list: { staff_id: string; name: string }[]; customers?: { customer_profile_id: string; name: string }[] }>({ url: '/internal/ops-alert-owner-options' }),
-  bindings: (params: { platform_id: string; external_user_id: string; cursor: string; size: number }) => apiRequest<AlertPage<OwnerBinding>>({ url: '/internal/ops-owner-bindings', params }),
+  bindings: (params: { platform_id: string; external_user_id?: string; username?: string; cursor: string; size: number }) => apiRequest<AlertPage<OwnerBinding>>({ url: '/internal/ops-owner-bindings', params }),
   saveBinding: (data: OwnerBindingInput) => apiRequest<OwnerBinding>({ url: '/internal/ops-owner-bindings', method: 'POST', data, idempotency: { scope: 'ops-owner-binding', payload: data } }),
-  bindingWorkbook: (exporting: boolean, params: { platform_id: string; external_user_id: string }) => apiFileRequest({ url: `/internal/ops-owner-bindings/${exporting ? 'export' : 'template'}`, params: exporting ? params : undefined }),
+  bindingWorkbook: (exporting: boolean, params: { platform_id: string; external_user_id?: string; username?: string }) => apiFileRequest({ url: `/internal/ops-owner-bindings/${exporting ? 'export' : 'template'}`, params: exporting ? params : undefined }),
   previewBindings: (file: File) => {
     const data = new FormData();
     data.append('file', file);
@@ -40,8 +40,8 @@ export const alertBoardApi = {
       idempotency: { scope: `ops-alert:${row.id}:${action}`, payload: data } });
   },
 };
-export interface OwnerBindingInput { platform_id: string; external_user_id: string; ops_staff_id: string; customer_profile_id: string | null; expected_revision: number }
+export interface OwnerBindingInput { platform_id: string; external_user_id?: string; username?: string; ops_staff_id: string; customer_profile_id: string | null; expected_revision: number }
 export interface AlertReceipt { source_id: string; source_event_id: string; received_at: string; outcome: string; incident_id: string | null; observation_id: string | null }
-export interface OwnerBinding { id: string; platform_id: string; external_user_id: string; ops_staff_id: string; customer_profile_id: string | null; revision: number; owner_name?: string; customer_name?: string }
+export interface OwnerBinding { id: string; platform_id: string; external_user_id: string; username?: string | null; ops_staff_id: string; customer_profile_id: string | null; revision: number; owner_name?: string; customer_name?: string }
 export interface BindingImportRow extends OwnerBindingInput { row_no: number; owner_name: string; customer_name: string; action: 'CREATE' | 'UPDATE' | 'UNCHANGED' | ''; errors: string[] }
 export interface BindingPreview { rows: BindingImportRow[]; total: number; valid_count: number; error_count: number; create_count: number; update_count: number; unchanged_count: number; applied: boolean }
