@@ -50,8 +50,13 @@ func RecordNativeApproval(ctx context.Context, tx *sql.Tx, state *ResourceStateS
 		return err
 	}
 	// 只处理审批通过的行：原型里没勾「决定」的行不进入技术接入，也就不建资源。
-	// 用 <> 'REJECTED' 而不是 = 'APPROVED'，兼容 000054 之前的历史行（默认 PENDING）。
-	rows, err := tx.QueryContext(ctx, `SELECT id::text,standard_model_id::text,supplier_model_name,coefficient::text,coalesce(test_fingerprint,''),coalesce(resource_id::text,'') FROM `+state.table("submission_row")+` WHERE submission_id=$1 AND decision <> 'REJECTED' ORDER BY id FOR UPDATE`, submissionID)
+	//
+	// 2026-12-07 收紧：从 `decision <> 'REJECTED'` 改成 `decision = 'APPROVED'`。
+	// 原来那条把「默认值 PENDING」也算通过——只要有一条路径写了 row 却没写 decision
+	// （历史数据、或将来新增的写入方），"没做决定"就会变成"自动通过"，
+	// 与文档「逐资源决定、部分通过只生成获批事项」正好相反。
+	// 现在 approve 会对**每一行**写 APPROVED/REJECTED，所以这里用等值不会漏行。
+	rows, err := tx.QueryContext(ctx, `SELECT id::text,standard_model_id::text,supplier_model_name,coefficient::text,coalesce(test_fingerprint,''),coalesce(resource_id::text,'') FROM `+state.table("submission_row")+` WHERE submission_id=$1 AND decision = 'APPROVED' ORDER BY id FOR UPDATE`, submissionID)
 	if err != nil {
 		return err
 	}

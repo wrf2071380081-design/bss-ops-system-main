@@ -686,8 +686,19 @@ func (r *SupplyChainRuntime) approve(ctx context.Context, submissionID, expected
 		if approved[id] {
 			decision = "APPROVED"
 		}
-		if _, err := tx.ExecContext(ctx, `UPDATE public.submission_row
+		// 2026-12-07：被拒的行连 row_status 一起置 REJECTED。
+		// 原因：`deriveSubmissionResult` 是按 row_status（ADMITTED/REJECTED）推导结果的，
+		// 只写 decision 会让被拒行永远停在 PENDING → 结果被推成「通过」，PARTIAL 成了死分支。
+		// 通过的行保持原状（PENDING → 后续 CONFIGURED → ADMITTED）。
+		if approved[id] {
+			if _, err := tx.ExecContext(ctx, `UPDATE public.submission_row
 SET decision=$1, decided_at=now(), decided_by=$2 WHERE id=$3`, decision, actorID, id); err != nil {
+				return err
+			}
+			continue
+		}
+		if _, err := tx.ExecContext(ctx, `UPDATE public.submission_row
+SET decision=$1, decided_at=now(), decided_by=$2, row_status='REJECTED' WHERE id=$3`, decision, actorID, id); err != nil {
 			return err
 		}
 	}
