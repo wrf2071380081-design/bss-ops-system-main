@@ -31,6 +31,7 @@ import { modelTypeLabels } from "../../../api/standardModels.contract";
 import { ApiError } from "../../../domain/common";
 import { formatDateTime } from "../../../domain/date";
 import { formatSupplierTaxRate } from "../../../domain/supplierTax";
+import { SERVICE_SPEC, serviceBlockReason } from "../../../domain/customerLinkService";
 import { PERMISSIONS } from "../../../domain/permissions";
 import { usePermissionStore } from "../../../stores/permission";
 import { useSessionStore } from "../../../stores/session";
@@ -378,10 +379,22 @@ type BatchServiceKind = "disable" | "restore";
  * 顺序不能省：ACTIVE --DISABLE_REQUEST--> DISABLE_PENDING --DISABLE_CONFIRM--> DISABLED，
  * 恢复同理。已经停在「待确认」的绑定直接做第二步就行，所以第二段的判据仍用 from。
  */
-const BATCH_SERVICE_SPEC: Record<BatchServiceKind, { first: string; second: string; from: string[]; label: string }> = {
-  disable: { first: "DISABLE_REQUEST", second: "DISABLE_CONFIRM", from: ["ACTIVE", "DISABLE_PENDING"], label: "禁用" },
-  restore: { first: "RESTORE_REQUEST", second: "RESTORE_CONFIRM", from: ["DISABLED", "RESTORE_PENDING"], label: "启用" },
-};
+// 规格表落在 domain/customerLinkService（纯函数 + 单测守护），这里只做别名。
+// 文案对齐原型 v0.2.3：停用 / 恢复（不要写成"禁用/启用"）。
+const BATCH_SERVICE_SPEC = SERVICE_SPEC;
+
+/**
+ * 恢复模型还要多看一条：上游资源必须当前可用。
+ *
+ * 原型是 `c4ServiceReason` 里判 `opAvailable(r)`——供应商把资源下架后不该给"恢复"入口，
+ * 否则点下去客户看到"恢复成功"，实际调用的还是已下架来源。
+ * 后端状态机会把这种情况推进 SUPPLY_OFFLINE_PENDING（那时 state 已经不是 DISABLED），
+ * 但事件到达前存在窗口期，所以按 resource_state 再挡一层。
+ */
+function linkServiceable(link: CustomerLinkDetailDTO, kind: BatchServiceKind) {
+  // 「恢复」才需要上游可用；停用只要状态允许就放行（与原型一致）。
+  return kind === "restore" ? serviceBlockReason(link, "restore") === "" : true;
+}
 
 interface BatchServiceItem { model: string; state: string; link: CustomerLinkDetailDTO; }
 interface BatchResult { model: string; result: string; detail: string; }
@@ -410,12 +423,13 @@ function openBatchService(kind: BatchServiceKind) {
     const name = row.model_name || `标准模型 #${row.standard_model_id}`;
     // 待配置行没有来源，禁用/启用对它没有意义；跳过并在弹窗里说明。
     const links = row.links.filter(link => spec.from.includes(link.state)
+      && linkServiceable(link, kind)
       && (link.available_actions.includes(spec.first) || link.available_actions.includes(spec.second)));
     if (!links.length) { skipped.push(name); continue; }
     for (const link of links) items.push({ model: name, state: link.state_label, link });
   }
   if (!items.length) {
-    ElMessage.warning(`所选模型当前没有可${spec.label}的来源（只有「服务中」可禁用、「已禁用」可启用）`);
+    ElMessage.warning(`所选模型当前没有可${spec.label}的来源（只有「已接入」可停用、「已禁用」且上游可用时可恢复）`);
     return;
   }
   batchServiceKind.value = kind;
@@ -522,10 +536,11 @@ async function prepareConfigAccess() {
   openComplete(config);
 }
 
-/** 某行是否有可执行的服务动作（禁用/启用），判据与批量完全一致。 */
+/** 某行是否有可执行的服务动作（停用/恢复），判据与批量完全一致。 */
 function rowHasServiceState(row: CustomerModelServiceRow, kind: BatchServiceKind) {
   const spec = BATCH_SERVICE_SPEC[kind];
   return row.links.some(link => spec.from.includes(link.state)
+    && linkServiceable(link, kind)
     && (link.available_actions.includes(spec.first) || link.available_actions.includes(spec.second)));
 }
 const canDisableRow = (row: CustomerModelServiceRow) => canEdit.value && rowHasServiceState(row, "disable");
@@ -1338,9 +1353,13 @@ function backToList() {
               <el-button v-if="row.pending_config" link type="primary" @click="prepareConfigAccessFromRow(row)">确认开通</el-button>
               <!-- 取消办理：只给「已确认开通、还没真正开通」的行（PENDING）。已开通要走停用/下架。 -->
               <el-button v-if="canEdit && row.onboarding_status === 'PENDING'" link type="danger" @click="openCancelModel(row)">取消办理</el-button>
-              <!-- 停用/恢复是「客户模型服务」的能力（01 §21），原型接入模型页不提供该动作；
-                   之前放在这里与「取消办理」混为一谈，已移除。 -->
-              <span v-if="!row.pending_config && row.onboarding_status !== 'PENDING'" class="hint">展开查看来源</span>
+              <!-- 停用 / 恢复模型：原型 v0.2.3 就在这一列（b7Form）。
+                   显示条件严格照原型：已接入 → 停用模型；已禁用且上游资源可用 → 恢复模型；
+                   待开通 / 已取消 / 来源已下架待处理 都不给入口。
+                   087ae5f 曾以"不属于接入办理"为由移除，用户要求按原型恢复。 -->
+              <el-button v-if="canDisableRow(row)" link type="danger" @click="openRowService(row, 'disable')">停用模型</el-button>
+              <el-button v-if="canRestoreRow(row)" link type="primary" @click="openRowService(row, 'restore')">恢复模型</el-button>
+              <span v-if="!row.pending_config && row.onboarding_status !== 'PENDING' && !canDisableRow(row) && !canRestoreRow(row)" class="hint">展开查看来源</span>
             </template>
           </template>
         </el-table-column>

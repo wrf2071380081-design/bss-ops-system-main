@@ -62,6 +62,7 @@ func resourceLinkErrToAppErr(err error) apperr.Error {
 		errors.Is(err, customer.ErrLinkModelRequired),
 		errors.Is(err, customer.ErrLinkResourceRequired),
 		errors.Is(err, customer.ErrLinkRevisionRequired),
+		errors.Is(err, customer.ErrLinkReasonRequired),
 		errors.Is(err, customer.ErrLinkQuoteInvalid),
 		errors.Is(err, customer.ErrLinkCustomerIDOutOfRange):
 		return apperr.New(apperr.ErrInvalidParams.Code, err.Error(), apperr.ErrInvalidParams.Status) // 400

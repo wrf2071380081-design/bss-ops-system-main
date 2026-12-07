@@ -122,6 +122,11 @@ func (s *ResourceLinkService) Act(ctx context.Context, in LinkActionInput, opera
 	if in.ExpectedRevision <= 0 {
 		return nil, ErrLinkRevisionRequired
 	}
+	// 停用/恢复/确认停用会直接改变客户能不能用这个模型，原因必须留痕
+	// （服务端兜底，前端那层只是提前提示）。
+	if strings.TrimSpace(in.Reason) == "" {
+		return nil, ErrLinkReasonRequired
+	}
 	current, err := s.store.GetLink(ctx, in.ID)
 	if err != nil {
 		return nil, err
