@@ -43,9 +43,12 @@ try {
   const detail = id => request(`internal/ops-alerts/${id}`);
   const board = () => request('internal/alert-board?kind=CHANNEL_ERROR');
   async function login() {
-    await page.locator('#login-account').fill('smoke_admin');
-    await page.locator('#login-password').fill('Test@1234');
-    await page.getByRole('button', { name: '登录', exact: true }).click();
+    await page.locator('#login-account, .board-tools-button').first().waitFor();
+    if (await page.locator('#login-account').isVisible()) {
+      await page.locator('#login-account').fill('smoke_admin');
+      await page.locator('#login-password').fill('Test@1234');
+      await page.getByRole('button', { name: '登录', exact: true }).click();
+    }
     await page.getByRole('button', { name: '看板工具', exact: true }).waitFor();
     employeeToken = await page.evaluate(() => document.querySelector('#app').__vue_app__.config.globalProperties.$pinia._s.get('session').token);
     assert.ok(employeeToken);

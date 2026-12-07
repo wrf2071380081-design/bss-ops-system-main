@@ -217,3 +217,32 @@ func TestGenerateResourceQuoteSameRegionPasses(t *testing.T) {
 		t.Fatalf("同区域应放行，err=%v", err)
 	}
 }
+
+func TestPreviewResourceQuoteNeverCreatesDraft(t *testing.T) {
+	store := resourceStoreFixture()
+	svc := NewService(store, nil).WithResourceQuoteStore(store)
+	input := GenerateResourceQuoteInput{CustomerID: 3, Items: []ResourceQuoteItemInput{{ResourceID: 16, PriceItemKey: "image_generation", UnitPrice: "0.03", Coefficient: "0.75"}}}
+	lines, err := svc.PreviewResourceQuote(context.Background(), input, OwnerScope{DataScope: "ALL"})
+	if err != nil || len(lines) != 1 || !lines[0].RequiresSpecialPrice || len(store.lastGenInput.Items) != 0 {
+		t.Fatalf("preview=%v err=%v stored=%v", lines, err, store.lastGenInput)
+	}
+}
+
+func TestCustomerQuoteCandidatesRequiresCustomerScopeAndRegion(t *testing.T) {
+	store := resourceStoreFixture()
+	svc := NewService(store, nil).WithResourceQuoteStore(store)
+	ctx := context.Background()
+	scope := OwnerScope{DataScope: "ALL"}
+	store.scopeInScope = false
+	if _, err := svc.CustomerQuoteCandidates(ctx, 3, scope, "", 1, 20); !errors.Is(err, ErrCustomerOutOfScope) {
+		t.Fatalf("scope: %v", err)
+	}
+	store.scopeInScope = true
+	if _, err := svc.CustomerQuoteCandidates(ctx, 3, scope, "", 1, 20); !errors.Is(err, ErrResourceRegionMismatch) {
+		t.Fatalf("region: %v", err)
+	}
+	store.customerRegion = "CN"
+	if _, err := svc.CustomerQuoteCandidates(ctx, 3, scope, "", 1, 20); err != nil {
+		t.Fatal(err)
+	}
+}

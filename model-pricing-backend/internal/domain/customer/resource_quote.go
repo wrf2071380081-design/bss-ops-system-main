@@ -112,6 +112,8 @@ type ResourceQuoteStore interface {
 
 // ResourceQuoteItem 是资源口径明细的成本口径快照。
 type ResourceQuoteItem struct {
+	UnitCode     string
+	UnitQuantity string
 	ResourceID   int64  `json:"resource_id"`
 	PriceItemKey string `json:"price_item_key"`
 	Amount       string `json:"amount"`      // 官方价
@@ -191,7 +193,47 @@ func (e *ResourceQuoteFloorError) Unwrap() error { return ErrBelowFloor }
 // 与 SKU 口径的关系：两者并存，不是替换。APPLY/CLONE/TEMP 仍是 SKU 口径，
 // RESOURCE 是新增的第四条路径，用于「按供应资源出单」。
 func (s *Service) GenerateResourceQuote(ctx context.Context, in GenerateResourceQuoteInput, scope OwnerScope, operatorID int64, requestID string) (*GeneratedQuote, error) {
-	if s == nil || s.store == nil {
+	prepared, err := s.prepareResourceQuote(ctx, in, scope)
+	if err != nil {
+		return nil, err
+	}
+	if len(prepared.violations) > 0 {
+		return nil, &ResourceQuoteFloorError{Violations: prepared.violations}
+	}
+	res, err := s.store.GenerateQuoteTx(ctx, prepared.tx, operatorID, requestID)
+	if err != nil {
+		return nil, fmt.Errorf("generate quote tx: %w", err)
+	}
+	return res, nil
+}
+
+type QuotePreviewLine struct {
+	UnitCode             string `json:"unit_code"`
+	UnitQuantity         string `json:"unit_quantity"`
+	ResourceID           int64  `json:"resource_id"`
+	PriceItemKey         string `json:"price_item_key"`
+	ModelName            string `json:"model_name"`
+	Currency             string `json:"currency"`
+	UnitPrice            string `json:"unit_price"`
+	RequiresSpecialPrice bool   `json:"requires_special_price"`
+}
+
+type preparedResourceQuote struct {
+	tx         GenerateQuoteTxInput
+	lines      []QuotePreviewLine
+	violations []ResourceFloorViolation
+}
+
+func (s *Service) PreviewResourceQuote(ctx context.Context, in GenerateResourceQuoteInput, scope OwnerScope) ([]QuotePreviewLine, error) {
+	prepared, err := s.prepareResourceQuote(ctx, in, scope)
+	if err != nil {
+		return nil, err
+	}
+	return prepared.lines, nil
+}
+
+func (s *Service) prepareResourceQuote(ctx context.Context, in GenerateResourceQuoteInput, scope OwnerScope) (*preparedResourceQuote, error) {
+	if s == nil || s.store == nil || s.resources == nil {
 		return nil, ErrResourceStoreUnavailable
 	}
 	if len(in.Items) == 0 {
@@ -246,6 +288,7 @@ func (s *Service) GenerateResourceQuote(ctx context.Context, in GenerateResource
 
 	rows := make([]GenerateQuoteItemRow, 0, len(refs))
 	violations := make([]ResourceFloorViolation, 0)
+	lines := make([]QuotePreviewLine, 0, len(refs))
 	for _, it := range refs {
 		base, ok := bases[resourceQuoteKey(it.ResourceID, it.PriceItemKey)]
 		if !ok {
@@ -288,28 +331,21 @@ func (s *Service) GenerateResourceQuote(ctx context.Context, in GenerateResource
 				UnitPrice: unitPrice.StringFixed(8), FloorPrice: floor.StringFixed(8),
 			})
 		}
+		lines = append(lines, QuotePreviewLine{UnitCode: base.UnitCode, UnitQuantity: base.UnitQuantity, ResourceID: it.ResourceID, PriceItemKey: it.PriceItemKey, ModelName: base.ModelName, Currency: base.Currency, UnitPrice: unitPrice.StringFixed(8), RequiresSpecialPrice: unitPrice.LessThan(floor)})
 		rows = append(rows, GenerateQuoteItemRow{
 			ResourceID: it.ResourceID, PriceItemKey: it.PriceItemKey,
 			Currency: base.Currency, UnitPrice: unitPrice, FloorPrice: floor,
 			QuotationCoefficient: coef.String(),
 		})
 	}
-	if len(violations) > 0 {
-		return nil, &ResourceQuoteFloorError{Violations: violations}
-	}
-
-	res, err := s.store.GenerateQuoteTx(ctx, GenerateQuoteTxInput{
+	return &preparedResourceQuote{lines: lines, violations: violations, tx: GenerateQuoteTxInput{
 		CustomerID:   in.CustomerID,
 		QuoteType:    QuoteTypeResource,
 		ValidUntil:   in.ValidTo,
 		OwnerSalesID: ownerSalesID,
 		OurCompany:   strings.TrimSpace(in.OurCompany),
 		Items:        rows,
-	}, operatorID, requestID)
-	if err != nil {
-		return nil, fmt.Errorf("generate quote tx: %w", err)
-	}
-	return res, nil
+	}}, nil
 }
 
 // GenerateResourceQuoteInput 是资源口径报价的输入。
@@ -358,4 +394,25 @@ func QuoteCoefficient(price, amount string) string {
 		return ""
 	}
 	return p.Div(a).Round(4).String()
+}
+
+func (s *Service) CustomerQuoteCandidates(ctx context.Context, customerID int64, scope OwnerScope, keyword string, page, size int) (*ResourceQuoteCandidatePage, error) {
+	found, allowed, err := s.store.CheckCustomerScope(ctx, customerID, scope)
+	if err != nil {
+		return nil, err
+	}
+	if !found {
+		return nil, ErrCustomerNotFound
+	}
+	if !allowed {
+		return nil, ErrCustomerOutOfScope
+	}
+	region, err := s.store.LoadCustomerRegion(ctx, customerID)
+	if err != nil {
+		return nil, err
+	}
+	if strings.TrimSpace(region) == "" {
+		return nil, ErrResourceRegionMismatch
+	}
+	return s.ListResourceQuoteCandidates(ctx, keyword, region, page, size)
 }

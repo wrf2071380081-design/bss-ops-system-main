@@ -130,7 +130,7 @@ func (a *supplyResourceQuoteAdapter) LoadResourceQuoteItems(ctx context.Context,
 			out[key] = customer.ResourceQuoteItem{
 				ResourceID: ref.ResourceID, PriceItemKey: ref.PriceItemKey,
 				Amount: item.Amount, Coefficient: snapshot.Coefficient,
-				UnitCost: cost.StringFixed(8), Currency: item.Currency,
+				UnitCost: cost.StringFixed(8), Currency: item.Currency, UnitCode: item.UnitCode, UnitQuantity: item.UnitQuantity,
 				ModelName: snapshot.ModelName, SupplierName: snapshot.SupplierName,
 				Region: snapshot.Region,
 			}
