@@ -129,6 +129,24 @@ func (r *CustomerSpecialRepo) GroupQuoteItemsByModel(ctx context.Context, quoteI
 	return rows, nil
 }
 
+// LatestExportedQuoteID 读该客户最近一张已导出报价（客户模型开通申请挂在它上面）。
+//
+// 口径与「接入模型」候选一致：exported_at 非空才算定稿（2026-12-07 报价去审批后，
+// status 恒为 DRAFT，不能再用 status 判）。
+func (r *CustomerSpecialRepo) LatestExportedQuoteID(ctx context.Context, customerID int64) (int64, error) {
+	var id int64
+	err := r.base.WithContext(ctx).Table("customer_quote").
+		Select("id").
+		Where("customer_id = ? AND exported_at IS NOT NULL", customerID).
+		Order("exported_at DESC, id DESC").
+		Limit(1).
+		Scan(&id).Error
+	if err != nil {
+		return 0, fmt.Errorf("latest exported quote: %w", err)
+	}
+	return id, nil
+}
+
 // SubmitQuoteApprovalTx 提交审批：DRAFT → PENDING，生成逐模型待决行。
 func (r *CustomerSpecialRepo) SubmitQuoteApprovalTx(ctx context.Context, quoteID, previousApprovalID int64, modelIDs []int64, operatorID int64, requestID string) (*customer.QuoteApproval, error) {
 	var result *customer.QuoteApproval
@@ -168,8 +186,13 @@ func (r *CustomerSpecialRepo) SubmitQuoteApprovalTx(ctx context.Context, quoteID
 				return err
 			}
 		} else if len(modelIDs) > 0 {
-			// 非重报却传了模型范围：不静默忽略，避免调用方以为生效了。
-			return customer.ErrQuoteApprovalReapplyModel
+			// 2026-12-07（恢复客户模型开通审批）：首次提交也允许只申请指定模型。
+			// 语义从「报价审批」变成「客户模型开通申请」——申请人勾哪几个，就只批哪几个；
+			// 不在报价里的模型必须报错，不能静默忽略（否则界面勾了等于没勾）。
+			groups, err = r.filterGroups(tx, quoteID, modelIDs, groups)
+			if err != nil {
+				return err
+			}
 		}
 		// 2026-11-20：不再拦「同客户同模型还在办理」。
 		//
@@ -222,14 +245,9 @@ func (r *CustomerSpecialRepo) SubmitQuoteApprovalTx(ctx context.Context, quoteID
 				return fmt.Errorf("insert approval row %d: %w", i+1, err)
 			}
 		}
-		if err := tx.Table("customer_quote").Where("id = ?", quoteID).Updates(map[string]any{
-			"status":     customer.QuoteStatusPending,
-			"updated_at": now,
-			"updated_by": operatorID,
-			"request_id": requestID,
-		}).Error; err != nil {
-			return fmt.Errorf("update quote status: %w", err)
-		}
+		// 2026-12-07：不再把报价单改成 PENDING。
+		// 报价已按「导出即定稿」处理（定稿判据是 exported_at），审批的对象是**开通申请**，
+		// 不是报价本身；改报价状态会把语义又拉回「报价要审批」的老路。
 		if err := r.audit.Record(ctx, AuditEntry{
 			OperatorID: operatorID, OperatorRole: "STAFF",
 			Action: "QUOTE_SUBMIT_APPROVAL", TargetType: "CUSTOMER_QUOTE", TargetID: quoteID,
@@ -248,6 +266,41 @@ func (r *CustomerSpecialRepo) SubmitQuoteApprovalTx(ctx context.Context, quoteID
 		return nil, err
 	}
 	return r.LoadQuoteApproval(ctx, result.ID)
+}
+
+// filterGroups 把「本次申请」收窄到调用方勾选的模型。
+//
+// 与 reapplyGroups 的区别：这里不查上一张审批，只要求勾选模型**确实在这张报价里**
+// （客户模型开通申请的语义）。请求里出现报价外的模型一律报错，不静默忽略——
+// 静默忽略会让操作人以为「勾上了」，实际没进审批。
+func (r *CustomerSpecialRepo) filterGroups(tx *gorm.DB, quoteID int64, modelIDs []int64, groups []quoteModelGroup) ([]quoteModelGroup, error) {
+	wanted := make(map[int64]bool, len(modelIDs))
+	for _, id := range modelIDs {
+		if id > 0 {
+			wanted[id] = true
+		}
+	}
+	if len(wanted) == 0 {
+		return nil, customer.ErrQuoteApprovalNoModels
+	}
+	out := make([]quoteModelGroup, 0, len(wanted))
+	seen := make(map[int64]bool, len(groups))
+	for _, group := range groups {
+		seen[group.StandardModelID] = true
+		if wanted[group.StandardModelID] {
+			out = append(out, group)
+		}
+	}
+	for id := range wanted {
+		if !seen[id] {
+			return nil, customer.ErrQuoteApprovalModelNotInQuote
+		}
+	}
+	if len(out) == 0 {
+		return nil, customer.ErrQuoteApprovalNoModels
+	}
+	_ = quoteID
+	return out, nil
 }
 
 // reapplyGroups 校验并收窄「关联驳回模型重报」的范围。
@@ -413,13 +466,7 @@ func (r *CustomerSpecialRepo) DecideQuoteApprovalTx(ctx context.Context, approva
 		final := customer.ConclusionOf(int(approved), int(rejected))
 		// 部分批准时报价单落 PARTIAL：既不能当「已批准」去全量开通，
 		// 也不能退回草稿让销售改掉已经批过的价格。
-		quoteStatus := customer.QuoteStatusApproved
-		switch final {
-		case customer.QuoteApprovalPartial:
-			quoteStatus = customer.QuoteStatusPartial
-		case customer.QuoteApprovalRejected:
-			quoteStatus = customer.QuoteStatusDraft
-		}
+		// 2026-12-07：审批结论只作用于「开通申请」，不再回写报价单状态（导出即定稿）。
 		var opsAssignee, bizAssignee any
 		if approved > 0 && in.OpsAssigneeID > 0 {
 			opsAssignee = in.OpsAssigneeID
@@ -443,14 +490,7 @@ func (r *CustomerSpecialRepo) DecideQuoteApprovalTx(ctx context.Context, approva
 		}).Error; err != nil {
 			return fmt.Errorf("update approval status: %w", err)
 		}
-		if err := tx.Table("customer_quote").Where("id = ?", approval.QuoteID).Updates(map[string]any{
-			"status":     quoteStatus,
-			"updated_at": now,
-			"updated_by": operatorID,
-			"request_id": requestID,
-		}).Error; err != nil {
-			return fmt.Errorf("update quote status: %w", err)
-		}
+
 		// 审批即派发：批准的模型立刻变成两条待办，落到刚指定的两个人头上。
 		if approved > 0 {
 			// 待办要能真的点进去办：先把**这张报价单**的接入流程建出来（业务口径：

@@ -66,8 +66,10 @@ var (
 	ErrQuoteApprovalReapplyStatus = errors.New("只有部分批准或已驳回的审批才能作为重报来源")
 	ErrQuoteApprovalReapplyOther  = errors.New("重报来源不属于同一个客户")
 	ErrQuoteApprovalReapplyModel  = errors.New("关联重报至少要选一个被驳回的模型")
-	ErrQuoteApprovalReapplyScope  = errors.New("关联重报只能选择上一张审批里被驳回的模型")
-	ErrQuoteApprovalReapplyNoRows = errors.New("新报价单里没有上一轮被驳回的模型，请先为这些模型配置来源并定价")
+	// ErrQuoteApprovalModelNotInQuote 申请里的模型不在这张报价的明细里（防越权开模型）。
+	ErrQuoteApprovalModelNotInQuote = errors.New("所选模型不在该客户的报价里，不能申请开通")
+	ErrQuoteApprovalReapplyScope    = errors.New("关联重报只能选择上一张审批里被驳回的模型")
+	ErrQuoteApprovalReapplyNoRows   = errors.New("新报价单里没有上一轮被驳回的模型，请先为这些模型配置来源并定价")
 	// ErrApprovalStoreUnavailable 能力未接线（进程装配漏挂），属服务端错误。
 	ErrApprovalStoreUnavailable = errors.New("报价审批能力不可用")
 )
@@ -204,6 +206,8 @@ type QuoteApprovalStore interface {
 	// CustomerNeedsBusiness 判断这次批准是否必须同时派商务：客户合同/授信未归档 → true。
 	// 对应原型 cuNeedsBusiness：合同与授信都齐了才不用再派商务。
 	CustomerNeedsBusiness(ctx context.Context, quoteID int64) (bool, error)
+	// LatestExportedQuoteID 读该客户最近一张**已导出**报价（客户模型开通申请挂在这张单上）。
+	LatestExportedQuoteID(ctx context.Context, customerID int64) (int64, error)
 }
 
 // DecideRecord 是落库参数（领域层已做完校验，仓储只管写）。
@@ -256,6 +260,32 @@ func (s *QuoteApprovalService) Submit(ctx context.Context, in SubmitInput, scope
 		return nil, ErrCustomerOutOfScope
 	}
 	return s.store.SubmitQuoteApprovalTx(ctx, in.QuoteID, in.PreviousApprovalID, in.ModelIDs, operatorID, requestID)
+}
+
+// SubmitOpeningApplication 客户模型开通申请：销售/客服在客户「接入模型」页勾模型 → 提交审批。
+//
+// 与「报价审批」的区别只在**语义**：报价按「导出即定稿」不再审批；这里审批的是
+// 「这几个模型能不能开通给这个客户」。落库仍复用 customer_quote_approval(_row)，
+// 审批单挂在该客户最近一张已导出报价上（资源来源、价格快照都从那张报价取）。
+func (s *QuoteApprovalService) SubmitOpeningApplication(ctx context.Context, customerID int64, modelIDs []int64, scope OwnerScope, operatorID int64, requestID string) (*QuoteApproval, error) {
+	if s == nil || s.store == nil {
+		return nil, ErrApprovalStoreUnavailable
+	}
+	if customerID <= 0 {
+		return nil, ErrCustomerProfileNotFound
+	}
+	if len(modelIDs) == 0 {
+		return nil, ErrQuoteApprovalNoModels
+	}
+	quoteID, err := s.store.LatestExportedQuoteID(ctx, customerID)
+	if err != nil {
+		return nil, err
+	}
+	if quoteID <= 0 {
+		// 没有已导出报价就无从确定来源与价格，宁可报错也不建空申请。
+		return nil, ErrQuoteNotFound
+	}
+	return s.Submit(ctx, SubmitInput{QuoteID: quoteID, ModelIDs: modelIDs}, scope, operatorID, requestID)
 }
 
 // Decide 逐模型审批（M9:A）。

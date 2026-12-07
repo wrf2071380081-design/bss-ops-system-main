@@ -25,6 +25,8 @@ import {
   type SaleBasisDTO,
 } from "../../../api/customerDetail";
 import { customerWorkspaceApi, type CustomerApprovalRow, type CustomerQuoteRow } from "../../../api/customerWorkspace";
+import { customerOpeningApprovalApi, type OpeningApprovalDTO } from "../../../api/customerOpeningApproval";
+import { workbenchApi } from "../../../modules/workbench/api/workbench";
 import { changeRequestsApi } from "../../../api/changeRequests";
 import type { ChangeRequestDetailDTO } from "../../../api/changeRequests.types";
 import { modelTypeLabels } from "../../../api/standardModels.contract";
@@ -66,6 +68,117 @@ const canQuoteEdit = computed(() => permissions.canAction(PERMISSIONS.CUSTOMER_Q
 /** 与客户报价单页签同口径：M9:A 权限点 + 超管标记位，两者都满足才算能审。 */
 const canQuoteApprove = computed(() =>
   permissions.canAction(PERMISSIONS.CUSTOMER_QUOTE_APPROVE) && session.user?.canApproveCustomerQuote === true);
+
+// ---------------- 客户模型开通申请（2026-12-07 恢复） ----------------
+// 原型：勾选本次要开通的模型 → 「客户模型开通申请」→ 领导逐模型批准/调整办理人 → 审批后启动流程。
+// 这里没有「确认开通」：审批通过 + 技术配置 + 商务齐 → 节点完成即自动写绑定、置已开通。
+const openingApplyVisible = ref(false);
+const openingApplySubmitting = ref(false);
+const openingApplyError = ref("");
+const openingApproval = ref<OpeningApprovalDTO | null>(null);
+const openingApprovalLoading = ref(false);
+/** 审批区：每行结论（默认全通过）+ 处理意见 + 两个办理人。 */
+const openingDecisions = ref<Record<string, "APPROVED" | "REJECTED">>({});
+const openingNote = ref("");
+const openingOpsAssignee = ref<number | undefined>();
+const openingBizAssignee = ref<number | undefined>();
+const openingDecideBusy = ref(false);
+const openingDecideError = ref("");
+const openingStaff = ref<Array<{ id: number; name: string }>>([]);
+/** 本次勾选里「可申请开通」的行（待配置来源的行才需要申请）。 */
+const openingPicked = computed(() => batchSelected.value.filter(row => row.pending_config));
+
+async function loadOpeningApproval() {
+  if (!canQuoteApprove.value) { openingApproval.value = null; return; }
+  openingApprovalLoading.value = true;
+  try {
+    const list = await customerOpeningApprovalApi.pending(customerId.value);
+    const pending = list.find(item => item.status === "PENDING");
+    if (!pending) { openingApproval.value = null; return; }
+    const detail = await customerOpeningApprovalApi.detail(String(pending.id));
+    openingApproval.value = detail;
+    openingDecisions.value = Object.fromEntries(detail.rows.map(row => [row.id, "APPROVED" as const]));
+    openingNote.value = "";
+    openingOpsAssignee.value = undefined;
+    openingBizAssignee.value = undefined;
+    openingDecideError.value = "";
+    void loadOpeningStaff();
+  } catch {
+    openingApproval.value = null;
+  } finally {
+    openingApprovalLoading.value = false;
+  }
+}
+
+async function loadOpeningStaff() {
+  if (openingStaff.value.length) return;
+  try {
+    const people = await workbenchApi.people();
+    openingStaff.value = people.map(person => ({ id: Number(person.id), name: person.name }));
+  } catch { /* 下拉取不到就不显示人，不影响提交校验（后端还会拦） */ }
+}
+
+function openOpeningApply() {
+  if (!openingPicked.value.length) {
+    ElMessage.warning("请先勾选要申请开通的模型（只勾「待配置来源」的行）");
+    return;
+  }
+  openingApplyError.value = "";
+  openingApplyVisible.value = true;
+}
+
+async function submitOpeningApply() {
+  if (openingApplySubmitting.value) return;
+  openingApplySubmitting.value = true;
+  openingApplyError.value = "";
+  try {
+    const ids = openingPicked.value.map(row => Number(row.standard_model_id));
+    await customerOpeningApprovalApi.submit(customerId.value, ids);
+    openingApplyVisible.value = false;
+    ElMessage.success("开通申请已提交，等待领导逐模型审批。");
+    batchSelected.value = [];
+    modelLoaded.value = false;
+    void loadModels();
+    void loadOpeningApproval();
+  } catch (value) {
+    openingApplyError.value = message(value);
+  } finally {
+    openingApplySubmitting.value = false;
+  }
+}
+
+async function submitOpeningDecision() {
+  const approval = openingApproval.value;
+  if (!approval || openingDecideBusy.value) return;
+  const rows = approval.rows.map(row => ({
+    row_id: Number(row.id),
+    result: openingDecisions.value[row.id] ?? "APPROVED",
+    ...(openingDecisions.value[row.id] === "REJECTED" ? { reason: "领导审批不通过" } : {}),
+  }));
+  if (!openingNote.value.trim()) { openingDecideError.value = "请填写处理意见。"; return; }
+  const approved = rows.filter(row => row.result === "APPROVED").length;
+  if (approved > 0 && !openingOpsAssignee.value) { openingDecideError.value = "有批准的模型时必须指定技术办理人。"; return; }
+  openingDecideBusy.value = true;
+  openingDecideError.value = "";
+  try {
+    await customerOpeningApprovalApi.decide(approval.id, {
+      rows,
+      note: openingNote.value.trim(),
+      ops_assignee_id: openingOpsAssignee.value,
+      business_assignee_id: openingBizAssignee.value,
+    }, crypto.randomUUID());
+    ElMessage.success(approved === 0 ? "已全部驳回，不会生成开通流程。" : `已批准 ${approved} 个模型，开通流程已启动。`);
+    openingApproval.value = null;
+    modelLoaded.value = false;
+    void loadModels();
+    void loadFlow();
+    void loadProfile();
+  } catch (value) {
+    openingDecideError.value = message(value);
+  } finally {
+    openingDecideBusy.value = false;
+  }
+}
 
 function resolveTab(value: unknown): TabKey {
   const text = typeof value === "string" ? value : "";
@@ -142,6 +255,8 @@ async function loadModels(force = false) {
     const result = await customerDetailApi.resourceLinks(customerId.value);
     modelRows.value = result.list;
     modelLoaded.value = true;
+    // 开通申请与模型列表同屏：一起刷新，避免「批完还显示旧状态」。
+    void loadOpeningApproval();
   } catch (value) {
     modelError.value = message(value);
   } finally {
@@ -551,11 +666,6 @@ function openRowService(row: CustomerModelServiceRow, kind: BatchServiceKind) {
   openBatchService(kind);
 }
 
-/** 行内「去配置」：等价于只勾这一行再点批量「配置资源」。 */
-function prepareConfigAccessFromRow(row: CustomerModelServiceRow) {
-  batchSelected.value = [row];
-  void prepareConfigAccess();
-}
 
 /**
  * 行内「取消办理」（15-ux §79「取消只针对未开通模型并留原因」）。
@@ -1214,6 +1324,50 @@ function backToList() {
         <el-button @click="resetModelFilters">重置</el-button>
         <span v-if="modelRows.length" class="hint">共 {{ filteredModelRows.length }} / {{ modelRows.length }} 条</span>
       </div>
+      <!-- 客户模型开通申请（2026-12-07 恢复，对齐原型 opCustomerForm）：
+           销售勾模型提交 → 领导逐模型批准/调整办理人 → 审批后启动流程。
+           原型里没有「确认开通」按钮；开通靠审批 + 技术配置 + 商务条件自动完成。 -->
+      <section v-if="canQuoteApprove && openingApproval" v-loading="openingApprovalLoading" class="opening-card">
+        <div class="opening-head">
+          <h3>待审批：客户模型开通申请</h3>
+          <span class="hint">逐模型给结论；被拒的模型不建流程、不建绑定。</span>
+        </div>
+        <el-table :data="openingApproval.rows" size="small" class="grid">
+          <el-table-column label="模型" min-width="200">
+            <template #default="{ row }">
+              <div class="cell-main">{{ row.model_name }}</div>
+              <div class="cell-sub">{{ row.official_id || "官方 ID 待补齐" }}</div>
+            </template>
+          </el-table-column>
+          <el-table-column label="决定" width="220">
+            <template #default="{ row }">
+              <el-radio-group v-model="openingDecisions[row.id]" size="small">
+                <el-radio-button value="APPROVED">通过</el-radio-button>
+                <el-radio-button value="REJECTED">不通过</el-radio-button>
+              </el-radio-group>
+            </template>
+          </el-table-column>
+        </el-table>
+        <div class="opening-form">
+          <label>处理意见<el-input v-model="openingNote" placeholder="必填，进审批摘要" /></label>
+          <label>技术办理人<el-select v-model="openingOpsAssignee" clearable placeholder="有通过的模型时必填" style="width:180px">
+            <el-option v-for="person in openingStaff" :key="person.id" :label="person.name" :value="person.id" /></el-select></label>
+          <label>商务办理人<el-select v-model="openingBizAssignee" clearable placeholder="合同未归档时必填" style="width:180px">
+            <el-option v-for="person in openingStaff" :key="person.id" :label="person.name" :value="person.id" /></el-select></label>
+          <el-button type="primary" :loading="openingDecideBusy" @click="submitOpeningDecision">提交审批结论</el-button>
+        </div>
+        <el-alert v-if="openingDecideError" :title="openingDecideError" type="error" :closable="false" show-icon />
+      </section>
+      <section v-else-if="canEdit" class="opening-card">
+        <div class="opening-head">
+          <h3>客户模型开通申请</h3>
+          <span class="hint">勾选本次要开通的模型后提交，领导逐模型审批通过才会启动开通流程。</span>
+        </div>
+        <div class="opening-form">
+          <span class="hint">已勾选 {{ openingPicked.length }} 个待开通模型</span>
+          <el-button type="primary" :disabled="!openingPicked.length" @click="openOpeningApply">提交开通申请</el-button>
+        </div>
+      </section>
       <!-- 原型接入模型页没有批量条：配置资源与停用/恢复都在行内操作。
            批量入口保留在「客户模型服务」侧，这里不再重复。 -->
       <el-table
@@ -1350,7 +1504,8 @@ function backToList() {
                  按 04 §82「一份已接受报价允许先后多次部分模型申请」，应走新的申请。 -->
             <span v-if="row.onboarding_status === 'CANCELED'" class="hint">已取消，需重新申请</span>
             <template v-else>
-              <el-button v-if="row.pending_config" link type="primary" @click="prepareConfigAccessFromRow(row)">确认开通</el-button>
+              <!-- 2026-12-07：删掉「确认开通」——原型没有这个动作（cOpenModels 明确"无需二次开通确认"）。
+                   现在开通走审批：勾模型 → 提交开通申请 → 领导批准 → 技术配置完成即自动写绑定/置已开通。 -->
               <!-- 取消办理：只给「已确认开通、还没真正开通」的行（PENDING）。已开通要走停用/下架。 -->
               <el-button v-if="canEdit && row.onboarding_status === 'PENDING'" link type="danger" @click="openCancelModel(row)">取消办理</el-button>
               <!-- 停用 / 恢复模型：原型 v0.2.3 就在这一列（b7Form）。
@@ -1780,6 +1935,27 @@ function backToList() {
       @completed="onContractCompleted"
     />
 
+    <!-- 客户模型开通申请（原型 opCustomerForm 文案） -->
+    <el-dialog v-model="openingApplyVisible" :title="`客户模型开通申请 · ${profile?.legal_name || ''}`" width="min(560px, 94vw)" :close-on-click-modal="false">
+      <p class="hint">申请人／销售：{{ session.user?.name || "当前账号" }}。领导确认或调整下一节点办理人，审批后启动流程。</p>
+      <el-table :data="openingPicked" size="small" class="grid">
+        <el-table-column label="本次要开通的模型" min-width="200">
+          <template #default="{ row }">
+            <div class="cell-main">{{ row.model_name }}</div>
+            <div class="cell-sub">{{ row.official_id || "官方 ID 待补齐" }}</div>
+          </template>
+        </el-table-column>
+        <el-table-column label="上架平台" width="100">
+          <template #default="{ row }">{{ row.region === "OVERSEAS" ? "海外" : "国内" }}</template>
+        </el-table-column>
+      </el-table>
+      <el-alert v-if="openingApplyError" :title="openingApplyError" type="error" :closable="false" show-icon class="block-gap" />
+      <template #footer>
+        <el-button :disabled="openingApplySubmitting" @click="openingApplyVisible = false">取消</el-button>
+        <el-button type="primary" :loading="openingApplySubmitting" @click="submitOpeningApply">提交开通申请</el-button>
+      </template>
+    </el-dialog>
+
     <!-- 完成节点弹窗 -->
     <el-dialog
       v-model="completeVisible"
@@ -2025,4 +2201,10 @@ function backToList() {
 .link-detail :deep(.el-table) { min-width: 1040px; }
 .link-detail :deep(.el-table) { background: transparent; }
 :deep(.row-muted) { color: var(--app-text-muted); }
+/* 开通申请卡片：轻量分隔，不抢表格的视觉层级 */
+.opening-card { margin: 10px 0 14px; padding: 12px 14px; border: 1px solid var(--app-border); border-radius: 8px; }
+.opening-head { display: flex; align-items: baseline; gap: 10px; margin-bottom: 8px; }
+.opening-head h3 { margin: 0; font-size: 15px; }
+.opening-form { display: flex; flex-wrap: wrap; gap: 10px; align-items: center; margin-top: 10px; }
+.opening-form label { display: flex; align-items: center; gap: 6px; font-size: 13px; }
 </style>

@@ -85,9 +85,13 @@ func TestConclusionOf(t *testing.T) {
 type fakeApprovalStore struct {
 	current       *QuoteApproval
 	needsBusiness bool
-	decided       *DecideRecord
-	withdrawnNote string
-	savedDraft    *ApprovalDraft
+
+	// latestQuote 是「该客户最近一张已导出报价」，开通申请用它挂审批单。
+	latestQuote    int64
+	latestQuoteErr error
+	decided        *DecideRecord
+	withdrawnNote  string
+	savedDraft     *ApprovalDraft
 	// notApprover 为 true 时模拟「有 M9:A 但没有超管标记位」的销售账号。
 	notApprover bool
 }
@@ -121,6 +125,11 @@ func (f *fakeApprovalStore) StaffCanApproveCustomerQuote(context.Context, int64)
 }
 func (f *fakeApprovalStore) CustomerNeedsBusiness(context.Context, int64) (bool, error) {
 	return f.needsBusiness, nil
+}
+
+// LatestExportedQuoteID 客户模型开通申请挂在这张报价上（默认 0 = 没有已导出报价）。
+func (f *fakeApprovalStore) LatestExportedQuoteID(context.Context, int64) (int64, error) {
+	return f.latestQuote, f.latestQuoteErr
 }
 
 func newPendingApproval() *QuoteApproval {

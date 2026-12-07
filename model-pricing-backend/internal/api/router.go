@@ -626,6 +626,13 @@ func registerPortal(api *gin.RouterGroup, portal string, deps Deps) {
 			middleware.Idempotency(deps.IdemStore, middleware.DefaultBizKey),
 			qah.SubmitQuoteApproval,
 		)
+		// 客户模型开通申请（2026-12-07 恢复）：销售在客户「接入模型」页勾模型提交，
+		// 超管逐模型批准/拒绝；批准行才建流程与模型明细（拒项无 Flow）。
+		protected.POST("/customers/:id/model-opening-applications",
+			middleware.RequirePerm(perm.M9Edit),
+			middleware.Idempotency(deps.IdemStore, middleware.DefaultBizKey),
+			qah.SubmitOpeningApplication,
+		)
 		protected.GET("/customer-quote-approvals/:id",
 			middleware.RequirePerm(perm.M9View),
 			qah.GetQuoteApproval,

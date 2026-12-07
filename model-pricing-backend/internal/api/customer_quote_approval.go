@@ -62,6 +62,7 @@ func quoteApprovalErrToAppErr(err error) apperr.Error {
 		errors.Is(err, customer.ErrQuoteApprovalBizAssignee),
 		errors.Is(err, customer.ErrQuoteApprovalWithdrawNote),
 		errors.Is(err, customer.ErrQuoteApprovalReapplyModel),
+		errors.Is(err, customer.ErrQuoteApprovalModelNotInQuote),
 		errors.Is(err, customer.ErrQuoteApprovalReapplyScope),
 		errors.Is(err, customer.ErrQuoteApprovalReapplyStatus),
 		errors.Is(err, customer.ErrQuoteApprovalReapplyOther),
@@ -115,6 +116,49 @@ func (h *QuoteApprovalHandler) SubmitQuoteApproval(c *gin.Context) {
 		PreviousApprovalID: body.PreviousApprovalID,
 		ModelIDs:           body.ModelIDs,
 	}, scopeOf(op), op.OperatorID, requestIDOf(c))
+	if err != nil {
+		response.Error(c, quoteApprovalErrToAppErr(err))
+		return
+	}
+	middleware.SetIdempotencyResult(c, res)
+	response.Success(c, res)
+}
+
+// SubmitOpeningApplication 客户模型开通申请（M9:E）。
+//
+// 原型：客户模型开通申请 / {客户名}
+//      「申请人／销售：X。领导确认或调整下一节点办理人，审批后启动流程。」
+// 落库复用 customer_quote_approval(_row)，审批单挂在该客户最近一张已导出报价上。
+//
+//	@Summary	客户模型开通申请（M9:E）
+//	@Tags		客户报价
+//	@Accept		json
+//	@Produce	json
+//	@Security	BearerAuth
+//	@Param		id		path	int		true	"customer_profile.id"
+//	@Param		body	body	object	true	`{"model_ids":[1,2]}`
+//	@Success	200		{object}	response.Body{data=customer.QuoteApproval}
+//	@Failure	400,403,409	{object}	response.Body
+//	@Router		/api/internal/customers/{id}/model-opening-applications [post]
+func (h *QuoteApprovalHandler) SubmitOpeningApplication(c *gin.Context) {
+	op := middleware.OperatorFrom(c)
+	if op == nil {
+		response.Error(c, apperr.ErrUnauthorized)
+		return
+	}
+	customerID, err := strconv.ParseInt(c.Param("id"), 10, 64)
+	if err != nil || customerID <= 0 {
+		response.Error(c, apperr.New(apperr.ErrInvalidParams.Code, "客户 id 非法", apperr.ErrInvalidParams.Status))
+		return
+	}
+	var body struct {
+		ModelIDs []int64 `json:"model_ids"`
+	}
+	if err := c.ShouldBindJSON(&body); err != nil {
+		response.Error(c, apperr.New(apperr.ErrInvalidParams.Code, "请求体不合法", apperr.ErrInvalidParams.Status))
+		return
+	}
+	res, err := h.svc.SubmitOpeningApplication(c.Request.Context(), customerID, body.ModelIDs, scopeOf(op), op.OperatorID, requestIDOf(c))
 	if err != nil {
 		response.Error(c, quoteApprovalErrToAppErr(err))
 		return
