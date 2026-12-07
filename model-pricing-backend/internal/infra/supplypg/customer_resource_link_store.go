@@ -469,35 +469,6 @@ pending_raw AS (
                           AND l3.standard_model_id = lq.standard_model_id
                           AND l3.archived = FALSE)
      GROUP BY lq.standard_model_id
-    UNION ALL
-    -- b2) 存量兜底：明细已被清掉的历史定稿单（报价审批时代留下的数据）。
-    --     这类单子没有 customer_quote_item，无法从明细推模型，只能读当年的审批行；
-    --     一旦该单有明细（新数据），就走 b1，不会重复计数。
-    --
-    --     退场条件（2026-12-07 核对）：当前命中 4 张单 —— customer_quote id 6/7/8/9
-    --     （客户 7/6/5/8，均为 APPROVED、且 customer_quote_item 行数为 0）。
-    --     这批单补齐明细、或随审批历史一起作废后，本分支即可删除；
-    --     在那之前删了会让这 4 个客户的待配置模型（357、361 等）从接入模型页消失。
-    SELECT r.standard_model_id,
-           COALESCE((SELECT cp.region FROM %s cp WHERE cp.id = $1), '') AS region,
-           ''::text                AS coefficient,
-           min(r.price_min)::text  AS quote_price_min,
-           max(r.price_max)::text  AS quote_price_max
-      FROM %s r
-      JOIN %s a ON a.id = r.approval_id
-      JOIN %s q ON q.id = a.customer_quote_id
-     WHERE q.customer_id = $1
-       AND r.standard_model_id > 0
-       AND r.result = 'APPROVED'
-       AND a.status IN ('APPROVED', 'PARTIAL')
-       AND a.id = (SELECT max(a2.id) FROM %s a2
-                    WHERE a2.customer_quote_id = q.id AND a2.status IN ('APPROVED', 'PARTIAL'))
-       AND NOT EXISTS (SELECT 1 FROM %s qi4 WHERE qi4.customer_quote_id = q.id)
-       AND NOT EXISTS (SELECT 1 FROM %s l4
-                        WHERE l4.customer_profile_id = $1
-                          AND l4.standard_model_id = r.standard_model_id
-                          AND l4.archived = FALSE)
-     GROUP BY r.standard_model_id
 ),
 pending AS (
     SELECT standard_model_id,
@@ -568,14 +539,11 @@ SELECT b.standard_model_id,
  ORDER BY COALESCE(sm.name, '') ASC, b.standard_model_id ASC`,
 		s.table("customer_resource_link"), s.table("resource"),
 		s.table("customer_onboarding_model"), s.table("onboarding_flow"), s.table("resource"), s.table("customer_resource_link"),
-		// b1) 已定稿报价明细：customer_profile / customer_quote / customer_quote_item(取最新版) /
-		// resource(定位标准模型) / customer_quote_item / resource(过滤同模型明细) / customer_resource_link
+		// pending 的唯一来源（2026-12-07 删掉 b2 之后的顺序，务必与上面 %s 出现顺序一致）：
+		// customer_profile / customer_quote / customer_quote_item(取最新版) / resource(定位标准模型) /
+		// customer_quote_item / resource(过滤同模型明细) / customer_resource_link
 		s.table("customer_profile"), s.table("customer_quote"), s.table("customer_quote_item"), s.table("resource"),
 		s.table("customer_quote_item"), s.table("resource"), s.table("customer_resource_link"),
-		// b2) 存量兜底：customer_profile / approval_row / approval / customer_quote /
-		// approval(取最新一次) / customer_quote_item(判有无明细) / customer_resource_link
-		s.table("customer_profile"), s.table("customer_quote_approval_row"), s.table("customer_quote_approval"),
-		s.table("customer_quote"), s.table("customer_quote_approval"), s.table("customer_quote_item"), s.table("customer_resource_link"),
 		// 顺序必须与 SQL 里 %s 的出现顺序一致：
 		// available_count 的 resource → onboarding_status 的 m2/f2 →
 		// quote_coefficient 的 qi/q2/r4 → 最后才是 LEFT JOIN 的 standard_model。
