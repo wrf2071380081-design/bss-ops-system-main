@@ -51,6 +51,10 @@ type InboxItem struct {
 	// 标 json:"-" 刻意不外泄：它是内部路由解析用的，不属于前端契约。
 	FlowKind    string `json:"-"`
 	FlowOwnerID int64  `json:"-"`
+	// CustomerProfileID 只在 CUSTOMER_QUOTE_APPROVAL 行上填充，**仅用于拼 deeplink**：
+	// 那类待办的 biz_id 是「开通申请（审批单）」id，跳转目标要的却是客户 id。
+	// 标 json:"-" 刻意不外泄：它是内部路由解析用的，不属于前端契约。
+	CustomerProfileID int64 `json:"-"`
 }
 
 // FlowOwner 是「流程 → 主体」的最小投影，用于拼收件箱 deeplink。
@@ -399,9 +403,15 @@ func inboxDeeplink(item InboxItem) string {
 	case "QUOTE_APPROVAL":
 		return fmt.Sprintf("/internal/supplier-quotes?quote_id=%d", item.BizID)
 	case "CUSTOMER_QUOTE_APPROVAL":
-		// 客户报价审批：直接落到「客户报价单 → 报价审批」里这张单的详情页，
-		// 和列表里点「查看」是同一个落点（biz_id 是审批单 id，不是报价单 id）。
-		return fmt.Sprintf("/internal/customers?tab=quote&approval=%d", item.BizID)
+		// 客户模型开通申请：落到该客户的「接入模型」页——审批卡片就在那里。
+		//
+		// biz_id 是**审批单 id**，不是客户 id，所以仓储在待办查询里 JOIN 出
+		// customer_profile_id 一并带过来（见 CustomerProfileID）。
+		// 原来的 `?approval=` 深链在 e2c447e 删报价审批时已经不存在，别复活。
+		if item.CustomerProfileID > 0 {
+			return fmt.Sprintf("/internal/customers/%d?tab=models", item.CustomerProfileID)
+		}
+		return ""
 	case "CUSTOMER_MODELS":
 		// 客户报价审批通过后派的技术待办（000063）：落到客户详情「接入模型」，
 		// 和「客户模型开通」在建流程后的落点保持一致。

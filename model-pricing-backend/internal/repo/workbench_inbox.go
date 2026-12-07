@@ -45,6 +45,8 @@ type inboxRow struct {
 	// AssigneeRole 是「责任角色」：审批类待办在产品口径里责任是角色（超级管理员），
 	// 落库的人只是「当前有审批权的某个人」。NULL = 没有角色，按人名显示。
 	AssigneeRole *string `gorm:"column:assignee_role"`
+	// CustomerProfileID 只对开通申请（CUSTOMER_QUOTE_APPROVAL）有值，用于拼跳转。
+	CustomerProfileID *int64 `gorm:"column:customer_profile_id"`
 }
 
 // workbenchInboxSource keeps the shared view as the source of non-plan items,
@@ -53,7 +55,20 @@ type inboxRow struct {
 // back by created_at can map multiple plans created in one transaction to the
 // same plan. This projection carries the stable ID without changing the shared
 // migration/view contract.
+// workbenchInboxSource 是收件箱的取数投影。
+//
+// 外层多包一层只为补 `customer_profile_id`：CUSTOMER_QUOTE_APPROVAL 的 biz_id 是
+// **审批单 id**，跳转要的是客户 id；直接在 UNION 的每个分支加列要改七八处、
+// 且大多数分支只能填 NULL。这里用一个按主键的标量子查询补，语义集中、不碰各分支。
 const workbenchInboxSource = `(
+SELECT w.*,
+       CASE WHEN w.biz_type = 'CUSTOMER_QUOTE_APPROVAL'
+            THEN (SELECT q.customer_id
+                    FROM customer_quote_approval a
+                    JOIN customer_quote q ON q.id = a.customer_quote_id
+                   WHERE a.id = w.biz_id)
+            ELSE NULL END::bigint AS customer_profile_id
+FROM (
 SELECT assignee_id, item_type, state, biz_type, biz_id, title, biz_object, region, priority, occurred_at,
        NULL::bigint AS plan_id,
        -- 其他类型「能取到就取」：TODO_TASK 行回查 todo_task.assignee_role，取不到保持 NULL。
@@ -160,7 +175,7 @@ SELECT DISTINCT
        CASE WHEN a.status = 'PENDING' THEN 'TODO' ELSE 'DONE' END::varchar(16) AS state,
        'CUSTOMER_QUOTE_APPROVAL'::varchar(32) AS biz_type,
        a.id AS biz_id,
-       '客户报价审批'::varchar(256) AS title,
+       '客户模型开通申请'::varchar(256) AS title,
        (COALESCE(ls.legal_name, '') || ' · ' || a.model_count::text || ' 个模型')::varchar AS biz_object,
        cp.region AS region,
        'MID'::varchar(8) AS priority,
@@ -239,6 +254,7 @@ JOIN resource r ON r.id = p.resource_id
 JOIN standard_model sm ON sm.id = r.standard_model_id
 JOIN supplier s ON s.id = r.supplier_id
 WHERE p.created_by IS NOT NULL
+) w
 ) AS v_work_item`
 
 // ListInbox 查询某人的收件箱（按状态/类型/区域/关键字过滤 + 分页）。
@@ -278,7 +294,7 @@ func (r *WorkbenchInboxRepo) ListInbox(ctx context.Context, q workbench.InboxQue
 	// 不再出现「最后一页空页」。
 	var rows []inboxRow
 	err := apply(source(r.txOf(ctx))).
-		Select("v_work_item.biz_type, v_work_item.biz_id, v_work_item.item_type, v_work_item.state, v_work_item.title, v_work_item.biz_object, v_work_item.region, v_work_item.priority, v_work_item.occurred_at, v_work_item.plan_id, v_work_item.assignee_id, v_work_item.assignee_role, st.name AS assignee_name").
+		Select("v_work_item.biz_type, v_work_item.biz_id, v_work_item.item_type, v_work_item.state, v_work_item.title, v_work_item.biz_object, v_work_item.region, v_work_item.priority, v_work_item.occurred_at, v_work_item.plan_id, v_work_item.assignee_id, v_work_item.assignee_role, v_work_item.customer_profile_id, st.name AS assignee_name").
 		Order("v_work_item.occurred_at DESC, v_work_item.biz_id DESC, v_work_item.plan_id DESC NULLS LAST").
 		Scan(&rows).Error
 	if err != nil {
@@ -311,6 +327,9 @@ func (r *WorkbenchInboxRepo) ListInbox(ctx context.Context, q workbench.InboxQue
 		}
 		if row.Priority != nil {
 			item.Priority = *row.Priority
+		}
+		if row.CustomerProfileID != nil {
+			item.CustomerProfileID = *row.CustomerProfileID
 		}
 		list = append(list, item)
 	}

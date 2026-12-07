@@ -659,6 +659,26 @@ function rowHasServiceState(row: CustomerModelServiceRow, kind: BatchServiceKind
     && (link.available_actions.includes(spec.first) || link.available_actions.includes(spec.second)));
 }
 const canDisableRow = (row: CustomerModelServiceRow) => canEdit.value && rowHasServiceState(row, "disable");
+
+/**
+ * 操作列的空态提示（2026-12-07）：「未申请」的行原来四个条件都不满足 → 整格空白，
+ * 看起来像坏了。这里按状态给一句灰字，**不新增可点按钮**（申请在上方卡片）。
+ *
+ * 判断「待领导审批」用页面已拉到的开通申请（超管可见）；看不到申请的账号（销售）
+ * 只能拿 pending_config 判断，会显示「勾选后在上方提交」——提交后端会拦重复申请。
+ */
+function openingPendingFor(row: CustomerModelServiceRow) {
+  return Boolean(openingApproval.value?.rows.some(item =>
+    Number(item.standard_model_id) === Number(row.standard_model_id) && item.result === "PENDING"));
+}
+function operationHint(row: CustomerModelServiceRow): string {
+  // 有按钮可点的行不给提示（避免文字和按钮堆在一起）。
+  if (canDisableRow(row) || canRestoreRow(row)) return "";
+  if (canEdit.value && row.onboarding_status === "PENDING") return "";
+  if (openingPendingFor(row)) return "待领导审批";
+  if (row.pending_config && !row.onboarding_status) return "勾选后在上方提交开通申请";
+  return "展开查看来源";
+}
 const canRestoreRow = (row: CustomerModelServiceRow) => canEdit.value && rowHasServiceState(row, "restore");
 /** 行内「禁用模型 / 启用模型」：复用批量弹窗，保证与勾选批量是同一条路径。 */
 function openRowService(row: CustomerModelServiceRow, kind: BatchServiceKind) {
@@ -1514,7 +1534,7 @@ function backToList() {
                    087ae5f 曾以"不属于接入办理"为由移除，用户要求按原型恢复。 -->
               <el-button v-if="canDisableRow(row)" link type="danger" @click="openRowService(row, 'disable')">停用模型</el-button>
               <el-button v-if="canRestoreRow(row)" link type="primary" @click="openRowService(row, 'restore')">恢复模型</el-button>
-              <span v-if="!row.pending_config && row.onboarding_status !== 'PENDING' && !canDisableRow(row) && !canRestoreRow(row)" class="hint">展开查看来源</span>
+              <span v-if="operationHint(row)" class="hint">{{ operationHint(row) }}</span>
             </template>
           </template>
         </el-table-column>
