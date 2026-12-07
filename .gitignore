@@ -21,3 +21,8 @@ docs/Work_A/TDD/evidence/
 # 工作区临时产物与工作日志
 .workbuddy/
 .deploy-tmp/
+
+# 交叉编译产物：不入库（体积 60M+，会触发 GitHub 50MB 限制）
+server_linux
+server_linux.gz
+*.exe
