@@ -157,6 +157,22 @@ function message(value: unknown) {
   if (value instanceof ApiError && [404, 501].includes(value.httpStatus)) return "报告服务暂不可用，请联系测试办理人员；当前报告摘要仍可查看。";
   return value instanceof Error ? value.message : "报告加载失败，请重试。";
 }
+/**
+ * 静默轮询的原地合并：行集合一致（同 id、同数量）时只覆盖字段，不换数组/对象。
+ * 集合变了（新增/删除报告）才整体替换——这是真正需要重建表格的时候。
+ */
+function mergeReportsInPlace(next: ResourceReport[]) {
+  const byID = new Map(rows.value.map(row => [row.id, row]));
+  if (next.length !== rows.value.length || next.some(row => !byID.has(row.id))) {
+    rows.value = next;
+    return;
+  }
+  for (const item of next) {
+    const current = byID.get(item.id);
+    if (current) Object.assign(current, item);
+  }
+}
+
 async function load(silent = false) {
   if(pollTimer)clearTimeout(pollTimer);
   listRequest?.abort(); const request = listRequest = new AbortController();
@@ -164,7 +180,17 @@ async function load(silent = false) {
   // 视觉上就是"弹窗一直在闪"（2026-11-19 反馈）。静默刷新只换数据。
   if (!silent) { loading.value = true; rows.value = []; total.value = 0; }
   error.value = "";
-  try { const result = await resourceReportsApi.list(props.resourceID, page.value, request.signal); if (!request.signal.aborted) { rows.value = result.list; total.value = result.total; } }
+  try {
+    const result = await resourceReportsApi.list(props.resourceID, page.value, request.signal);
+    if (!request.signal.aborted) {
+      // 2026-12-07（闪烁）：静默轮询不再整表替换。
+      // 原来 `rows.value = result.list` 每 5 秒换一批新对象，Element Plus 的表格会把行全部重建，
+      // 视觉上就是 TPS/RPS/命中率这些单元格"闪一下"。行集合没变时按 id 原地合并，保留对象引用。
+      if (silent) mergeReportsInPlace(result.list);
+      else rows.value = result.list;
+      total.value = result.total;
+    }
+  }
   catch (value) { if (!request.signal.aborted) error.value = message(value); }
   finally { if (!request.signal.aborted) {if(!silent)loading.value = false;if(active&&!error.value&&rows.value.some(row=>row.status==="RUNNING"))pollTimer=setTimeout(()=>void load(true),5000);} }
 }

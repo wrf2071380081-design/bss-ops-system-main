@@ -295,32 +295,33 @@ onBeforeUnmount(() => { active = false; request?.abort(); });
 
     <el-table :data="filtered" row-key="id" :row-class-name="rowClass" class="model-table" @selection-change="onSelectionChange">
       <el-table-column type="selection" width="42" :selectable="rowSelectable" />
-      <!-- 列与顺序对齐 v0.2.3 原型 vPortalModels：供方模型名称 / 平台标准名称 / 模型类型 /
-           模型公司 / 采购倍率 / 状态 / 价格变更 -->
-      <el-table-column label="供方模型名称" min-width="190" sortable prop="supplier_model_id" />
-      <el-table-column label="平台标准名称" min-width="180" sortable prop="model_name">
-        <template #default="{ row }">
-          <el-button link type="primary" @click="openDetail(row)">{{ row.model_name }}</el-button>
-        </template>
+      <!-- 列与顺序对齐 v0.2.3 原型 vPortalModels：
+           对应标准模型 / 接口模型 ID / 上架平台 / 模型公司 / 模型类型 / 资源类型 /
+           当前供货倍率系数 / 接入状态 / 操作。
+           原型里的「资源类型」当前没有数据来源（DTO 里没有这个字段），**不列**，不造假列。 -->
+      <el-table-column label="对应标准模型" min-width="180" sortable prop="model_name">
+        <template #default="{ row }">{{ row.model_name }}</template>
       </el-table-column>
-      <el-table-column label="模型类型" width="110" sortable prop="model_type" :formatter="(row: SupplierModelResourceDTO) => modelTypeLabels[row.model_type] || row.model_type" />
+      <el-table-column label="接口模型 ID" min-width="190" sortable prop="supplier_model_id">
+        <template #default="{ row }"><code>{{ row.supplier_model_id }}</code></template>
+      </el-table-column>
+      <el-table-column label="上架平台" width="110" sortable prop="region">
+        <template #default="{ row }">{{ regionLabel(row.region) }}</template>
+      </el-table-column>
       <el-table-column label="模型公司" min-width="140" sortable prop="company" />
-      <el-table-column label="采购倍率" width="130" align="right" sortable :sort-method="(a: SupplierModelResourceDTO, b: SupplierModelResourceDTO) => Number(a.coefficient) - Number(b.coefficient)">
+      <el-table-column label="模型类型" width="110" sortable prop="model_type" :formatter="(row: SupplierModelResourceDTO) => modelTypeLabels[row.model_type] || row.model_type" />
+      <el-table-column label="当前供货倍率系数" width="160" align="right" sortable :sort-method="(a: SupplierModelResourceDTO, b: SupplierModelResourceDTO) => Number(a.coefficient) - Number(b.coefficient)">
         <template #default="{ row }">{{ coefficientText(row.coefficient) }}</template>
       </el-table-column>
-      <el-table-column label="状态" width="110" sortable :sort-method="(a: SupplierModelResourceDTO, b: SupplierModelResourceDTO) => stateLabel(a.state).localeCompare(stateLabel(b.state), 'zh-CN')">
+      <el-table-column label="接入状态" width="110" sortable :sort-method="(a: SupplierModelResourceDTO, b: SupplierModelResourceDTO) => stateLabel(a.state).localeCompare(stateLabel(b.state), 'zh-CN')">
         <template #default="{ row }"><el-tag :type="stateType(row.state)">{{ stateLabel(row.state) }}</el-tag></template>
       </el-table-column>
-      <el-table-column label="下架 / 上架" width="120" align="center">
+      <el-table-column label="操作" width="230" align="center">
         <template #default="{ row }">
           <el-button v-if="row.state === 'OFFLINE'" link type="primary" @click="openStateApply(row)">申请上架</el-button>
           <el-button v-else-if="row.state === 'ADMITTED'" link type="warning" @click="openStateApply(row)">申请下架</el-button>
-          <span v-else class="muted">—</span>
-        </template>
-      </el-table-column>
-      <el-table-column label="价格变更" width="120" align="center">
-        <template #default="{ row }">
           <el-button link type="primary" :disabled="!['ADMITTED','OFFLINE'].includes(row.state)" @click="priceChange(row)">价格变更</el-button>
+          <el-button link @click="openDetail(row)">详情</el-button>
         </template>
       </el-table-column>
 

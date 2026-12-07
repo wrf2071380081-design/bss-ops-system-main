@@ -172,11 +172,13 @@ func readNativeReportPair(ctx context.Context, tx *sql.Tx, schema string, ref Re
 	var bp, sp sql.NullBool
 	var ms, rps, tps sql.NullString
 	var cache ReportCacheRow
-	err := tx.QueryRowContext(ctx, `SELECT b.test_job_id::text,s.test_job_id::text,coalesce(bj.target_fingerprint,''),coalesce(sj.target_fingerprint,''),bj.status,sj.status,b.connection_passed,s.stress_passed,b.connection_ms::text,s.rps::text,s.tps::text,s.cache_hit_tokens,s.cache_input_tokens,s.scene
+	// 2026-12-07：把「平台只上报比率、没有 token 明细」的两列一起读进来。
+	// 之前只读 hit/input tokens，压测报告里写了 44% 命中率也会被投影成「未提供」。
+	err := tx.QueryRowContext(ctx, `SELECT b.test_job_id::text,s.test_job_id::text,coalesce(bj.target_fingerprint,''),coalesce(sj.target_fingerprint,''),bj.status,sj.status,b.connection_passed,s.stress_passed,b.connection_ms::text,s.rps::text,s.tps::text,s.cache_hit_tokens,s.cache_input_tokens,s.cache_hit_ratio::text,coalesce(s.cache_ratio_available,false),s.scene
  FROM `+table("test_report")+` b JOIN `+table("test_job")+` bj ON bj.id=b.test_job_id AND bj.category IN ('baseline','comprehensive','protocolprobe') AND bj.resource_id=$3
  JOIN `+table("test_report")+` s ON s.id=$2 AND s.resource_id=$3 JOIN `+table("test_job")+` sj ON sj.id=s.test_job_id AND sj.category='stress' AND sj.resource_id=$3
  JOIN `+table("resource")+` r ON r.id=$3 AND r.supplier_id=$4 AND r.standard_model_id=$5 AND r.region=$6
- WHERE b.id=$1 AND b.resource_id=$3`, ref.BaselineReportID, ref.StressReportID, ref.ResourceID, ref.SupplierID, ref.StandardModelID, ref.Region).Scan(&baselineJob, &stressJob, &bfp, &sfp, &bstatus, &sstatus, &bp, &sp, &ms, &rps, &tps, &cache.CacheHitTokens, &cache.CacheInputTokens, &cache.Scene)
+ WHERE b.id=$1 AND b.resource_id=$3`, ref.BaselineReportID, ref.StressReportID, ref.ResourceID, ref.SupplierID, ref.StandardModelID, ref.Region).Scan(&baselineJob, &stressJob, &bfp, &sfp, &bstatus, &sstatus, &bp, &sp, &ms, &rps, &tps, &cache.CacheHitTokens, &cache.CacheInputTokens, &cache.CacheHitRatio, &cache.CacheRatioReady, &cache.Scene)
 	if err != nil {
 		return nil, err
 	}

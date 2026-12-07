@@ -198,6 +198,24 @@ const ifaceOpen = ref(false), ifaceRow = ref<ResourceRow>();
  * 不是本人会返回 403，不用前后端各写一套会产生分歧的规则。
  */
 const accessBusyID = ref("");
+/**
+ * 登记接入后的"刚刚变化"提示（3 秒淡背景，随后自动消失）。
+ *
+ * 它只是视觉提示，**不是状态本身**——真正的状态看「接入状态」列（读 row.state）。
+ * 之前这一列被移除了，用户点完「登记接入」只能靠「最近上架时间」变了来反推。
+ */
+const flashRowID = ref("");
+let flashTimer: number | undefined;
+function flashRow(id: string) {
+  flashRowID.value = id;
+  if (flashTimer) window.clearTimeout(flashTimer);
+  flashTimer = window.setTimeout(() => { flashRowID.value = ""; flashTimer = undefined; }, 3000);
+}
+function rowClassName({ row }: { row: ResourceRow }) {
+  return flashRowID.value && row.id === flashRowID.value ? "row-just-changed" : "";
+}
+/** 接入状态 tag：已接入绿、已下架橙、待接入/待测试灰。 */
+const stateTagType = (state: string) => state === "ADMITTED" ? "success" : state === "OFFLINE" ? "warning" : "info";
 function rowStage(row: ResourceRow) { return String(row.state || "").toUpperCase(); }
 /** 待接入。状态字典已收敛到 PENDING_ACCESS 一个值（2026-12-04）。 */
 function isPendingAdmit(row: ResourceRow) {
@@ -238,6 +256,7 @@ async function registerAccess(row: ResourceRow) {
     const failed = results.find(item => item.status !== 0 && !item.receipt);
     if (failed) throw new Error(failed.message || "登记接入失败，请刷新后重试。");
     ElMessage.success("已登记接入");
+    flashRow(row.id);
     await load(); await loadProgress();
   } catch (value) {
     ElMessage.error(value instanceof Error ? value.message : "登记接入失败，请重试。");
@@ -849,7 +868,7 @@ watch(
     else { contractFlow.value = undefined; contractFlowError.value = ""; }
   },
 );
-onBeforeUnmount(() => { active = false; stopMetricsPoll(); request?.abort(); profileRequest?.abort(); qualificationRequest?.abort(); operationRequest?.abort(); quoteRequest?.abort(); --contractSequence; });
+onBeforeUnmount(() => { active = false; stopMetricsPoll(); if (flashTimer) window.clearTimeout(flashTimer); request?.abort(); profileRequest?.abort(); qualificationRequest?.abort(); operationRequest?.abort(); quoteRequest?.abort(); --contractSequence; });
 </script>
 
 <template>
@@ -881,7 +900,7 @@ onBeforeUnmount(() => { active = false; stopMetricsPoll(); request?.abort(); pro
             <el-button @click="resetModelFilters">重置</el-button>
             <span v-if="rows.length" class="muted">共 {{ filteredRows.length }} / {{ rows.length }} 条</span>
           </div>
-          <el-table :data="filteredRows" row-key="id" highlight-current-row :current-row-key="selectedID" style="width:100%" @selection-change="batchSelected=$event" @row-click="focus">
+          <el-table :data="filteredRows" row-key="id" highlight-current-row :current-row-key="selectedID" :row-class-name="rowClassName" style="width:100%" @selection-change="batchSelected=$event" @row-click="focus">
             <el-table-column type="selection" width="45"/>
             <el-table-column label="标准模型 / 官方 ID" min-width="190"><template #default="{ row }"><strong>{{ row.model_name }}</strong><span class="muted">{{ row.official_id }}</span></template></el-table-column>
             <el-table-column label="供应商接口模型 ID" min-width="180"><template #default="{ row }"><code>{{ row.supplier_model_id }}</code></template></el-table-column>
@@ -890,6 +909,13 @@ onBeforeUnmount(() => { active = false; stopMetricsPoll(); request?.abort(); pro
             <el-table-column label="RPS" width="100"><template #default="{ row }"><el-icon v-if="isTestRunning(row)" class="is-loading" style="vertical-align:-2px" aria-label="测试中"><svg viewBox="0 0 1024 1024" width="14" height="14"><path fill="currentColor" d="M512 64a448 448 0 1 1 0 896 448 448 0 0 1 0-896zm0 128a320 320 0 1 0 0 640 320 320 0 0 0 0-640z" opacity=".25"/><path fill="currentColor" d="M512 64a448 448 0 0 1 448 448h-128a320 320 0 0 0-320-320z"/></svg></el-icon><span v-else>{{ resourceMetricDisplay(row.test.metrics.rps, row.test.status) }}</span></template></el-table-column>
             <el-table-column label="TPS" width="100"><template #default="{ row }"><el-icon v-if="isTestRunning(row)" class="is-loading" style="vertical-align:-2px" aria-label="测试中"><svg viewBox="0 0 1024 1024" width="14" height="14"><path fill="currentColor" d="M512 64a448 448 0 1 1 0 896 448 448 0 0 1 0-896zm0 128a320 320 0 1 0 0 640 320 320 0 0 0 0-640z" opacity=".25"/><path fill="currentColor" d="M512 64a448 448 0 0 1 448 448h-128a320 320 0 0 0-320-320z"/></svg></el-icon><span v-else>{{ resourceMetricDisplay(row.test.metrics.tps, row.test.status) }}</span></template></el-table-column>
             <el-table-column label="输入缓存命中率" width="130"><template #default="{ row }">{{ resourceCacheDisplay(row.test.cache_stats, row.test.status) }}</template></el-table-column>
+            <!-- 接入状态：2026-11-23 曾以「与进度条重复」为由移除，但登记接入后界面上没有任何
+                 明确回执（只有「最近上架时间」变），用户只能反推。这里按 state 单独列一列。 -->
+            <el-table-column label="接入状态" width="110">
+              <template #default="{ row }">
+                <el-tag size="small" :type="stateTagType(row.state)">{{ resourceStateLabels[row.state] || row.state || "—" }}</el-tag>
+              </template>
+            </el-table-column>
             <el-table-column label="最近上架时间" width="170"><template #default="{ row }">{{ row.admitted_at ? formatDateTime(row.admitted_at) : "未记录" }}</template></el-table-column>
             <!-- 状态列已移除（2026-11-23）：办理进度看上方进度条与「资源操作」，单列状态重复且口径易歧义 -->
             <el-table-column label="测试与报告" width="112" fixed="right"><template #default="{ row }"><el-button size="small" text type="primary" @click.stop="openReports(row)">测试与报告</el-button></template></el-table-column>
@@ -1193,4 +1219,6 @@ onBeforeUnmount(() => { active = false; stopMetricsPoll(); request?.abort(); pro
 <style>
 /* 接口配置弹窗内嵌了配置与接入面板：限制高度、内部滚动（弹窗被 teleport 到 body，需全局选择器）。 */
 .iface-dialog .el-dialog__body { max-height: 68vh; overflow-y: auto; }
+/* 刚登记接入的行：3 秒淡绿底，随后自动恢复（只是"刚刚变化"的提示，不是状态） */
+:deep(.el-table .row-just-changed > td) { background: var(--el-color-success-light-9, #f0f9eb) !important; transition: background-color .6s ease; }
 </style>

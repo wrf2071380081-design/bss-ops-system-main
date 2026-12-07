@@ -390,8 +390,15 @@ FROM `+s.table("test_report")+` WHERE resource_id=$1 ORDER BY tested_at DESC NUL
 		takeMetric(&summary.Metrics.ConnectionMS, connectionMS)
 		takeMetric(&summary.Metrics.RPS, rps)
 		takeMetric(&summary.Metrics.TPS, tps)
-		if summary.Cache == nil && hitTokens.Valid && inputTokens.Valid && hitTokens.String != "" && inputTokens.String != "" {
-			summary.Cache = &supply.ReportCacheCounters{Status: "PROVIDED", HitTokens: hitTokens.String, InputTokens: inputTokens.String}
+		if summary.Cache == nil {
+			// 2026-12-07：token 明细缺失时，用平台上报的比率兜底（Q4 口径）。
+			// 之前这里只认 tokens，导致「报告里明明有 47.97%」在列表上显示成「未提供」。
+			switch {
+			case hitTokens.Valid && inputTokens.Valid && hitTokens.String != "" && inputTokens.String != "":
+				summary.Cache = &supply.ReportCacheCounters{Status: "PROVIDED", HitTokens: hitTokens.String, InputTokens: inputTokens.String}
+			case ratioAvailable.Valid && ratioAvailable.Bool && hitRatio.Valid && hitRatio.String != "":
+				summary.Cache = &supply.ReportCacheCounters{Status: "PROVIDED", HitPercent: hitRatio.String}
+			}
 		}
 		// 平台常常只报 cache_hit_ratio_pct（没有命中/输入 token 数）：
 		// 之前只认 token 明细，导致报告里明明有 88.95%，列表仍显示"未提供"（2026-11-25）。
