@@ -5,7 +5,7 @@ import { ElMessage } from "element-plus";
 import { supplierModelsApi } from "../../api/supplierModels";
 import { supplierSubmissionsApi } from "../../api/supplierSubmissions";
 import type { SupplierSubmissionDTO } from "../../api/supplierSubmissions.types";
-import type { SupplierModelPageDTO, SupplierModelResourceDTO } from "../../api/supplierModels.types";
+import type { SupplierModelPageDTO, SupplierModelResourceDTO, SupplierProcurementBasisDTO } from "../../api/supplierModels.types";
 import { resourceBlockLabels } from "../../api/resources.contract";
 import { modelTypeLabels } from "../../api/standardModels.contract";
 import { ApiError } from "../../domain/common";
@@ -32,9 +32,7 @@ import SupplierFilterSelect from "./SupplierFilterSelect.vue";
  */
 const router = useRouter();
 const data = ref<SupplierModelPageDTO>();
-const selected = ref<SupplierModelResourceDTO>();
 const loading = ref(false), error = ref("");
-const detailOpen = ref(false);
 const filters = ref<{ type: string[]; company: string[]; state: string[] }>({ type: [], company: [], state: [] });
 const keyword = ref("");
 let request: AbortController | undefined;
@@ -177,7 +175,33 @@ async function loadPriceDrafts() {
 function continueDraft(draft: SupplierSubmissionDTO) {
   void router.push({ path: "/supplier/submissions/new", query: { kind: "PRICE_CHANGE", id: draft.id } });
 }
-function openDetail(row: SupplierModelResourceDTO) { selected.value = row; detailOpen.value = true; }
+// ---------------- 采购计费明细（v0.2.3：系数列里的「计费明细」按钮） ----------------
+// 只读弹窗：系数取资源当前采购系数，价格表取「商业基准（有则用）或官方计费」× 系数。
+const basisOpen = ref(false);
+const basisLoading = ref(false);
+const basisError = ref("");
+const basis = ref<SupplierProcurementBasisDTO>();
+const basisRow = ref<SupplierModelResourceDTO>();
+let basisRequest: AbortController | undefined;
+
+async function openBasis(row: SupplierModelResourceDTO) {
+  basisRow.value = row;
+  basisOpen.value = true;
+  basis.value = undefined;
+  basisError.value = "";
+  basisLoading.value = true;
+  basisRequest?.abort();
+  const request = basisRequest = new AbortController();
+  try {
+    const result = await supplierModelsApi.procurementBasis(row.id, request.signal);
+    if (request.signal.aborted) return;
+    basis.value = result;
+  } catch (value) {
+    if (!request.signal.aborted) basisError.value = message(value);
+  } finally {
+    if (!request.signal.aborted) basisLoading.value = false;
+  }
+}
 
 /**
  * 上下架申请（v0.2.3：资源维度「申请下架 / 申请上架」）。
@@ -310,18 +334,27 @@ onBeforeUnmount(() => { active = false; request?.abort(); });
       </el-table-column>
       <el-table-column label="模型公司" min-width="140" sortable prop="company" />
       <el-table-column label="模型类型" width="110" sortable prop="model_type" :formatter="(row: SupplierModelResourceDTO) => modelTypeLabels[row.model_type] || row.model_type" />
-      <el-table-column label="当前供货倍率系数" width="160" align="right" sortable :sort-method="(a: SupplierModelResourceDTO, b: SupplierModelResourceDTO) => Number(a.coefficient) - Number(b.coefficient)">
-        <template #default="{ row }">{{ coefficientText(row.coefficient) }}</template>
+      <!-- 系数列（v0.2.3）：数值后面直接挂「计费明细」「申请改价」两个按钮，不放在操作列。
+           没有系数（刚接入未定价）显示「未填写」，两个按钮都不给——没有依据的按钮只会点出错。 -->
+      <el-table-column label="当前供货报价系数" width="240" sortable :sort-method="(a: SupplierModelResourceDTO, b: SupplierModelResourceDTO) => Number(a.coefficient) - Number(b.coefficient)">
+        <template #default="{ row }">
+          <template v-if="row.coefficient">
+            <span class="mono">{{ coefficientText(row.coefficient) }}</span>
+            <el-button link type="primary" size="small" class="basis-btn" @click.stop="openBasis(row)">计费明细</el-button>
+            <el-button link type="primary" size="small" :disabled="!['ADMITTED','OFFLINE'].includes(row.state)" @click.stop="priceChange(row)">申请改价</el-button>
+          </template>
+          <span v-else class="muted">未填写</span>
+        </template>
       </el-table-column>
       <el-table-column label="接入状态" width="110" sortable :sort-method="(a: SupplierModelResourceDTO, b: SupplierModelResourceDTO) => stateLabel(a.state).localeCompare(stateLabel(b.state), 'zh-CN')">
         <template #default="{ row }"><el-tag :type="stateType(row.state)">{{ stateLabel(row.state) }}</el-tag></template>
       </el-table-column>
-      <el-table-column label="操作" width="230" align="center">
+      <!-- 操作列（v0.2.3）：只有上下架，按当前状态二选一；改价已挪到系数列，也没有「详情」。 -->
+      <el-table-column label="操作" width="120" align="center">
         <template #default="{ row }">
           <el-button v-if="row.state === 'OFFLINE'" link type="primary" @click="openStateApply(row)">申请上架</el-button>
           <el-button v-else-if="row.state === 'ADMITTED'" link type="warning" @click="openStateApply(row)">申请下架</el-button>
-          <el-button link type="primary" :disabled="!['ADMITTED','OFFLINE'].includes(row.state)" @click="priceChange(row)">价格变更</el-button>
-          <el-button link @click="openDetail(row)">详情</el-button>
+          <span v-else class="muted">—</span>
         </template>
       </el-table-column>
 
@@ -377,6 +410,44 @@ onBeforeUnmount(() => { active = false; request?.abort(); });
     </el-tab-pane>
   </el-tabs>
 
+  <!-- 采购计费明细（原型 d2OpenResourcePrice）：三行头部 + 6 列表格，只读 -->
+  <el-dialog v-model="basisOpen" :title="`采购计费明细 · ${basis?.model_name || basisRow?.model_name || ''}`" width="min(920px, 96vw)" :close-on-click-modal="false">
+    <div v-loading="basisLoading" class="basis-dialog">
+      <el-alert v-if="basisError" :title="basisError" type="error" :closable="false" show-icon />
+      <template v-else-if="basis?.available">
+        <p class="basis-head">
+          <span class="mono">资源 {{ basis.resource_id }}</span>
+          <span class="muted">· {{ regionLabel(basis.region) }}</span>
+          <span class="muted">· 采购系数 {{ coefficientText(basis.coefficient) }}</span>
+          <span class="muted" v-if="basis.supplier_model_id">· 接口模型 {{ basis.supplier_model_id }}</span>
+        </p>
+        <p class="basis-head muted">{{ basis.basis_label }} · {{ basis.basis_note }}</p>
+        <el-table :data="basis.items" size="small" class="basis-table" max-height="380">
+          <el-table-column label="计费项目" min-width="150" prop="label" />
+          <el-table-column label="Usage Key" min-width="190">
+            <template #default="{ row }"><span class="mono">{{ row.usage_key || "未映射" }}</span></template>
+          </el-table-column>
+          <el-table-column label="计量 / 计价基数" min-width="150">
+            <template #default="{ row }">{{ row.measure || "—" }}</template>
+          </el-table-column>
+          <el-table-column label="币种" width="80" prop="currency" />
+          <el-table-column label="适用规则" min-width="150">
+            <template #default="{ row }">{{ row.condition || "—" }}</template>
+          </el-table-column>
+          <el-table-column label="单价" width="140" align="right">
+            <template #default="{ row }">
+              <span class="mono">{{ row.unit_price }}</span>
+              <div class="muted" style="font-size:11px">基准 {{ row.basis_price }}</div>
+            </template>
+          </el-table-column>
+        </el-table>
+        <p class="muted basis-foot">单价 = 基准单价 × 采购系数；阶梯价按档位分行列出（同一计费项的不同档位是不同行）。</p>
+      </template>
+      <p v-else-if="!basisLoading" class="muted">{{ basis?.reason || "暂时读不到这个资源的计费依据。" }}</p>
+    </div>
+    <template #footer><el-button @click="basisOpen = false">关闭</el-button></template>
+  </el-dialog>
+
   <el-dialog v-model="stateApplyOpen" :title="stateApplyKind === 'OFFLINE' ? '申请下架' : '申请上架'" width="min(640px, 94vw)" :close-on-click-modal="false">
     <p class="muted">
       本次 {{ stateApplyRows.length }} 个资源（{{ stateApplyKind === 'OFFLINE' ? '已接入 → 申请下架' : '已下架 → 申请上架' }}）。
@@ -403,28 +474,6 @@ onBeforeUnmount(() => { active = false; request?.abort(); });
     </template>
   </el-dialog>
 
-  <el-drawer v-model="detailOpen" title="模型详情" size="min(720px, 94vw)">
-    <template v-if="selected">
-      <div class="detail-title">
-        <div><h3>{{ selected.model_name }}</h3><span class="muted">{{ selected.official_id }} · {{ selected.supplier_model_id }} · {{ regionLabel(selected.region) }}</span></div>
-        <el-tag :type="stateType(selected.state)">{{ stateLabel(selected.state) }}</el-tag>
-      </div>
-      <el-descriptions :column="2" border>
-        <el-descriptions-item label="模型公司">{{ selected.company || '—' }}</el-descriptions-item>
-        <el-descriptions-item label="模型类型">{{ modelTypeLabels[selected.model_type] || selected.model_type }}</el-descriptions-item>
-        <el-descriptions-item label="当前供货报价系数">{{ coefficientText(selected.coefficient) }}</el-descriptions-item>
-        <el-descriptions-item label="报价状态">{{ selected.quote_readiness.eligible ? '可供报价' : '暂不可报价' }}</el-descriptions-item>
-        <el-descriptions-item label="连通性测试">{{ testLabel(selected.test.connectivity_tested, selected.test.connectivity_passed) }}</el-descriptions-item>
-        <el-descriptions-item label="压力测试">{{ testLabel(selected.test.stress_tested, selected.test.stress_passed) }}</el-descriptions-item>
-        <el-descriptions-item label="连接耗时">{{ selected.test.connection_ms || '—' }} ms</el-descriptions-item>
-        <el-descriptions-item label="RPS / TPS">{{ selected.test.rps || '—' }} / {{ selected.test.tps || '—' }}</el-descriptions-item>
-      </el-descriptions>
-      <el-alert v-if="selected.quote_readiness.blocked_reasons.length" class="detail-alert" title="暂不可供报价" type="warning" :closable="false">
-        <ul><li v-for="reason in selected.quote_readiness.blocked_reasons" :key="reason">{{ resourceBlockLabels[reason] || reason }}</li></ul>
-      </el-alert>
-      <p class="muted safety-note">仅显示当前供应商自身模型资料；测试凭据不会在页面返回或展示。</p>
-    </template>
-  </el-drawer>
 </template>
 
 <style scoped>
@@ -449,4 +498,10 @@ onBeforeUnmount(() => { active = false; request?.abort(); });
 .bulk-bar { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin: 10px 0 12px; }
 .bulk-bar .muted { font-size: 12px; }
 .apply-table { margin-top: 10px; }
+/* 系数列里的两个小按钮：紧跟数值，不要撑太高 */
+.basis-btn { margin: 0 0 0 6px; }
+.basis-dialog { min-height: 120px; }
+.basis-head { margin: 0 0 6px; font-size: 13px; }
+.basis-table { margin: 10px 0 6px; }
+.basis-foot { margin: 6px 0 0; font-size: 12px; }
 </style>

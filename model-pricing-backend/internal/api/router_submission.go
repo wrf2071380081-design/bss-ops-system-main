@@ -136,6 +136,11 @@ func registerSubmissionRoutes(g *gin.RouterGroup, protected *gin.RouterGroup, po
 	if portal == "supplier" && deps.SupplierModels != nil {
 		registerSupplierModelRoutes(protected, deps.SupplierModels)
 	}
+	// 供应商门户：采购计费明细（系数 + 价格表）。只读，隔离靠登录态 supplier_id。
+	// 依赖缺一就不挂载（同既有纪律：没接能力就不暴露）。
+	if portal == "supplier" && deps.CommercialBasis != nil {
+		protected.GET("/models/:id/procurement-basis", deps.CommercialBasis.SupplierProcurementBasisHandler)
+	}
 	// 一期只开放内部触发：供应商侧自助发起要等申报多行（M3）。
 	if portal == "internal" {
 		// 供应商「申请下架 / 申请上架」的办理登记：审批指定的办理人在这里把申请落成

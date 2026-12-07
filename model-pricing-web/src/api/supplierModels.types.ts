@@ -51,3 +51,32 @@ export interface SupplierModelListParams {
   region?: "CN" | "OVERSEAS" | "";
   state?: string;
 }
+
+/** 采购计费明细的一行：一个计费项在本资源这次采购里的单价（基准单价 × 采购系数）。 */
+export interface SupplierProcurementBasisItemDTO {
+  label: string;
+  usage_key: string;
+  measure: string;
+  currency: string;
+  condition: string;
+  unit_price: string;
+  /** 乘系数前的基准单价，仅供人工核对。 */
+  basis_price: string;
+}
+
+export interface SupplierProcurementBasisDTO {
+  available: boolean;
+  reason?: string;
+  standard_model_id: string;
+  resource_id: string;
+  supplier_model_id: string;
+  model_name: string;
+  region: "CN" | "OVERSEAS";
+  coefficient: string;
+  /** COMMERCIAL = 已确认的商业基准；OFFICIAL = 官方计费兜底。 */
+  basis_kind: "COMMERCIAL" | "OFFICIAL";
+  basis_label: string;
+  basis_note: string;
+  currency: string;
+  items: SupplierProcurementBasisItemDTO[];
+}
