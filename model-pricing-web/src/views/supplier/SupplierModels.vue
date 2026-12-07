@@ -9,6 +9,7 @@ import type { SupplierModelPageDTO, SupplierModelResourceDTO } from "../../api/s
 import { resourceBlockLabels } from "../../api/resources.contract";
 import { modelTypeLabels } from "../../api/standardModels.contract";
 import { ApiError } from "../../domain/common";
+import { priceBatchIssue, stateApplicationIssue } from "../../domain/supplierAppliedApplication";
 import SupplierFilterSelect from "./SupplierFilterSelect.vue";
 
 /**
@@ -118,15 +119,63 @@ async function load() {
     if (active && !current.signal.aborted) { data.value = undefined; error.value = message(value); }
   } finally { if (active && !current.signal.aborted) loading.value = false; }
 }
+/**
+ * 价格变更：单行与多行走同一个页面。
+ *
+ * §92「同一申请可以选择多个资源」：多选时把 resource_ids 逗号串过去，页面按 id 拉
+ * 「当前系数 / 节点 / 供方模型名」自己建行；单行保留老参数，外部链接不会失效。
+ */
 function priceChange(row: SupplierModelResourceDTO) {
   void router.push({
     path: "/supplier/submissions/new",
     query: {
-      kind: "PRICE_CHANGE", resource_id: row.id, expected_revision: row.revision,
+      kind: "PRICE_CHANGE", resource_ids: row.id, resource_id: row.id, expected_revision: row.revision,
       model_name: row.model_name, coefficient: row.coefficient,
       standard_model_id: row.standard_model_id, supplier_model_id: row.supplier_model_id,
     },
   });
+}
+
+// ---- 多选（一次申请可选多个资源）----
+const selection = ref<SupplierModelResourceDTO[]>([]);
+function onSelectionChange(rowsSelected: SupplierModelResourceDTO[]) { selection.value = rowsSelected; }
+/** 行能否被勾选：至少得是可发起某类申请的资源（已接入 / 已下架且曾准入）。 */
+const rowSelectable = (row: SupplierModelResourceDTO) =>
+  row.ever_admitted && (row.state === "ADMITTED" || row.state === "OFFLINE");
+const canPriceChangeRow = (row: SupplierModelResourceDTO) => ["ADMITTED", "OFFLINE"].includes(row.state);
+
+function batchPriceChange() {
+  const picked = selection.value.filter(canPriceChangeRow);
+  const issue = priceBatchIssue(picked);
+  if (issue) { ElMessage.warning(issue); return; }
+  void router.push({ path: "/supplier/submissions/new", query: { kind: "PRICE_CHANGE", resource_ids: picked.map(row => row.id).join(",") } });
+}
+
+/** 批量上下架：只允许同状态（已接入只能一起下架、已下架只能一起上架），混选直接拦。 */
+function batchStateApply(kind: "OFFLINE" | "ONLINE") {
+  const issue = stateApplicationIssue(kind, selection.value);
+  if (issue) { ElMessage.warning(issue); return; }
+  stateApplyKind.value = kind;
+  stateApplyRows.value = [...selection.value];
+  stateApplyReason.value = "";
+  stateApplyError.value = "";
+  stateApplyOpen.value = true;
+}
+
+// ---- 改价草稿（§92「可保存合法草稿并从模型管理操作记录续编」）----
+// 只列 kind=PRICE_CHANGE 且 status=DRAFT 的单：模型新增申报没有草稿，不能混进来。
+const priceDrafts = ref<SupplierSubmissionDTO[]>([]);
+const priceDraftsLoading = ref(false);
+async function loadPriceDrafts() {
+  priceDraftsLoading.value = true;
+  try {
+    const page = await supplierSubmissionsApi.list({ page: 1, size: 50, kind: "PRICE_CHANGE", status: "DRAFT" });
+    priceDrafts.value = page.list;
+  } catch { priceDrafts.value = []; }
+  finally { priceDraftsLoading.value = false; }
+}
+function continueDraft(draft: SupplierSubmissionDTO) {
+  void router.push({ path: "/supplier/submissions/new", query: { kind: "PRICE_CHANGE", id: draft.id } });
 }
 function openDetail(row: SupplierModelResourceDTO) { selected.value = row; detailOpen.value = true; }
 
@@ -139,7 +188,7 @@ function openDetail(row: SupplierModelResourceDTO) { selected.value = row; detai
  */
 const stateApplyOpen = ref(false);
 const stateApplyKind = ref<"OFFLINE" | "ONLINE">("OFFLINE");
-const stateApplyRow = ref<SupplierModelResourceDTO>();
+const stateApplyRows = ref<SupplierModelResourceDTO[]>([]);
 const stateApplyReason = ref("");
 const stateApplyError = ref("");
 const stateApplySubmitting = ref(false);
@@ -151,17 +200,20 @@ const canApplyState = (row: SupplierModelResourceDTO) =>
 function openStateApply(row: SupplierModelResourceDTO) {
   if (!canApplyState(row)) return;
   stateApplyKind.value = row.state === "OFFLINE" ? "ONLINE" : "OFFLINE";
-  stateApplyRow.value = row;
+  stateApplyRows.value = [row];
   stateApplyReason.value = "";
   stateApplyError.value = "";
   stateApplyOpen.value = true;
 }
 
 async function submitStateApply() {
-  const row = stateApplyRow.value;
-  if (!row || stateApplySubmitting.value) return;
+  const picked = stateApplyRows.value;
+  if (!picked.length || stateApplySubmitting.value) return;
   const reason = stateApplyReason.value.trim();
   if (!reason) { stateApplyError.value = "请填写申请原因。"; return; }
+  // 双保险：混状态前端先拦（后端 buildAppliedRows 也会按状态拒）。
+  const stateIssue = stateApplicationIssue(stateApplyKind.value, picked);
+  if (stateIssue) { stateApplyError.value = stateIssue; return; }
   stateApplySubmitting.value = true;
   stateApplyError.value = "";
   try {
@@ -169,11 +221,14 @@ async function submitStateApply() {
     const created = await supplierSubmissionsApi.create({
       kind: stateApplyKind.value,
       reason,
-      rows: [{ resource_id: row.id }],
+      rows: picked.map(row => ({ resource_id: row.id })),
     }, lifecycle);
     await supplierSubmissionsApi.submit(created.id, created.revision, reason, lifecycle);
     stateApplyOpen.value = false;
-    ElMessage.success(stateApplyKind.value === "OFFLINE" ? "下架申请已提交，等待审批。" : "上架申请已提交，等待审批。");
+    ElMessage.success(stateApplyKind.value === "OFFLINE"
+      ? `${picked.length} 个资源的下架申请已提交，等待审批。`
+      : `${picked.length} 个资源的上架申请已提交，等待审批。`);
+    selection.value = [];
     history.value = [];
     if (activeTab.value === "history") void loadHistory();
   } catch (value) {
@@ -193,13 +248,17 @@ async function loadHistory() {
   historyLoading.value = true; historyError.value = "";
   try {
     const page = await supplierSubmissionsApi.list({ page: 1, size: 50 });
-    history.value = page.list;
+    // 申报记录不显示 DRAFT：模型新增没有草稿，改价草稿单独在下方「改价草稿」里续编。
+    history.value = page.list.filter(item => item.status !== "DRAFT");
   } catch (value) {
     historyError.value = message(value);
   } finally { historyLoading.value = false; }
 }
 function onTabChange(name: string | number) {
-  if (name === "history" && !history.value.length) void loadHistory();
+  if (name === "history") {
+    if (!history.value.length) void loadHistory();
+    void loadPriceDrafts();
+  }
 }
 onMounted(() => { void load(); });
 onBeforeUnmount(() => { active = false; request?.abort(); });
@@ -221,11 +280,21 @@ onBeforeUnmount(() => { active = false; request?.abort(); });
 
     <p class="sub note">当前供货报价系数沿用平台既有系数及计价口径；待审核或待执行的申报价不替代当前生效价格。</p>
 
+    <!-- 多选批量操作（§92：同一申请可以选择多个资源） -->
+    <div class="bulk-bar">
+      <span class="muted">已选 {{ selection.length }} 个资源</span>
+      <el-button size="small" :disabled="!selection.length" @click="batchPriceChange">批量改价</el-button>
+      <el-button size="small" :disabled="!selection.length" @click="batchStateApply('OFFLINE')">批量下架</el-button>
+      <el-button size="small" :disabled="!selection.length" @click="batchStateApply('ONLINE')">批量上架</el-button>
+      <span class="muted">同一次申请只能选同一部署节点 / 同一状态</span>
+    </div>
+
     <el-alert v-if="error" :title="error" type="error" show-icon :closable="false">
       <el-button text @click="load">重新加载</el-button>
     </el-alert>
 
-    <el-table :data="filtered" row-key="id" :row-class-name="rowClass" class="model-table">
+    <el-table :data="filtered" row-key="id" :row-class-name="rowClass" class="model-table" @selection-change="onSelectionChange">
+      <el-table-column type="selection" width="42" :selectable="rowSelectable" />
       <!-- 列与顺序对齐 v0.2.3 原型 vPortalModels：供方模型名称 / 平台标准名称 / 模型类型 /
            模型公司 / 采购倍率 / 状态 / 价格变更 -->
       <el-table-column label="供方模型名称" min-width="190" sortable prop="supplier_model_id" />
@@ -285,14 +354,41 @@ onBeforeUnmount(() => { active = false; request?.abort(); });
           <el-table-column label="提交时间" width="190" prop="created_at" />
         </el-table>
       </section>
+
+      <!-- 改价草稿（§92「可保存合法草稿并从模型管理操作记录续编」）：
+           只列 PRICE_CHANGE 的 DRAFT，模型新增没有草稿，不进这里。 -->
+      <section class="panel supplier-model-panel" v-loading="priceDraftsLoading">
+        <h3 class="card-title">改价草稿</h3>
+        <p class="sub note">草稿只在你自己这里可见，提交后才进入审批；模型新增申报不保留草稿。</p>
+        <el-table :data="priceDrafts" size="small" empty-text="没有未提交的改价草稿">
+          <el-table-column label="申报编号" min-width="150" prop="submission_no" />
+          <el-table-column label="资源" min-width="220">
+            <template #default="{ row }">{{ (row.rows || []).map((item: any) => item.resource_id ? `资源 ${item.resource_id}` : item.standard_model_name).join("、") || "—" }}</template>
+          </el-table-column>
+          <el-table-column label="更新时间" width="180" prop="updated_at" />
+          <el-table-column label="操作" width="110">
+            <template #default="{ row }">
+              <el-button link type="primary" @click="continueDraft(row)">继续编辑</el-button>
+            </template>
+          </el-table-column>
+        </el-table>
+      </section>
     </el-tab-pane>
   </el-tabs>
 
-  <el-dialog v-model="stateApplyOpen" :title="stateApplyKind === 'OFFLINE' ? '申请下架' : '申请上架'" width="min(520px, 94vw)" :close-on-click-modal="false">
+  <el-dialog v-model="stateApplyOpen" :title="stateApplyKind === 'OFFLINE' ? '申请下架' : '申请上架'" width="min(640px, 94vw)" :close-on-click-modal="false">
     <p class="muted">
-      模型：{{ stateApplyRow?.model_name || "—" }} · 接口模型 ID：{{ stateApplyRow?.supplier_model_id || "—" }}。
+      本次 {{ stateApplyRows.length }} 个资源（{{ stateApplyKind === 'OFFLINE' ? '已接入 → 申请下架' : '已下架 → 申请上架' }}）。
       提交后进入领导审批，审批时指定办理人；办理人登记实际完成后状态才会变更。
     </p>
+    <!-- 确认前能看到本次影响的资源清单（§94：一次申请可选多个同状态资源） -->
+    <el-table :data="stateApplyRows" size="small" class="apply-table">
+      <el-table-column label="模型" min-width="180" prop="model_name" />
+      <el-table-column label="接口模型 ID" min-width="160" prop="supplier_model_id" />
+      <el-table-column label="当前状态" width="100">
+        <template #default="{ row }">{{ stateLabel(row.state) }}</template>
+      </el-table-column>
+    </el-table>
     <el-form label-position="top" :disabled="stateApplySubmitting">
       <el-form-item label="申请原因（必填）">
         <el-input v-model="stateApplyReason" type="textarea" :rows="3" maxlength="500" show-word-limit
@@ -348,4 +444,8 @@ onBeforeUnmount(() => { active = false; request?.abort(); });
 .detail-alert { margin-top: 18px; }
 .detail-alert ul { margin: 8px 0 0; padding-left: 18px; }
 .safety-note { margin-top: 18px; }
+/* 多选批量栏：默认小字提示，按钮靠左排 */
+.bulk-bar { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin: 10px 0 12px; }
+.bulk-bar .muted { font-size: 12px; }
+.apply-table { margin-top: 10px; }
 </style>

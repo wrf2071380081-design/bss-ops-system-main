@@ -3,8 +3,10 @@ import { computed, onBeforeUnmount, onMounted, ref } from "vue";
 import { onBeforeRouteLeave, useRoute, useRouter } from "vue-router";
 import { ElMessage, ElMessageBox } from "element-plus";
 import { supplierSubmissionsApi } from "../../api/supplierSubmissions";
+import { supplierModelsApi } from "../../api/supplierModels";
 import { supplierTestConfigGroupsApi, type SupplierTestConfigGroupDTO, type SupplierTestProtocolOptionDTO } from "../../api/supplierTestConfigGroups";
 import { ApiError } from "../../domain/common";
+import { priceApplicationIssue } from "../../domain/supplierAppliedApplication";
 import type { SupplierImportPreviewDTO, SupplierModelOptionDTO, SupplierSubmissionDTO, SupplierSubmissionRowDTO, SupplierSubmissionTestDTO, SupplierSubmissionWriteRow, SupplierTestCategory, SupplierTestJobDTO, SupplierTestProgressRowDTO } from "../../api/supplierSubmissions.types";
 
 type EditableRow = SupplierSubmissionRowDTO;
@@ -19,7 +21,37 @@ const savedCoefficient = computed(() => typeof route.query.coefficient === "stri
 // 价格变更申报要带标准模型与供方模型名，否则后端建行时缺字段。
 const standardModelID = computed(() => typeof route.query.standard_model_id === "string" ? route.query.standard_model_id : "");
 const supplierModelID = computed(() => typeof route.query.supplier_model_id === "string" ? route.query.supplier_model_id : "");
-const coefficient = ref(savedCoefficient.value);
+/**
+ * 价格变更的行（可多资源，§92「同一申请可以选择多个资源」）。
+ *
+ * 每行都带 resource_id：后端按「这条资源是不是你的、是否已准入、状态是否允许改价、
+ * 同一次申请是否同节点」逐条校验（buildAppliedRows），前端这里只做提前提示。
+ */
+interface PriceRow {
+  resource_id: string;
+  standard_model_id: string;
+  supplier_model_id: string;
+  model_name: string;
+  /** 当前采购系数（只读展示）。 */
+  current_coefficient: string;
+  /** 本次申请的新系数（可编辑）。 */
+  new_coefficient: string;
+  region: string;
+}
+const priceRows = ref<PriceRow[]>([]);
+const priceLoading = ref(false);
+const priceSaving = ref(false);
+/** 价格变更草稿的申报单 id / revision（保存草稿后回填，续编时来自 ?id=）。 */
+const priceDraftID = ref("");
+const priceRevision = ref("");
+
+/** 本次要改价的资源 id：优先 resource_ids=1,2,3，兼容单资源老链接 resource_id=1。 */
+const priceResourceIDs = computed(() => {
+  const raw = typeof route.query.resource_ids === "string" ? route.query.resource_ids : "";
+  const ids = raw.split(",").map(value => value.trim()).filter(Boolean);
+  if (ids.length) return ids;
+  return resourceID.value ? [resourceID.value] : [];
+});
 // 申报说明是选填（2026-10-27 确认）：测试和提交都不拦，详情里空值显示「无补充说明」。
 const reason = ref("");
 const error = ref("");
@@ -990,29 +1022,131 @@ async function submitDraft() {
   } catch (value) { if (active) showError(value, "申报未能提交，输入内容已保留在页面上。"); }
   finally { if (active) submitting.value = false; }
 }
+/**
+ * 把改价行拉到页面上：读自有模型列表拿「当前系数 / 节点 / 供方模型名」。
+ *
+ * - 从模型管理勾选多行过来：resource_ids=1,2,3；
+ * - 单资源老链接：resource_id=1&expected_revision=…&coefficient=…（列表查不到时用 query 兜底）；
+ * - 续编草稿：先按草稿行里的 resource_id 调本函数，再把草稿里的新系数覆写上去。
+ */
+async function loadPriceRows(ids?: string[]) {
+  const wanted = ids?.length ? ids : priceResourceIDs.value;
+  if (!wanted.length) { error.value = "缺少资源信息，请从模型管理页面重新发起。"; return; }
+  priceLoading.value = true;
+  error.value = "";
+  try {
+    const page = await supplierModelsApi.list({ page: 1, size: 100 });
+    const byID = new Map(page.list.map(item => [item.id, item]));
+    const single = wanted.length === 1;
+    priceRows.value = wanted.map(id => {
+      const fact = byID.get(id);
+      return {
+        resource_id: id,
+        standard_model_id: fact?.standard_model_id || (single ? standardModelID.value : ""),
+        supplier_model_id: fact?.supplier_model_id || (single ? supplierModelID.value : ""),
+        model_name: fact?.model_name || (single ? modelName.value : `资源 ${id}`),
+        current_coefficient: fact?.coefficient || (single ? savedCoefficient.value : ""),
+        new_coefficient: "",
+        region: fact?.region || "",
+      };
+    });
+  } catch (value) {
+    error.value = value instanceof Error ? value.message : "资源信息加载失败，请刷新重试。";
+  } finally {
+    priceLoading.value = false;
+  }
+}
+
+/** 价格变更的本地校验（同节点 + 每行系数合法）：规则收在 domain，组件只调用。 */
+function priceIssue(): string {
+  return priceApplicationIssue(priceRows.value, coefficientIsValid);
+}
+
+function pricePayload() {
+  return {
+    kind: "PRICE_CHANGE" as const,
+    reason: reason.value.trim(),
+    rows: priceRows.value.map(row => ({
+      resource_id: row.resource_id,
+      interface_model_id: row.supplier_model_id,
+      standard_model_id: row.standard_model_id,
+      coefficient: row.new_coefficient.trim(),
+    })),
+  };
+}
+
+/**
+ * 保存/刷新改价草稿（§92「可保存合法草稿并从模型管理操作记录续编」）。
+ *
+ * 与「模型新增申报」不同：申报页不存草稿，改价页**要存**（两者判断分开，别共用一套）。
+ * 草稿落在 submission（kind=PRICE_CHANGE、status=DRAFT），只在供应商自己的
+ * 「模型管理 → 申报记录 → 改价草稿」里可见；不进申报记录列表、不进内部待办。
+ */
+async function persistPriceDraft(requireReason: boolean): Promise<boolean> {
+  const issue = priceIssue();
+  if (issue) { error.value = issue; return false; }
+  if (requireReason && !reason.value.trim()) { error.value = "请填写价格变更原因。"; return false; }
+  const payload = pricePayload();
+  try {
+    const saved = priceDraftID.value
+      ? await supplierSubmissionsApi.update(priceDraftID.value, { ...payload, expected_revision: priceRevision.value }, lifecycle.value)
+      : await supplierSubmissionsApi.create(payload, lifecycle.value);
+    priceDraftID.value = saved.id;
+    priceRevision.value = saved.revision;
+    lifecycle.value = crypto.randomUUID();
+    return true;
+  } catch (value) {
+    showError(value, "保存失败，你的输入已保留。");
+    return false;
+  }
+}
+
+async function savePriceDraft() {
+  if (priceSaving.value || submitting.value) return;
+  priceSaving.value = true;
+  error.value = "";
+  try {
+    if (await persistPriceDraft(false)) ElMessage.success("草稿已保存，可从「模型管理 → 申报记录」继续编辑。");
+  } finally { if (active) priceSaving.value = false; }
+}
+
 async function submitPriceChange() {
-  if (submitting.value) return;
-  if (!resourceID.value || !expectedRevision.value) { error.value = "缺少资源或版本信息，请从模型管理页面重新发起。"; return; }
-  if (!standardModelID.value || !supplierModelID.value) { error.value = "缺少模型信息，请从模型管理页面重新发起。"; return; }
-  if (!reason.value.trim()) { error.value = "请填写价格变更原因。"; return; }
+  if (submitting.value || priceSaving.value) return;
   submitting.value = true;
   error.value = "";
   try {
-    // 价格变更走申报主链路（kind=PRICE_CHANGE），不再依赖不存在的
-    // /supplier/models/:id/price-change：创建 + 提交，后端对这类单子不做测试门禁。
-    // 2026-12-07：行改成以 resource_id 为准（后端按登录主体校验「这条资源是不是你的、
-    // 是否已准入、状态是否允许改价」），坐标/配置组都不再参与改价判定。
-    const created = await supplierSubmissionsApi.create({
-      kind: "PRICE_CHANGE",
-      reason: reason.value.trim(),
-      rows: [{ resource_id: resourceID.value, interface_model_id: supplierModelID.value, standard_model_id: standardModelID.value, coefficient: coefficient.value.trim() }],
-    }, lifecycle.value);
-    await supplierSubmissionsApi.submit(created.id, created.revision, reason.value.trim(), lifecycle.value);
+    if (!(await persistPriceDraft(true))) return;
+    // 价格变更走申报主链路（kind=PRICE_CHANGE）：先落单（上面）再提交，
+    // 后端对这类单子不做测试门禁；行以 resource_id 为准，同节点在服务端再校验一次。
+    await supplierSubmissionsApi.submit(priceDraftID.value, priceRevision.value, reason.value.trim(), lifecycle.value);
     if (!active) return;
     ElMessage.success("价格变更申报已提交。");
     await router.replace({ path: "/supplier/home", query: { tab: "history" } });
   } catch (value) { if (active) showError(value, "价格变更申报未完成，请重试。"); }
   finally { if (active) submitting.value = false; }
+}
+
+/** 续编改价草稿：?kind=PRICE_CHANGE&id=<submissionId>。 */
+async function loadPriceDraft(id: string) {
+  loadingDraft.value = true;
+  try {
+    const detail = await supplierSubmissionsApi.get(id);
+    if (detail.kind !== "PRICE_CHANGE") throw new Error("当前申报不是价格变更类型。");
+    priceDraftID.value = detail.id;
+    priceRevision.value = detail.revision;
+    reason.value = detail.reason || "";
+    const ids = detail.rows.map(row => row.resource_id).filter((value): value is string => Boolean(value));
+    await loadPriceRows(ids);
+    // 草稿里的「新系数」覆写到对应行上（resource_id 对齐）。
+    for (const row of priceRows.value) {
+      const saved = detail.rows.find(item => item.resource_id === row.resource_id);
+      if (saved) row.new_coefficient = saved.coefficient || "";
+    }
+  } catch (value) {
+    error.value = value instanceof Error ? value.message : "草稿读取失败。";
+  } finally {
+    if (active) loadingDraft.value = false;
+  }
 }
 // 2026-12-07（01 §70）：申报没有草稿，也没有「未保存就离开」的拦截。
 // 页面内切换步骤靠组件状态保内容；**离开页面即为空白**，不再往 sessionStorage 里存恢复。
@@ -1020,9 +1154,14 @@ onMounted(() => {
   void loadModelOptions();
   void loadGroups();
   const id = typeof route.query.id === "string" ? route.query.id : "";
-  if (id && !isPriceChange.value) void loadDraft(id);
-  else if (!isPriceChange.value) {
-    // 新建：一律从空白开始（§70「放弃离开后为空白」），不回读任何本地缓存。
+  if (isPriceChange.value) {
+    // 价格变更：?id= 续编草稿；否则按 resource_ids / resource_id 建行。
+    if (id) void loadPriceDraft(id);
+    else void loadPriceRows();
+  } else if (id) {
+    void loadDraft(id);
+  } else {
+    // 模型新增：一律从空白开始（§70「放弃离开后为空白」），不回读任何本地缓存。
     rows.value = [blankRow()];
     savedBaseline.value = snapshot();
   }
@@ -1037,16 +1176,37 @@ onBeforeUnmount(() => { active = false; stopPolling(); optionRequest?.abort(); d
     <p>供应商只提交申请；办理状态、测试结论和接入结果以服务端返回为准。</p>
   </section>
 
-  <section v-if="isPriceChange" class="panel price-change-panel">
-    <el-alert title="价格变更会创建独立申报，并按当前主体和资源版本进入办理流程。" type="info" :closable="false" />
-    <el-form label-position="top" :disabled="submitting" @submit.prevent="submitPriceChange">
-      <el-form-item label="模型 / 资源"><el-input :model-value="`${modelName} · 资源 ${resourceID || '缺失'}`" disabled /></el-form-item>
-      <el-form-item label="当前采购系数"><el-input :model-value="savedCoefficient || '—'" disabled /></el-form-item>
-      <el-form-item label="新采购系数 *"><el-input v-model="coefficient" inputmode="decimal" placeholder="例如 0.6800" /></el-form-item>
-      <el-form-item label="变更原因 *"><el-input v-model="reason" type="textarea" :rows="3" maxlength="500" show-word-limit /></el-form-item>
-      <el-alert v-if="error" :title="error" type="error" :closable="false" />
-      <div class="form-actions"><el-button :disabled="submitting" @click="router.back()">返回</el-button><el-button type="primary" :loading="submitting" @click="submitPriceChange">提交价格变更</el-button></div>
+  <section v-if="isPriceChange" class="panel price-change-panel" v-loading="priceLoading">
+    <el-alert title="价格变更会创建独立申报，并按当前主体和资源版本进入办理流程；同一次申请只能选择同一部署节点的资源，改价沿用原测试记录。"
+      type="info" :closable="false" />
+    <el-alert v-if="error" :title="error" type="error" :closable="false" />
+    <!-- 本次将影响的资源清单：多资源一次提交（§92），确认前逐行可核对 -->
+    <el-table :data="priceRows" size="small" class="price-table" empty-text="没有可改价的资源">
+      <el-table-column label="模型 / 资源" min-width="240">
+        <template #default="{ row }">
+          <div>{{ row.model_name || "—" }}</div>
+          <div class="muted">资源 {{ row.resource_id }} · {{ row.region === "OVERSEAS" ? "海外" : "国内" }}</div>
+        </template>
+      </el-table-column>
+      <el-table-column label="当前采购系数" width="130">
+        <template #default="{ row }">{{ row.current_coefficient || "—" }}</template>
+      </el-table-column>
+      <el-table-column label="新采购系数 *" width="190">
+        <template #default="{ row }">
+          <el-input v-model="row.new_coefficient" inputmode="decimal" placeholder="例如 0.6800" :disabled="submitting || priceSaving" />
+        </template>
+      </el-table-column>
+    </el-table>
+    <el-form label-position="top" class="price-reason" @submit.prevent="submitPriceChange">
+      <el-form-item label="变更原因 *（提交必填；存草稿可先不写）">
+        <el-input v-model="reason" type="textarea" :rows="3" maxlength="500" show-word-limit :disabled="submitting || priceSaving" />
+      </el-form-item>
     </el-form>
+    <div class="form-actions">
+      <el-button :disabled="submitting || priceSaving" @click="router.back()">返回</el-button>
+      <el-button :loading="priceSaving" :disabled="submitting || !priceRows.length" @click="savePriceDraft">保存草稿</el-button>
+      <el-button type="primary" :loading="submitting" :disabled="priceSaving || !priceRows.length" @click="submitPriceChange">提交价格变更</el-button>
+    </div>
   </section>
 
   <section v-else class="panel submission-panel" v-loading="loadingDraft">
@@ -1348,4 +1508,7 @@ onBeforeUnmount(() => { active = false; stopPolling(); optionRequest?.abort(); d
 .protocol-id { margin-left: 6px; color: var(--app-text-muted); font-size: 11px; font-family: var(--app-mono, monospace); }
 .protocol-path { width: 240px; flex-shrink: 0; }
 .group-form-scroll { max-height: 58vh; overflow-y: auto; padding-right: 6px; }
+/* 改价多资源：资源清单表 + 原因区块 */
+.price-table { margin: 12px 0 6px; }
+.price-reason { margin-top: 6px; }
 </style>

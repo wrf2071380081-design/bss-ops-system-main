@@ -32,6 +32,8 @@ export interface SupplierSubmissionTestDTO {
 
 export interface SupplierSubmissionRowDTO {
   id: string;
+  /** 该行指向的已接入资源（改价 / 上下架申请有值，模型新增审批前为空串）——续编草稿靠它对齐行。 */
+  resource_id?: string;
   interface_model_id: string;
   standard_model_id: string;
   standard_model_name: string;
