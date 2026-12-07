@@ -6,7 +6,6 @@ import { customerWorkspaceApi, type CustomerApprovalRow, type CustomerQuoteRow, 
 import { customerDetailApi } from "../../../api/customerDetail";
 import { workbenchApi, type WorkbenchPersonDTO } from "../../../modules/workbench/api/workbench";
 import { customerQuotesApi, type QuoteForEditLineDTO } from "../../../api/customerQuotes";
-import { APPROVAL_STATUS_LABELS, APPROVAL_STATUS_TYPES, quoteApprovalApi, type QuoteApprovalSummaryDTO } from "../../../api/customerQuoteApproval";
 import { quoteCandidatesApi, type ResourceQuoteCandidate } from "../../../api/quoteCandidates";
 import { ApiError } from "../../../domain/common";
 import { formatDateTime } from "../../../domain/date";
@@ -18,8 +17,6 @@ import { useSessionStore } from "../../../stores/session";
 import CustomerTransferDialog from "./CustomerTransferDialog.vue";
 import SubjectDuplicateDialog from "../../../components/SubjectDuplicateDialog.vue";
 import { subjectConflictsFrom, type SubjectConflict } from "../../../domain/subjectConflict";
-import QuoteApprovalDialog from "./QuoteApprovalDialog.vue";
-import QuoteApprovalDetail from "./QuoteApprovalDetail.vue";
 
 const route = useRoute();
 const router = useRouter();
@@ -32,7 +29,7 @@ const message = (value: unknown) => value instanceof ApiError ? value.message : 
 const positiveId = (value: string) => /^[1-9]\d*$/.test(value.trim()) && Number.isSafeInteger(Number(value));
 
 const activeTab = ref<"list" | "quote">("list");
-const quoteView = ref<"edit" | "records" | "approvals" | "logs">("edit");
+const quoteView = ref<"edit" | "records" | "logs">("edit");
 
 function unique(values: string[]) {
   return Array.from(new Set(values.filter(Boolean)));
@@ -261,7 +258,6 @@ function startNewQuote(row?: CustomerWorkspaceRow) {
   activeTab.value = "quote";
   quoteView.value = "edit";
   // 手动新建/继续编辑一律退出「关联重报」上下文，避免把上一张单的驳回范围带到新单上。
-  reapplyFrom.value = null;
   editingQuote.value = null;
   form.customerId = row ? String(row.id) : "";
   form.customerName = "";
@@ -851,129 +847,6 @@ async function saveDraft(exportAfter: boolean, exportFormat: "xlsx" | "detail" =
   }
 }
 
-// ---------------- 报价审批（原型 3.10：审批人在这个页签里逐模型批） ----------------
-// 客户维度之外的全局队列：不传 customer_id，服务端限 200 条。
-const quoteApprovalRows = ref<QuoteApprovalSummaryDTO[]>([]);
-const quoteApprovalLoading = ref(false);
-const quoteApprovalError = ref("");
-const quoteApprovalVisible = ref(false);
-const quoteApprovalTargetId = ref<number | null>(null);
-/**
- * 能不能审客户报价：既要有 M9:A 权限点，又要有超管标记位（can_approve_customer_quote）。
- * 只判 M9:A 不够——销售也持着它，于是销售能看到审批队列甚至批自己的价。
- * 两道门都过才算有审批权；后端 Decide 也按同一个标记位兜底。
- */
-const canQuoteApprove = computed(() =>
-  permissions.canAction(PERMISSIONS.CUSTOMER_QUOTE_APPROVE) && session.user?.canApproveCustomerQuote === true);
-const quoteApprovalView = ref<"pending" | "history">("pending");
-
-/**
- * 原型 3.10 的四项筛选：销售 / 状态 / 时间 / 关键字。
- * 时间字段随页签走（待审批看提交时间、审批记录看处理时间），由 stage 传给服务端决定。
- */
-const approvalFilter = reactive({ salesperson: "", status: "", keyword: "", range: [] as string[] });
-/** 销售下拉的选项：跨多次查询累积，避免筛选后自己的选项消失导致下拉变空。 */
-const approvalSalespeople = ref<Array<{ id: number; name: string }>>([]);
-
-function rememberSalespeople(rows: QuoteApprovalSummaryDTO[]) {
-  const known = new Map(approvalSalespeople.value.map(item => [item.id, item]));
-  for (const row of rows) {
-    if (row.submitted_by && !known.has(row.submitted_by)) {
-      known.set(row.submitted_by, { id: row.submitted_by, name: row.submitted_name || `员工 #${row.submitted_by}` });
-    }
-  }
-  approvalSalespeople.value = [...known.values()].sort((a, b) => a.name.localeCompare(b.name, "zh-CN"));
-}
-
-const approvalFilterActive = computed(() =>
-  Boolean(approvalFilter.salesperson || approvalFilter.status || approvalFilter.keyword.trim() || approvalFilter.range.length === 2));
-
-function resetApprovalFilter() {
-  approvalFilter.salesperson = "";
-  approvalFilter.status = "";
-  approvalFilter.keyword = "";
-  approvalFilter.range = [];
-}
-
-async function loadQuoteApprovals() {
-  quoteApprovalLoading.value = true;
-  quoteApprovalError.value = "";
-  try {
-    quoteApprovalRows.value = await quoteApprovalApi.list({
-      stage: quoteApprovalView.value,
-      ...(approvalFilter.salesperson ? { submittedBy: approvalFilter.salesperson } : {}),
-      ...(approvalFilter.status ? { status: approvalFilter.status } : {}),
-      ...(approvalFilter.keyword.trim() ? { keyword: approvalFilter.keyword.trim() } : {}),
-      ...(approvalFilter.range.length === 2 ? { dateFrom: approvalFilter.range[0], dateTo: approvalFilter.range[1] } : {}),
-    });
-    rememberSalespeople(quoteApprovalRows.value);
-  } catch (error) {
-    quoteApprovalRows.value = [];
-    quoteApprovalError.value = message(error);
-  } finally {
-    quoteApprovalLoading.value = false;
-  }
-}
-
-/** 当前正在看哪张审批的详情页（原型：列表点「查看」进详情页，详情里再开审批弹窗）。 */
-const approvalDetailId = ref<number | null>(null);
-
-function openApprovalDetail(row: QuoteApprovalSummaryDTO) {
-  approvalDetailId.value = row.id;
-}
-
-/** 详情页里的「逐模型审批」→ 打开审批表单弹窗。 */
-function openApprovalDecision(approvalId: number) {
-  quoteApprovalTargetId.value = approvalId;
-  quoteApprovalVisible.value = true;
-}
-
-/** 详情页里撤回后：列表与详情都要刷新。 */
-async function onApprovalDetailChanged() {
-  await loadQuoteApprovals();
-  await loadQuotes();
-}
-
-/** 切页签要重新查：时间字段随阶段变（待审批→提交时间，审批记录→处理时间）。 */
-function switchApprovalView(view: "pending" | "history") {
-  if (quoteApprovalView.value === view) return;
-  quoteApprovalView.value = view;
-  void loadQuoteApprovals();
-}
-
-/** 弹窗处理完（批准 / 驳回 / 撤回）后刷新两张表。 */
-async function onQuoteApprovalDecided() {
-  // 审批已落库就必须关掉弹窗：之前只刷新列表、弹窗还开着显示「待审批」，
-  // 用户看到的就是「点了批准、实际生效了、界面没变化」（2026-12-04）。
-  quoteApprovalVisible.value = false;
-  await loadQuoteApprovals();
-  await loadQuotes();
-}
-
-/**
- * 关联重报（原型「关联驳回模型新申请」）。
- *
- * 编辑器本身就是「保存即生成新版本」，所以这里只做两件事：切到报价页签、
- * 记住来源审批 id；提交审批时把它带上，后端会自动只把驳回模型纳入审批。
- */
-const reapplyFrom = ref<{ approvalId: number; modelNames: string[] } | null>(null);
-
-function enterReapply(payload: { approvalId: number; customerId: number; modelNames: string[] }, customerRow?: CustomerWorkspaceRow) {
-  // 先建新单（startNewQuote 会清掉重报上下文），再挂上下文。
-  startNewQuote(customerRow ?? rows.value.find(item => String(item.id) === String(payload.customerId)));
-  reapplyFrom.value = { approvalId: payload.approvalId, modelNames: payload.modelNames };
-  ElMessage.info(`本次只对驳回的 ${payload.modelNames.length} 个模型重新报价：${payload.modelNames.join("、")}`);
-}
-
-function onQuoteApprovalReapply(payload: { approvalId: number; customerId: number; modelNames: string[] }) {
-  quoteApprovalVisible.value = false;
-  enterReapply(payload);
-}
-
-function cancelReapply() {
-  reapplyFrom.value = null;
-}
-
 async function loadQuotes() {
   quoteLoading.value = true;
   quoteError.value = "";  try {
@@ -1011,24 +884,6 @@ const logEvents = computed<QuoteLogEvent[]>(() => {
       operator: quote.owner_name || "—", note: `共 ${quote.item_count} 个价项`, source: "报价单",
     });
   }
-  for (const approval of quoteApprovalRows.value) {
-    const quote = quoteRows.value.find(row => row.id === approval.quote_id);
-    if (approval.submitted_at) {
-      events.push({
-        key: `a-${approval.id}-submit`, at: approval.submitted_at, event: "提交报价审批",
-        quoteID: approval.quote_id, version: quote?.version_no ?? 0, customer: approval.customer_name || quote?.customer_name || "—",
-        operator: approval.submitted_name || `员工 #${approval.submitted_by}`, note: `${approval.model_count} 个模型`, source: "报价审批",
-      });
-    }
-    if (approval.decided_at) {
-      events.push({
-        key: `a-${approval.id}-decide`, at: approval.decided_at, event: `审批${approvalStatusText(approval.status)}`,
-        quoteID: approval.quote_id, version: quote?.version_no ?? 0, customer: approval.customer_name || quote?.customer_name || "—",
-        operator: approval.decided_name || (approval.decided_by ? `员工 #${approval.decided_by}` : "—"),
-        note: `共 ${approval.model_count} 个模型`, source: "报价审批",
-      });
-    }
-  }
   return events.sort((a, b) => Date.parse(b.at) - Date.parse(a.at));
 });
 
@@ -1037,16 +892,10 @@ const statusText = (status: string) => ({ EFFECTIVE: "历史记录", DRAFT: "草
 const isReadonlyQuote = (status: string) => ["EFFECTIVE", "EXPIRED", "FORMAL"].includes(status);
 const quoteStatusType = (status: string) => status === "APPROVED" ? "success" : status === "PENDING" || status === "PARTIAL" ? "warning" : isReadonlyQuote(status) ? "info" : status === "REJECTED" ? "danger" : "";
 const quoteTypeText = (type: string) => ({ APPLY: "套用价目表", CLONE: "克隆历史", TEMP: "临时报价", RESOURCE: "按资源报价", SPECIAL: "特价", CONTRACT: "合同" } as Record<string, string>)[type] || type;
-// 审批状态词与弹窗共用一份字典，避免「已通过 / 已分派」两处各叫各的。
-const approvalStatusText = (status: string) => APPROVAL_STATUS_LABELS[status] || status;
-const approvalStatusType = (status: string) => APPROVAL_STATUS_TYPES[status] || "warning";
 
-function switchQuoteView(view: "edit" | "records" | "approvals" | "logs") {
-  // 离开审批页签时退出详情视图，回来看到的是列表（与原型「返回报价审批」一致）。
-  if (view !== "approvals") approvalDetailId.value = null;
+function switchQuoteView(view: "edit" | "records" | "logs") {
   quoteView.value = view;
   if (view !== "edit" && !quoteRows.value.length) void loadQuotes();
-  if (view === "approvals" || view === "logs") void loadQuoteApprovals();
 }
 
 /** 已生效/过期的报价单是只读的：跳到该客户详情的「该客户报价」看明细。 */
@@ -1110,7 +959,6 @@ const editLoading = ref(false);
 async function openRowQuote(row: CustomerQuoteRow) {
   activeTab.value = "quote";
   quoteView.value = "edit";
-  reapplyFrom.value = null;
   form.customerId = String(row.customer_id);
   form.customerName = row.customer_name;
   // 我方公司随单存过就带出来；老单没存过则留空让销售补。
@@ -1171,48 +1019,6 @@ onMounted(async () => {
       const target = quoteRows.value.find(item => Number(item.id) === quoteID);
       if (target) void openRowQuote(target);
       else ElMessage.warning("要编辑的报价单不在当前列表里，可能已被清理。");
-    }
-    // 从客户详情/工作台待办带过来的审批详情：进页签就直接看这张单。
-    // 没有超管标记位的人（销售）即便是拿着链接进来也不进这个页签——
-    // 列表接口对他们返回空，硬切过去只会看到「找不到」。
-    const approvalId = Number(route.query.approval);
-    if (canQuoteApprove.value && Number.isSafeInteger(approvalId) && approvalId > 0) {
-      // 回源校验（2026-11）：先用 id 取一次原审批，确认它属于路由上带的客户，
-      // 再打开详情。错客户 / 无权访问直接拒绝，不给前端留"看一眼别人的单"的口子。
-      try {
-        const approval = await quoteApprovalApi.get(approvalId);
-        const expectedCustomer = Number(route.query.customer_id) || 0;
-        if (expectedCustomer && Number(approval.customer_id) !== expectedCustomer) {
-          ElMessage.warning("该审批单不属于当前客户，已拒绝打开。");
-          const next = { ...route.query } as Record<string, string>;
-          delete next.approval;
-          delete next.customer_id;
-          void router.replace({ path: route.path, query: next });
-        } else {
-          quoteView.value = "approvals";
-          approvalDetailId.value = approvalId;
-          void loadQuoteApprovals();
-        }
-      } catch (error) {
-        ElMessage.warning(`审批单不可访问：${message(error)}`);
-        const next = { ...route.query } as Record<string, string>;
-        delete next.approval;
-        void router.replace({ path: route.path, query: next });
-      }
-    }
-    // 从客户详情/审批弹窗带过来的关联重报：查一次审批单拿到被驳回的模型名。
-    const reapply = Number(route.query.reapply);
-    if (Number.isSafeInteger(reapply) && reapply > 0) {
-      try {
-        const approval = await quoteApprovalApi.get(reapply);
-        enterReapply({
-          approvalId: reapply,
-          customerId: Number(approval.customer_id) || Number(preset) || 0,
-          modelNames: approval.rows.filter(row => row.result === "REJECTED").map(row => row.model_name || `标准模型 #${row.standard_model_id}`),
-        }, positiveId(preset) ? rows.value.find(item => String(item.id) === preset) : undefined);
-      } catch (error) {
-        ElMessage.warning(`关联重报来源读取失败：${message(error)}`);
-      }
     }
   }
 });
@@ -1346,20 +1152,6 @@ onMounted(async () => {
         >
           <template #default>
             已带出这张单的模型与报价。保存会生成新版本（V{{ editingQuote.versionNo + 1 }}），原单保持不变；要作废原单请让审批人对它驳回。
-          </template>
-        </el-alert>
-        <!-- 关联重报：只对上一轮被驳回的模型重新报价（原型「关联驳回模型新申请」） -->
-        <el-alert
-          v-if="reapplyFrom"
-          type="warning"
-          show-icon
-          :closable="true"
-          class="block-gap"
-          :title="`关联重报 · 来源审批 #${reapplyFrom.approvalId}`"
-          @close="cancelReapply"
-        >
-          <template #default>
-            本次提交只会把驳回的 {{ reapplyFrom.modelNames.length }} 个模型送审：{{ reapplyFrom.modelNames.join("、") }}；已批准的模型不会重复送审，也不会重复派待办。
           </template>
         </el-alert>
         <div class="card">
@@ -1676,16 +1468,6 @@ onMounted(async () => {
         <el-button type="primary" @click="acknowledgeSevere">已知悉</el-button>
       </template>
     </el-dialog>
-
-    <!-- 报价审批（逐模型批准 / 驳回）：与客户详情共用同一组件 -->
-    <QuoteApprovalDialog
-      v-model:visible="quoteApprovalVisible"
-      :approval-id="quoteApprovalTargetId"
-      :can-approve="canQuoteApprove"
-      :staff-id="session.user?.staffId ? Number(session.user.staffId) : 0"
-      @decided="onQuoteApprovalDecided"
-      @reapply="onQuoteApprovalReapply"
-    />
 
     <!-- 移交客户（共用弹窗组件） -->
     <CustomerTransferDialog
