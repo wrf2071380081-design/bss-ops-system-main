@@ -42,6 +42,30 @@ func TestOpsSupplierNameExamples(t *testing.T) {
 		{"京东云/GLM/anthropic协议", "京东云"},
 		{"广西浦瀚 - GLM5.3", "广西浦瀚"},
 		{"河南乐信", "河南乐信"},
+		{"临数文化", "临数文化"},
+		{"临数文化DeepSeek", "临数文化"},
+		{"临数文化deepseek-v3.2", "临数文化"},
+		{"临数文化/DeepSeek", "临数文化"},
+		{"临数文化-DeepSeek", "临数文化"},
+		{"临数文化_DeepSeek", "临数文化"},
+		{"新供应商", "新供应商"},
+		{"新供应商Gemini", "新供应商"},
+		{"新供应商 - Claude", "新供应商"},
+		{"Acme-Cloud", "Acme-Cloud"},
+		{"Acme-Cloud-DeepSeek", "Acme-Cloud"},
+		{"CloudSmith", "CloudSmith"},
+		{"AdsCloud", "AdsCloud"},
+		{"NewSupplierDeepSeek", "NewSupplier"},
+		{"Acme-CloudDeepSeek", "Acme-Cloud"},
+		{"  临数文化　ＤｅｅｐＳｅｅｋ  ", "临数文化"},
+		{"临数文化　－　DeepSeek", "临数文化"},
+		{"MiniMax", "MiniMax"},
+		{"MiniMax/语言模型", "MiniMax"},
+		{"未知供应商GPTImage", "未知供应商"},
+		{"未知供应商-kimi", "未知供应商"},
+		{"网宿科技未知后缀", "网宿科技未知后缀"},
+		{"网宿科技备份/GPT", "网宿科技备份"},
+		{"网宿科技GPTImage/备用", "网宿科技"},
 		{"九章云极-glm5.3", "九章云极"},
 		{"涅可斯glm", "涅可斯"},
 		{"马来/qwen", "马来"},
@@ -51,8 +75,8 @@ func TestOpsSupplierNameExamples(t *testing.T) {
 		{"网易-千问", "网易"},
 		{"恒讯科技-DeepSeek", "恒讯科技"},
 		{"马来/DS", "马来"},
-		{"MiniMax_语言模型", ""},
-		{"腾讯-AIGC生文能力", ""},
+		{"MiniMax_语言模型", "MiniMax"},
+		{"腾讯-AIGC生文能力", "腾讯"},
 	}
 	for _, test := range tests {
 		t.Run(test.channel, func(t *testing.T) {
@@ -67,10 +91,10 @@ func TestOpsSupplierNameConservativeFallback(t *testing.T) {
 	channels := []string{
 		"", "   ", "普通渠道", "https://example.com/channel", "//example.com/channel",
 		"www.example.com/channel", "/channel", "供应商/", "供应商/   ",
-		"GPT-6.2", "GPT-6.2/channel", "GPT - 6.2", "MiniMax/语言模型",
+		"GPT-6.2", "GPT-6.2/channel", "GPT - 6.2",
 		"Claude/代理", "Gemini - 直连", "智谱GLM/渠道", "DS/渠道", "Qwen系列/渠道",
-		"未知供应商GPTImage", "未知供应商-kimi", "网宿科技未知后缀", "网宿科技备份/GPT",
-		"网宿科技GPTImage/备用", "12345/kimi", "---/kimi", "普通渠道/GPT",
+		"12345/kimi", "---/kimi", "普通渠道/GPT",
+		"临数文化-", "临数文化_", "DeepSeek", "Gemini", "123456", "https://example.com",
 		"默认渠道 - kimi", "测试/GLM", "供应商/模型", "unknown/GPT",
 		"网宿科技\n/GPT", "网宿科技\t/GPT", "网宿科技\x00/GPT", "网宿科技\u200b/GPT",
 		"网宿科技\u202e/GPT", "供应商\\路径/GPT", "供应商?token=x/GPT",
@@ -126,5 +150,19 @@ func TestOpsSupplierNameExplicitPreferred(t *testing.T) {
 	}
 	if got := opsSupplierName(" \t　", "网宿科技/GPT"); got != "网宿科技" {
 		t.Fatalf("blank explicit supplier prevented inference: %q", got)
+	}
+	if got := opsSupplierName("r0018-ls", "临数文化DeepSeek"); got != "r0018-ls" {
+		t.Fatal("explicit supplier must not be replaced by channel extraction", got)
+	}
+}
+
+func TestOpsSupplierInferenceDoesNotChangeGrouping(t *testing.T) {
+	input := opsColleagueInput(t, strings.Replace(opsColleagueSample, "网宿科技/DoubaoSeed", "临数文化DeepSeek", 1))
+	before, key := opsHash(input), input.groupKey()
+	if !strings.Contains(opsSnapshot(input), `"supplier_name":"临数文化"`) {
+		t.Fatal("supplier should be extracted for display")
+	}
+	if opsHash(input) != before || input.groupKey() != key || input.ChannelName != "临数文化DeepSeek" || len(input.ModelNames) != 2 {
+		t.Fatal("display preprocessing changed channel, models, grouping or retry hash")
 	}
 }

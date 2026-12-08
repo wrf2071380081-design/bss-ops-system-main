@@ -2,7 +2,7 @@
 import { computed } from 'vue';
 import { alertDuration, alertModelLabel, isChannelClosed, recoveryName, stateNames, type AlertPage, type AlertWindow, type BoardAlert } from '../../../domain/alertBoard';
 
-const props = defineProps<{ row?: BoardAlert; demo?: boolean; history?: { page?: AlertPage<AlertWindow>; loading: boolean; error: string }; loading: boolean; error: string; timelineLoading?: boolean; timelineError?: string }>();
+const props = defineProps<{ row?: BoardAlert; demo?: boolean; history?: { page?: AlertPage<AlertWindow>; loading: boolean; error: string }; loading: boolean; error: string; refreshError?: string; timelineLoading?: boolean; timelineError?: string }>();
 const emit = defineEmits<{ close: []; timelineMore: []; historyMore: []; historyRetry: []; recover: [] }>();
 const title = computed(() => {
   if (!props.row) return '告警详情';
@@ -54,7 +54,7 @@ const timeline = computed<{at:string;text:string;pending?:boolean}[]>(() => {
   if (row.kind === 'CHANNEL_ERROR') return [
     ...row.timeline.map(item => ({ at:time(item.at),text:`${item.actor} · ${item.action}` })),
     ...(row.status === 'OPEN' ? [{at:'待完成',text:'责任人受理，状态更新为「处理中」，联系供应商',pending:true}] : []),
-    ...(row.status !== 'RESOLVED' ? [{at:'待完成',text:'供应商处理完成，状态更新为「处理完」',pending:true}] : []),
+    ...(row.status !== 'RESOLVED' ? [{at:'待完成',text:'内部员工确认处理结束，状态更新为「处理完」',pending:true}] : []),
     ...(row.recovery_status !== 'RECOVERED' ? [{at:'等待系统通知',text:'收到恢复通知后，系统自动更新为「已恢复」',pending:true}] : []),
     ...(!isChannelClosed(row) ? [{at:'待完成',text:'处理完且已恢复，告警处置闭环流程完成',pending:true}] : []),
   ];
@@ -77,6 +77,8 @@ const timeline = computed<{at:string;text:string;pending?:boolean}[]>(() => {
       <p v-if="loading">正在读取详情…</p>
       <el-alert v-else-if="error" :title="error" type="error" :closable="false" />
       <template v-else-if="row">
+        <p class="detail-refresh-note">{{ demo ? '示例预览' : '详情每5秒自动更新' }}；灰色节点为后续步骤提示，不代表已经发生。</p>
+        <p v-if="refreshError" role="alert">{{ refreshError }}</p>
         <section class="detail-section">
           <h4>{{ row.kind === 'CHANNEL_ERROR' ? '告警概览' : '预警概览' }}</h4>
           <div class="detail-grid"><div v-for="[label,value] in overview" :key="label" class="detail-item"><div class="detail-label">{{ label }}</div><div class="detail-value">{{ value }}</div></div></div>
@@ -100,6 +102,7 @@ const timeline = computed<{at:string;text:string;pending?:boolean}[]>(() => {
 
 <style scoped>
 .detail-panel{height:100%;display:flex;flex-direction:column;color:var(--app-text-primary,#1e293b);font-size:13px}
+.detail-refresh-note{color:#667085;font-size:11px;margin:12px 0 0;line-height:1.6}
 .drawer-head{padding:22px 24px;border-bottom:1px solid var(--app-border,#e7ecf2);display:flex;justify-content:space-between;align-items:flex-start;gap:14px;background:var(--app-surface,#fff);flex-shrink:0}
 .drawer-head h3{margin:0;font-size:16px;font-weight:700;line-height:1.5}
 .drawer-head p{margin:5px 0 0;color:var(--app-text-muted,#64748b);font-size:12px;overflow-wrap:anywhere}

@@ -38,6 +38,7 @@ var opsSupplierPrefixes = []struct {
 	{"马来", "马来"},
 	{"CSDN", "CSDN"},
 	{"恒讯科技", "恒讯科技"},
+	{"MiniMax", "MiniMax"},
 }
 
 func opsSupplierName(explicit, channel string) string {
@@ -78,43 +79,60 @@ func opsSupplierName(explicit, channel string) string {
 		separator = dash
 	}
 	if separator >= 0 {
-		candidate := strings.TrimSpace(parsed[:separator])
-		if !opsSupplierCandidate(candidate) {
-			return ""
-		}
-		for _, prefix := range opsSupplierPrefixes {
-			if strings.EqualFold(candidate, prefix.name) {
-				return prefix.canonical
-			}
-		}
-		for _, prefix := range opsSupplierPrefixes {
-			if strings.HasPrefix(strings.ToLower(candidate), strings.ToLower(prefix.name)) {
-				return ""
-			}
-		}
-		return candidate
+		parsed = strings.TrimSpace(parsed[:separator])
 	}
+	return opsSupplierFromChannel(parsed)
+}
+
+func opsSupplierFromChannel(value string) string {
 	for _, prefix := range opsSupplierPrefixes {
-		if strings.EqualFold(parsed, prefix.name) {
+		if strings.EqualFold(value, prefix.name) {
 			return prefix.canonical
 		}
-		if !strings.HasPrefix(strings.ToLower(parsed), strings.ToLower(prefix.name)) {
+		if !strings.HasPrefix(strings.ToLower(value), strings.ToLower(prefix.name)) {
 			continue
 		}
-		suffix := strings.TrimSpace(parsed[len(prefix.name):])
-		if strings.HasPrefix(suffix, "-") {
-			suffix = strings.TrimSpace(strings.TrimPrefix(suffix, "-"))
-		}
+		suffix := strings.TrimLeft(value[len(prefix.name):], " -_")
 		if opsSupplierModelPrefix(suffix) {
 			return prefix.canonical
 		}
 	}
+	for index := range value {
+		if index == 0 {
+			continue
+		}
+		suffix := value[index:]
+		if !opsSupplierModelPrefix(suffix) {
+			continue
+		}
+		previous := value[index-1]
+		lower := strings.ToLower(suffix)
+		if (previous >= 'A' && previous <= 'Z' || previous >= 'a' && previous <= 'z') && (strings.HasPrefix(lower, "ds") || strings.HasPrefix(lower, "glm") || strings.HasPrefix(lower, "gpt")) {
+			continue
+		}
+		candidate := strings.TrimRight(value[:index], " -_")
+		if opsSupplierCandidate(candidate) {
+			return opsSupplierCanonical(candidate)
+		}
+	}
+	if opsSupplierCandidate(value) {
+		return opsSupplierCanonical(value)
+	}
 	return ""
+}
+
+func opsSupplierCanonical(value string) string {
+	for _, prefix := range opsSupplierPrefixes {
+		if strings.EqualFold(value, prefix.name) {
+			return prefix.canonical
+		}
+	}
+	return value
 }
 
 func opsSupplierCandidate(candidate string) bool {
 	length := utf8.RuneCountInString(candidate)
-	if length < 2 || length > 48 || opsSupplierModelPrefix(candidate) {
+	if length < 2 || length > 48 || opsSupplierModelPrefix(candidate) && !strings.EqualFold(candidate, "MiniMax") {
 		return false
 	}
 	switch strings.ToLower(candidate) {

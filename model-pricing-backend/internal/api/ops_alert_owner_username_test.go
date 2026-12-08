@@ -111,10 +111,10 @@ func TestOpsOwnerUsernameAPIPostgres(t *testing.T) {
 		t.Fatal("export failed", err, response.Body.String())
 	}
 	defer book.Close()
-	uid, _ := book.GetCellValue(opsBindingSheet, "B2")
-	username, _ := book.GetCellValue(opsBindingSheet, "H2")
-	if uid != "" || username != "CaiH_ShuJiao" {
-		t.Fatal("Excel must hide internal namespace", uid, username)
+	header, _ := book.GetCellValue(opsBindingSheet, "B1")
+	username, _ := book.GetCellValue(opsBindingSheet, "B2")
+	if header != "告警受影响用户名" || username != "CaiH_ShuJiao" {
+		t.Fatal("simple Excel must show the affected username without an internal namespace", header, username)
 	}
 	rows, err := opsParseBindingWorkbook(response.Body.Bytes())
 	if err != nil {

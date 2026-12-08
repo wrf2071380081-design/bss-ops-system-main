@@ -5,6 +5,7 @@ import { useSessionStore } from '../../../stores/session';
 import { alertBoardApi } from '../../../api/alertBoard';
 import { createAlertBoardPreview } from '../../../mocks/alertBoardPreview';
 import type { AlertPage, AlertWindow, BoardAlert, BoardQuery, BoardResult } from '../../../domain/alertBoard';
+import { mergeAlertTimeline } from '../../../domain/alertBoard';
 import AlertBoardDetail from './AlertBoardDetail.vue';
 import AlertBoardOwners from './AlertBoardOwners.vue';
 import AlertBoardReceipts from './AlertBoardReceipts.vue';
@@ -28,6 +29,8 @@ const drawer = ref(false);
 const detail = ref<BoardAlert>();
 const detailError = ref('');
 const detailLoading = ref(false);
+const detailRefreshing = ref(false);
+const detailRefreshError = ref('');
 const timelineLoading = ref(false);
 const timelineError = ref('');
 const sections = [
@@ -41,6 +44,7 @@ let sequence = 0;
 let detailSequence = 0;
 let searchTimer: ReturnType<typeof setTimeout> | undefined;
 let pollTimer: ReturnType<typeof setInterval> | undefined;
+let detailPollTimer: ReturnType<typeof setInterval> | undefined;
 let clockTimer: ReturnType<typeof setInterval> | undefined;
 let disposed = false;
 const message = (cause: unknown) => cause instanceof Error ? cause.message : '读取失败，请稍后重试';
@@ -85,23 +89,41 @@ function toggleHistory(row: BoardAlert) {
 }
 async function openDetail(row: BoardAlert | { id: string }) {
   const token = ++detailSequence;
+  const mode = demo.value;
+  detailRefreshing.value = false; detailRefreshError.value = '';
   timelineLoading.value = false; timelineError.value = '';
   drawer.value = true; detail.value = undefined; detailError.value = ''; detailLoading.value = true;
   if ('kind' in row && row.kind === 'CHANNEL_ERROR') void loadHistory(row, false);
-  try { const result = await (demo.value ? preview : alertBoardApi).detail(row.id); if (token === detailSequence) { detail.value = result; if (!('kind' in row) && result.kind === 'CHANNEL_ERROR') void loadHistory(result, false); } }
+  try { const result = await (mode ? preview : alertBoardApi).detail(row.id); if (!disposed && drawer.value && token === detailSequence && demo.value === mode) { detail.value = result; if (!('kind' in row) && result.kind === 'CHANNEL_ERROR') void loadHistory(result, false); } }
   catch (cause) { if (token === detailSequence) detailError.value = message(cause); }
   finally { if (token === detailSequence) detailLoading.value = false; }
 }
+async function refreshDetail() {
+  const row = detail.value;
+  if (disposed || document.hidden || demo.value || !drawer.value || !row || detailLoading.value || detailRefreshing.value || timelineLoading.value || busy.value) return;
+  const token = detailSequence;
+  detailRefreshing.value = true;
+  try {
+    const result = await alertBoardApi.refreshDetail(row);
+    if (disposed || token !== detailSequence || !drawer.value || detail.value?.id !== row.id || demo.value || busy.value) return;
+    detail.value = result;
+    detailRefreshError.value = '';
+    if (histories[row.id]?.anchor !== result.latest.id) void loadHistory(result, false);
+  } catch (cause) {
+    if (!disposed && token === detailSequence && drawer.value) detailRefreshError.value = '自动刷新失败，保留上次数据，将自动重试。' + message(cause);
+  } finally {
+    if (token === detailSequence) detailRefreshing.value = false;
+  }
+}
 async function loadMoreTimeline() {
   const row = detail.value;
-  if (!row?.timeline_next_cursor || timelineLoading.value || demo.value) return;
+  if (!row?.timeline_next_cursor || timelineLoading.value || detailRefreshing.value || demo.value) return;
   const token = detailSequence;
   timelineLoading.value = true; timelineError.value = '';
   try {
     const result = await alertBoardApi.timeline(row.id, row.timeline_next_cursor);
     if (disposed || token !== detailSequence || detail.value?.id !== row.id || !drawer.value) return;
-    const known = new Set(row.timeline.map(item => item.id).filter(Boolean));
-    detail.value = { ...row, timeline: [...row.timeline, ...result.items.filter(item => !item.id || !known.has(item.id))], timeline_next_cursor: result.next_cursor, timeline_total: result.total };
+    detail.value = { ...row, timeline: mergeAlertTimeline(row.timeline, result.items), timeline_next_cursor: result.next_cursor, timeline_total: result.total };
   } catch (cause) { if (token === detailSequence) timelineError.value = message(cause); }
   finally { if (token === detailSequence) timelineLoading.value = false; }
 }
@@ -139,12 +161,14 @@ function page(section: BoardSection, next: boolean) {
   void load();
 }
 function clearHistory() { expanded.clear(); for (const id of Object.keys(histories)) delete histories[id]; }
-function poll() { if (!document.hidden && !loading.value && !busy.value && !drawer.value && sections.every(section => cursors[section.key].length === 1)) void load(); }
+function poll() { if (!document.hidden && !loading.value && !busy.value && sections.every(section => cursors[section.key].length === 1)) void load(); }
+function resumeUpdates() { poll(); void refreshDetail(); }
+watch(drawer, open => { if (!open) { detailSequence++; detailRefreshing.value = false; timelineLoading.value = false; detailRefreshError.value = ''; } });
 watch(() => [query.platform, query.severity, query.status], () => { resetCursors(); void load(); });
 watch(() => query.q, () => { clearTimeout(searchTimer); searchTimer = setTimeout(() => { resetCursors(); void load(); }, 250); });
 watch(demo, () => { toolsOpen.value = false; sequence++; detailSequence++; board.value = undefined; drawer.value = false; detail.value = undefined; resetCursors(); clearHistory(); void load(); });
-onMounted(() => { void load(); pollTimer = setInterval(poll, 30000); clockTimer = setInterval(() => { clock.value = Date.now(); }, 1000); document.addEventListener('visibilitychange', poll); });
-onBeforeUnmount(() => { disposed = true; sequence++; detailSequence++; clearTimeout(searchTimer); clearInterval(pollTimer); clearInterval(clockTimer); document.removeEventListener('visibilitychange', poll); });
+onMounted(() => { void load(); pollTimer = setInterval(poll, 30000); detailPollTimer = setInterval(() => { void refreshDetail(); }, 5000); clockTimer = setInterval(() => { clock.value = Date.now(); }, 1000); document.addEventListener('visibilitychange', resumeUpdates); });
+onBeforeUnmount(() => { disposed = true; sequence++; detailSequence++; clearTimeout(searchTimer); clearInterval(pollTimer); clearInterval(detailPollTimer); clearInterval(clockTimer); document.removeEventListener('visibilitychange', resumeUpdates); });
 </script>
 
 <template>
@@ -204,7 +228,7 @@ onBeforeUnmount(() => { disposed = true; sequence++; detailSequence++; clearTime
       <div v-else-if="loading" class="board-loading">正在加载告警…</div>
     </div>
     <el-drawer v-model="drawer" class="board-detail-drawer" :with-header="false" size="min(480px, 94vw)">
-      <AlertBoardDetail :row="detail" :demo="demo" :history="detail ? histories[detail.id] : undefined" :loading="detailLoading" :error="detailError" :timeline-loading="timelineLoading" :timeline-error="timelineError" @timeline-more="loadMoreTimeline" @history-more="detail && loadHistory(detail,true)" @history-retry="detail && loadHistory(detail,false)" @recover="detail && simulateRecovery(detail)" @close="drawer = false">
+      <AlertBoardDetail :row="detail" :demo="demo" :history="detail ? histories[detail.id] : undefined" :loading="detailLoading" :error="detailError" :refresh-error="detailRefreshError" :timeline-loading="timelineLoading || detailRefreshing" :timeline-error="timelineError" @timeline-more="loadMoreTimeline" @history-more="detail && loadHistory(detail,true)" @history-retry="detail && loadHistory(detail,false)" @recover="detail && simulateRecovery(detail)" @close="drawer = false">
       </AlertBoardDetail>
     </el-drawer>
 
