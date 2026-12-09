@@ -164,6 +164,8 @@ const form = reactive({
 function resetForm() {
   form.name = "";
   form.mobile = "";
+  // 2026-12-09：界面上不再让用户选「所属组织」（产品决定不分根公司/平台部）。
+  // 但 org_unit_id 仍是 data_scope=DEPT_SUB 的依据，所以照旧写入默认根节点。
   form.orgUnitId = orgOptions.value[0]?.id ?? null;
   form.loginId = "";
   form.password = "";
@@ -195,7 +197,7 @@ function openEdit(row: StaffSummaryDTO) {
 function validate(): string {
   if (!form.name.trim()) return "请填写姓名。";
   if (!MOBILE_RE.test(form.mobile.trim())) return "手机号须为 11 位、1 开头且第二位为 3-9。";
-  if (form.orgUnitId === null) return "请选择所属组织。";
+  // 「所属组织」不再由用户选择：没有可选组织时也不拦（后端会落到默认根节点）。
   if (formMode.value === "create") {
     if (!LOGIN_ID_RE.test(form.loginId.trim()))
       return "登录名须 4-32 位，只含小写字母 / 数字 / 下划线，且以小写字母开头。";
@@ -429,9 +431,6 @@ async function revokeRole(roleId: string, roleName: string) {
         </template>
       </el-table-column>
       <el-table-column label="手机号" width="135" prop="mobile" />
-      <el-table-column label="组织" min-width="140">
-        <template #default="{ row }">{{ row.orgName || "—" }}</template>
-      </el-table-column>
       <el-table-column label="角色" min-width="200">
         <template #default="{ row }">
           <el-tag v-for="role in row.roles" :key="role.id" class="account-role-tag" size="small" effect="plain">
@@ -501,11 +500,6 @@ async function revokeRole(roleId: string, roleName: string) {
       </el-form-item>
       <el-form-item label="手机号" required>
         <el-input v-model="form.mobile" maxlength="11" placeholder="11 位手机号，全平台唯一" />
-      </el-form-item>
-      <el-form-item label="所属组织" required>
-        <el-select v-model="form.orgUnitId" placeholder="选择组织" style="width: 100%">
-          <el-option v-for="org in orgOptions" :key="org.id" :label="org.label" :value="org.id" />
-        </el-select>
       </el-form-item>
       <el-form-item label="登录名" :required="formMode === 'create'">
         <el-input

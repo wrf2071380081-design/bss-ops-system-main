@@ -14,6 +14,7 @@ import (
 
 	"model_bss/internal/domain/supply"
 	tpdomain "model_bss/internal/domain/testplatform"
+	"model_bss/internal/infra/supplyfiles"
 )
 
 // TestPlatformStore 落库测试任务与报告。
@@ -28,6 +29,9 @@ type TestPlatformStore struct {
 	// state 是 A 线资源状态存储；只有它能把 resource.state 的变更写成控制快照。
 	// 为 nil 时不做状态迁移（宁可少一次迁移，也不绕过快照改列）。
 	state *ResourceStateStore
+	// objects 非空时报告正文写 COS（stress-reports/…、special-reports/…），
+	// 数据库只存 key；为空则落本地 reportDir（开发环境兜底）。
+	objects *supplyfiles.COSObjectStore
 }
 
 var _ tpdomain.Store = (*TestPlatformStore)(nil)
@@ -332,7 +336,11 @@ WHERE id=$1`, reportID, done.Outcome.ConnectivityPassed); err != nil {
 			return "", err
 		}
 	}
-	fileName, fileErr := s.writeReportFiles(reportID, done.ReportJSON, done.ReportMD)
+	prefix := "special-reports"
+	if strings.EqualFold(string(done.Category), "stress") {
+		prefix = "stress-reports"
+	}
+	fileName, fileErr := s.writeReportFiles(reportID, prefix, strconv.FormatInt(resourceID, 10), done.ReportJSON, done.ReportMD)
 	if fileErr != nil {
 		return "", fileErr
 	}
@@ -374,7 +382,33 @@ WHERE j.id = $1 AND sr.resource_id = $2 AND sr.row_status <> 'CANCELED'`, jobID,
 
 // writeReportFiles 把报告正文落到本地目录，返回登记用的文件名。
 // 写文件失败必须回滚整笔收口，否则页面会出现"有报告行但打不开"。
-func (s *TestPlatformStore) writeReportFiles(reportID int64, reportJSON, reportMD []byte) (string, error) {
+// WithObjects 挂上 COS：报告正文改写到对象存储（2026-12-09）。
+// 报告目录在二进制同目录（bin/test-reports），每次部署替换 bin 都有丢失风险，所以优先上云。
+func (s *TestPlatformStore) WithObjects(store *supplyfiles.COSObjectStore) *TestPlatformStore {
+	if s != nil {
+		s.objects = store
+	}
+	return s
+}
+
+func (s *TestPlatformStore) writeReportFiles(reportID int64, prefix, resourceID string, reportJSON, reportMD []byte) (string, error) {
+	if s.objects != nil {
+		// 一个报告一个目录：<prefix>/<resourceId>/<reportId>/<reportId>.json|.md
+		base := prefix + "/" + resourceID + "/" + strconv.FormatInt(reportID, 10)
+		jsonKey := base + "/" + strconv.FormatInt(reportID, 10) + ".json"
+		if err := s.objects.Put(context.Background(), jsonKey, reportJSON, "application/json"); err != nil {
+			return "", err
+		}
+		if len(reportMD) > 0 {
+			mdKey := base + "/" + strconv.FormatInt(reportID, 10) + ".md"
+			if err := s.objects.Put(context.Background(), mdKey, reportMD, "text/markdown; charset=utf-8"); err != nil {
+				// JSON 已经写进去了：尽量回滚，避免"有半份报告"。
+				_ = s.objects.Delete(context.Background(), jsonKey)
+				return "", err
+			}
+		}
+		return jsonKey, nil
+	}
 	if err := os.MkdirAll(s.reportDir, 0o750); err != nil {
 		return "", err
 	}

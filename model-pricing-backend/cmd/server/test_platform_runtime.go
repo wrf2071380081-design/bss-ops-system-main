@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"os"
 	"strconv"
 	"strings"
 	"time"
@@ -15,6 +16,7 @@ import (
 	"model_bss/internal/domain/supply"
 	"model_bss/internal/domain/testplatform"
 	"model_bss/internal/infra/config"
+	"model_bss/internal/infra/supplyfiles"
 	"model_bss/internal/infra/supplypg"
 	tpinfra "model_bss/internal/infra/testplatform"
 )
@@ -151,6 +153,15 @@ func newTestPlatformRuntime(cfg *config.Config, db *gorm.DB, log *zap.Logger) (*
 	store, err := supplypg.NewTestPlatformStore(raw, "public", cfg.TestPlatform.ReportDir)
 	if err != nil {
 		return nil, err
+	}
+	// 2026-12-09：报告正文优先写 COS（bin/test-reports 在二进制同目录，换 bin 会丢）。
+	// 读写两侧必须挂同一个 store，否则"写进桶里、内存里找本地文件"。
+	if objects, objErr := supplyfiles.NewCOSObjectStoreFromEnv(); objErr == nil {
+		reader = reader.WithObjects(objects)
+		store = store.WithObjects(objects)
+		log.Info("test reports -> COS", zap.String("bucket", os.Getenv("COS_BUCKET")))
+	} else {
+		log.Warn("test reports -> local dir（bin/test-reports）: COS 未配置", zap.Error(objErr))
 	}
 	// 任务 21：测试通过后资源要从 PENDING_TEST 进 PENDING_ACCESS，这个状态变更必须由
 	// A 线控制快照承载（直接 UPDATE 列会让读侧判「资源与控制快照不一致」整条 409）。

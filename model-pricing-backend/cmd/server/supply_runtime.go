@@ -67,26 +67,40 @@ func newSupplyRuntimeDeps(db *gorm.DB, idem middleware.IdempotencyStore, workflo
 	}
 	deps.SupplierReader = supply.NewSupplierReader(supplierStore)
 	deps.SupplierWriter = supply.NewSupplierService(supplierStore, time.Now)
-	if qualificationRoot := strings.TrimSpace(os.Getenv("MODEL_BSS_SUPPLIER_QUALIFICATION_STORE_DIR")); qualificationRoot != "" {
-		qualificationFiles, err := supplyfiles.NewQualificationFileStore(qualificationRoot)
-		if err != nil {
-			return api.SupplyDeps{}, err
+	// 资质文件（licenses/）优先走 COS：合同/资质/报告都不该落在服务器磁盘上（2026-12-09）。
+	// 没配 COS 才退回本地目录（本地开发/演示），此时才做孤儿清理（COS 侧没有 ListBefore）。
+	var qualificationBlobs supply.SupplierQualificationBlobStore
+	if objects, objErr := supplyfiles.NewCOSObjectStoreFromEnv(); objErr == nil {
+		if cosFiles, cosErr := supplyfiles.NewQualificationCOSFileStore(objects); cosErr == nil {
+			qualificationBlobs = cosFiles
+			log.Printf("supplier qualification files -> COS (%s)", os.Getenv("COS_BUCKET"))
 		}
-		deps.SupplierQualificationFiles = supply.NewSupplierQualificationService(supplierStore, qualificationFiles, time.Now)
-		// 启动期不自动清理孤儿附件（见 orphanCleanupEnabled 的说明）：资质文件同样是
-		// 「库里没引用 ≠ 文件该删」，上一次库回滚就会把真文件删光。
-		if orphanCleanupEnabled() {
-			cleaner, err := supplypg.NewSupplierQualificationAttachmentCleaner(raw, "public", qualificationFiles)
+	}
+	if qualificationBlobs == nil {
+		if qualificationRoot := strings.TrimSpace(os.Getenv("MODEL_BSS_SUPPLIER_QUALIFICATION_STORE_DIR")); qualificationRoot != "" {
+			qualificationFiles, err := supplyfiles.NewQualificationFileStore(qualificationRoot)
 			if err != nil {
-				log.Printf("supplier qualification orphan cleanup unavailable: %v", err)
-			} else {
-				cleanupCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-				if _, cleanupErr := cleaner.CleanupUnreferenced(cleanupCtx); cleanupErr != nil {
-					log.Printf("supplier qualification orphan cleanup skipped: %v", cleanupErr)
+				return api.SupplyDeps{}, err
+			}
+			qualificationBlobs = qualificationFiles
+			// 启动期不自动清理孤儿附件（见 orphanCleanupEnabled 的说明）：资质文件同样是
+			// 「库里没引用 ≠ 文件该删」，上一次库回滚就会把真文件删光。
+			if orphanCleanupEnabled() {
+				cleaner, err := supplypg.NewSupplierQualificationAttachmentCleaner(raw, "public", qualificationFiles)
+				if err != nil {
+					log.Printf("supplier qualification orphan cleanup unavailable: %v", err)
+				} else {
+					cleanupCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+					if _, cleanupErr := cleaner.CleanupUnreferenced(cleanupCtx); cleanupErr != nil {
+						log.Printf("supplier qualification orphan cleanup skipped: %v", cleanupErr)
+					}
+					cancel()
 				}
-				cancel()
 			}
 		}
+	}
+	if qualificationBlobs != nil {
+		deps.SupplierQualificationFiles = supply.NewSupplierQualificationService(supplierStore, qualificationBlobs, time.Now)
 	}
 
 	read := supplypg.ModelReadTransactions(raw)

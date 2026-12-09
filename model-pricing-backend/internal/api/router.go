@@ -46,7 +46,8 @@ type Deps struct {
 	// Captcha 是图形验证码服务（2026-12-09）：发码前必须先过它。
 	Captcha *auth.CaptchaService
 	// Objects 是腾讯云 COS 通用对象存储（2026-12-09）；nil 时上传退回落本地磁盘。
-	Objects       *supplyfiles.COSObjectStore
+	Objects *supplyfiles.COSObjectStore
+
 	SessionReader auth.SessionReader
 	IdemStore     middleware.IdempotencyStore
 	// SupplyRoutes contains A-owned handlers assembled over the current schema.

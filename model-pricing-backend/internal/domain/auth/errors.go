@@ -38,7 +38,8 @@ func ToAppErr(err error) apperr.Error {
 	case errors.Is(err, ErrAccountFrozen):
 		return apperr.ErrSubjectFrozen
 	case errors.Is(err, ErrLoginLocked):
-		return apperr.ErrTooManyRequests
+		// 产品口径：明确告诉用户"锁多久"，不要用含糊的"稍后再试"（2026-12-09）。
+		return apperr.New(apperr.ErrTooManyRequests.Code, "账号已锁定，请 15 分钟后重试", apperr.ErrTooManyRequests.Status)
 	case errors.Is(err, ErrBadCredentials), errors.Is(err, ErrAccountInactive):
 		return apperr.ErrUnauthorized
 	case errors.Is(err, ErrSupplierExists):

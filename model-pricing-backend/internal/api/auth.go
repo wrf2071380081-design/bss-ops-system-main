@@ -47,7 +47,8 @@ func LoginHandler(svc *auth.Service, portal string) gin.HandlerFunc {
 			response.Error(c, apperr.ErrInvalidParams)
 			return
 		}
-
+		// 失败锁定在 auth.Service 里（同一 login_id 连续 5 次失败 → 锁定 15 分钟，
+		// 锁定期间正确密码也拒绝）。这里只负责把错误翻成响应。
 		res, err := svc.Login(c.Request.Context(), strings.ToUpper(portal), req.LoginID, req.Password, c.ClientIP())
 		if err != nil {
 			response.Error(c, auth.ToAppErr(err))

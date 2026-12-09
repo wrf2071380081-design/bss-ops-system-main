@@ -1,6 +1,7 @@
 package supplypg
 
 import (
+	"bytes"
 	"context"
 	"database/sql"
 	"errors"
@@ -13,6 +14,7 @@ import (
 	"time"
 
 	"model_bss/internal/domain/supply"
+	"model_bss/internal/infra/supplyfiles"
 )
 
 // TestReportReader 实现 A 侧模型广场要的 SupplyResourceReportReader。
@@ -30,9 +32,19 @@ type TestReportReader struct {
 	db        *sql.DB
 	schema    string
 	reportDir string
+	// objects 与写入侧同源：报告正文在 COS 时按 key 取（2026-12-09）。
+	objects *supplyfiles.COSObjectStore
 }
 
 // NewTestReportReader 构造读取器。reportDir 必须与写入侧一致。
+// WithObjects 挂上 COS（必须与写入侧同一个 store，否则写进桶里读不回来）。
+func (r *TestReportReader) WithObjects(store *supplyfiles.COSObjectStore) *TestReportReader {
+	if r != nil {
+		r.objects = store
+	}
+	return r
+}
+
 func NewTestReportReader(db *sql.DB, schema, reportDir string) (*TestReportReader, error) {
 	if db == nil || !modelSchemaName.MatchString(schema) {
 		return nil, mappingError("test report reader")
@@ -193,6 +205,24 @@ func (r *TestReportReader) OpenFile(ctx context.Context, actorID, resourceID, re
 	}
 	if name == "" {
 		return nil, supply.ErrForbidden
+	}
+	// COS key（含 "/"）按对象读取；不含 "/" 的是历史本地文件名，继续走磁盘。
+	if strings.Contains(name, "/") {
+		if r.objects == nil {
+			return nil, supply.ErrNotFound
+		}
+		body, err := r.objects.Get(ctx, name)
+		if err != nil {
+			return nil, supply.ErrNotFound
+		}
+		contentType := "application/json"
+		if strings.HasSuffix(name, ".md") {
+			contentType = "text/markdown; charset=utf-8"
+		}
+		return &supply.ResourceReportFileContent{
+			Name: filepath.Base(name), ContentType: contentType, Size: int64(len(body)),
+			Body: io.NopCloser(bytes.NewReader(body)),
+		}, nil
 	}
 	if filepath.Base(name) != name || strings.ContainsAny(name, `/\\`) {
 		return nil, supply.ErrReadContract
