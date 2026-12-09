@@ -37,8 +37,15 @@ type ResourceReportPage struct {
 }
 
 type ResourceReportFile struct {
-	ID                string `json:"id"`
-	Name              string `json:"name"`
+	ID   string `json:"id"`
+	Name string `json:"name"`
+	// Key 是文件在存储里的真实位置（COS 对象 key，如 stress-reports/1/12/12.json）。
+	//
+	// 为什么单独一个字段：对外契约（validResourceReportDetail）要求 Name 是**纯文件名**
+	// （不能含 "/"，那是防目录穿越的硬约束），而 COS 的 key 天生带层级目录。
+	// 把两者混成一个字段，要么契约 409、要么下载拿不到对象——2026-12-09 的
+	// 「测试与报告 409」就是这么来的。json:"-" 保证它不进接口。
+	Key               string `json:"-"`
 	CanDownload       bool   `json:"can_download"`
 	UnavailableReason string `json:"unavailable_reason,omitempty"`
 }

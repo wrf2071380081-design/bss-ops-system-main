@@ -27,10 +27,22 @@ async function fileBase64(file: File): Promise<string> {
   return btoa(binary);
 }
 
+/**
+ * 合同附件 file_id 的合法形状（2026-12-09 起）：`contracts/YYYY/MM/<32hex>[.<ext>]`。
+ *
+ * 必须与后端 `supplyfiles/f12_attachment_key.go` 的 `f12AttachmentRefPattern` 一致：
+ *   - 年月补零；hex 恰好 32 位小写；
+ *   - 扩展名只允许 pdf/doc/docx/png/jpg/jpeg（后端白名单），不带也可；
+ *   - **绝不允许** `..` 或反斜杠（后端 pathOf 也会挡，前端先挡一层）。
+ *
+ * 旧格式（不透明引用）已随合同 key 迁移废弃，这里不再兼容。
+ */
+const F12_FILE_ID_PATTERN = /^contracts\/\d{4}\/\d{2}\/[a-f0-9]{32}(\.(pdf|doc|docx|png|jpe?g))?$/;
+
 function normalizeAttachment(value: unknown, type: F12SubjectType, subjectID: string, purpose: "CONTRACT" | "CREDIT") {
   if (!value || typeof value !== "object" || Array.isArray(value)) throw new Error("附件响应格式不正确。");
   const row = value as Record<string, unknown>;
-  if (typeof row.file_id !== "string" || !/^f12:v1:[a-f0-9]{32}$/.test(row.file_id) || row.subject_type !== type || row.subject_id !== subjectID || row.purpose !== purpose ||
+  if (typeof row.file_id !== "string" || !F12_FILE_ID_PATTERN.test(row.file_id) || row.subject_type !== type || row.subject_id !== subjectID || row.purpose !== purpose ||
       typeof row.file_name !== "string" || !row.file_name || typeof row.uploaded_by !== "string" || !/^[1-9]\d*$/.test(row.uploaded_by) ||
       !["application/pdf", "image/png", "image/jpeg", "application/msword", "application/vnd.openxmlformats-officedocument.wordprocessingml.document"].includes(String(row.content_type)) || !Number.isSafeInteger(row.size) || Number(row.size) < 1 || Number(row.size) > 2 * 1024 * 1024) {
     throw new Error("附件响应与当前主体或文件类型不匹配。");

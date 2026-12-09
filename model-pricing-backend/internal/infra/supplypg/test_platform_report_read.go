@@ -183,8 +183,11 @@ WHERE j.resource_id = $1 AND j.id = $2`, resource, jobID)
 	}
 	detail := &supply.ResourceReportDetail{ResourceReportView: *view, Files: []supply.ResourceReportFile{}}
 	if items[0].reportFile.Valid && strings.TrimSpace(items[0].reportFile.String) != "" {
+		// report_file 里现在可能是 COS key（带 "/"），也可能是不含 "/" 的历史本地文件名。
+		// 契约要求 Name 是纯文件名，所以这里拆成两个：Name 给前端展示，Key 给下载用。
+		raw := strings.TrimSpace(items[0].reportFile.String)
 		detail.Files = append(detail.Files, supply.ResourceReportFile{
-			ID: items[0].reportID.String, Name: items[0].reportFile.String, CanDownload: true,
+			ID: items[0].reportID.String, Name: filepath.Base(raw), Key: raw, CanDownload: true,
 		})
 	}
 	return detail, nil
@@ -196,31 +199,32 @@ func (r *TestReportReader) OpenFile(ctx context.Context, actorID, resourceID, re
 	if err != nil {
 		return nil, err
 	}
-	var name string
+	var name, key string
 	for _, file := range detail.Files {
 		if file.ID == fileID {
 			name = file.Name
+			key = file.Key
 			break
 		}
 	}
 	if name == "" {
 		return nil, supply.ErrForbidden
 	}
-	// COS key（含 "/"）按对象读取；不含 "/" 的是历史本地文件名，继续走磁盘。
-	if strings.Contains(name, "/") {
+	// Key 带层级目录 → 是 COS 对象；否则是历史本地文件名，继续走磁盘。
+	if strings.Contains(key, "/") {
 		if r.objects == nil {
 			return nil, supply.ErrNotFound
 		}
-		body, err := r.objects.Get(ctx, name)
+		body, err := r.objects.Get(ctx, key)
 		if err != nil {
 			return nil, supply.ErrNotFound
 		}
 		contentType := "application/json"
-		if strings.HasSuffix(name, ".md") {
+		if strings.HasSuffix(key, ".md") {
 			contentType = "text/markdown; charset=utf-8"
 		}
 		return &supply.ResourceReportFileContent{
-			Name: filepath.Base(name), ContentType: contentType, Size: int64(len(body)),
+			Name: name, ContentType: contentType, Size: int64(len(body)),
 			Body: io.NopCloser(bytes.NewReader(body)),
 		}, nil
 	}

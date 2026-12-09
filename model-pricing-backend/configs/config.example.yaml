@@ -97,6 +97,10 @@ test_platform:
   # 只影响提交前的本地连通模拟；内部直连测试与运营测试仍必须真发请求（规则 11）。
   simulate: false
   enable: true
+  # base_url 是测试平台的**唯一**地址来源：后端出站请求、以及前端「查看平台任务」的跳转
+  # （GET /api/internal/resources/:id/test-reports/:reportId/platform-link）都读它。
+  # 环境变量优先级更高：MODEL_BSS_TEST_PLATFORM_BASE_URL
+  # 公网部署时改成对外域名，例：https://llm-inspector-cn.ayakurayuki.cc
   base_url: ""            # 例：http://10.19.218.33:18080/open-api
   token: ""               # 例：cons-xxxx（不要提交真实值）
   webhook_secret: ""      # 回调验签密钥；为空则不注册 /api/open/test-callback（只靠轮询）

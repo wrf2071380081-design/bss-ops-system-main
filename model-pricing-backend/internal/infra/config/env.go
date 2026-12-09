@@ -46,6 +46,10 @@ func Load() (*Config, error) {
 		"docs.enable": "MODEL_BSS_DOCS_ENABLE",
 		// 门户上传目录（2026-10-27）：configs/config.yaml 被忽略，默认值必须落在代码里。
 		"uploads.dir": "MODEL_BSS_UPLOAD_DIR",
+		// 测试平台地址（2026-12-09）：公网部署要换成对外域名，但测试服务器还在用内网地址，
+		// 所以只做"可覆盖"，不改 yaml 里的值。前端「查看平台任务」的跳转也读这一个配置
+		// （main.go → supplyRoutes.TestPlatformBaseURL → /reports/:id/platform-link）。
+		"test_platform.base_url": "MODEL_BSS_TEST_PLATFORM_BASE_URL",
 	}
 
 	// 在线接口调试页（Swagger UI）默认开启：内部 BSS 系统，前后端联调期都要用。
