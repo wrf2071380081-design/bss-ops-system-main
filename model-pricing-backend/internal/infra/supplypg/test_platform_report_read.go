@@ -113,6 +113,9 @@ type reportRow struct {
 	dataComplete sql.NullString
 	availability sql.NullString
 	sampleCount  sql.NullInt64
+	// targetRPS / steadyRPS 来自 test_job.response_summary（只做展示，不参与判定）。
+	targetRPS sql.NullString
+	steadyRPS sql.NullString
 }
 
 const reportSelect = `
@@ -123,7 +126,8 @@ SELECT j.id::text, j.status, r.verdict, j.category, j.created_at, j.finished_at,
        COALESCE(st.name,''), j.target_fingerprint,
        (SELECT sr.test_fingerprint FROM %s.submission_row sr WHERE sr.resource_id=j.resource_id ORDER BY sr.id DESC LIMIT 1), COALESCE(j.request_payload->>'source',''),
        COALESCE(j.response_summary->>'pressure_passed',''), COALESCE(j.response_summary->>'data_complete',''),
-       r.availability::text, r.sample_count
+       r.availability::text, r.sample_count,
+       NULLIF(j.response_summary->>'target_rps',''), NULLIF(j.response_summary->>'steady_rps','')
 FROM %s.test_job j
 LEFT JOIN LATERAL (
   SELECT id, verdict, connection_ms, connection_passed, stress_passed, rps, tps,
@@ -142,7 +146,8 @@ func (r *TestReportReader) scanRows(rows *sql.Rows) ([]reportRow, error) {
 			&item.reportID, &item.connMS, &item.connPassed, &item.stressPass, &item.rps, &item.tps,
 			&item.hitTokens, &item.inTokens, &item.scene, &item.reportFile, &item.ratio, &item.ratioAvail,
 			&item.testedAt, &item.operatorName, &item.fingerprint, &item.currentFingerprint, &item.source,
-			&item.pressureGate, &item.dataComplete, &item.availability, &item.sampleCount); err != nil {
+			&item.pressureGate, &item.dataComplete, &item.availability, &item.sampleCount,
+			&item.targetRPS, &item.steadyRPS); err != nil {
 			return nil, err
 		}
 		result = append(result, item)
@@ -343,6 +348,8 @@ func buildReportView(row reportRow, resourceID string, stressMinSuccessRate floa
 	}
 	if strings.EqualFold(strings.TrimSpace(row.category), "stress") {
 		view.Stress = buildStressConclusion(row, stressMinSuccessRate)
+		view.TargetRPS = decimalPtr(row.targetRPS)
+		view.SteadyRPS = decimalPtr(row.steadyRPS)
 	}
 
 	view.Metrics = supply.ResourceReportMetrics{
@@ -434,59 +441,89 @@ WHERE p.resource_id=$1::bigint AND p.source='UPLOADED' ORDER BY p.tested_at DESC
 // 硬规则（2026-12-09 用户明确）：任何「X% 低于 Y%」都必须写清指标全名，
 // 只写「9% < 99.5%」等于没说。指标全名统一叫「有效成功率」。
 func buildStressConclusion(row reportRow, minSuccessRate float64) *supply.StressConclusion {
-	passed, known := platformPressureVerdict(row)
-	if !known {
-		return nil
-	}
-	conclusion := &supply.StressConclusion{Passed: passed, Message: "压测通过"}
 	if minSuccessRate <= 0 || minSuccessRate >= 1 {
 		minSuccessRate = 0.995
 	}
 	thresholdText := strconv.FormatFloat(minSuccessRate*100, 'f', -1, 64)
 
+	platformPassed, platformKnown := platformPressureVerdict(row)
 	availability, ok := parseRatio(row.availability)
-	if ok {
-		conclusion.AvailabilityPercent = strconv.FormatFloat(availability*100, 'f', 1, 64)
-		conclusion.ThresholdPercent = thresholdText
+
+	// 一条成功率都没有：没有判定依据，连"平台说通过"也不采信（红线：不能当通过）。
+	if !ok {
+		conclusion := &supply.StressConclusion{
+			Pending: true,
+			Message: "平台未回传有效成功率，无法判断是否达标" + otherMetricsText(row),
+			// 阈值也带上：界面要能说"要求 ≥99.5%"
+			ThresholdPercent: thresholdText,
+		}
+		if platformKnown {
+			value := platformPassed
+			conclusion.PlatformPassed = &value
+		}
+		return conclusion
+	}
+
+	// 判定口径（2026-12-09 产品决策）：**只看有效成功率**，>= 阈值即通过。
+	// 平台的 pressure_passed 是含 RPS 目标的综合判定，不参与我们的判定，
+	// 但两边不一致时要如实说明差异（见 PlatformNote）。
+	passed := availability >= minSuccessRate
+	conclusion := &supply.StressConclusion{
+		Passed:              passed,
+		AvailabilityPercent: strconv.FormatFloat(availability*100, 'f', 1, 64),
+		ThresholdPercent:    thresholdText,
+	}
+	if platformKnown {
+		value := platformPassed
+		conclusion.PlatformPassed = &value
 	}
 	if row.sampleCount.Valid && row.sampleCount.Int64 > 0 {
 		sample := int(row.sampleCount.Int64)
 		conclusion.SampleCount = &sample
-		if ok {
-			success := int(math.Round(availability * float64(sample)))
-			if success < 0 {
-				success = 0
-			}
-			if success > sample {
-				success = sample
-			}
-			conclusion.SuccessCount = &success
+		success := int(math.Round(availability * float64(sample)))
+		if success < 0 {
+			success = 0
 		}
+		if success > sample {
+			success = sample
+		}
+		conclusion.SuccessCount = &success
 	}
 
-	if passed {
-		return conclusion
-	}
-	// 未通过 / 判不了：分三种情况给不同结论（2026-12-09 口径）。
-	// 关键原则：**没有成功率就不要说"未通过"**，只能说"待确认"。
 	switch {
-	case ok && availability >= minSuccessRate:
-		// 平台给了成功率且达到要求，但 pressure_passed=false：两个事实矛盾，交给人工看。
-		conclusion.Pending = true
-		conclusion.Message = fmt.Sprintf("有效成功率 %s%%，但平台判定未通过（阈值 %s%%，建议联系平台核对）",
-			conclusion.AvailabilityPercent, thresholdText)
-	case ok && conclusion.SampleCount != nil:
+	case passed && conclusion.SampleCount != nil:
+		conclusion.Message = fmt.Sprintf("有效成功率 %s%%（成功 %d / 总计 %d）",
+			conclusion.AvailabilityPercent, *conclusion.SuccessCount, *conclusion.SampleCount)
+	case passed:
+		conclusion.Message = fmt.Sprintf("有效成功率 %s%%", conclusion.AvailabilityPercent)
+	case conclusion.SampleCount != nil:
 		conclusion.Message = fmt.Sprintf("有效成功率 %s%%，低于要求 %s%%（成功 %d / 总计 %d）",
 			conclusion.AvailabilityPercent, thresholdText, *conclusion.SuccessCount, *conclusion.SampleCount)
-	case ok:
+	default:
 		conclusion.Message = fmt.Sprintf("有效成功率 %s%%，低于要求 %s%%",
 			conclusion.AvailabilityPercent, thresholdText)
-	default:
-		// 平台没回有效成功率：判不了，只能说待确认，并把手头的指标摆出来。
-		conclusion.Pending = true
-		conclusion.Message = "平台未回传有效成功率，无法判断是否达标" + otherMetricsText(row)
+	}
+
+	// 通过但平台判否：说明差异，别让用户以为两边数据打架。
+	if passed && platformKnown && !platformPassed {
+		conclusion.PlatformNote = platformDifferenceNote(row, thresholdText)
 	}
 	return conclusion
+}
+
+// platformDifferenceNote 解释"平台判未通过、我们按成功率判通过"的原因。
+// 平台把 RPS 是否达到目标也算进 pressure_passed；我们只认成功率。
+func platformDifferenceNote(row reportRow, thresholdText string) string {
+	detail := "平台综合判定未通过"
+	target := decimalPtr(row.targetRPS)
+	actual := decimalPtr(row.rps)
+	switch {
+	case target != nil && actual != nil:
+		detail = fmt.Sprintf("平台综合判定未通过（可能因 RPS 未达目标 %s，实际 %s）", *target, *actual)
+	case actual != nil:
+		detail = fmt.Sprintf("平台综合判定未通过（可能因 RPS %s 未达平台目标）", *actual)
+	}
+	return detail + fmt.Sprintf("；本平台按有效成功率（要求 %s%%）判定", thresholdText)
 }
 
 // platformPressureVerdict 取平台判定：优先 response_summary.pressure_passed，

@@ -32,6 +32,9 @@ type TestPlatformStore struct {
 	// objects 非空时报告正文写 COS（stress-reports/…、special-reports/…），
 	// 数据库只存 key；为空则落本地 reportDir（开发环境兜底）。
 	objects *supplyfiles.COSObjectStore
+	// stressMinSuccessRate 是压测「有效成功率」的通过阈值（默认 0.995）。
+	// 2026-12-09 起压测是否通过按它判定，不再采信平台的 pressure_passed（含 RPS 综合判定）。
+	stressMinSuccessRate float64
 }
 
 var _ tpdomain.Store = (*TestPlatformStore)(nil)
@@ -588,6 +591,22 @@ func atoi64(raw string) int64 {
 	return value
 }
 
+// WithStressMinSuccessRate 注入压测通过阈值（来自配置 test_platform.stress_min_success_rate）。
+func (s *TestPlatformStore) WithStressMinSuccessRate(rate float64) *TestPlatformStore {
+	if s != nil && rate > 0 && rate < 1 {
+		s.stressMinSuccessRate = rate
+	}
+	return s
+}
+
+// stressThreshold 返回阈值：未注入时用 0.995。
+func (s *TestPlatformStore) stressThreshold() float64 {
+	if s != nil && s.stressMinSuccessRate > 0 && s.stressMinSuccessRate < 1 {
+		return s.stressMinSuccessRate
+	}
+	return 0.995
+}
+
 // WithResourceState 注入 A 线资源状态存储（控制快照的唯一写入口）。
 // 未注入时不做任何状态迁移 —— 宁可少一次迁移，也不能绕过快照去改列。
 func (s *TestPlatformStore) WithResourceState(state *ResourceStateStore) *TestPlatformStore {
@@ -610,13 +629,24 @@ func (s *TestPlatformStore) markTested(ctx context.Context, tx *sql.Tx, resource
 	if s.state == nil || resourceID <= 0 || jobID <= 0 {
 		return nil
 	}
-	var verdict string
+	// 判据（2026-12-09 产品口径）：**压测按有效成功率，不再采信平台 pressure_passed**。
+	//
+	// 平台对压测的 pressure_passed 是"综合判定"，含 RPS 是否达到目标；我们的业务口径
+	// 不卡 RPS（资源 #190 成功率 100%、因 RPS 6.72<10 被判 false，卡在了待测试）。
+	// 所以压测任务改用 availability >= 阈值判定；连通性等其它类别仍看 verdict。
+	var category, verdict string
 	var actor sql.NullInt64
-	if err := tx.QueryRowContext(ctx, `SELECT lower(coalesce(verdict,'')), created_by
-FROM `+s.table("test_job")+` WHERE id=$1`, jobID).Scan(&verdict, &actor); err != nil {
+	var availability sql.NullString
+	if err := tx.QueryRowContext(ctx, `SELECT lower(coalesce(j.category,'')), lower(coalesce(j.verdict,'')), j.created_by,
+       (SELECT r.availability::text FROM `+s.table("test_report")+` r WHERE r.test_job_id = j.id ORDER BY r.id DESC LIMIT 1)
+FROM `+s.table("test_job")+` j WHERE j.id=$1`, jobID).Scan(&category, &verdict, &actor, &availability); err != nil {
 		return nil
 	}
-	if verdict != "pass" || !actor.Valid || actor.Int64 <= 0 {
+	available := ""
+	if availability.Valid {
+		available = availability.String
+	}
+	if !s.testPassed(category, verdict, available) || !actor.Valid || actor.Int64 <= 0 {
 		return nil
 	}
 	resourceKey := strconv.FormatInt(resourceID, 10)
@@ -644,4 +674,106 @@ FROM `+s.table("test_job")+` WHERE id=$1`, jobID).Scan(&verdict, &actor); err !=
 	}
 	_, err = s.state.updateWithContext(ctx, tx, &after, r.Revision, meta, "MARK_TESTED", resourceWriteContext{})
 	return err
+}
+
+// ReevaluateStressState 按**当前**判定口径重新评估某条压测任务能否推进资源状态。
+//
+// 场景（2026-12-09）：判定口径从"平台的 pressure_passed"改成"有效成功率"之后，
+// 已经终态的历史任务不会自己重算；这个入口让 reparse-reports 在回填数据后
+// 用同一套逻辑再跑一次状态推进（走控制快照，不是直接 UPDATE 列）。
+//
+// 返回 (advanced, err)：advanced=true 表示这次确实把资源推到了 PENDING_ACCESS。
+func (s *TestPlatformStore) ReevaluateStressState(ctx context.Context, jobID int64) (bool, error) {
+	if s == nil || s.db == nil || s.state == nil || jobID <= 0 {
+		return false, nil
+	}
+	var resourceID int64
+	if err := s.db.QueryRowContext(ctx, `SELECT resource_id FROM `+s.table("test_job")+` WHERE id=$1`, jobID).Scan(&resourceID); err != nil {
+		return false, err
+	}
+	before, err := s.currentState(ctx, resourceID)
+	if err != nil {
+		return false, err
+	}
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return false, err
+	}
+	defer func() { _ = tx.Rollback() }()
+	if err := s.markTested(ctx, tx, resourceID, jobID); err != nil {
+		return false, err
+	}
+	if err := tx.Commit(); err != nil {
+		return false, err
+	}
+	after, err := s.currentState(ctx, resourceID)
+	if err != nil {
+		return false, nil
+	}
+	return before != "" && after != "" && before != after, nil
+}
+
+// currentState 读资源当前状态（读不到时返回空串，表示"没有控制快照"）。
+func (s *TestPlatformStore) currentState(ctx context.Context, resourceID int64) (string, error) {
+	var state string
+	err := s.db.QueryRowContext(ctx, `SELECT state FROM public.resource WHERE id=$1`, resourceID).Scan(&state)
+	if err != nil {
+		return "", err
+	}
+	return state, nil
+}
+
+// testPassed 是"这条测试任务能否让资源从 PENDING_TEST 进入 PENDING_ACCESS"的唯一判定。
+//
+// 口径（2026-12-09 产品决策）：
+//   - 压测（stress）：**只看有效成功率** availability >= 阈值（默认 0.995）。
+//     平台的 pressure_passed 是含 RPS 目标的综合判定，我们的业务不卡 RPS，故不采用。
+//     没有成功率（NULL/解析失败）→ 不通过（红线：没有依据不能当通过）。
+//   - 其它类别（连通性等）：仍以 verdict=pass / pass_with_warnings 为准。
+func (s *TestPlatformStore) testPassed(category, verdict, availability string) bool {
+	if strings.EqualFold(strings.TrimSpace(category), "stress") {
+		rate, err := strconv.ParseFloat(strings.TrimSpace(availability), 64)
+		if err != nil {
+			return false
+		}
+		return rate >= s.stressThreshold()
+	}
+	normalized := strings.ToLower(strings.TrimSpace(verdict))
+	return normalized == "pass" || normalized == "pass_with_warnings"
+}
+
+// PendingStressJobs 列出"有成功率但资源还停在待测试"的压测任务，供口径变更后的批量重算。
+//
+// 只挑 stress 类别、报告里 availability 非空、资源 state=PENDING_TEST 的任务；
+// 这正是"判定口径变了但历史数据还没跟上"的那批。
+func (s *TestPlatformStore) PendingStressJobs(ctx context.Context, limit int) ([]int64, error) {
+	if s == nil || s.db == nil {
+		return nil, nil
+	}
+	if limit <= 0 {
+		limit = 200
+	}
+	rows, err := s.db.QueryContext(ctx, `
+SELECT DISTINCT j.id
+  FROM `+s.table("test_job")+` j
+  JOIN `+s.table("test_report")+` r ON r.test_job_id = j.id
+  JOIN public.resource res ON res.id = j.resource_id
+ WHERE lower(j.category) = 'stress'
+   AND r.availability IS NOT NULL
+   AND res.state = 'PENDING_TEST'
+ ORDER BY j.id DESC
+ LIMIT $1`, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = rows.Close() }()
+	var jobs []int64
+	for rows.Next() {
+		var id int64
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		jobs = append(jobs, id)
+	}
+	return jobs, rows.Err()
 }

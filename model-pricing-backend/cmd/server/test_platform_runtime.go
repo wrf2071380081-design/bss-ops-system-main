@@ -156,6 +156,8 @@ func newTestPlatformRuntime(cfg *config.Config, db *gorm.DB, log *zap.Logger) (*
 	if err != nil {
 		return nil, err
 	}
+	// 压测通过阈值（只看有效成功率）：也要给 store 注入，状态推进用它判定。
+	store = store.WithStressMinSuccessRate(cfg.TestPlatform.StressMinSuccessRate)
 	// 2026-12-09：报告正文优先写 COS（bin/test-reports 在二进制同目录，换 bin 会丢）。
 	// 读写两侧必须挂同一个 store，否则"写进桶里、内存里找本地文件"。
 	if objects, objErr := supplyfiles.NewCOSObjectStoreFromEnv(); objErr == nil {

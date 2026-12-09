@@ -133,6 +133,11 @@ type Outcome struct {
 	// 为什么必须落库：界面要显示"9.0% 低于要求 99.5%"这种结论，
 	// 而回调 summary 里只有 5 个字段、没有成功率（2026-12-09 实测）。
 	Availability *string
+	// TargetRPS 是压测模板要求的目标 RPS（平台报告里可能叫 target_rps / target_qps）。
+	// 只用于展示"6.72 / 目标 10.00（未达标）"，**不参与判定**。
+	TargetRPS *string
+	// SteadyRPS 是平台报告的稳态 RPS（steady_qps），同样只做展示。
+	SteadyRPS *string
 	// SampleCount 是本轮总请求数（成功 + 失败），对应 test_report.sample_count。
 	SampleCount *int64
 	// FailureCount 是失败请求数，落库成 error_rate = failures / sample。
@@ -413,6 +418,9 @@ func (s *Service) collect(ctx context.Context, job PendingJob) (bool, error) {
 		"connectivity_passed": outcome.ConnectivityPassed,
 		"pressure_passed":     outcome.PressurePassed,
 		"data_complete":       outcome.DataComplete,
+		// 目标/稳态 RPS 只做展示（无对应列，借 response_summary 这个 jsonb 存）。
+		"target_rps": nullableString(outcome.TargetRPS),
+		"steady_rps": nullableString(outcome.SteadyRPS),
 	})
 	if err != nil {
 		return false, err
@@ -488,4 +496,13 @@ func FormatDecimal(v float64) *string {
 		return nil
 	}
 	return &formatted
+}
+
+// nullableString 让 jsonb 里存 null 而不是空串（下游按 "(response_summary->>'x')" 取时，
+// NULL 与空串的处理不一样；空串会被当成"有值但为空"）。
+func nullableString(value *string) any {
+	if value == nil {
+		return nil
+	}
+	return *value
 }

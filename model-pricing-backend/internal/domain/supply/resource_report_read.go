@@ -33,6 +33,10 @@ type ResourceReportView struct {
 	Stress *StressConclusion `json:"stress,omitempty"`
 	// DataComplete=false 表示平台承认本次数据不完整（指标可能缺失）。
 	DataComplete *bool `json:"data_complete,omitempty"`
+	// TargetRPS / SteadyRPS 是压测的目标 RPS 与稳态 RPS，**只做展示**（不参与判定）。
+	// 平台报告没给就是 nil —— 界面只显示实际值，不编造目标。
+	TargetRPS *string `json:"target_rps,omitempty"`
+	SteadyRPS *string `json:"steady_rps,omitempty"`
 }
 
 // StressConclusion 是压测结论的展示口径。
@@ -46,6 +50,12 @@ type StressConclusion struct {
 	Pending bool `json:"pending,omitempty"`
 	// Message 形如：「有效成功率 9.0%，低于要求 99.5%（成功 9 / 总计 91）」
 	Message string `json:"message"`
+	// PlatformPassed 是平台自己的综合判定（pressure_passed），**只作参考、不参与判定**。
+	// 平台把它和 RPS 目标混在一起算，我们只认有效成功率（2026-12-09 产品口径）。
+	PlatformPassed *bool `json:"platform_passed,omitempty"`
+	// PlatformNote 是"两边判定不一致"时的灰字说明，例如：
+	// 「平台综合判定未通过（可能因 RPS 未达目标 10，实际 6.72）；本平台按有效成功率判定」
+	PlatformNote string `json:"platform_note,omitempty"`
 	// AvailabilityPercent 是有效成功率（百分比，一位小数，如 "9.0"）。
 	AvailabilityPercent string `json:"availability_percent,omitempty"`
 	// ThresholdPercent 是要求值（如 "99.5"），来自配置 stress_min_success_rate。

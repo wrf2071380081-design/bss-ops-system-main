@@ -219,6 +219,12 @@ func validResourceReport(report *supply.ResourceReportView, resourceID string) b
 	if !validStressConclusion(report.Stress, report.TestItem) {
 		return false
 	}
+	// 目标/稳态 RPS 只做展示，但也要是合法数字（前端会原样渲染）。
+	for _, metric := range []*string{report.TargetRPS, report.SteadyRPS} {
+		if metric != nil && !reportDecimal.MatchString(*metric) {
+			return false
+		}
+	}
 	for _, metric := range []*string{report.Metrics.ConnectionMS, report.Metrics.RPS, report.Metrics.TPS} {
 		if metric != nil && !reportDecimal.MatchString(*metric) {
 			return false

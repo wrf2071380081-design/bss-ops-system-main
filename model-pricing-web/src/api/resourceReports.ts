@@ -23,6 +23,10 @@ export interface ResourceReport {
     passed: boolean;
     /** 判不了（平台没回有效成功率）：界面用 ⚠️ 待确认，不要写「未通过」。 */
     pending?: boolean;
+    /** 平台自己的综合判定（含 RPS 目标），只做参考：与我们的口径不一致时给灰字说明。 */
+    platform_passed?: boolean;
+    /** 「平台综合判定未通过（可能因 RPS 未达目标 10，实际 6.72）；本平台按有效成功率判定」 */
+    platform_note?: string;
     message: string;
     availability_percent?: string;
     threshold_percent?: string;
@@ -31,6 +35,10 @@ export interface ResourceReport {
   };
   /** 平台承认本次数据不完整：界面要提示"结论仅供参考"。 */
   data_complete?: boolean;
+  /** 目标 RPS（只做展示；平台没给就是 undefined，界面不编造）。 */
+  target_rps?: string;
+  /** 稳态 RPS（只做展示）。 */
+  steady_rps?: string;
 }
 export interface ResourceReportDetail extends ResourceReport {
 	files: { id: string; name: string; can_download: boolean; unavailable_reason?: string }[];
@@ -52,6 +60,8 @@ export function validateResourceReport(value: unknown, resourceID: string): Reso
     if (!stress || typeof stress !== "object" || typeof stress.passed !== "boolean" || typeof stress.message !== "string" || !stress.message.trim()) invalid();
     if (stress.pending !== undefined && typeof stress.pending !== "boolean") invalid();
     if (stress.pending && stress.passed) invalid();
+    if (stress.platform_passed !== undefined && typeof stress.platform_passed !== "boolean") invalid();
+    if (stress.platform_note !== undefined && typeof stress.platform_note !== "string") invalid();
     for (const key of ["availability_percent", "threshold_percent"] as const) {
       const value = stress[key];
       if (value !== undefined && (typeof value !== "string" || !/^(?:0|[1-9][0-9]?)(?:\.[0-9]{1,2})?$|^100(?:\.0{1,2})?$/.test(value))) invalid();
@@ -62,6 +72,10 @@ export function validateResourceReport(value: unknown, resourceID: string): Reso
     }
   }
   if (row.data_complete !== undefined && typeof row.data_complete !== "boolean") invalid();
+  for (const key of ["target_rps", "steady_rps"] as const) {
+    const metric = row[key];
+    if (metric !== undefined && (typeof metric !== "string" || !/^\d+(?:\.\d+)?$/.test(metric))) invalid();
+  }
   if (!row.metrics || !row.cache_stats || row.cache_stats.report_id !== row.id) invalid();
   for (const key of ["connection_ms", "rps", "tps"] as const) {
     const metric = row.metrics[key];
@@ -74,8 +88,10 @@ export function validateResourceReport(value: unknown, resourceID: string): Reso
   // Explicit safe projection. Never forward credentials or provider payloads.
   return { id: row.id, ...(row.test_job_id ? { test_job_id: row.test_job_id } : {}), ...(row.test_report_id ? { test_report_id: row.test_report_id } : {}), resource_id: resourceID, status: row.status, created_at: row.created_at, tested_at: row.tested_at, test_item: row.test_item.trim(), operator_name: row.operator_name.trim(), source: row.source, scene: row.scene.trim(), finished_at: row.finished_at, target_matches: row.target_matches,
     connectivity_passed: row.connectivity_passed, pressure_passed: row.pressure_passed,
-    ...(row.stress ? { stress: { passed: row.stress.passed, ...(row.stress.pending ? { pending: true } : {}), message: row.stress.message.trim(), ...(row.stress.availability_percent ? { availability_percent: row.stress.availability_percent } : {}), ...(row.stress.threshold_percent ? { threshold_percent: row.stress.threshold_percent } : {}), ...(row.stress.success_count !== undefined ? { success_count: row.stress.success_count } : {}), ...(row.stress.sample_count !== undefined ? { sample_count: row.stress.sample_count } : {}) } } : {}),
+    ...(row.stress ? { stress: { passed: row.stress.passed, ...(row.stress.pending ? { pending: true } : {}), ...(row.stress.platform_passed !== undefined ? { platform_passed: row.stress.platform_passed } : {}), ...(row.stress.platform_note ? { platform_note: row.stress.platform_note } : {}), message: row.stress.message.trim(), ...(row.stress.availability_percent ? { availability_percent: row.stress.availability_percent } : {}), ...(row.stress.threshold_percent ? { threshold_percent: row.stress.threshold_percent } : {}), ...(row.stress.success_count !== undefined ? { success_count: row.stress.success_count } : {}), ...(row.stress.sample_count !== undefined ? { sample_count: row.stress.sample_count } : {}) } } : {}),
     ...(row.data_complete !== undefined ? { data_complete: row.data_complete } : {}),
+    ...(row.target_rps ? { target_rps: row.target_rps } : {}),
+    ...(row.steady_rps ? { steady_rps: row.steady_rps } : {}),
     metrics: { connection_ms: row.metrics.connection_ms, rps: row.metrics.rps, tps: row.metrics.tps },
     cache_stats: { status: row.cache_stats.status, report_id: row.id, ...(row.cache_stats.status === "PROVIDED" ? { hit_tokens: row.cache_stats.hit_tokens, input_tokens: row.cache_stats.input_tokens, hit_percent: row.cache_stats.hit_percent } : {}), scene: row.cache_stats.scene },
   };

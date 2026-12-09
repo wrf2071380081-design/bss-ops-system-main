@@ -65,6 +65,12 @@ func Interpret(category Category, state JobState, reportJSON []byte) Outcome {
 		// 成功率三列（2026-12-09）：平台报告每档都带 ok / errors / requests，
 		// 界面要靠它给"有效成功率 X%，低于要求 Y%"这类结论（回调 summary 里没有）。
 		out.Availability, out.SampleCount, out.FailureCount = stressSuccess(tier, summary, nested, document)
+		// 目标 RPS / 稳态 RPS：只用于报告展示（"6.72 / 目标 10.00 未达标"），不参与判定。
+		// 键名按平台可能给的几种都试一遍；都没有就留空，**不推断、不编造**。
+		out.TargetRPS = firstDecimal(tier, summary, nested, document,
+			"target_rps", "target_qps", "target_qps_open_loop", "open_loop_qps", "目标rps")
+		out.SteadyRPS = firstDecimal(tier, summary, nested, document,
+			"steady_qps", "steady_rps", "steady_state_qps")
 		out.DataComplete = passed && out.RPS != nil && out.TPS != nil
 	default:
 		out.DataComplete = passed

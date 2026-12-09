@@ -67,6 +67,25 @@ const resultText = (value: boolean | null) => value === null ? "未提供结论"
 // 空 source 是平台自己的测试（供应商申报的准入测试也走这条链），不是「没记录」。
 const sourceText = (value: ResourceReport["source"]) => value === "SUPPLIER" ? "供应商" : value === "INTERNAL" ? "内部" : value === "UPLOADED" ? "上传" : "平台测试";
 const metricText = (value: string | null, status: ResourceReport["status"]) => value === null && status === "RUNNING" ? "测试中" : resourceMetricDisplay(value, "COMPLETED");
+
+/** 目标 RPS 统一两位小数（平台可能给 10 / 10.0 / 10.00）。 */
+const formatTarget = (value: string) => {
+  const parsed = Number(value);
+  return Number.isFinite(parsed) ? parsed.toFixed(2) : value;
+};
+
+/**
+ * 实际 RPS 是否低于目标。只做展示用的"未达标"标记，**不参与压测判定**
+ * （判定只看有效成功率，见后端 StressConclusion）。
+ */
+const rpsBelowTarget = computed(() => {
+  const target = detail.value?.target_rps;
+  const actual = detail.value?.metrics.rps;
+  if (!target || !actual) return false;
+  const t = Number(target);
+  const a = Number(actual);
+  return Number.isFinite(t) && Number.isFinite(a) && a < t;
+});
 const cacheText = (report: ResourceReport) => report.cache_stats.status === "NOT_TESTED" ? report.status === "RUNNING" ? "测试中" : "未提供" : resourceCacheDisplay(report.cache_stats, "COMPLETED");
 
 /** 测试项目：平台门类翻成人话；专项上传用文件名当项目名。 */
@@ -323,8 +342,10 @@ onBeforeUnmount(() => { active = false; listRequest?.abort(); detailRequest?.abo
              平台可能实际 100%，只是没回成功率（资源 #190 实测）。 -->
         <p v-if="detail.stress" class="stress-verdict" :class="detail.stress.passed ? 'is-pass' : detail.stress.pending ? 'is-pending' : 'is-fail'">
           <strong>{{ detail.stress.passed ? "✅ 压测通过" : detail.stress.pending ? "⚠️ 压测结果待确认" : "❌ 压测未通过" }}</strong>
-          <span v-if="!detail.stress.passed">—— {{ detail.stress.message }}</span>
-          <span v-if="!detail.stress.passed" class="stress-next">（接入状态不会推进，需压测通过后才进入「待接入」）</span>
+          <span>—— {{ detail.stress.message }}</span>
+          <span v-if="detail.stress.pending" class="stress-next">（接入状态不会推进，需压测通过后才进入「待接入」）</span>
+          <!-- 平台综合判定（含 RPS 目标）与我们的口径不一致时，如实说明差异，不当矛盾瞒着 -->
+          <span v-if="detail.stress.platform_note" class="stress-platform">{{ detail.stress.platform_note }}</span>
         </p>
         <el-alert
           v-if="detail.data_complete === false"
@@ -354,7 +375,16 @@ onBeforeUnmount(() => { active = false; listRequest?.abort(); detailRequest?.abo
             </template>
             <template v-else>—</template>
           </dd>
-          <dt>RPS / TPS</dt><dd class="mono">{{ metricText(detail.metrics.rps, detail.status) }} / {{ metricText(detail.metrics.tps, detail.status) }}</dd>
+          <!-- 目标 RPS 来自平台报告；平台没给就不显示目标，绝不编一个数 -->
+          <dt>RPS / TPS</dt>
+          <dd class="mono">
+            <span :class="{ 'is-below': rpsBelowTarget }">{{ metricText(detail.metrics.rps, detail.status) }}</span>
+            <template v-if="detail.target_rps"> / 目标 {{ formatTarget(detail.target_rps) }}<span v-if="rpsBelowTarget">（未达标）</span></template>
+            / {{ metricText(detail.metrics.tps, detail.status) }}
+          </dd>
+          <template v-if="detail.steady_rps">
+            <dt>稳态 RPS</dt><dd class="mono">{{ detail.steady_rps }}</dd>
+          </template>
           <dt>输入缓存命中率</dt><dd class="mono">{{ cacheText(detail) }}</dd>
           <dt>缓存命中 / 总输入</dt><dd class="mono">{{ detail.cache_stats.status === "PROVIDED" && detail.cache_stats.hit_tokens != null && detail.cache_stats.input_tokens != null ? `${detail.cache_stats.hit_tokens} / ${detail.cache_stats.input_tokens}` : "未提供" }}</dd>
           <dt>原资源</dt><dd class="mono">{{ detail.resource_id }}</dd>
@@ -452,5 +482,6 @@ onBeforeUnmount(() => { active = false; listRequest?.abort(); detailRequest?.abo
 .stress-verdict.is-fail { background: #fef0f0; color: #c45656; }
 .stress-verdict.is-pending { background: #fdf6ec; color: #b88230; }
 .stress-next { color: #909399; }
+.stress-platform { display: block; margin-top: 4px; color: #909399; font-size: 12px; }
 .is-below { color: #c45656; font-weight: 600; }
 </style>

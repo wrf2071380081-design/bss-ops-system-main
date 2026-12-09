@@ -38,10 +38,12 @@ import (
 	"model_bss/internal/domain/testplatform"
 	"model_bss/internal/infra/config"
 	"model_bss/internal/infra/supplyfiles"
+	"model_bss/internal/infra/supplypg"
 )
 
 func main() {
 	dryRun := flag.Bool("dry-run", false, "只打印，不写库")
+	advanceState := flag.Bool("advance-state", false, "回填后按新口径（有效成功率）重新评估资源状态")
 	limit := flag.Int("limit", 200, "最多处理多少行")
 	flag.Parse()
 
@@ -101,12 +103,30 @@ SELECT r.id, r.test_job_id, r.resource_id, coalesce(r.report_file,''), coalesce(
 	if err := rows.Err(); err != nil {
 		log.Fatalf("rows: %v", err)
 	}
-	if len(list) == 0 {
+	// 状态重算要用线上同一个 store（含阈值与控制快照写入）。
+	var stateStore *supplypg.TestPlatformStore
+	if *advanceState && !*dryRun {
+		store, storeErr := supplypg.NewTestPlatformStore(db, "public", reportDir)
+		if storeErr != nil {
+			log.Fatalf("init state store: %v", storeErr)
+		}
+		state, stateErr := supplypg.NewResourceStateStore("public", noopStateLog)
+		if stateErr != nil {
+			log.Fatalf("init resource state store: %v", stateErr)
+		}
+		stateStore = store.WithResourceState(state).WithStressMinSuccessRate(cfg.TestPlatform.StressMinSuccessRate)
+	}
+
+	// 没有待回填的行时不要直接退出：-advance-state 还要对"已回填但状态没推进"的任务重算。
+	if len(list) == 0 && stateStore == nil {
 		fmt.Println("没有需要回填的报告（availability 都已就绪）。")
 		return
 	}
+	if len(list) == 0 {
+		fmt.Println("没有需要回填的报告（availability 都已就绪），继续按新口径重算状态。")
+	}
 
-	var updated, skipped int
+	var updated, skipped, advanced int
 	for _, c := range list {
 		document, err := loadReport(ctx, reportDir, objects, c.reportFile)
 		if err != nil {
@@ -138,7 +158,27 @@ UPDATE public.test_report
 		}
 		updated++
 	}
-	fmt.Printf("\n完成：更新 %d 条，跳过 %d 条（dry-run=%v）\n", updated, skipped, *dryRun)
+
+	// -advance-state 的第二步：已经回填过（availability 已有值）、但资源还停在待测试
+	// 的压测任务也要按新口径重算一遍——否则本次改动之前跑过的数据永远不会推进。
+	// ReevaluateStressState 是幂等的（资源不是 PENDING_TEST 就直接返回）。
+	if stateStore != nil {
+		jobs, jobErr := stateStore.PendingStressJobs(ctx, *limit)
+		if jobErr != nil {
+			log.Printf("查询待重算任务失败：%v", jobErr)
+		}
+		for _, jobID := range jobs {
+			moved, moveErr := stateStore.ReevaluateStressState(ctx, jobID)
+			switch {
+			case moveErr != nil:
+				log.Printf("job=%d 状态重算失败：%v", jobID, moveErr)
+			case moved:
+				advanced++
+				fmt.Printf("job=%d → 资源状态已推进\n", jobID)
+			}
+		}
+	}
+	fmt.Printf("\n完成：更新 %d 条，跳过 %d 条，状态推进 %d 条（dry-run=%v）\n", updated, skipped, advanced, *dryRun)
 }
 
 // loadReport 读报告正文：带 "/" 的 key 走 COS，否则当本地文件名。
@@ -176,3 +216,10 @@ func errorRateValue(outcome testplatform.Outcome) any {
 	}
 	return strconv.FormatFloat(float64(*outcome.FailureCount)/float64(*outcome.SampleCount), 'f', 4, 64)
 }
+
+// noopStateLog 是 ResourceStateStore 要求的审计写入口。
+//
+// 这里故意不写 operation_log：reparse 是运维补救动作，状态变更本身会由
+// ResourceStateStore 写 MARK_TESTED 快照；再补一条操作日志会把"谁在什么时候
+// 因为口径变更改了状态"混进业务审计。需要留痕时看命令输出与 git 记录。
+func noopStateLog(context.Context, *sql.Tx, supplypg.ResourceStateLog) error { return nil }

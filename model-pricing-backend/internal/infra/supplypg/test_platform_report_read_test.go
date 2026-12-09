@@ -31,16 +31,25 @@ func TestBuildStressConclusion(t *testing.T) {
 		t.Fatalf("没有比率时不该出现百分比：%q", msg)
 	}
 
-	// 通过：直接用平台结论，不改写。
+	// 通过：2026-12-09 起按**有效成功率**判定，不再看平台 pressure_passed。
 	passed := base
-	passed.pressureGate = sqlNullString("true")
-	if got := buildStressConclusion(passed, 0.995); got == nil || !got.Passed || got.Message != "压测通过" {
-		t.Fatalf("通过时结论不对：%+v", got)
+	passed.pressureGate = sqlNullString("false")
+	passed.availability = sqlNullString("1.0000")
+	passed.sampleCount = sqlNullInt(100)
+	got = buildStressConclusion(passed, 0.995)
+	if got == nil || !got.Passed {
+		t.Fatalf("成功率 100%% 应判通过（即使平台判否）：%+v", got)
+	}
+	if !strings.Contains(got.Message, "100.0%") {
+		t.Fatalf("通过文案要带出成功率：%q", got.Message)
+	}
+	if got.PlatformNote == "" {
+		t.Fatal("平台判否而本地判通过时，必须给差异说明")
 	}
 
-	// 平台与 test_report 都没给：不造结论。
-	if got := buildStressConclusion(base, 0.995); got != nil {
-		t.Fatalf("没有判定依据时不该造结论：%+v", got)
+	// 没有任何成功率：判不了 → 待确认（不能当通过，也不能说未通过）。
+	if got := buildStressConclusion(base, 0.995); got == nil || !got.Pending || got.Passed {
+		t.Fatalf("没有成功率时应待确认：%+v", got)
 	}
 
 	// 阈值从参数来（配置项），不是写死 99.5。
@@ -81,10 +90,16 @@ func TestBuildStressConclusionRateAboveThresholdButPlatformFailed(t *testing.T) 
 	row.sampleCount = sqlNullInt(100)
 
 	got := buildStressConclusion(row, 0.995)
-	if got == nil || !got.Pending {
-		t.Fatalf("应判待确认：%+v", got)
+	if got == nil || !got.Passed || got.Pending {
+		t.Fatalf("成功率达标应判通过：%+v", got)
 	}
 	if !strings.Contains(got.Message, "100.0%") {
 		t.Fatalf("必须带出 100%%：%q", got.Message)
+	}
+	if !strings.Contains(got.PlatformNote, "平台综合判定未通过") {
+		t.Fatalf("应说明与平台结论的差异：%q", got.PlatformNote)
+	}
+	if got.PlatformPassed == nil || *got.PlatformPassed {
+		t.Fatalf("平台判定要原样带出来作参考：%+v", got.PlatformPassed)
 	}
 }
