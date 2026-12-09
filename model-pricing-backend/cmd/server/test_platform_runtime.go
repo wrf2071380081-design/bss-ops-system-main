@@ -150,6 +150,8 @@ func newTestPlatformRuntime(cfg *config.Config, db *gorm.DB, log *zap.Logger) (*
 	if err != nil {
 		return nil, err
 	}
+	// 压测「有效成功率」阈值来自配置（唯一来源），只影响提示文案。
+	reader = reader.WithStressMinSuccessRate(cfg.TestPlatform.StressMinSuccessRate)
 	store, err := supplypg.NewTestPlatformStore(raw, "public", cfg.TestPlatform.ReportDir)
 	if err != nil {
 		return nil, err

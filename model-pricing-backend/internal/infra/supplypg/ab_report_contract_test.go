@@ -18,7 +18,7 @@ import (
 func TestABReportProjectionPreservesMissingTestDateAndCategory(t *testing.T) {
 	now := time.Date(2026, 10, 26, 1, 0, 0, 0, time.UTC)
 	for _, status := range []string{"QUEUED", "RUNNING", "FAILED"} {
-		view, err := buildReportView(reportRow{jobID: "21", status: status, category: "stress", createdAt: now}, "11", nil)
+		view, err := buildReportView(reportRow{jobID: "21", status: status, category: "stress", createdAt: now}, "11", 0.995, nil)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -43,7 +43,7 @@ func TestABReportProjectionPreservesMissingTestDateAndCategory(t *testing.T) {
 func TestABReportProjectionDoesNotBorrowOtherJobVerdicts(t *testing.T) {
 	now := time.Now().UTC()
 	row := reportRow{jobID: "21", status: "SUCCEEDED", category: "stress", createdAt: now, finishedAt: sql.NullTime{Time: now, Valid: true}, stressPass: sql.NullBool{Bool: true, Valid: true}}
-	view, err := buildReportView(row, "11", map[string]string{"baseline": "pass"})
+	view, err := buildReportView(row, "11", 0.995, map[string]string{"baseline": "pass"})
 	if err != nil {
 		t.Fatal(err)
 	}

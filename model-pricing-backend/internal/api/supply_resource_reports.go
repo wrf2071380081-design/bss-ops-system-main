@@ -216,6 +216,9 @@ func validResourceReport(report *supply.ResourceReportView, resourceID string) b
 	if report.FinishedAt != nil && report.FinishedAt.Before(report.CreatedAt) {
 		return false
 	}
+	if !validStressConclusion(report.Stress, report.TestItem) {
+		return false
+	}
 	for _, metric := range []*string{report.Metrics.ConnectionMS, report.Metrics.RPS, report.Metrics.TPS} {
 		if metric != nil && !reportDecimal.MatchString(*metric) {
 			return false
@@ -247,6 +250,31 @@ func validResourceReport(report *supply.ResourceReportView, resourceID string) b
 			return false
 		}
 	default:
+		return false
+	}
+	return true
+}
+
+// validStressConclusion 校验压测结论块：只做形状校验，不重算判定。
+func validStressConclusion(stress *supply.StressConclusion, item string) bool {
+	if stress == nil {
+		// 结论是"有则展示"：历史报告里平台没回 pressure_passed 的，本来就没有结论可给。
+		// 不能因为缺这一块就判整份报告不合法——那会把老数据全变成 409。
+		return true
+	}
+	if !strings.EqualFold(item, "stress") || strings.TrimSpace(stress.Message) == "" {
+		return false
+	}
+	if stress.AvailabilityPercent != "" && !reportPercent.MatchString(stress.AvailabilityPercent) {
+		return false
+	}
+	if stress.ThresholdPercent != "" && !reportPercent.MatchString(stress.ThresholdPercent) {
+		return false
+	}
+	if stress.SuccessCount != nil && (*stress.SuccessCount < 0 || stress.SampleCount == nil) {
+		return false
+	}
+	if stress.SampleCount != nil && *stress.SampleCount <= 0 {
 		return false
 	}
 	return true

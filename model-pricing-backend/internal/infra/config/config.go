@@ -113,6 +113,12 @@ type TestPlatform struct {
 	PollInterval  time.Duration `mapstructure:"poll_interval"`
 	PollLimit     int           `mapstructure:"poll_limit"`
 	ReportDir     string        `mapstructure:"report_dir"`
+	// StressMinSuccessRate 是压测「有效成功率」的要求值（0..1，默认 0.995 = 99.5%）。
+	//
+	// 只用于**生成提示文案**（"有效成功率 9.0%，低于要求 99.5%"）；
+	// 压测是否通过一律以平台回传的 pressure_passed 为准，本地不重算判定。
+	// 阈值集中在这一处，前端/后端不要再各写一份 99.5%。
+	StressMinSuccessRate float64 `mapstructure:"stress_min_success_rate"`
 }
 
 // Features 是"模块开关"（重构收敛用）：true = 对外保留，false = 不暴露（路由返回 404）。

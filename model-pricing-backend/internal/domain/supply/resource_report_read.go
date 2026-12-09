@@ -27,6 +27,28 @@ type ResourceReportView struct {
 	PressurePassed     *bool                 `json:"pressure_passed"`
 	Metrics            ResourceReportMetrics `json:"metrics"`
 	CacheStats         ResourceCacheStats    `json:"cache_stats"`
+	// Stress 是压测结论（只对 test_item=stress 的报告有值）。
+	// 结论一律取平台回传的 pressure_passed，**不在本地重算阈值**；
+	// 这里只负责把"差在哪"翻译成人话，避免界面只给一串数字。
+	Stress *StressConclusion `json:"stress,omitempty"`
+	// DataComplete=false 表示平台承认本次数据不完整（指标可能缺失）。
+	DataComplete *bool `json:"data_complete,omitempty"`
+}
+
+// StressConclusion 是压测结论的展示口径。
+//
+// Message 里出现的任何「X% 低于 Y%」都必须写清指标全名——
+// 只写「9% < 99.5%」等于没说（2026-12-09 用户明确要求）。
+type StressConclusion struct {
+	Passed bool `json:"passed"`
+	// Message 形如：「有效成功率 9.0%，低于要求 99.5%（成功 9 / 总计 91）」
+	Message string `json:"message"`
+	// AvailabilityPercent 是有效成功率（百分比，一位小数，如 "9.0"）。
+	AvailabilityPercent string `json:"availability_percent,omitempty"`
+	// ThresholdPercent 是要求值（如 "99.5"），来自配置 stress_min_success_rate。
+	ThresholdPercent string `json:"threshold_percent,omitempty"`
+	SuccessCount     *int   `json:"success_count,omitempty"`
+	SampleCount      *int   `json:"sample_count,omitempty"`
 }
 
 type ResourceReportPage struct {

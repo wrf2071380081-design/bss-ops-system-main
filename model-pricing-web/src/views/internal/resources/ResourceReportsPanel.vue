@@ -317,6 +317,19 @@ onBeforeUnmount(() => { active = false; listRequest?.abort(); detailRequest?.abo
       <template v-if="detail">
         <h3 class="detail-title">{{ projectText(detail.test_item) }}<span v-if="modelName" class="detail-sub"> · {{ modelName }}</span></h3>
         <el-alert v-if="!detail.target_matches" title="本报告尚未确认适用于当前资源目标，不作为当前接入依据。" type="warning" :closable="false" />
+        <!-- 压测结论（2026-12-09）：光给 RPS/TPS 看不出"通过没通过"。
+             结论来自平台 pressure_passed，message 由后端按统一口径拼好（含指标全名）。 -->
+        <p v-if="detail.stress" class="stress-verdict" :class="detail.stress.passed ? 'is-pass' : 'is-fail'">
+          <strong>{{ detail.stress.passed ? "✅ 压测通过" : "❌ 压测未通过" }}</strong>
+          <span v-if="!detail.stress.passed">—— {{ detail.stress.message }}</span>
+          <span v-if="!detail.stress.passed" class="stress-next">（接入状态不会推进，需压测通过后才进入「待接入」）</span>
+        </p>
+        <el-alert
+          v-if="detail.data_complete === false"
+          type="warning"
+          :closable="false"
+          title="本次测试数据不完整，部分指标可能缺失，结论仅供参考"
+        />
         <dl class="g02-facts">
           <!-- 「报告状态」已移除（2026-11-25）：SUCCEEDED/RUNNING 这类平台枚举对业务无意义，
                结论看「结果」一行即可。 -->
@@ -328,6 +341,17 @@ onBeforeUnmount(() => { active = false; listRequest?.abort(); detailRequest?.abo
           <dt>执行身份</dt><dd>{{ detail.operator_name || "未记录" }}</dd>
           <dt>执行来源</dt><dd>{{ sourceText(detail.source) }}</dd>
           <dt>连通耗时</dt><dd class="mono">{{ detail.metrics.connection_ms === null ? "—" : `${metricText(detail.metrics.connection_ms, detail.status)} ms` }}</dd>
+          <dt>有效成功率</dt>
+          <dd class="mono" :class="{ 'is-below': detail.stress && !detail.stress.passed && detail.stress.availability_percent }">
+            <template v-if="detail.stress?.availability_percent">
+              {{ detail.stress.availability_percent }}%
+              <span v-if="detail.stress?.threshold_percent" class="muted">（要求 ≥{{ detail.stress.threshold_percent }}%）</span>
+              <span v-if="detail.stress?.success_count !== undefined && detail.stress?.sample_count !== undefined" class="muted">
+                · 成功 {{ detail.stress.success_count }} / 总计 {{ detail.stress.sample_count }}
+              </span>
+            </template>
+            <template v-else>—</template>
+          </dd>
           <dt>RPS / TPS</dt><dd class="mono">{{ metricText(detail.metrics.rps, detail.status) }} / {{ metricText(detail.metrics.tps, detail.status) }}</dd>
           <dt>输入缓存命中率</dt><dd class="mono">{{ cacheText(detail) }}</dd>
           <dt>缓存命中 / 总输入</dt><dd class="mono">{{ detail.cache_stats.status === "PROVIDED" && detail.cache_stats.hit_tokens != null && detail.cache_stats.input_tokens != null ? `${detail.cache_stats.hit_tokens} / ${detail.cache_stats.input_tokens}` : "未提供" }}</dd>
@@ -420,4 +444,10 @@ onBeforeUnmount(() => { active = false; listRequest?.abort(); detailRequest?.abo
 .el-pagination{margin-top:12px;justify-content:flex-end}
 .mono{font-variant-numeric:tabular-nums}
 @media(max-width:600px){.g02-facts{grid-template-columns:110px 1fr}.report-head{align-items:flex-start;flex-direction:column}}
+/* 压测结论：通过绿色、未通过红色，和指标区区分开 */
+.stress-verdict { margin: 8px 0 10px; padding: 8px 12px; border-radius: 6px; font-size: 13px; line-height: 1.6; }
+.stress-verdict.is-pass { background: #f0f9eb; color: #529b2e; }
+.stress-verdict.is-fail { background: #fef0f0; color: #c45656; }
+.stress-next { color: #909399; }
+.is-below { color: #c45656; font-weight: 600; }
 </style>

@@ -62,6 +62,9 @@ func Load() (*Config, error) {
 	// 生产用 uploads.dir 或 MODEL_BSS_UPLOAD_DIR 显式指向独立卷。
 	v.SetDefault("uploads.dir", "var/uploads")
 
+	// 压测「有效成功率」要求值（2026-12-09）：只用于文案，不参与判定。
+	v.SetDefault("test_platform.stress_min_success_rate", 0.995)
+
 	// worker 默认开启（同理：configs/config.yaml 被 .gitignore 忽略，前端同事 clone 后
 	// 没有这个文件，worker.enable 会落到 Go 零值 false → worker 不启动 → 成本重算不跑）。
 	// 生产可用 worker.enable=false 或 MODEL_BSS_WORKER_ENABLE=false 显式关掉。

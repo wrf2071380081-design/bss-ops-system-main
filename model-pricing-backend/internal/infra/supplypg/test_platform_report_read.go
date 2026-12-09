@@ -5,7 +5,9 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"fmt"
 	"io"
+	"math"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -32,6 +34,9 @@ type TestReportReader struct {
 	db        *sql.DB
 	schema    string
 	reportDir string
+	// stressMinSuccessRate 是「有效成功率」的要求值（默认 0.995 = 99.5%）。
+	// 只用于**生成提示文案**，判定通过与否一律用平台回传的 pressure_passed。
+	stressMinSuccessRate float64
 	// objects 与写入侧同源：报告正文在 COS 时按 key 取（2026-12-09）。
 	objects *supplyfiles.COSObjectStore
 }
@@ -53,6 +58,23 @@ func NewTestReportReader(db *sql.DB, schema, reportDir string) (*TestReportReade
 		reportDir = filepath.Join("bin", "test-reports")
 	}
 	return &TestReportReader{db: db, schema: schema, reportDir: reportDir}, nil
+}
+
+// WithStressMinSuccessRate 注入「有效成功率」阈值（来自配置 stress_min_success_rate）。
+// 传非法值（<=0 或 >=1）时忽略，保持默认 0.995。
+func (r *TestReportReader) WithStressMinSuccessRate(rate float64) *TestReportReader {
+	if r != nil && rate > 0 && rate < 1 {
+		r.stressMinSuccessRate = rate
+	}
+	return r
+}
+
+// stressThreshold 返回阈值：未注入时用 0.995，与产品口径一致。
+func (r *TestReportReader) stressThreshold() float64 {
+	if r != nil && r.stressMinSuccessRate > 0 && r.stressMinSuccessRate < 1 {
+		return r.stressMinSuccessRate
+	}
+	return 0.995
 }
 
 func (r *TestReportReader) table(name string) string { return r.schema + "." + name }
@@ -82,6 +104,15 @@ type reportRow struct {
 	ratioAvail         sql.NullBool
 	scene              sql.NullString
 	reportFile         sql.NullString
+	// 压测结论的来源字段（2026-12-09）：
+	//   pressureGate = test_job.response_summary->>'pressure_passed'（平台判定，唯一事实）
+	//   dataComplete = test_job.response_summary->>'data_complete'
+	//   availability = test_report.availability（有效成功率 0..1）
+	//   sampleCount  = test_report.sample_count（总请求数）
+	pressureGate sql.NullString
+	dataComplete sql.NullString
+	availability sql.NullString
+	sampleCount  sql.NullInt64
 }
 
 const reportSelect = `
@@ -90,11 +121,14 @@ SELECT j.id::text, j.status, r.verdict, j.category, j.created_at, j.finished_at,
        r.rps::text, r.tps::text, r.cache_hit_tokens, r.cache_input_tokens, r.scene, r.report_file,
        r.cache_hit_ratio::text, r.cache_ratio_available, r.tested_at,
        COALESCE(st.name,''), j.target_fingerprint,
-       (SELECT sr.test_fingerprint FROM %s.submission_row sr WHERE sr.resource_id=j.resource_id ORDER BY sr.id DESC LIMIT 1), COALESCE(j.request_payload->>'source','')
+       (SELECT sr.test_fingerprint FROM %s.submission_row sr WHERE sr.resource_id=j.resource_id ORDER BY sr.id DESC LIMIT 1), COALESCE(j.request_payload->>'source',''),
+       COALESCE(j.response_summary->>'pressure_passed',''), COALESCE(j.response_summary->>'data_complete',''),
+       r.availability::text, r.sample_count
 FROM %s.test_job j
 LEFT JOIN LATERAL (
   SELECT id, verdict, connection_ms, connection_passed, stress_passed, rps, tps,
-         cache_hit_tokens, cache_input_tokens, scene, report_file, cache_hit_ratio, cache_ratio_available, tested_at, tested_by
+         cache_hit_tokens, cache_input_tokens, scene, report_file, cache_hit_ratio, cache_ratio_available, tested_at, tested_by,
+         availability, sample_count
   FROM %s.test_report WHERE test_job_id = j.id ORDER BY id DESC LIMIT 1
 ) r ON TRUE
 LEFT JOIN %s.internal_staff st ON st.id=COALESCE(r.tested_by,j.created_by)`
@@ -107,7 +141,8 @@ func (r *TestReportReader) scanRows(rows *sql.Rows) ([]reportRow, error) {
 		if err := rows.Scan(&item.jobID, &item.status, &item.verdict, &item.category, &item.createdAt, &item.finishedAt,
 			&item.reportID, &item.connMS, &item.connPassed, &item.stressPass, &item.rps, &item.tps,
 			&item.hitTokens, &item.inTokens, &item.scene, &item.reportFile, &item.ratio, &item.ratioAvail,
-			&item.testedAt, &item.operatorName, &item.fingerprint, &item.currentFingerprint, &item.source); err != nil {
+			&item.testedAt, &item.operatorName, &item.fingerprint, &item.currentFingerprint, &item.source,
+			&item.pressureGate, &item.dataComplete, &item.availability, &item.sampleCount); err != nil {
 			return nil, err
 		}
 		result = append(result, item)
@@ -142,7 +177,7 @@ WHERE j.resource_id = $1 ORDER BY j.id DESC LIMIT $2 OFFSET $3`, resource, size,
 	}
 	result := &supply.ResourceReportPage{List: []supply.ResourceReportView{}, Page: page, Size: size, Total: total}
 	for _, item := range items {
-		view, err := buildReportView(item, resourceID, nil)
+		view, err := buildReportView(item, resourceID, r.stressThreshold(), nil)
 		if err != nil {
 			return nil, err
 		}
@@ -177,7 +212,7 @@ WHERE j.resource_id = $1 AND j.id = $2`, resource, jobID)
 	if len(items) == 0 {
 		return nil, supply.ErrNotFound
 	}
-	view, err := buildReportView(items[0], resourceID, nil)
+	view, err := buildReportView(items[0], resourceID, r.stressThreshold(), nil)
 	if err != nil {
 		return nil, err
 	}
@@ -249,7 +284,7 @@ func (r *TestReportReader) OpenFile(ctx context.Context, actorID, resourceID, re
 }
 
 // buildReportView 把一行数据翻译成 A 侧契约要求的投影。
-func buildReportView(row reportRow, resourceID string, _ map[string]string) (*supply.ResourceReportView, error) {
+func buildReportView(row reportRow, resourceID string, stressMinSuccessRate float64, _ map[string]string) (*supply.ResourceReportView, error) {
 	if _, err := parseID(row.jobID); err != nil {
 		return nil, supply.ErrReadContract
 	}
@@ -299,6 +334,15 @@ func buildReportView(row reportRow, resourceID string, _ map[string]string) (*su
 	if row.stressPass.Valid {
 		value := row.stressPass.Bool
 		view.PressurePassed = &value
+	}
+
+	// 压测结论：通过与否**只认平台回传的 pressure_passed**（response_summary 里），
+	// 平台没回这个字段时才退回到 test_report.stress_passed。本地不重算阈值。
+	if dataComplete := parseJSONBool(row.dataComplete); dataComplete != nil {
+		view.DataComplete = dataComplete
+	}
+	if strings.EqualFold(strings.TrimSpace(row.category), "stress") {
+		view.Stress = buildStressConclusion(row, stressMinSuccessRate)
 	}
 
 	view.Metrics = supply.ResourceReportMetrics{
@@ -383,4 +427,97 @@ WHERE p.resource_id=$1::bigint AND p.source='UPLOADED' ORDER BY p.tested_at DESC
 		list = append(list, item)
 	}
 	return list, rows.Err()
+}
+
+// buildStressConclusion 把"平台判定 + 有效成功率"翻成一句人话。
+//
+// 硬规则（2026-12-09 用户明确）：任何「X% 低于 Y%」都必须写清指标全名，
+// 只写「9% < 99.5%」等于没说。指标全名统一叫「有效成功率」。
+func buildStressConclusion(row reportRow, minSuccessRate float64) *supply.StressConclusion {
+	passed, known := platformPressureVerdict(row)
+	if !known {
+		return nil
+	}
+	conclusion := &supply.StressConclusion{Passed: passed, Message: "压测通过"}
+	if minSuccessRate <= 0 || minSuccessRate >= 1 {
+		minSuccessRate = 0.995
+	}
+	thresholdText := strconv.FormatFloat(minSuccessRate*100, 'f', -1, 64)
+
+	availability, ok := parseRatio(row.availability)
+	if ok {
+		conclusion.AvailabilityPercent = strconv.FormatFloat(availability*100, 'f', 1, 64)
+		conclusion.ThresholdPercent = thresholdText
+	}
+	if row.sampleCount.Valid && row.sampleCount.Int64 > 0 {
+		sample := int(row.sampleCount.Int64)
+		conclusion.SampleCount = &sample
+		if ok {
+			success := int(math.Round(availability * float64(sample)))
+			if success < 0 {
+				success = 0
+			}
+			if success > sample {
+				success = sample
+			}
+			conclusion.SuccessCount = &success
+		}
+	}
+
+	if passed {
+		return conclusion
+	}
+	switch {
+	case ok && conclusion.SampleCount != nil:
+		conclusion.Message = fmt.Sprintf("有效成功率 %s%%，低于要求 %s%%（成功 %d / 总计 %d）",
+			conclusion.AvailabilityPercent, thresholdText, *conclusion.SuccessCount, *conclusion.SampleCount)
+	case ok:
+		conclusion.Message = fmt.Sprintf("有效成功率 %s%%，低于要求 %s%%",
+			conclusion.AvailabilityPercent, thresholdText)
+	default:
+		// 平台没回有效成功率：只能如实说"判定未通过"，不编数字。
+		conclusion.Message = "平台判定压测未通过（未回传有效成功率，无法定位具体差距）"
+	}
+	return conclusion
+}
+
+// platformPressureVerdict 取平台判定：优先 response_summary.pressure_passed，
+// 缺字段时回落到 test_report.stress_passed。两者都没有就返回 known=false。
+func platformPressureVerdict(row reportRow) (passed bool, known bool) {
+	if value := parseJSONBool(row.pressureGate); value != nil {
+		return *value, true
+	}
+	if row.stressPass.Valid {
+		return row.stressPass.Bool, true
+	}
+	return false, false
+}
+
+// parseJSONBool 解析 response_summary 里以文本取出的布尔字段（"true"/"false"/""）。
+func parseJSONBool(raw sql.NullString) *bool {
+	if !raw.Valid {
+		return nil
+	}
+	switch strings.ToLower(strings.TrimSpace(raw.String)) {
+	case "true":
+		value := true
+		return &value
+	case "false":
+		value := false
+		return &value
+	default:
+		return nil
+	}
+}
+
+// parseRatio 解析 numeric 文本形式的比率（0..1）。
+func parseRatio(raw sql.NullString) (float64, bool) {
+	if !raw.Valid || strings.TrimSpace(raw.String) == "" {
+		return 0, false
+	}
+	value, err := strconv.ParseFloat(strings.TrimSpace(raw.String), 64)
+	if err != nil || math.IsNaN(value) || math.IsInf(value, 0) || value < 0 || value > 1 {
+		return 0, false
+	}
+	return value, true
 }

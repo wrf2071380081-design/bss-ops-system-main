@@ -13,6 +13,22 @@ export interface ResourceReport {
   connectivity_passed: boolean | null; pressure_passed: boolean | null;
   metrics: { connection_ms: string | null; rps: string | null; tps: string | null };
   cache_stats: ResourceCache;
+  /**
+   * 压测结论（2026-12-09）：只对 test_item=stress 有值。
+   *
+   * 通过与否由后端按平台回传的 pressure_passed 给出，前端**不做阈值判定**；
+   * message 已经是人话（含指标全名、实际值、阈值与分子分母），直接展示即可。
+   */
+  stress?: {
+    passed: boolean;
+    message: string;
+    availability_percent?: string;
+    threshold_percent?: string;
+    success_count?: number;
+    sample_count?: number;
+  };
+  /** 平台承认本次数据不完整：界面要提示"结论仅供参考"。 */
+  data_complete?: boolean;
 }
 export interface ResourceReportDetail extends ResourceReport {
 	files: { id: string; name: string; can_download: boolean; unavailable_reason?: string }[];
@@ -29,6 +45,19 @@ export function validateResourceReport(value: unknown, resourceID: string): Reso
   if (!time(row.created_at) || (row.tested_at !== null && !time(row.tested_at)) || (row.finished_at !== null && !time(row.finished_at)) || (row.status === "COMPLETED" && (row.finished_at === null || row.tested_at === null))) invalid();
   if (typeof row.test_item !== "string" || !row.test_item.trim() || typeof row.operator_name !== "string" || typeof row.scene !== "string" || !["", "SUPPLIER", "INTERNAL", "UPLOADED"].includes(row.source)) invalid();
   if (![row.connectivity_passed, row.pressure_passed].every(value => value === null || typeof value === "boolean")) invalid();
+  if (row.stress !== undefined) {
+    const stress = row.stress;
+    if (!stress || typeof stress !== "object" || typeof stress.passed !== "boolean" || typeof stress.message !== "string" || !stress.message.trim()) invalid();
+    for (const key of ["availability_percent", "threshold_percent"] as const) {
+      const value = stress[key];
+      if (value !== undefined && (typeof value !== "string" || !/^(?:0|[1-9][0-9]?)(?:\.[0-9]{1,2})?$|^100(?:\.0{1,2})?$/.test(value))) invalid();
+    }
+    for (const key of ["success_count", "sample_count"] as const) {
+      const value = stress[key];
+      if (value !== undefined && (!Number.isSafeInteger(value) || value < 0)) invalid();
+    }
+  }
+  if (row.data_complete !== undefined && typeof row.data_complete !== "boolean") invalid();
   if (!row.metrics || !row.cache_stats || row.cache_stats.report_id !== row.id) invalid();
   for (const key of ["connection_ms", "rps", "tps"] as const) {
     const metric = row.metrics[key];
@@ -41,6 +70,8 @@ export function validateResourceReport(value: unknown, resourceID: string): Reso
   // Explicit safe projection. Never forward credentials or provider payloads.
   return { id: row.id, ...(row.test_job_id ? { test_job_id: row.test_job_id } : {}), ...(row.test_report_id ? { test_report_id: row.test_report_id } : {}), resource_id: resourceID, status: row.status, created_at: row.created_at, tested_at: row.tested_at, test_item: row.test_item.trim(), operator_name: row.operator_name.trim(), source: row.source, scene: row.scene.trim(), finished_at: row.finished_at, target_matches: row.target_matches,
     connectivity_passed: row.connectivity_passed, pressure_passed: row.pressure_passed,
+    ...(row.stress ? { stress: { passed: row.stress.passed, message: row.stress.message.trim(), ...(row.stress.availability_percent ? { availability_percent: row.stress.availability_percent } : {}), ...(row.stress.threshold_percent ? { threshold_percent: row.stress.threshold_percent } : {}), ...(row.stress.success_count !== undefined ? { success_count: row.stress.success_count } : {}), ...(row.stress.sample_count !== undefined ? { sample_count: row.stress.sample_count } : {}) } } : {}),
+    ...(row.data_complete !== undefined ? { data_complete: row.data_complete } : {}),
     metrics: { connection_ms: row.metrics.connection_ms, rps: row.metrics.rps, tps: row.metrics.tps },
     cache_stats: { status: row.cache_stats.status, report_id: row.id, ...(row.cache_stats.status === "PROVIDED" ? { hit_tokens: row.cache_stats.hit_tokens, input_tokens: row.cache_stats.input_tokens, hit_percent: row.cache_stats.hit_percent } : {}), scene: row.cache_stats.scene },
   };
