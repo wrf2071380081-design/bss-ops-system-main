@@ -280,8 +280,8 @@ async function submitSupplierRegister() {
       license_name: licenseName.value,
       agreement: agreement.value,
     });
-    // 2026-12-03「待认领」概念取消（文档与原型均无此流程）：注册后等运营开通即可用。
-    ElMessage.success("注册成功，请等待运营开通后即可维护资料与提交申报");
+    // 2026-12-03「待认领」概念取消；2026-12-09 明确：注册后立即可用，没有「运营开通」这一步。
+    ElMessage.success("注册成功，可直接维护企业资料并提交模型申报");
     await finish(result, companyName.value.trim());
   } catch (cause) {
     const candidates = subjectConflictsFrom(cause);
