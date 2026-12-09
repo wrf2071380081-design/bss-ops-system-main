@@ -262,7 +262,9 @@ func RegisterSupplyRoutes(internal *gin.RouterGroup, deps SupplyDeps) {
 		c.Request.Body = http.MaxBytesReader(c.Writer, c.Request.Body, f12AttachmentRequestMaxBytes)
 		c.Next()
 	}, idem, f12ah.upload)
-	f12Attachments.GET("/:fileID", f12ah.download)
+	// file_id 现在是 path 式 key（contracts/YYYY/MM/<hex>.<ext>），含斜杠；
+	// :fileID 只能匹配单段，会 404 在路由层。用 *fileID 兜住整段，handler 里去掉前导 "/"。
+	f12Attachments.GET("/*fileID", f12ah.download)
 	notices := internal.Group("/notices")
 	notices.Use(requireSupplyInternalStaff)
 	nh := &supplyNoticeHandler{reader: deps.Notices, writer: deps.NoticeWriter}

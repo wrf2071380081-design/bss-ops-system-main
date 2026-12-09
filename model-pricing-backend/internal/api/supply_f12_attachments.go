@@ -94,7 +94,9 @@ func (h *supplyF12AttachmentHandler) download(c *gin.Context) {
 		supplyHTTPError(c, err)
 		return
 	}
-	fileID := c.Param("fileID")
+	// 路由是 *fileID（wildcard），gin 给的值带前导 "/"；file_id 本身是
+	// contracts/YYYY/MM/<hex>.<ext> 这种含斜杠的 key，去掉前导斜杠再校验。
+	fileID := strings.TrimPrefix(c.Param("fileID"), "/")
 	if !f12AttachmentFileIDPattern.MatchString(fileID) {
 		supplyHTTPError(c, supply.ErrNotFound)
 		return
