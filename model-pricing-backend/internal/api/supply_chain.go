@@ -638,16 +638,17 @@ func (r *SupplyChainRuntime) approve(ctx context.Context, submissionID, expected
 	if err := tx.QueryRowContext(ctx, `SELECT NOT EXISTS (SELECT 1 FROM public.resource WHERE supplier_id=$1 AND ever_admitted=true)`, supplierID).Scan(&firstModel); err != nil {
 		return err
 	}
-	// 该供应商是否**已经办过**合同与授信（任一历史流程的 CONTRACT 节点已完成）。
-	// 已办过的话，本次申报不需要再分配商务，只分配技术与资源配置即可。
-	var hasContract bool
-	if err := tx.QueryRowContext(ctx, `SELECT EXISTS (
-  SELECT 1 FROM public.onboarding_node n
-  JOIN public.onboarding_flow f ON f.id = n.flow_id
-  WHERE f.owner_id = $1 AND f.kind = 'SUPPLIER' AND n.node_key = 'CONTRACT' AND n.status = 'COMPLETED')`, supplierID).Scan(&hasContract); err != nil {
+	// 该供应商是否**已经有合同与授信**（主体级判断，不是"这个模型是不是第一次"）。
+	//
+	// 2026-12-09 修正：原来只看「CONTRACT 节点已完成」，于是"商务正在办、还没办完"
+	// 被当成"没办过"，同一供应商第二次申报又被要求选合同办理人。
+	// 口径见 domain/supply.SubjectBusinessCoverageSQL：已有资料 或 办理中 都算覆盖。
+	var coverageKind, coverageAssignee string
+	if err := tx.QueryRowContext(ctx, supply.SubjectBusinessCoverageSQL, "SUPPLIER", supplierID, "SUPPLIER").
+		Scan(&coverageKind, &coverageAssignee); err != nil {
 		return err
 	}
-	needsContract := !hasContract
+	needsContract := supply.BusinessCoverageNeedsAssignee(coverageKind)
 	if expected > 0 && needsContract && contractAssignee <= 0 {
 		return &supply.FieldError{Path: "contract_assignee_id", Reason: "first model requires a contract handler"}
 	}

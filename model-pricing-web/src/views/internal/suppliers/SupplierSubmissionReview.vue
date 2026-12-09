@@ -210,7 +210,7 @@ async function approve() {
   if (!detail || busy.value) return;
   if (approvedCount.value === 0) { ElMessage.warning("未勾选任何模型：整单驳回请用「驳回申报」。"); return; }
   if (!test.value) { ElMessage.warning("请选择「测试与资源配置」办理人。"); return; }
-  if ((detail.needs_contract ?? detail.first_model) && !contract.value) { ElMessage.warning("该供应商还没有办理过合同与授信，需要指定办理人。"); return; }
+  if ((detail.needs_contract ?? detail.first_model) && !contract.value) { ElMessage.warning("该供应商首次开通合同与授信，需要指定办理人。"); return; }
   if (rejectedCount.value > 0 && !reason.value.trim()) { ElMessage.warning("有模型不通过时必须填写审批意见（说明不通过原因）。"); return; }
   if (!confirmed.value) { confirmed.value = true; return; }
   busy.value = true;
@@ -441,7 +441,7 @@ onBeforeUnmount(() => { active = false; controller?.abort(); });
                 </el-select>
               </el-form-item>
               <el-form-item v-if="view.needs_contract ?? view.first_model" label="合同与授信办理人">
-                <el-select v-model="contract" placeholder="首次模型申报需选择" aria-label="合同与授信办理人" style="width:220px">
+                <el-select v-model="contract" placeholder="该供应商首次开通需指定" aria-label="合同与授信办理人" style="width:220px">
                   <el-option v-for="person in people" :key="person.id" :value="String(person.id)" :label="person.name" />
                 </el-select>
               </el-form-item>

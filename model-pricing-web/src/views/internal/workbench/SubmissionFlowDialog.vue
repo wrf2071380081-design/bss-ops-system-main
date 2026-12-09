@@ -79,7 +79,7 @@ watch(()=>[props.id,props.node],()=>{contractReady.value=false;void load();},{im
     <el-table v-if="data.nodes?.length" :data="data.nodes" class="flow-progress"><el-table-column label="办理事项"><template #default="{row}">{{ nodeNames[row.key] || row.key }}</template></el-table-column><el-table-column label="办理人"><template #default="{row}">{{ row.assignee_name || '未分派' }}</template></el-table-column><el-table-column label="进度"><template #default="{row}">{{ nodeStates[row.status] || row.status }}</template></el-table-column><el-table-column label="详情" width="100"><template #default="{row}"><el-button v-if="row.id!==data.selected_node_id" link @click="openNode(row.id)">查看事项</el-button></template></el-table-column></el-table>
     <el-form v-if="data.can_approve" label-position="top" :disabled="busy" class="assignment-form">
      <el-form-item label="测试与资源配置办理人"><el-select v-model="test" aria-label="测试与资源配置办理人" placeholder="选择一个办理人"><el-option v-for="person in people" :key="person.id" :value="String(person.id)" :label="person.name"/></el-select></el-form-item>
-     <el-form-item v-if="data.first_model" label="合同与授信办理人"><el-select v-model="contract" aria-label="合同与授信办理人" placeholder="首次模型申报需选择"><el-option v-for="person in people" :key="person.id" :value="String(person.id)" :label="person.name"/></el-select></el-form-item>
+     <el-form-item v-if="data.needs_contract ?? data.first_model" label="合同与授信办理人"><el-select v-model="contract" aria-label="合同与授信办理人" placeholder="该供应商首次开通需指定"><el-option v-for="person in people" :key="person.id" :value="String(person.id)" :label="person.name"/></el-select></el-form-item>
      <el-form-item label="审批意见（选填）"><el-input v-model="reason" aria-label="审批意见" type="textarea" maxlength="500" placeholder="选填；驳回时建议写明原因"/></el-form-item>
     </el-form>
     <el-alert v-else-if="!isContract" type="info" :closable="false" :title="data.can_handle?'请逐个打开资源，核对自身测试与正式配置后登记完成。':'当前账号可查看；操作资格由当前审批能力及指定办理人决定。'"/>
@@ -106,7 +106,7 @@ watch(()=>[props.id,props.node],()=>{contractReady.value=false;void load();},{im
      <el-button type="primary" :loading="busy" @click="completeContract">登记合同授信完成</el-button>
     </div>
    </div>
-   <template v-else><el-button :disabled="busy" @click="emit('close')">关闭办理详情</el-button><template v-if="data?.can_approve"><el-button type="danger" :disabled="busy" @click="reject">驳回申报</el-button><el-button type="primary" :loading="busy" :disabled="!test||approvedCount===0||(data.first_model&&!contract)" :title="approvedCount===0?'未勾选任何模型：整单驳回请用左侧「驳回申报」':''" @click="approve">核对并提交审批</el-button></template></template>
+   <template v-else><el-button :disabled="busy" @click="emit('close')">关闭办理详情</el-button><template v-if="data?.can_approve"><el-button type="danger" :disabled="busy" @click="reject">驳回申报</el-button><el-button type="primary" :loading="busy" :disabled="!test||approvedCount===0||((data.needs_contract ?? data.first_model)&&!contract)" :title="approvedCount===0?'未勾选任何模型：整单驳回请用左侧「驳回申报」':''" @click="approve">核对并提交审批</el-button></template></template>
   </template>
  </el-dialog>
   <el-dialog v-model="reportsVisible" title="测试与报告" width="min(1180px,96vw)" append-to-body align-center>

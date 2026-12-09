@@ -951,19 +951,26 @@ func (r *CustomerSpecialRepo) CustomerNeedsBusiness(ctx context.Context, quoteID
 	// 产品语义是「合同授信资料已归档即复用既有商务条件」（04 §67：归档≠商务完成，
 	// 但归档后不再重复建商务待办）。所以看 contract.status='ARCHIVED' 与授信是否存在。
 	// 历史数据里若走完过开通流程（CONTRACT 完成），同样视为已具备商务条件。
+	// 2026-12-09 再修正（与供应商侧统一口径，见 domain/supply.SubjectBusinessCoverageSQL）：
+	//   ① 已有资料：合同带附件（status 为 PROCESSING 或 ARCHIVED，都算"有人在上传/已归档"）
+	//      或已有授信记录  → 沿用，不再派人
+	//   ② 已有进行中的办理：开通流程 CONTRACT 节点 IN_PROGRESS / COMPLETED → 等它办完，不再派人
+	//   ③ 都没有 → 首次，必须指定商务办理人
+	// 之前只看「合同已归档 + 有授信」与「CONTRACT 已完成」，于是"商务正在办、还没归档"
+	// 会被判成没有，客户第二次报价又被要求指派人。
 	const query = `
 		SELECT CASE
-		         WHEN (
-		           EXISTS (SELECT 1 FROM contract c
+		         WHEN EXISTS (SELECT 1 FROM contract c
 		                    WHERE c.subject_type = 'CUSTOMER' AND c.subject_id = q.customer_id
-		                      AND c.status = 'ARCHIVED')
-		           AND EXISTS (SELECT 1 FROM credit_line l
-		                        WHERE l.subject_type = 'CUSTOMER' AND l.subject_id = q.customer_id)
-		         ) THEN FALSE
+		                      AND c.status IN ('PROCESSING','ARCHIVED')
+		                      AND coalesce(c.file_id,'') <> '') THEN FALSE
+		         WHEN EXISTS (SELECT 1 FROM credit_line l
+		                    WHERE l.subject_type = 'CUSTOMER' AND l.subject_id = q.customer_id) THEN FALSE
 		         WHEN EXISTS (
 		           SELECT 1 FROM onboarding_flow f
 		             JOIN onboarding_node n ON n.flow_id = f.id AND n.node_key = 'CONTRACT' AND n.enabled
-		            WHERE f.kind = 'CUSTOMER' AND f.owner_id = q.customer_id AND n.status = 'COMPLETED'
+		            WHERE f.kind = 'CUSTOMER' AND f.owner_id = q.customer_id
+		              AND n.status IN ('IN_PROGRESS','COMPLETED')
 		         ) THEN FALSE
 		         ELSE TRUE
 		       END
