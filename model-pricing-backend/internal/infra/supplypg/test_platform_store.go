@@ -650,10 +650,21 @@ FROM `+s.table("test_job")+` j WHERE j.id=$1`, jobID).Scan(&category, &verdict, 
 		return nil
 	}
 	resourceKey := strconv.FormatInt(resourceID, 10)
-	r, err := s.state.ForUpdate(ctx, tx, resourceKey)
-	if errors.Is(err, supply.ErrReadContract) {
-		return nil // 没有控制快照：不是本路径该管的资源（例如申报期临时资源）
+	// 先分辨两种"读不出控制快照"：
+	//   ① 这条资源压根没有 RESOURCE_REVISION 快照（申报期临时资源、手工登记货源）→ 跳过，正确；
+	//   ② 有快照但读回来与列不一致 → 这是**真问题**，必须抛出来，别吞。
+	// 2026-12-09：原来一律 return nil，把 reparse 的失败吞成"状态推进 0 条"，
+	// 排查时只看到上层那句误导性的 ErrReadContract 文案，绕了一大圈。
+	var hasSnapshot bool
+	if err := tx.QueryRowContext(ctx, `SELECT EXISTS (
+  SELECT 1 FROM `+s.table("operation_log")+`
+   WHERE entity_type='resource' AND entity_id=$1 AND action='RESOURCE_REVISION')`, resourceID).Scan(&hasSnapshot); err != nil {
+		return err
 	}
+	if !hasSnapshot {
+		return nil
+	}
+	r, err := s.state.ForUpdate(ctx, tx, resourceKey)
 	if err != nil {
 		return err
 	}

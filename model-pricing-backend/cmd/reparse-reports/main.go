@@ -24,6 +24,7 @@ package main
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"flag"
 	"fmt"
 	"log"
@@ -35,6 +36,7 @@ import (
 
 	_ "github.com/jackc/pgx/v5/stdlib"
 
+	"model_bss/internal/domain/supply"
 	"model_bss/internal/domain/testplatform"
 	"model_bss/internal/infra/config"
 	"model_bss/internal/infra/supplyfiles"
@@ -44,8 +46,22 @@ import (
 func main() {
 	dryRun := flag.Bool("dry-run", false, "只打印，不写库")
 	advanceState := flag.Bool("advance-state", false, "回填后按新口径（有效成功率）重新评估资源状态")
+	configPath := flag.String("config", "", "配置文件路径（默认取 MODEL_BSS_CONFIG，再退到 configs/config.yaml）")
 	limit := flag.Int("limit", 200, "最多处理多少行")
 	flag.Parse()
+
+	// -config 只是把 MODEL_BSS_CONFIG 提前设好：config.Load() 读的就是它。
+	// 服务器上源码包没有 configs/config.yaml（被 gitignore），所以要显式指向
+	// 部署目录里的那份，例如：
+	//   go run ./cmd/reparse-reports -config /app/model_bss/configs/config.yaml -advance-state
+	if path := strings.TrimSpace(*configPath); path != "" {
+		if _, err := os.Stat(path); err != nil {
+			log.Fatalf("配置文件不可读：%s（%v）", path, err)
+		}
+		if err := os.Setenv("MODEL_BSS_CONFIG", path); err != nil {
+			log.Fatalf("设置 MODEL_BSS_CONFIG 失败：%v", err)
+		}
+	}
 
 	cfg, err := config.Load()
 	if err != nil {
@@ -110,7 +126,7 @@ SELECT r.id, r.test_job_id, r.resource_id, coalesce(r.report_file,''), coalesce(
 		if storeErr != nil {
 			log.Fatalf("init state store: %v", storeErr)
 		}
-		state, stateErr := supplypg.NewResourceStateStore("public", noopStateLog)
+		state, stateErr := supplypg.NewResourceStateStore("public", appendResourceStateLog)
 		if stateErr != nil {
 			log.Fatalf("init resource state store: %v", stateErr)
 		}
@@ -217,9 +233,26 @@ func errorRateValue(outcome testplatform.Outcome) any {
 	return strconv.FormatFloat(float64(*outcome.FailureCount)/float64(*outcome.SampleCount), 'f', 4, 64)
 }
 
-// noopStateLog 是 ResourceStateStore 要求的审计写入口。
+// appendResourceStateLog 是 ResourceStateStore 要求的审计写入口。
 //
-// 这里故意不写 operation_log：reparse 是运维补救动作，状态变更本身会由
-// ResourceStateStore 写 MARK_TESTED 快照；再补一条操作日志会把"谁在什么时候
-// 因为口径变更改了状态"混进业务审计。需要留痕时看命令输出与 git 记录。
-func noopStateLog(context.Context, *sql.Tx, supplypg.ResourceStateLog) error { return nil }
+// **必须真写 operation_log**：控制快照就是这个表里的最后一条记录，
+// ResourceStateStore 更新完会回读它做一致性校验（appendContext→head）。
+// 用一个空实现（noop）会让回读拿到旧快照，整笔判定 ErrReadContract
+// —— 2026-12-09 实测：reparse 每单都报 "standard model read adapter returned
+// inconsistent data"，其实跟模型无关，是这里没写快照。
+//
+// 与 cmd/server 的 appendSupplyResourceLog 完全同口径：先校验 JSON，
+// 再补 operator_name_snapshot。
+func appendResourceStateLog(ctx context.Context, tx *sql.Tx, entry supplypg.ResourceStateLog) error {
+	if tx == nil || !json.Valid(entry.After) || (len(entry.Before) > 0 && !json.Valid(entry.Before)) {
+		return supply.ErrReadContract
+	}
+	var before any
+	if len(entry.Before) > 0 {
+		before = string(entry.Before)
+	}
+	_, err := tx.ExecContext(ctx, `INSERT INTO public.operation_log(entity_type,entity_id,action,operator_id,operator_name_snapshot,"before","after",reason,request_id,created_at)
+VALUES($1,$2,$3,$4,(SELECT name FROM public.internal_staff WHERE id=$4),$5::jsonb,$6::jsonb,$7,$8,$9)`,
+		entry.EntityType, entry.EntityID, entry.Action, entry.ActorID, before, string(entry.After), entry.Reason, entry.RequestID, entry.OccurredAt.UTC())
+	return err
+}
