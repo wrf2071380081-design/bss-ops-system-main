@@ -39,15 +39,23 @@ async function load(reset = false) {
 function sort(key: string) { query.order = query.sort_by === key && query.order === "asc" ? "desc" : "asc"; query.sort_by = key; void load(true); }
 onMounted(() => { void load(); }); onBeforeUnmount(() => { active = false; controller?.abort(); });
 
-/** 状态列的补充说明（2026-12-09）：让「待测试」不再被误读成「还没测」。
+/**
+ * 压测未通过标记（2026-12-09）。
  *
- * 只有「待测试 + 报告已完成 + 压测未通过」才给提示——其余情况（没测过/正在测）
- * 保持原样，避免每行都挂一句废话。
+ * 接入状态只说"接进来没有"：PENDING_TEST / PENDING_ACCESS 一律显示「待接入」。
+ * 测试进度作为**次要标记**跟在后面（"待接入 · 压测未通过"），
+ * 只有"报告已完成 + 平台判压测未通过 + 还没接入"才出现。
  */
+function pressureFailed(row: { state: string; test?: { status?: string; pressure_passed?: boolean } }) {
+  if (row.state !== "PENDING_TEST" && row.state !== "PENDING_ACCESS") return false;
+  if (!row.test || row.test.status !== "COMPLETED") return false;
+  return !row.test.pressure_passed;
+}
+
+/** 状态列的补充说明：点明"状态不会推进"的原因。 */
 function stateHint(row: { state: string; test?: { status?: string; pressure_passed?: boolean } }) {
-  if (row.state !== "PENDING_TEST" || !row.test || row.test.status !== "COMPLETED") return undefined;
-  if (row.test.pressure_passed) return undefined;
-  return "待测试：压测未通过，状态不会推进（差在哪见测试报告）";
+  if (!pressureFailed(row)) return undefined;
+  return "压测未通过，接入状态不会推进（差在哪见测试报告）";
 }
 </script>
 <template>
@@ -65,7 +73,11 @@ function stateHint(row: { state: string; test?: { status?: string; pressure_pass
     </form>
     <div class="source-sort"><span>{{ data ? `${data.total} 条供应资源` : '供应来源' }} · 空值末尾</span><label>排序<el-select v-model="query.sort_by" aria-label="供应来源排序字段" @change="load(true)"><el-option label="供应商名称" value="supplier_name" /><el-option label="采购系数" value="coefficient" /><el-option label="连通耗时" value="connection_ms" /><el-option label="RPS" value="rps" /><el-option label="TPS" value="tps" /><el-option label="缓存命中率" value="cache_hit_rate" /></el-select></label><el-select v-model="query.order" aria-label="供应来源排序方向" @change="load(true)"><el-option label="升序" value="asc" /><el-option label="降序" value="desc" /></el-select></div>
     <el-alert v-if="error" :title="error" type="error" :closable="false"><el-button text @click="load()">重新加载供应来源</el-button></el-alert>
-    <div v-loading="loading" class="sources-scroll" role="region" aria-label="供应来源表，可横向滚动" tabindex="0"><table class="source-table"><thead><tr><th>供应商 / 接口模型 ID</th><th>部署节点</th><th><button @click="sort('coefficient')">采购系数 ↕</button></th><th><button @click="sort('connection_ms')">连通耗时 · ms ↕</button></th><th><button @click="sort('rps')">压力 RPS ↕</button></th><th><button @click="sort('tps')">压力 TPS ↕</button></th><th><button @click="sort('cache_hit_rate')">输入缓存命中率 ↕</button></th><th>资源状态</th><th>报价条件</th><th>测试报告</th><th>资源操作</th><th>详情</th></tr></thead><tbody><tr v-for="row in data?.list || []" :key="row.id"><td><strong>{{ row.supplier_name }}</strong><code>{{ row.supplier_model_id }}</code></td><td>{{ resourceRegionLabels[row.region] }}</td><td class="coefficient">{{ row.coefficient }}</td><td>{{ resourceMetricDisplay(row.test.metrics.connection_ms, row.test.status) }}</td><td>{{ resourceMetricDisplay(row.test.metrics.rps, row.test.status) }}</td><td>{{ resourceMetricDisplay(row.test.metrics.tps, row.test.status) }}</td><td>{{ resourceCacheDisplay(row.test.cache_stats, row.test.status) }}</td><td><el-tag :type="row.state === 'ADMITTED' ? 'success' : 'info'" size="small" :title="stateHint(row)">{{ resourceStateLabels[row.state] }}</el-tag></td><td>{{ row.quote_readiness.eligible ? '可用于报价' : '暂不可用于报价' }}</td><td><el-button v-if="row.test.report_id" link type="primary" @click="showResource(row, 'reports')">查看报告</el-button><span v-else class="muted">未测试</span></td><td><el-button v-if="canCreateStatePlan(row) || !row.ever_admitted" link type="primary" @click="operate(row)">{{ row.ever_admitted ? row.state === 'OFFLINE' ? '上架' : '下架' : '登记接入' }}</el-button><span v-else class="muted">—</span></td><td><el-button size="small" @click="showResource(row)">详情</el-button></td></tr><tr v-if="!loading && !error && !data?.list.length"><td colspan="12" class="empty">当前筛选暂无供应资源</td></tr></tbody></table></div>
+    <div v-loading="loading" class="sources-scroll" role="region" aria-label="供应来源表，可横向滚动" tabindex="0"><table class="source-table"><thead><tr><th>供应商 / 接口模型 ID</th><th>部署节点</th><th><button @click="sort('coefficient')">采购系数 ↕</button></th><th><button @click="sort('connection_ms')">连通耗时 · ms ↕</button></th><th><button @click="sort('rps')">压力 RPS ↕</button></th><th><button @click="sort('tps')">压力 TPS ↕</button></th><th><button @click="sort('cache_hit_rate')">输入缓存命中率 ↕</button></th><th>资源状态</th><th>报价条件</th><th>测试报告</th><th>资源操作</th><th>详情</th></tr></thead><tbody><tr v-for="row in data?.list || []" :key="row.id"><td><strong>{{ row.supplier_name }}</strong><code>{{ row.supplier_model_id }}</code></td><td>{{ resourceRegionLabels[row.region] }}</td><td class="coefficient">{{ row.coefficient }}</td><td>{{ resourceMetricDisplay(row.test.metrics.connection_ms, row.test.status) }}</td><td>{{ resourceMetricDisplay(row.test.metrics.rps, row.test.status) }}</td><td>{{ resourceMetricDisplay(row.test.metrics.tps, row.test.status) }}</td><td>{{ resourceCacheDisplay(row.test.cache_stats, row.test.status) }}</td><td>
+              <el-tag :type="row.state === 'ADMITTED' ? 'success' : 'info'" size="small" :title="stateHint(row)">{{ resourceStateLabels[row.state] }}</el-tag>
+              <!-- 测试进度只做次要标记，绝不替换主状态（2026-12-09 用户口径） -->
+              <span v-if="pressureFailed(row)" class="muted" :title="stateHint(row)"> · 压测未通过</span>
+            </td><td>{{ row.quote_readiness.eligible ? '可用于报价' : '暂不可用于报价' }}</td><td><el-button v-if="row.test.report_id" link type="primary" @click="showResource(row, 'reports')">查看报告</el-button><span v-else class="muted">未测试</span></td><td><el-button v-if="canCreateStatePlan(row) || !row.ever_admitted" link type="primary" @click="operate(row)">{{ row.ever_admitted ? row.state === 'OFFLINE' ? '上架' : '下架' : '登记接入' }}</el-button><span v-else class="muted">—</span></td><td><el-button size="small" @click="showResource(row)">详情</el-button></td></tr><tr v-if="!loading && !error && !data?.list.length"><td colspan="12" class="empty">当前筛选暂无供应资源</td></tr></tbody></table></div>
     <footer v-if="data" class="source-pagination"><span>共 {{ data.total }} 条资源</span><el-pagination v-model:current-page="query.page" v-model:page-size="query.size" :total="data.total" :page-sizes="[10, 20, 50, 100]" layout="sizes, prev, pager, next" @size-change="query.page = 1" /></footer>
     </section>
     <CreateStatePlanDialog v-if="plannedResource" :resource="plannedResource" @close="plannedResource = undefined" @saved="planSaved" />

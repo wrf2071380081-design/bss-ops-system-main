@@ -2,7 +2,14 @@ import Decimal from "decimal.js";
 import { emptyStandardModel, modelTypeLabels, standardModelVersion, validateStandardModel } from "./standardModels.contract.ts";
 import type { ResourceCache, ResourceGroup, ResourceQuery, ResourceRow } from "./resources.types.ts";
 
-export const resourceStateLabels: Record<string, string> = { PENDING_TEST: "待测试", PENDING_ACCESS: "待接入", ADMITTED: "已接入", OFFLINE: "已下架" };
+/**
+ * 资源「接入状态」文案（2026-12-09 口径）。
+ *
+ * PENDING_TEST 是**流程内部状态**（还没通过测试/准入），对用户来说就是"还没接进来"，
+ * 所以和 PENDING_ACCESS 一样显示「待接入」——「待测试」属于测试进度，不是接入状态，
+ * 只应出现在报告/测试任务里。state 值本身不动（状态机照旧）。
+ */
+export const resourceStateLabels: Record<string, string> = { PENDING_TEST: "待接入", PENDING_ACCESS: "待接入", ADMITTED: "已接入", OFFLINE: "已下架", PENDING_DISABLE: "待停用" };
 export const resourceRegionLabels: Record<string, string> = { CN: "国内", OVERSEAS: "海外" };
 export const resourceBlockLabels: Record<string, string> = { RESOURCE_NOT_ADMITTED: "资源尚未接入或已下架", SUPPLIER_INACTIVE: "供应商已停用", SUPPLIER_REGION_MISMATCH: "供应商区域不匹配", MODEL_NOT_READY: "标准模型资料或核验尚未就绪", FORMAL_CONFIG_UNAVAILABLE: "正式接口配置尚未就绪", FORMAL_CONFIG_CHANGED: "正式配置已变更，需重新确认绑定", TESTS_REQUIRED: "尚无该资源的有效测试报告", TEST_TARGET_CHANGED: "测试目标已变化，原报告不再适用", TEST_EVIDENCE_INVALID: "测试依据已失效", TESTS_NOT_PASSED: "自身连通测试尚未通过" };
 const groupedSort = ["id", "name", "company", "model_type", "supplier_count", "resource_count", "available_count", "coefficient_min", "coefficient_max"];

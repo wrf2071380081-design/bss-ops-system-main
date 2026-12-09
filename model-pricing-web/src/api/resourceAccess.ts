@@ -26,7 +26,7 @@ export function accessReasonFor(resource: ResourceRow, baseURL: string) {
   return `接口配置登记：${subject} → ${baseURL}`;
 }
 
-/** 只允许「未接入过 + 待测试/待接入」的资源走这次登记。 */
+/** 只允许「未接入过 + 待接入」的资源走这次登记（PENDING_TEST 也属于待接入）。 */
 export function canCompleteAccess(resource: ResourceRow): boolean {
   return !resource.ever_admitted && ["PENDING_TEST", "PENDING_ACCESS"].includes(resource.state);
 }

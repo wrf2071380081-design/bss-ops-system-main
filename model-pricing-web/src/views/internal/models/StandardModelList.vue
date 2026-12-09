@@ -123,7 +123,7 @@ async function submitManualResource() {
   resSaving.value = true;
   try {
     await standardModelsApi.manualResource(String(resModel.value.id), { ...resForm }, undefined);
-    ElMessage.success("已登记一条资源（待测试）。测试与准入通过后才可用于报价");
+    ElMessage.success("已登记一条资源（待接入）。测试与准入通过后才可用于报价");
     resOpen.value = false;
     await load();
   } catch (value) {
@@ -345,10 +345,10 @@ onBeforeUnmount(() => { active = false; clearTimeout(keywordTimer); request?.abo
   <CatalogScheduleDialog v-if="scheduleOpen" @close="scheduleOpen = false" @review="openScheduledReview" />
   <CatalogCrawlReview v-if="reviewSources.length" :sources="reviewSources" @close="reviewSources = []" @saved="load()" />
 
-  <!-- 登记货源：零货源模型手工补一条资源（待测试，不等于准入） -->
+  <!-- 登记货源：零货源模型手工补一条资源（待接入，不等于准入） -->
   <el-dialog v-model="resOpen" :title="`登记货源 · ${resModel?.name || ''}`" width="min(560px, 94vw)">
     <el-alert type="info" :closable="false" show-icon
-      title="登记后资源状态为「待测试」，仍需通过测试与准入才可用于报价；已有货源的模型请到供应商侧维护。" />
+      title="登记后资源状态为「待接入」，仍需通过测试与准入才可用于报价；已有货源的模型请到供应商侧维护。" />
     <el-alert v-if="resError" :title="resError" type="error" :closable="false" show-icon />
     <el-form label-position="top">
       <el-form-item label="供应商">

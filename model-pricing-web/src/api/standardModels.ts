@@ -54,7 +54,7 @@ export const standardModelsApi = {
   },
   /**
    * 零货源模型手工登记一条资源。
-   * 落库状态固定 PENDING_TEST（待测试），不绕过测试与准入——只是省掉"先有申报才能有货源"这一步。
+   * 落库状态固定 PENDING_TEST（界面显示为「待接入」），不绕过测试与准入——只是省掉"先有申报才能有货源"这一步。
    */
   async manualResource(modelId: string, payload: { supplier_id: string; supplier_model_name: string; coefficient: string; region: string; reason: string }, lifecycle?: string) {
     const url = `${base}/${standardModelVersion(modelId)}/manual-resource`;
