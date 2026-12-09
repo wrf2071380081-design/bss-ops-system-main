@@ -24,6 +24,8 @@ var (
 	ErrSMSTooFrequent  = errors.New("otp send too frequent")
 	ErrSMSUnavailable  = errors.New("otp sms unavailable")
 	ErrOTPSceneInvalid = errors.New("otp scene invalid")
+	// ErrCaptchaUnavailable 图形码服务没接（cache 缺失）：宁可拒绝发码，也不静默放行。
+	ErrCaptchaUnavailable = errors.New("captcha unavailable")
 )
 
 // 场景。登录与注册共用同一个发码通道，但缓存键分开，避免互相覆盖。
@@ -33,9 +35,9 @@ const (
 )
 
 const (
-	otpMaxTries      = 5                // 同一验证码允许输错的次数，超过即作废
-	otpCodeDigits    = 6                // 6 位数字
-	otpMobilePattern = `^1[3-9]\d{9}$`  // 国内手机号
+	otpMaxTries      = 5               // 同一验证码允许输错的次数，超过即作废
+	otpCodeDigits    = 6               // 6 位数字
+	otpMobilePattern = `^1[3-9]\d{9}$` // 国内手机号
 )
 
 var otpMobileRE = regexp.MustCompile(otpMobilePattern)

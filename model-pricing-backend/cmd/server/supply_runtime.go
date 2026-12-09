@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"log"
+	stdlog "log"
 	"os"
 	"strings"
 	"time"
@@ -117,7 +118,15 @@ func newSupplyRuntimeDeps(db *gorm.DB, idem middleware.IdempotencyStore, workflo
 	// 密钥只从环境变量读，不进 config.yaml、不进仓库。
 	attachmentDriver := strings.ToLower(strings.TrimSpace(os.Getenv("MODEL_BSS_ATTACHMENT_DRIVER")))
 	if attachmentDriver == "" {
-		attachmentDriver = "fs"
+		// 2026-12-09：COS 环境变量齐了就默认走 COS（"资料全量上云"），
+		// 否则退回本地并在启动日志 warn——本地开发不需要凭据也能跑。
+		if _, cfgErr := supplyfiles.COSObjectConfigFromEnv(); cfgErr == nil {
+			attachmentDriver = "cos"
+		} else {
+			attachmentDriver = "fs"
+			// 这个函数没有 logger 参数：用标准 log 打一条就够，运维在启动日志里能看到。
+			stdlog.Printf("contract attachments -> local disk: COS not configured (COS_SECRET_ID/COS_SECRET_KEY/COS_REGION/COS_BUCKET)")
+		}
 	}
 	if attachmentDriver == "cos" {
 		cosStore, err := supplyfiles.NewF12AttachmentCOSStore(

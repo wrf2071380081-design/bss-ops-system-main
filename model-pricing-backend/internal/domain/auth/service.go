@@ -84,6 +84,12 @@ func NewService(store Store, limit FailLimiter, cfg Config) *Service {
 //  4. bcrypt 比对失败 → 计数
 //  5. 成功 → 清零计数 → 装配权限包 → 建会话 → 返回 token + 快照
 func (s *Service) Login(ctx context.Context, portal, loginID, password, clientIP string) (*LoginResult, error) {
+	// 供应商走手机号登录时 loginID 也是手机号，归一化后查；内部账号是拼音/手机号，去掉空格无副作用。
+	if strings.EqualFold(portal, "SUPPLIER") {
+		loginID = NormalizeMobile(loginID)
+	} else {
+		loginID = strings.TrimSpace(loginID)
+	}
 	failKey := fmt.Sprintf("login_fail:%s:%s", portal, loginID)
 	ipKey := fmt.Sprintf("login_fail_ip:%s:%s", portal, clientIP)
 
@@ -181,7 +187,20 @@ func (s *Service) verifyOTP(ctx context.Context, mobile, scene, code string) err
 }
 
 // LoginSupplierByMobile 供应商手机号 + 验证码登录。
+// NormalizeMobile 是手机号的**唯一归一化规则**：去首尾空白、去掉中间的空格（含全角）。
+//
+// 为什么单独抽出来：注册写 `supplier.phone` / `account.login_id` 用的是这个值，
+// 登录按手机号查也用这个值——两边必须是同一套规则，否则会出现"注册了但登不上"。
+// 不去掉 `+86` 或横线：那是另一个产品口径（区号处理），改它会影响存量号码的匹配。
+func NormalizeMobile(raw string) string {
+	raw = strings.TrimSpace(raw)
+	raw = strings.ReplaceAll(raw, " ", "")
+	raw = strings.ReplaceAll(raw, "\u3000", "")
+	return raw
+}
+
 func (s *Service) LoginSupplierByMobile(ctx context.Context, mobile, code string) (*LoginResult, error) {
+	mobile = NormalizeMobile(mobile)
 	if err := s.verifyOTP(ctx, mobile, OTPSceneLogin, code); err != nil {
 		return nil, err
 	}
@@ -204,10 +223,11 @@ func (s *Service) LoginSupplierByMobile(ctx context.Context, mobile, code string
 
 // RegisterSupplier 供应商注册（手机号 + 验证码），成功后直接建会话。
 func (s *Service) RegisterSupplier(ctx context.Context, in SupplierRegisterInput) (*LoginResult, error) {
+	// 先归一化再验码：OTP 是按归一化后的号码存的，这里如果先用原始串验，会"码是对的却说错"。
+	in.Phone = NormalizeMobile(in.Phone)
 	if err := s.verifyOTP(ctx, in.Phone, OTPSceneRegister, in.Code); err != nil {
 		return nil, err
 	}
-	in.Phone = strings.TrimSpace(in.Phone)
 	in.CompanyName = strings.TrimSpace(in.CompanyName)
 	in.Region = strings.TrimSpace(in.Region)
 	// 商务主体属性由用户显式选择（v0.2.3 版本变更说明 §3.2）；region 已 DEPRECATED，
@@ -215,8 +235,19 @@ func (s *Service) RegisterSupplier(ctx context.Context, in SupplierRegisterInput
 	if in.Phone == "" || in.CompanyName == "" {
 		return nil, ErrInvalidRegister
 	}
-	if supply.SubjectAttributeOf(in.SubjectAttribute) == "" {
+	attribute := supply.SubjectAttributeOf(in.SubjectAttribute)
+	if attribute == "" {
 		return nil, ErrSubjectAttributeRequired
+	}
+	// 企业注册编号：选填，但填了就要按主体属性校验（2026-12-09 用户口径）。
+	//   国内主体 → 统一社会信用代码，18 位、字符集数字+大写字母（不含 I O S V Z）；
+	//   海外主体 → 当地注册编号，不校验长度，只要非空。
+	// 注意：**不做唯一性校验**（用户明确"测试时要随便填 18 位"），也不加唯一索引。
+	if code := normalizeCreditCode(in.CreditCode); code != "" {
+		if attribute == supply.SubjectAttributeDomestic && !validUnifiedCreditCode(code) {
+			return nil, ErrCreditCodeInvalid
+		}
+		in.CreditCode = code
 	}
 	acct, err := s.store.CreateSupplierWithAccount(ctx, in)
 	if err != nil {

@@ -21,7 +21,7 @@ func registerSupplierAccountRoutes(protected *gin.RouterGroup, portal string, de
 	if portal != "supplier" || deps.SupplierAccount == nil {
 		return
 	}
-	handler := NewSupplierAccountHandler(deps.SupplierAccount, deps.UploadDir)
+	handler := NewSupplierAccountHandler(deps.SupplierAccount, deps.UploadDir).WithObjectStore(deps.Objects)
 
 	protected.GET("/account", handler.get)
 	// 写接口一律挂幂等（红线 5）；没配幂等库时宁可不暴露写能力。

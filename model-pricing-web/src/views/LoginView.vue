@@ -3,7 +3,7 @@ import BrandLogo from "../components/BrandLogo.vue";
 import { computed, onBeforeUnmount, ref, watch } from "vue";
 import { useRoute, useRouter } from "vue-router";
 import { ElMessage } from "element-plus";
-import { login, loginSupplierMobile, registerSupplier, sendSupplierOtp } from "../api/auth";
+import { fetchCaptcha, login, loginSupplierMobile, registerSupplier, sendSupplierOtp } from "../api/auth";
 import { ApiError } from "../domain/common";
 import SubjectDuplicateDialog from "../components/SubjectDuplicateDialog.vue";
 import { subjectConflictsFrom, type SubjectConflict } from "../domain/subjectConflict";
@@ -80,9 +80,36 @@ function startCooldown(seconds: number) {
 onBeforeUnmount(() => window.clearInterval(cooldownTimer));
 
 /**
- * 获取验证码：由 BSS 生成并下发，短信平台只负责发送。
- * 验证码不落前端，用户必须从手机上读。
+ * 获取验证码（2026-12-09）：先弹「安全验证」图形码，通过后才真正发短信。
+ *
+ * 图形码只保护"发短信"这个动作（防脚本刷短信），不保护登录本身。
+ * 图形码一次性：无论对错，提交后都要换一张。
  */
+const captchaOpen = ref(false);
+const captchaID = ref("");
+const captchaImage = ref("");
+const captchaInput = ref("");
+const captchaLoading = ref(false);
+const captchaSending = ref(false);
+const captchaError = ref("");
+
+async function loadCaptcha() {
+  captchaLoading.value = true;
+  captchaError.value = "";
+  try {
+    const result = await fetchCaptcha("supplier");
+    captchaID.value = result.captcha_id;
+    captchaImage.value = result.image;
+  } catch (cause) {
+    captchaError.value = cause instanceof Error ? cause.message : "图形验证码加载失败，请重试。";
+    captchaID.value = "";
+    captchaImage.value = "";
+  } finally {
+    captchaLoading.value = false;
+  }
+}
+
+/** 点「获取验证码」：先校验手机号，再打开图形码弹窗。 */
 async function sendCode() {
   if (sendingCode.value || cooldown.value > 0) return;
   const phone = mobile.value.trim();
@@ -91,19 +118,39 @@ async function sendCode() {
     return;
   }
   error.value = "";
-  sendingCode.value = true;
+  captchaInput.value = "";
+  captchaOpen.value = true;
+  await loadCaptcha();
+}
+
+/** 弹窗里点「发送动态码」：带上图形码去发短信。 */
+async function confirmCaptchaAndSend() {
+  if (captchaSending.value) return;
+  const code_ = captchaInput.value.trim();
+  if (!code_) {
+    captchaError.value = "请输入图形验证码。";
+    return;
+  }
+  captchaSending.value = true;
+  captchaError.value = "";
   try {
     const result = await sendSupplierOtp({
-      mobile: phone,
+      mobile: mobile.value.trim(),
       scene: supplierTab.value === "login" ? "login" : "register",
+      captcha_id: captchaID.value,
+      captcha_code: code_,
     });
     // retry_after=0 表示后端关闭了频控（本地联调），不要自己补 60 秒倒计时。
     if (result.retry_after > 0) startCooldown(result.retry_after);
+    captchaOpen.value = false;
     ElMessage.success("验证码已发送，请查收短信");
   } catch (cause) {
-    error.value = otpErrorMessage(cause);
+    // 图形码是一次性的：失败后必须换图，不能让用户对着同一张图重试。
+    captchaError.value = otpErrorMessage(cause);
+    captchaInput.value = "";
+    await loadCaptcha();
   } finally {
-    sendingCode.value = false;
+    captchaSending.value = false;
   }
 }
 
@@ -113,6 +160,7 @@ function otpErrorMessage(cause: unknown) {
     if (cause.code === 10010) return "操作过于频繁，请稍后再试。";
     if (cause.code === 10012) return "短信发送失败，请稍后重试或联系管理员。";
     if (cause.code === 10001) return "手机号格式不正确，请检查后重试。";
+    if (cause.code === 10011) return "图形验证码错误或已过期，请重新输入。";
   }
   return cause instanceof Error ? cause.message : "验证码发送失败，请重试。";
 }
@@ -195,6 +243,15 @@ async function submitSupplierLogin() {
 // 给一个点了会 403 的「打开档案」反而更糟）。关联已有档案属任务 05 的范围。
 const duplicateOpen = ref(false), duplicateCandidates = ref<SubjectConflict[]>([]), duplicateMessage = ref("");
 
+/** 企业注册编号随主体属性换名：国内=统一社会信用代码，海外=当地注册编号。 */
+const creditCodeLabel = computed(() =>
+  subjectAttribute.value === "OVERSEAS" ? "企业注册编号（当地企业注册编号）" : "企业注册编号（统一社会信用代码）");
+const creditCodePlaceholder = computed(() =>
+  subjectAttribute.value === "OVERSEAS" ? "请输入当地企业注册编号（不限长度）" : "请输入 18 位统一社会信用代码");
+
+/** 国内统一社会信用代码：18 位、数字或大写字母、不含 I O S V Z（与后端同一套规则）。 */
+const UNIFIED_CREDIT_CODE = /^[0-9A-HJ-NPQRTUWXY]{18}$/;
+
 async function submitSupplierRegister() {
   if (busy.value) return;
   error.value = "";
@@ -202,6 +259,13 @@ async function submitSupplierRegister() {
     error.value = "请填写手机号、验证码和企业名称。"; return;
   }
   if (!subjectAttribute.value) { error.value = "请选择商务主体属性（国内主体 / 海外主体）。"; return; }
+  // 企业注册编号选填；填了才校验，且只有国内主体做 18 位格式校验（海外不限长度）。
+  const credit = creditCode.value.trim().replace(/\s/g, "").toUpperCase();
+  if (credit && subjectAttribute.value === "DOMESTIC" && !UNIFIED_CREDIT_CODE.test(credit)) {
+    error.value = "统一社会信用代码须为 18 位数字或大写字母（不含 I O S V Z）。";
+    return;
+  }
+  creditCode.value = credit;
   if (!agreement.value) { error.value = "请先勾选确认规则。"; return; }
   busy.value = true;
   try {
@@ -328,8 +392,11 @@ async function submitSupplierRegister() {
                   </el-select>
                 </div>
                 <div>
-                  <label for="reg-credit">统一社会信用代码</label>
-                  <el-input id="reg-credit" v-model="creditCode" placeholder="请输入统一社会信用代码" :disabled="busy" />
+                  <!-- 国内主体填统一社会信用代码（18 位）；海外主体填当地注册编号（不限长度）。
+                       两个都是选填，只有国内主体填了才做 18 位校验。 -->
+                  <label for="reg-credit">{{ creditCodeLabel }}</label>
+                  <el-input id="reg-credit" v-model="creditCode" :placeholder="creditCodePlaceholder" :disabled="busy" />
+                  <p v-if="subjectAttribute === 'DOMESTIC'" class="login-hint">18 位数字或大写字母（不含 I O S V Z）；测试期不校验唯一性。</p>
                 </div>
                 <div>
                   <label for="reg-contact">对接负责人</label>
@@ -353,6 +420,25 @@ async function submitSupplierRegister() {
       </div>
     </section>
   </main>
+  <!-- 安全验证（图形码）：发短信前的必过关卡 -->
+  <el-dialog v-model="captchaOpen" title="安全验证" width="min(420px, 92vw)" :close-on-click-modal="false">
+    <div class="captcha-body">
+      <div class="captcha-row">
+        <el-input v-model="captchaInput" placeholder="请输入图形验证码" maxlength="4" aria-label="图形验证码" @keyup.enter="confirmCaptchaAndSend" />
+        <button type="button" class="captcha-image" :disabled="captchaLoading" aria-label="点击换一张" @click="loadCaptcha">
+          <img v-if="captchaImage" :src="captchaImage" alt="图形验证码" width="120" height="40" />
+          <span v-else class="captcha-placeholder">{{ captchaLoading ? "加载中…" : "点击获取" }}</span>
+        </button>
+      </div>
+      <button type="button" class="captcha-refresh" :disabled="captchaLoading" @click="loadCaptcha">看不清，换一张！</button>
+      <p v-if="captchaError" role="alert" class="login-error">{{ captchaError }}</p>
+    </div>
+    <template #footer>
+      <el-button :disabled="captchaSending" @click="captchaOpen = false">取消</el-button>
+      <el-button type="primary" :loading="captchaSending" @click="confirmCaptchaAndSend">发送动态码</el-button>
+    </template>
+  </el-dialog>
+
   <SubjectDuplicateDialog
     v-model="duplicateOpen"
     pool="SUPPLIER"
@@ -407,4 +493,11 @@ async function submitSupplierRegister() {
   color: #17171f;
   max-width: 170px;
 }
+/* 安全验证弹窗：输入框 + 图片一行，下面是"换一张"和错误提示 */
+.captcha-body { display: flex; flex-direction: column; gap: 8px; }
+.captcha-row { display: flex; gap: 10px; align-items: center; }
+.captcha-image { padding: 0; border: 1px solid var(--el-border-color, #dcdfe6); border-radius: 4px; background: #fff; cursor: pointer; line-height: 0; }
+.captcha-image:disabled { cursor: progress; }
+.captcha-placeholder { display: inline-flex; width: 120px; height: 40px; align-items: center; justify-content: center; font-size: 12px; color: var(--el-text-color-secondary, #909399); }
+.captcha-refresh { align-self: flex-start; padding: 0; border: 0; background: none; color: var(--el-color-primary, #409eff); font-size: 12px; cursor: pointer; }
 </style>

@@ -63,7 +63,26 @@ export const registerSupplier = (payload: SupplierRegisterPayload) =>
  * 2026-12-03：验证码由 BSS 生成并校验，短信平台只负责发送。
  * 返回 retry_after 供前端做重发倒计时（后端同号冷却也是这个值）。
  */
-export const sendSupplierOtp = (payload: { mobile: string; scene: "login" | "register" }) =>
+/**
+ * 图形验证码（2026-12-09）：发短信前必须先过它。
+ *
+ * 返回的 image 是 data:image/png;base64,...，直接塞 <img src>；captcha_id 与用户输入的
+ * 图形码一起提交给发码接口，后端校验后立即作废（一次性）。
+ */
+export const fetchCaptcha = (portal: PortalType) =>
+  apiRequest<{ captcha_id: string; image: string }>({
+    url: `/${portal}/auth/captcha`,
+    method: "GET",
+    anonymous: true,
+  });
+
+export const sendSupplierOtp = (payload: {
+  mobile: string;
+  scene: "login" | "register";
+  /** 图形验证码：见 fetchCaptcha。 */
+  captcha_id: string;
+  captcha_code: string;
+}) =>
   apiRequest<{ expires_in: number; retry_after: number }>({
     url: "/supplier/auth/otp/send",
     method: "POST",

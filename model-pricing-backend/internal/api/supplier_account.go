@@ -13,6 +13,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path"
 	"strconv"
@@ -23,6 +24,7 @@ import (
 	"github.com/gin-gonic/gin"
 
 	"model_bss/internal/api/middleware"
+	"model_bss/internal/infra/supplyfiles"
 	"model_bss/internal/infra/supplypg"
 	"model_bss/pkg/apperr"
 	"model_bss/pkg/response"
@@ -314,11 +316,21 @@ func (s *SupplierAccountService) SaveLicense(ctx context.Context, supplierID int
 type SupplierAccountHandler struct {
 	svc       *SupplierAccountService
 	uploadDir string
+	// objects 非空时营业执照直接进 COS（数据库只存 key）；为空则落本地磁盘（开发环境兜底）。
+	objects *supplyfiles.COSObjectStore
 }
 
 // NewSupplierAccountHandler 构造。uploadDir 为企业证明落盘根目录。
 func NewSupplierAccountHandler(svc *SupplierAccountService, uploadDir string) *SupplierAccountHandler {
 	return &SupplierAccountHandler{svc: svc, uploadDir: uploadDir}
+}
+
+// WithObjectStore 挂上 COS 存储（2026-12-09）：营业执照上传改为"进桶、库里存 key"。
+func (h *SupplierAccountHandler) WithObjectStore(store *supplyfiles.COSObjectStore) *SupplierAccountHandler {
+	if h != nil {
+		h.objects = store
+	}
+	return h
 }
 
 // supplierOperator 取出供应商登录态；非供应商身份一律 401（与 7a 的 /profile 同口径）。
@@ -450,6 +462,12 @@ func (h *SupplierAccountHandler) logs(c *gin.Context) {
 // 企业证明允许的扩展名（与前端 accept 保持一致）。
 var licenseExts = map[string]struct{}{".pdf": {}, ".png": {}, ".jpg": {}, ".jpeg": {}, ".txt": {}}
 
+// licenseContentTypes 给 COS 对象标 Content-Type（下载时浏览器才按图片/PDF 处理）。
+var licenseContentTypes = map[string]string{
+	".pdf": "application/pdf", ".png": "image/png", ".jpg": "image/jpeg",
+	".jpeg": "image/jpeg", ".txt": "text/plain; charset=utf-8",
+}
+
 // uploadLicense 上传/替换企业证明（multipart 字段名 file）。
 //
 // 落盘路径：<uploadDir>/supplier-license/<supplierID>/<时间戳><ext>，库里只存相对路径。
@@ -478,23 +496,50 @@ func (h *SupplierAccountHandler) uploadLicense(c *gin.Context) {
 		return
 	}
 
-	dir := path.Join("supplier-license", fmt.Sprintf("%d", supplierID))
-	absDir := path.Join(h.uploadDir, dir)
-	if err := os.MkdirAll(absDir, 0o755); err != nil {
-		response.Error(c, apperr.ErrSystem)
-		return
-	}
 	stored := fmt.Sprintf("%d%s", time.Now().UnixNano(), ext)
-	if err := c.SaveUploadedFile(fileHeader, path.Join(absDir, stored)); err != nil {
-		response.Error(c, apperr.ErrSystem)
-		return
+	var fileRef string
+	// 优先 COS：数据库只存 key（licenses/<supplierID>/<时间戳><ext>），服务器不落盘。
+	if h.objects != nil {
+		src, openErr := fileHeader.Open()
+		if openErr != nil {
+			response.Error(c, apperr.ErrSystem)
+			return
+		}
+		body, readErr := io.ReadAll(io.LimitReader(src, licenseMaxBytes+1))
+		_ = src.Close()
+		if readErr != nil || len(body) == 0 || len(body) > licenseMaxBytes {
+			response.Error(c, errLicenseTooLarge)
+			return
+		}
+		key := path.Join("licenses", fmt.Sprintf("%d", supplierID), stored)
+		if putErr := h.objects.Put(c.Request.Context(), key, body, licenseContentTypes[ext]); putErr != nil {
+			response.Error(c, apperr.ErrSystem)
+			return
+		}
+		fileRef = key
+	} else {
+		// 没配 COS：退回本地（开发/演示环境）。启动日志里已经 warn 过一次。
+		dir := path.Join("supplier-license", fmt.Sprintf("%d", supplierID))
+		absDir := path.Join(h.uploadDir, dir)
+		if err := os.MkdirAll(absDir, 0o755); err != nil {
+			response.Error(c, apperr.ErrSystem)
+			return
+		}
+		if err := c.SaveUploadedFile(fileHeader, path.Join(absDir, stored)); err != nil {
+			response.Error(c, apperr.ErrSystem)
+			return
+		}
+		fileRef = path.Join(dir, stored)
 	}
-	fileRef := path.Join(dir, stored)
 	operatorName := strings.TrimSpace(c.PostForm("operator_name"))
 	result, err := h.svc.SaveLicense(c.Request.Context(), supplierID, fileHeader.Filename, fileRef, operatorName, c.GetString("request_id"))
 	if err != nil {
-		// 落盘成功但入库失败：删掉孤儿文件，别把存储变成垃圾场。
-		_ = os.Remove(path.Join(absDir, stored))
+		// 写入成功但入库失败：删掉孤儿对象/文件，别把存储变成垃圾场。
+		if h.objects != nil {
+			_ = h.objects.Delete(c.Request.Context(), fileRef)
+		} else {
+			_ = os.Remove(path.Join(h.uploadDir, fileRef))
+		}
 		writeAccountError(c, err)
 		return
 	}

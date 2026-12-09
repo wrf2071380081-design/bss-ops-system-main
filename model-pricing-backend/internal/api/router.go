@@ -28,6 +28,7 @@ import (
 	"model_bss/internal/domain/workbench"
 	"model_bss/internal/infra/config"
 	infra_middleware "model_bss/internal/infra/middleware"
+	"model_bss/internal/infra/supplyfiles"
 	"model_bss/internal/infra/supplypg"
 	"model_bss/pkg/perm"
 )
@@ -41,7 +42,11 @@ type Deps struct {
 	Health          Pinger
 	AuthService     *auth.Service
 	// OTP 是供应商短信验证码服务；nil 时不注册发码路由（登录退回固定码）。
-	OTP           *auth.OTPService
+	OTP *auth.OTPService
+	// Captcha 是图形验证码服务（2026-12-09）：发码前必须先过它。
+	Captcha *auth.CaptchaService
+	// Objects 是腾讯云 COS 通用对象存储（2026-12-09）；nil 时上传退回落本地磁盘。
+	Objects       *supplyfiles.COSObjectStore
 	SessionReader auth.SessionReader
 	IdemStore     middleware.IdempotencyStore
 	// SupplyRoutes contains A-owned handlers assembled over the current schema.
@@ -217,13 +222,17 @@ func registerPortal(api *gin.RouterGroup, portal string, deps Deps) {
 	authGroup.POST("/login", LoginHandler(deps.AuthService, portal))
 	// logout 放在公开组：登出需要携带 token，但会话即使已过期也应允许吊销。
 	authGroup.POST("/logout", LogoutHandler(deps.AuthService))
+	// 图形验证码：两个门户都提供（内部密码登录本身不发短信，先备着供以后手机号登录用）。
+	if deps.Captcha != nil && (portal == "internal" || portal == "supplier") {
+		authGroup.GET("/captcha", CaptchaHandler(deps.Captcha))
+	}
 	// 供应商：手机号+验证码登录 / 注册 / 发码。
 	// 验证码由本服务生成并校验，短信平台只负责发送。
 	if portal == "supplier" {
 		authGroup.POST("/login-mobile", SupplierMobileLoginHandler(deps.AuthService))
 		authGroup.POST("/register", SupplierRegisterHandler(deps.AuthService))
 		if deps.OTP != nil {
-			authGroup.POST("/otp/send", SendOTPHandler(deps.OTP))
+			authGroup.POST("/otp/send", SendOTPHandler(deps.OTP, deps.Captcha))
 		}
 	}
 

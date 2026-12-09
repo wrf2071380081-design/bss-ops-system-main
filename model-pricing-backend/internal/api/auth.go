@@ -107,12 +107,37 @@ type SendOTPRequest struct {
 	Mobile string `json:"mobile"`
 	// Scene 仅允许 login / register。
 	Scene string `json:"scene"`
+	// CaptchaID / CaptchaCode 是图形验证码（2026-12-09）：发短信前必须先过这一关，
+	// 用来挡住"脚本直接刷短信"。图形码只保护发码动作，不保护登录本身。
+	CaptchaID   string `json:"captcha_id"`
+	CaptchaCode string `json:"captcha_code"`
+}
+
+// CaptchaHandler 返回 GET /api/{internal|supplier}/auth/captcha 的处理函数。
+//
+// 返回 {captcha_id, image}：image 是 data:image/png;base64,...，前端直接塞 <img src>。
+// 存储是一次性的（校验即删）、TTL 2 分钟，见 domain/auth/captcha.go。
+func CaptchaHandler(svc *auth.CaptchaService) gin.HandlerFunc {
+	return func(c *gin.Context) {
+		if svc == nil {
+			response.Error(c, apperr.ErrCaptchaInvalid)
+			return
+		}
+		answer, err := svc.Issue()
+		if err != nil {
+			response.Error(c, apperr.ErrCaptchaInvalid)
+			return
+		}
+		// 不缓存：每次请求都要新图。
+		c.Header("Cache-Control", "no-store")
+		response.Success(c, gin.H{"captcha_id": answer.ID, "image": answer.Image})
+	}
 }
 
 // SendOTPHandler 返回 POST /api/supplier/auth/otp/send 的处理函数。
 //
 // 匿名接口：靠同号冷却 + 同号/同 IP 小时配额防刷，不引入图形码（原型无此步骤）。
-func SendOTPHandler(otp *auth.OTPService) gin.HandlerFunc {
+func SendOTPHandler(otp *auth.OTPService, captcha *auth.CaptchaService) gin.HandlerFunc {
 	return func(c *gin.Context) {
 		if otp == nil {
 			response.Error(c, apperr.ErrSMSUnavailable)
@@ -123,10 +148,17 @@ func SendOTPHandler(otp *auth.OTPService) gin.HandlerFunc {
 			response.Error(c, apperr.ErrInvalidParams)
 			return
 		}
-		req.Mobile = strings.TrimSpace(req.Mobile)
+		// 与登录/注册同一套归一化（去首尾空白 + 去中间空格），否则会出现"发码存 A、验码查 B"。
+		req.Mobile = auth.NormalizeMobile(req.Mobile)
 		req.Scene = strings.TrimSpace(req.Scene)
 		if req.Mobile == "" || req.Scene == "" {
 			response.Error(c, apperr.ErrInvalidParams)
+			return
+		}
+		// 先过图形码，再发短信：图形码不通过绝不触发短信通道（不花短信费、不构成骚扰）。
+		// 注意顺序：图形码消费发生在 OTP 冷却/配额校验之前——被挡的人不会占用配额。
+		if captcha == nil || !captcha.Verify(req.CaptchaID, req.CaptchaCode) {
+			response.Error(c, apperr.ErrCaptchaInvalid)
 			return
 		}
 		retryAfter, err := otp.Send(c.Request.Context(), req.Mobile, req.Scene, c.ClientIP())
@@ -166,7 +198,7 @@ func SupplierMobileLoginHandler(svc *auth.Service) gin.HandlerFunc {
 			response.Error(c, apperr.ErrInvalidParams)
 			return
 		}
-		req.Mobile = strings.TrimSpace(req.Mobile)
+		req.Mobile = auth.NormalizeMobile(req.Mobile)
 		if req.Mobile == "" || req.Code == "" {
 			response.Error(c, apperr.ErrInvalidParams)
 			return
@@ -189,10 +221,10 @@ type SupplierRegisterRequest struct {
 	// （v0.2.3 版本变更说明 §3.2：不由平台、部署位置、税率或币种反推）。
 	SubjectAttribute string `json:"subject_attribute"`
 	Region           string `json:"region"` // 历史 region 标记，仅用于一致性校验
-	CreditCode  string `json:"credit_code"`
-	Contact     string `json:"contact"`
-	LicenseName string `json:"license_name"`
-	Agreement   bool   `json:"agreement"`
+	CreditCode       string `json:"credit_code"`
+	Contact          string `json:"contact"`
+	LicenseName      string `json:"license_name"`
+	Agreement        bool   `json:"agreement"`
 }
 
 // SupplierRegisterHandler 返回 POST /api/supplier/auth/register 的处理函数。
@@ -208,14 +240,14 @@ func SupplierRegisterHandler(svc *auth.Service) gin.HandlerFunc {
 			return
 		}
 		res, err := svc.RegisterSupplier(c.Request.Context(), auth.SupplierRegisterInput{
-			Phone:       req.Mobile,
-			Code:        req.Code,
-			CompanyName: req.CompanyName,
+			Phone:            req.Mobile,
+			Code:             req.Code,
+			CompanyName:      req.CompanyName,
 			SubjectAttribute: req.SubjectAttribute,
-			Region:      req.Region,
-			CreditCode:  req.CreditCode,
-			Contact:     req.Contact,
-			LicenseName: req.LicenseName,
+			Region:           req.Region,
+			CreditCode:       req.CreditCode,
+			Contact:          req.Contact,
+			LicenseName:      req.LicenseName,
 		})
 		if err != nil {
 			// 主体查重命中（v2 任务 02）：自助注册与内部新增同一套校验，返回 400 + 候选。

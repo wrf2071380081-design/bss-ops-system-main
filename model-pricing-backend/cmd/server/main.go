@@ -345,6 +345,8 @@ func main() {
 		Health:                   dbClient,
 		AuthService:              authService,
 		OTP:                      otpService,
+		Captcha:                  newCaptchaService(),
+		Objects:                  newObjectStore(log),
 		SessionReader:            authRepo,
 		IdemStore:                idemStore,
 		StaffPositions:           staffPositionStore,

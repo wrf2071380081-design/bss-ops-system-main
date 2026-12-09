@@ -67,6 +67,8 @@ var (
 	ErrSMSThrottled = New(10010, "操作过于频繁，请稍后再试", 429)
 	// ErrSMSUnavailable 短信通道不可用（未配置、平台拒绝、超时）。
 	ErrSMSUnavailable = New(10012, "短信服务暂不可用，请稍后重试", 503)
+	// ErrCaptchaInvalid 图形验证码错误或已过期（一次性消费，错也作废）。
+	ErrCaptchaInvalid = New(10011, "图形验证码错误或已过期", 400)
 )
 
 var registry = map[int]Error{
@@ -82,6 +84,7 @@ var registry = map[int]Error{
 	10008: ErrConflict,
 	10009: ErrCodeInvalid,
 	10010: ErrSMSThrottled,
+	10011: ErrCaptchaInvalid,
 	10012: ErrSMSUnavailable,
 }
 
