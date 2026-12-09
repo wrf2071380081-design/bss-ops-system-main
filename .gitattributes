@@ -1,0 +1,6 @@
+# 迁移 SQL 由 Linux 上的 psql / golang-migrate 执行，必须保持 LF 行尾；
+# Windows 上 autocrlf 会把它们改成 CRLF，所以在这里钉死。
+model-pricing-backend/migrations/** text eol=lf
+
+# shell 脚本同理（部署机是 Linux）
+model-pricing-backend/scripts/*.sh text eol=lf
