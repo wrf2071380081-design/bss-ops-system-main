@@ -104,8 +104,12 @@ func TestF12AttachmentFileStoreListsOldBlobWithoutManifestForCleanup(t *testing.
 	if err != nil {
 		t.Fatal(err)
 	}
-	key := "0123456789abcdef0123456789abcdef"
-	blobPath := filepath.Join(root, key+".blob")
+	// 2026-12-09：ref 改成 path 式 contracts/YYYY/MM/<hex>.pdf，孤儿也按这个形状落盘。
+	ref := "contracts/2026/12/0123456789abcdef0123456789abcdef.pdf"
+	blobPath := filepath.Join(root, filepath.FromSlash(ref))
+	if err := os.MkdirAll(filepath.Dir(blobPath), 0o700); err != nil {
+		t.Fatal(err)
+	}
 	if err := os.WriteFile(blobPath, []byte("orphan"), 0o600); err != nil {
 		t.Fatal(err)
 	}
@@ -115,8 +119,8 @@ func TestF12AttachmentFileStoreListsOldBlobWithoutManifestForCleanup(t *testing.
 	}
 
 	files, err := store.ListBefore(context.Background(), time.Now().Add(-24*time.Hour))
-	if err != nil || len(files) != 1 || files[0].ID != "f12:v1:"+key {
-		t.Fatalf("ListBefore(orphan blob) = %+v, %v; want its opaque ID", files, err)
+	if err != nil || len(files) != 1 || files[0].ID != ref {
+		t.Fatalf("ListBefore(orphan blob) = %+v, %v; want %s", files, err, ref)
 	}
 	if err := store.Delete(context.Background(), files[0].ID); err != nil {
 		t.Fatalf("delete orphan blob: %v", err)

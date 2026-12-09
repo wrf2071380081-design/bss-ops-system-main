@@ -16,7 +16,9 @@ import (
 
 const f12AttachmentRequestMaxBytes = 3 << 20
 
-var f12AttachmentFileIDPattern = regexp.MustCompile(`^f12:v1:[a-f0-9]{32}$`)
+// f12AttachmentFileIDPattern 与 supplyfiles 侧同一形状（契约测试锁住两边一致）：
+// contracts/YYYY/MM/<32hex>[.ext]，扩展名 1–8 位小写字母数字。
+var f12AttachmentFileIDPattern = regexp.MustCompile(`^contracts/\d{4}/\d{2}/[a-f0-9]{32}(\.(pdf|doc|docx|png|jpe?g))?$`)
 
 type supplyF12AttachmentHandler struct{ service SupplyF12AttachmentService }
 

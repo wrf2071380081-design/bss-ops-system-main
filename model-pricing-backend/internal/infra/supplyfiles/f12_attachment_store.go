@@ -4,15 +4,12 @@ import (
 	"archive/zip"
 	"bytes"
 	"context"
-	"crypto/rand"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"io"
 	"net/http"
 	"os"
 	"path/filepath"
-	"regexp"
 	"strconv"
 	"strings"
 	"time"
@@ -22,8 +19,6 @@ import (
 
 	"model_bss/internal/domain/supply"
 )
-
-var f12AttachmentID = regexp.MustCompile(`^f12:v1:([a-f0-9]{32})$`)
 
 type f12AttachmentManifest struct {
 	ID          string `json:"file_id"`
@@ -61,6 +56,16 @@ func NewF12AttachmentFileStore(root string) (*F12AttachmentFileStore, error) {
 	return &F12AttachmentFileStore{root: abs}, nil
 }
 
+// pathOf 把 ref（含 "/"）映射到本地绝对路径，并挡住路径穿越：
+// 只接受新格式（contracts/YYYY/MM/<hex>[.<ext>]），clean 之后必须仍在 root 下。
+func (s *F12AttachmentFileStore) pathOf(ref string) string {
+	clean := filepath.Clean(filepath.Join(s.root, filepath.FromSlash(ref)))
+	if rel, err := filepath.Rel(s.root, clean); err != nil || strings.HasPrefix(rel, "..") {
+		return filepath.Join(s.root, "__invalid__")
+	}
+	return clean
+}
+
 func (s *F12AttachmentFileStore) Save(ctx context.Context, subjectType, subjectID, purpose, uploadedBy, name string, content []byte) (*supply.F12AttachmentContent, error) {
 	if s == nil || s.root == "" {
 		return nil, supply.ErrDependencyUnavailable
@@ -75,18 +80,20 @@ func (s *F12AttachmentFileStore) Save(ctx context.Context, subjectType, subjectI
 	if err != nil {
 		return nil, err
 	}
-	var token [16]byte
-	if _, err := rand.Read(token[:]); err != nil {
+	// 新 key：contracts/YYYY/MM/<32hex><ext>（path 式，可读；不含原文件名）。
+	ref, err := newF12AttachmentRef(time.Now(), filepath.Ext(cleanName))
+	if err != nil {
 		return nil, err
 	}
-	ref := "f12:v1:" + hex.EncodeToString(token[:])
-	key := hex.EncodeToString(token[:])
 	manifest := f12AttachmentManifest{ID: ref, SubjectType: subjectType, SubjectID: subjectID, Purpose: purpose, Name: cleanName, ContentType: contentType, UploadedBy: uploadedBy, Size: len(content)}
 	encoded, err := json.Marshal(manifest)
 	if err != nil {
 		return nil, err
 	}
-	blobPath, manifestPath := filepath.Join(s.root, key+".blob"), filepath.Join(s.root, key+".json")
+	blobPath, manifestPath := s.pathOf(ref), s.pathOf(f12ManifestKey(ref))
+	if err := os.MkdirAll(filepath.Dir(blobPath), 0o700); err != nil {
+		return nil, err
+	}
 	if err := writeExclusive(blobPath, content); err != nil {
 		_ = os.Remove(blobPath)
 		return nil, err
@@ -106,16 +113,14 @@ func (s *F12AttachmentFileStore) Open(ctx context.Context, ref string) (*supply.
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	match := f12AttachmentID.FindStringSubmatch(ref)
-	if len(match) != 2 {
+	if !validF12AttachmentRef(ref) {
 		return nil, supply.ErrNotFound
 	}
-	key := match[1]
-	blob, err := readPrivateAttachmentFile(filepath.Join(s.root, key+".blob"), supply.F12AttachmentMaxFileBytes)
+	blob, err := readPrivateAttachmentFile(s.pathOf(ref), supply.F12AttachmentMaxFileBytes)
 	if err != nil {
 		return nil, supply.ErrNotFound
 	}
-	manifestBytes, err := readPrivateAttachmentFile(filepath.Join(s.root, key+".json"), 4096)
+	manifestBytes, err := readPrivateAttachmentFile(s.pathOf(f12ManifestKey(ref)), 4096)
 	if err != nil {
 		return nil, supply.ErrReadContract
 	}
@@ -167,14 +172,12 @@ func (s *F12AttachmentFileStore) Delete(ctx context.Context, ref string) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	match := f12AttachmentID.FindStringSubmatch(ref)
-	if len(match) != 2 {
+	if !validF12AttachmentRef(ref) {
 		return supply.ErrNotFound
 	}
-	key := match[1]
 	var errs []error
-	for _, suffix := range []string{".blob", ".json"} {
-		if err := os.Remove(filepath.Join(s.root, key+suffix)); err != nil && !errors.Is(err, os.ErrNotExist) {
+	for _, target := range []string{ref, f12ManifestKey(ref)} {
+		if err := os.Remove(s.pathOf(target)); err != nil && !errors.Is(err, os.ErrNotExist) {
 			errs = append(errs, err)
 		}
 	}
@@ -202,33 +205,40 @@ func (s *F12AttachmentFileStore) ListBefore(ctx context.Context, cutoff time.Tim
 	if s == nil || s.root == "" || cutoff.IsZero() {
 		return nil, supply.ErrDependencyUnavailable
 	}
-	entries, err := os.ReadDir(s.root)
+	// 扫 contracts/ 前缀（含年/月子目录），把 rel path 当 ref 返回。
+	files := make([]supply.F12AttachmentMetadata, 0)
+	root := filepath.Join(s.root, filepath.FromSlash(strings.TrimSuffix(f12ContractsPrefix, "/")))
+	err := filepath.WalkDir(root, func(p string, entry os.DirEntry, walkErr error) error {
+		if walkErr != nil {
+			if errors.Is(walkErr, os.ErrNotExist) {
+				return nil
+			}
+			return walkErr
+		}
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if entry.IsDir() || strings.HasSuffix(entry.Name(), ".json") {
+			return nil
+		}
+		rel, relErr := filepath.Rel(s.root, p)
+		if relErr != nil {
+			return relErr
+		}
+		ref := filepath.ToSlash(rel)
+		if !validF12AttachmentRef(ref) {
+			return nil
+		}
+		info, statErr := entry.Info()
+		if statErr != nil || !info.Mode().IsRegular() || !info.ModTime().Before(cutoff) || info.Size() <= 0 || info.Size() > supply.F12AttachmentMaxFileBytes {
+			return nil
+		}
+		// 数据库引用检查在 F12AttachmentService 做；这里只给出候选。
+		files = append(files, supply.F12AttachmentMetadata{ID: ref})
+		return nil
+	})
 	if err != nil {
 		return nil, supply.ErrDependencyUnavailable
-	}
-	files := make([]supply.F12AttachmentMetadata, 0)
-	for _, entry := range entries {
-		if err := ctx.Err(); err != nil {
-			return nil, err
-		}
-		name := entry.Name()
-		if entry.IsDir() || !strings.HasSuffix(name, ".blob") {
-			continue
-		}
-		key := strings.TrimSuffix(name, ".blob")
-		ref := "f12:v1:" + key
-		if !f12AttachmentID.MatchString(ref) {
-			continue
-		}
-		blobPath := filepath.Join(s.root, name)
-		blobInfo, err := os.Lstat(blobPath)
-		if err != nil || !blobInfo.Mode().IsRegular() || !blobInfo.ModTime().Before(cutoff) || blobInfo.Size() <= 0 || blobInfo.Size() > supply.F12AttachmentMaxFileBytes {
-			continue
-		}
-		// The database reference check happens in F12AttachmentService. Returning
-		// only the opaque ID also lets cleanup remove a crash orphan whose JSON
-		// manifest was never completed, while still preserving any referenced blob.
-		files = append(files, supply.F12AttachmentMetadata{ID: ref})
 	}
 	return files, nil
 }

@@ -1,14 +1,15 @@
 package supplyfiles
 
 import (
+	"bytes"
 	"context"
-	"crypto/rand"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"net/http"
 	"net/url"
+	"path/filepath"
 	"strings"
+	"time"
 
 	"model_bss/internal/domain/supply"
 
@@ -16,8 +17,8 @@ import (
 )
 
 // F12AttachmentCOSStore 把合同/授信附件放腾讯云 COS，语义与本地文件实现完全一致：
-// 同一个 f12:v1:<32hex> 引用、同样的 <key>.blob / <key>.json 对象名、同样的校验。
-// 这样从 fs 迁到 cos 时，数据库里的 file_id 不需要改，迁移脚本只要按 key 上传对象即可。
+// 同一个 path 式 key（contracts/YYYY/MM/<32hex><ext>）、同样的"key 存内容 + key.json 存清单"、
+// 同样的内容与元数据互相校验（2026-12-09 起只有 path 式 key，无旧格式兼容）。
 type F12AttachmentCOSStore struct {
 	client *cos.Client
 	bucket string
@@ -53,23 +54,22 @@ func (s *F12AttachmentCOSStore) Save(ctx context.Context, subjectType, subjectID
 	if err != nil {
 		return nil, err
 	}
-	var token [16]byte
-	if _, err := rand.Read(token[:]); err != nil {
+	// 新 key：contracts/YYYY/MM/<32hex><ext>；blob 就是 key 本身，清单是 key+".json"。
+	ref, err := newF12AttachmentRef(time.Now(), filepath.Ext(cleanName))
+	if err != nil {
 		return nil, err
 	}
-	ref := "f12:v1:" + hex.EncodeToString(token[:])
-	key := hex.EncodeToString(token[:])
 	manifest := f12AttachmentManifest{ID: ref, SubjectType: subjectType, SubjectID: subjectID, Purpose: purpose, Name: cleanName, ContentType: contentType, UploadedBy: uploadedBy, Size: len(content)}
 	encoded, err := json.Marshal(manifest)
 	if err != nil {
 		return nil, err
 	}
 	// 先写 blob 再写清单：清单不存在时 Open 会判 ReadContract，不会读到半截内容。
-	if _, err := s.client.Object.Put(ctx, key+".blob", strings.NewReader(string(content)), nil); err != nil {
+	if _, err := s.client.Object.Put(ctx, ref, bytes.NewReader(content), nil); err != nil {
 		return nil, err
 	}
-	if _, err := s.client.Object.Put(ctx, key+".json", strings.NewReader(string(encoded)), nil); err != nil {
-		_, _ = s.client.Object.Delete(ctx, key+".blob", nil)
+	if _, err := s.client.Object.Put(ctx, f12ManifestKey(ref), bytes.NewReader(encoded), nil); err != nil {
+		_, _ = s.client.Object.Delete(ctx, ref, nil)
 		return nil, err
 	}
 	return &supply.F12AttachmentContent{F12AttachmentMetadata: f12ManifestMetadata(manifest), Content: append([]byte(nil), content...)}, nil
@@ -82,16 +82,14 @@ func (s *F12AttachmentCOSStore) Open(ctx context.Context, ref string) (*supply.F
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	match := f12AttachmentID.FindStringSubmatch(ref)
-	if len(match) != 2 {
+	if !validF12AttachmentRef(ref) {
 		return nil, supply.ErrNotFound
 	}
-	key := match[1]
-	blob, err := s.getObject(ctx, key+".blob", supply.F12AttachmentMaxFileBytes)
+	blob, err := s.getObject(ctx, ref, supply.F12AttachmentMaxFileBytes)
 	if err != nil {
 		return nil, supply.ErrNotFound
 	}
-	manifestBytes, err := s.getObject(ctx, key+".json", 4096)
+	manifestBytes, err := s.getObject(ctx, f12ManifestKey(ref), 4096)
 	if err != nil {
 		return nil, supply.ErrReadContract
 	}
@@ -110,13 +108,11 @@ func (s *F12AttachmentCOSStore) Delete(ctx context.Context, ref string) error {
 	if s == nil || s.client == nil {
 		return supply.ErrDependencyUnavailable
 	}
-	match := f12AttachmentID.FindStringSubmatch(ref)
-	if len(match) != 2 {
+	if !validF12AttachmentRef(ref) {
 		return supply.ErrNotFound
 	}
-	key := match[1]
-	for _, suffix := range []string{".blob", ".json"} {
-		if _, err := s.client.Object.Delete(ctx, key+suffix, nil); err != nil && !isCOSNotFound(err) {
+	for _, target := range []string{ref, f12ManifestKey(ref)} {
+		if _, err := s.client.Object.Delete(ctx, target, nil); err != nil && !isCOSNotFound(err) {
 			return err
 		}
 	}
@@ -128,11 +124,10 @@ func (s *F12AttachmentCOSStore) Verify(ctx context.Context, ref, subjectType, su
 	if s == nil || s.client == nil {
 		return supply.ErrDependencyUnavailable
 	}
-	match := f12AttachmentID.FindStringSubmatch(ref)
-	if len(match) != 2 {
+	if !validF12AttachmentRef(ref) {
 		return supply.ErrNotFound
 	}
-	raw, err := s.getObject(ctx, match[1]+".json", 4096)
+	raw, err := s.getObject(ctx, f12ManifestKey(ref), 4096)
 	if err != nil {
 		return supply.ErrNotFound
 	}

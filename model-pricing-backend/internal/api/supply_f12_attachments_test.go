@@ -20,7 +20,7 @@ func (f *f12AttachmentHTTPServiceFake) Upload(_ context.Context, meta supply.Wri
 	f.calls++
 	f.actorID, f.command = meta.ActorID, command
 	return &supply.F12AttachmentMetadata{
-		ID: "f12:v1:" + strings.Repeat("a", 32), SubjectType: command.SubjectType, SubjectID: command.SubjectID,
+		ID: "contracts/2026/12/" + strings.Repeat("a", 32) + ".pdf", SubjectType: command.SubjectType, SubjectID: command.SubjectID,
 		Purpose: command.Purpose, Name: command.FileName, ContentType: "application/pdf", UploadedBy: meta.ActorID, Size: len(command.Content),
 	}, nil
 }

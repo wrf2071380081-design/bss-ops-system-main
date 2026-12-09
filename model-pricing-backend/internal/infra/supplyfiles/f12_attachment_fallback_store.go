@@ -9,7 +9,7 @@ import (
 
 // F12AttachmentFallbackStore 让"新写入走对象存储、老文件仍可从本地读"成为可能。
 //
-// 背景（2026-11-26）：切到 COS 时，历史附件还在本地目录里（f12:v1:<key> 引用不变）。
+// 背景（2026-11-26）：切到 COS 时，历史附件还在本地目录里（引用不变，只是换存储后端）。
 // 若直接换实现，老文件会 404。这里 Save/Delete 走主存储，Open/Verify 先主后备，
 // 于是切换可以零停机，迁移可以慢慢做。
 type F12AttachmentFallbackStore struct {

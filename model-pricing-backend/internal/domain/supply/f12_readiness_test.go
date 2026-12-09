@@ -37,7 +37,7 @@ func (f *f12ReadinessEvidenceFixture) ListF12ReadinessEvidence(context.Context, 
 func f12ReadinessFacts(revision uint64) *F12BusinessContext {
 	return &F12BusinessContext{
 		SubjectType: "SUPPLIER", SubjectID: "8", FlowID: "12", ModuleKey: "CONTRACT",
-		FlowRevision: revision,
+		FlowRevision:  revision,
 		RequiredItems: []F12ReadinessRequirement{{Item: F12RequiredContract}, {Item: F12RequiredCredit, Currency: "CNY"}},
 	}
 }
@@ -47,12 +47,12 @@ func TestF12ReadinessReturnsExactCurrentFlowReferences(t *testing.T) {
 	evidence := &f12ReadinessEvidenceFixture{
 		contracts: []*F12ContractRecord{{
 			ID: "21", ContractKey: "31", SubjectType: "SUPPLIER", SubjectID: "8", Status: "PROCESSING",
-			DocumentName: "合同", DocumentNo: "C-1", FileID: "f12:v1:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", HasAttachment: true,
+			DocumentName: "合同", DocumentNo: "C-1", FileID: "contracts/2026/12/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.pdf", HasAttachment: true,
 			SourceFlowID: "12", SourceModuleKey: "CONTRACT", SourceFlowRevision: 2, IsLatest: true, Version: 1,
 		}},
 		credits: []*F12CreditRecord{{
 			ID: "41", SubjectType: "SUPPLIER", SubjectID: "8", Direction: "SUPPLIER_TO_US", Amount: "100.00", Currency: "CNY",
-			DocumentName: "授信", DocumentNo: "L-1", FileID: "f12:v1:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", HasAttachment: true,
+			DocumentName: "授信", DocumentNo: "L-1", FileID: "contracts/2026/12/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb.pdf", HasAttachment: true,
 			SourceFlowID: "12", SourceModuleKey: "CONTRACT", SourceFlowRevision: 2, Version: 1,
 		}},
 	}
