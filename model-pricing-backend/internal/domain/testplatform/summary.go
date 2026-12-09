@@ -62,6 +62,9 @@ func Interpret(category Category, state JobState, reportJSON []byte) Outcome {
 				}
 			}
 		}
+		// 成功率三列（2026-12-09）：平台报告每档都带 ok / errors / requests，
+		// 界面要靠它给"有效成功率 X%，低于要求 Y%"这类结论（回调 summary 里没有）。
+		out.Availability, out.SampleCount, out.FailureCount = stressSuccess(tier, summary, nested, document)
 		out.DataComplete = passed && out.RPS != nil && out.TPS != nil
 	default:
 		out.DataComplete = passed
@@ -335,4 +338,113 @@ func integerValue(value any) (int64, bool) {
 		return parsed, true
 	}
 	return 0, false
+}
+
+// stressSuccess 解析压测的「有效成功率 / 总请求数 / 失败数」。
+//
+// 平台报告（JSON 版，LiteLLM 风格文档）每档都带：
+//
+//	requests  总请求数
+//	ok        成功请求数
+//	errors    失败请求数
+//
+// 所以优先用**计数**算比率（ok/requests），这样和平台页面上的"成功 100 / 失败 0"
+// 完全对得上；只有在计数缺失时才退回平台直接给的百分数（success_rate 等）。
+//
+// 单位换算是最容易错的地方：平台给的是**百分数**（100 表示 100%），
+// 落库的 availability 是 0..1，必须除以 100 —— 存成 13 会被界面算成 1300%。
+//
+// 老报告没有这些列时返回 (nil, nil, nil)，界面显示「—」而不是报错。
+func stressSuccess(tier, summary, nested, document map[string]any) (*string, *int64, *int64) {
+	ok := firstInt(tier, summary, nested, document, "ok", "success", "succeeded", "success_count", "success_requests")
+	// errors 有两种形态：失败数（数字）或失败明细（数组）。真机报告里是数组（[]=没有失败），
+	// 所以先把"数组长度"当失败数，取不到再按数字字段解析。
+	failed := errorItemsCount(tier, summary, nested, document)
+	if failed == nil {
+		failed = firstInt(tier, summary, nested, document, "errors", "failed", "failures", "error_count", "failed_count", "failed_requests")
+	}
+	total := firstInt(tier, summary, nested, document, "requests", "total_requests", "request_count", "total")
+
+	if total == nil && ok != nil && failed != nil {
+		sum := *ok + *failed
+		total = &sum
+	}
+	if total != nil && *total <= 0 {
+		total = nil
+	}
+
+	var availability *string
+	switch {
+	case ok != nil && total != nil && *ok >= 0 && *ok <= *total:
+		// 计数齐全：用计数算，精确到四位小数（与 numeric(6,4) 对齐）。
+		rate := float64(*ok) / float64(*total)
+		formatted := strconv.FormatFloat(rate, 'f', 4, 64)
+		availability = &formatted
+	case ok == nil && failed != nil && total != nil && *failed <= *total:
+		rate := float64(*total-*failed) / float64(*total)
+		formatted := strconv.FormatFloat(rate, 'f', 4, 64)
+		availability = &formatted
+	default:
+		// 没有计数：退回平台给的百分数（严格要求 0..100）。
+		if pct := firstDecimal(tier, summary, nested, document,
+			"success_rate", "success_rate_pct", "success_pct", "success_percent", "成功率"); pct != nil {
+			if value, err := strconv.ParseFloat(*pct, 64); err == nil && value >= 0 && value <= 100 {
+				formatted := strconv.FormatFloat(value/100, 'f', 4, 64)
+				availability = &formatted
+			}
+		}
+	}
+
+	// 失败数优先用算术：总数 - 成功数。平台的 errors 数组有时只装"分类后的错误样本"，
+	// 空数组并不代表没有失败（真机 8.json 就是 ok=13 / requests=100 / errors=[]），
+	// 拿它当 0 会把 error_rate 算成 0。
+	if total != nil && ok != nil && *total >= *ok {
+		diff := *total - *ok
+		failed = &diff
+	}
+	if availability == nil {
+		return nil, nil, nil
+	}
+	return availability, total, failed
+}
+
+// firstInt 返回第一个非负整数候选值（计数类字段用它）。
+func firstInt(sources ...any) *int64 {
+	var objects []map[string]any
+	var keys []string
+	for _, source := range sources {
+		if object, ok := source.(map[string]any); ok {
+			objects = append(objects, object)
+			continue
+		}
+		if key, ok := source.(string); ok {
+			keys = append(keys, key)
+		}
+	}
+	for _, object := range objects {
+		for _, key := range keys {
+			if value, ok := integerValue(lookup(object, key)); ok && value >= 0 {
+				result := value
+				return &result
+			}
+		}
+	}
+	return nil
+}
+
+// errorItemsCount 把 errors 当「失败明细数组」读长度（真机报告的形态）。
+// 不是数组就返回 nil，交给数字字段那条路。
+func errorItemsCount(sources ...map[string]any) *int64 {
+	for _, object := range sources {
+		if object == nil {
+			continue
+		}
+		for _, key := range []string{"errors", "failures", "error_items", "failed_items"} {
+			if items, ok := lookup(object, key).([]any); ok {
+				count := int64(len(items))
+				return &count
+			}
+		}
+	}
+	return nil
 }

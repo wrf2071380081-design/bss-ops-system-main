@@ -265,6 +265,10 @@ func validStressConclusion(stress *supply.StressConclusion, item string) bool {
 	if !strings.EqualFold(item, "stress") || strings.TrimSpace(stress.Message) == "" {
 		return false
 	}
+	// 待确认（判不了）与已判定互斥：不能既 passed 又 pending。
+	if stress.Pending && stress.Passed {
+		return false
+	}
 	if stress.AvailabilityPercent != "" && !reportPercent.MatchString(stress.AvailabilityPercent) {
 		return false
 	}

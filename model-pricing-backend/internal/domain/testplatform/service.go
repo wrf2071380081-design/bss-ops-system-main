@@ -39,9 +39,10 @@ var ErrNotFound = errors.New("test platform: not found")
 // Category 是测试门类。
 //
 // 2026-11-18 对齐测试平台开放接口（v1）：
-//   · comprehensive 是**唯一可创建的准入门类**，勾 L1 即为"连通性/可用性"检查；
-//   · baseline 已被平台下线（创建返回 40001「门类已下线，请改用综合测试」），仅保留用于读历史；
-//   · videoquality 是视频模型的唯一门类（画质 + 连通一起测），且**没有压测**。
+//
+//	· comprehensive 是**唯一可创建的准入门类**，勾 L1 即为"连通性/可用性"检查；
+//	· baseline 已被平台下线（创建返回 40001「门类已下线，请改用综合测试」），仅保留用于读历史；
+//	· videoquality 是视频模型的唯一门类（画质 + 连通一起测），且**没有压测**。
 type Category string
 
 const (
@@ -126,6 +127,16 @@ type Outcome struct {
 	CacheRatioPercent  *string
 	CacheRatioProvided bool
 	Scene              string
+	// Availability 是压测「有效成功率」（0..1，四位小数），来自平台报告的
+	// ok/errors/requests 三列（或平台直接给的百分数除以 100）。
+	//
+	// 为什么必须落库：界面要显示"9.0% 低于要求 99.5%"这种结论，
+	// 而回调 summary 里只有 5 个字段、没有成功率（2026-12-09 实测）。
+	Availability *string
+	// SampleCount 是本轮总请求数（成功 + 失败），对应 test_report.sample_count。
+	SampleCount *int64
+	// FailureCount 是失败请求数，落库成 error_rate = failures / sample。
+	FailureCount *int64
 	// DataComplete 表示"该有的数据都有"，供 Q1 的提交门禁使用。
 	DataComplete bool
 }

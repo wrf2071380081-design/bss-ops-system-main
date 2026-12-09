@@ -298,17 +298,20 @@ WHERE j.id = $1 AND r.id = (SELECT id FROM `+s.table("submission_row")+`
 INSERT INTO `+s.table("test_report")+`(
   test_job_id, resource_id, connection_ms, connection_passed, stress_passed, rps, tps,
   verdict, report_format, report_file, scene, tested_by, tested_at, created_at,
-  cache_hit_tokens, cache_input_tokens, cache_hit_ratio, cache_ratio_available, source)
+  cache_hit_tokens, cache_input_tokens, cache_hit_ratio, cache_ratio_available, source,
+  availability, sample_count, error_rate)
 VALUES ($1,$2,$3::numeric,$4,$5,$6::numeric,$7::numeric,$8,$9,$10,$11,$12,$13,$13,$14,$15,$16::numeric,$17,
         -- 证据来源（任务 19 §2.4）：平台任务里带着"谁发起的"（INTERNAL 内部补测 / SUPPLIER 供应商自测），
         -- 必须落到 test_report.source 上。之前这一列没写，平台跑回来的报告 source 是空串，
         -- 报告页无法区分"真跑"与"模拟"，也就无法证明没拿 SIMULATED 冒充通过。
-        COALESCE(NULLIF((SELECT NULLIF(request_payload->>'source','') FROM `+s.table("test_job")+` WHERE id=$1), ''), 'INTERNAL'))
+        COALESCE(NULLIF((SELECT NULLIF(request_payload->>'source','') FROM `+s.table("test_job")+` WHERE id=$1), ''), 'INTERNAL'),
+        $18::numeric, $19::integer, $20::numeric)
 RETURNING id`,
 			jobID, resourceID, outcomeValue(outcome.ConnectionMS), outcome.ConnectivityPassed, outcome.PressurePassed,
 			outcomeValue(outcome.RPS), outcomeValue(outcome.TPS), done.Verdict, "json", "", outcome.Scene,
 			testedBy, done.FinishedAt.UTC(), outcome.CacheHitTokens, outcome.CacheInputTokens,
-			outcomeValue(outcome.CacheRatioPercent), outcome.CacheRatioProvided).Scan(&reportID)
+			outcomeValue(outcome.CacheRatioPercent), outcome.CacheRatioProvided,
+			outcomeValue(outcome.Availability), intOrNil(outcome.SampleCount), errorRateValue(outcome)).Scan(&reportID)
 		if err != nil {
 			return "", err
 		}
@@ -471,6 +474,30 @@ func outcomeValue(value *string) any {
 		return nil
 	}
 	return *value
+}
+
+// intOrNil 把可选整数转成可入库的值（nil 落 NULL）。
+func intOrNil(value *int64) any {
+	if value == nil {
+		return nil
+	}
+	return *value
+}
+
+// errorRateValue 把「失败数 / 总请求数」算成 0..1 的比率，供 test_report.error_rate 使用。
+// 缺任一字段就落 NULL —— 不要用 0 顶替"没数据"。
+func errorRateValue(outcome tpdomain.Outcome) any {
+	if outcome.SampleCount == nil || outcome.FailureCount == nil || *outcome.SampleCount <= 0 {
+		return nil
+	}
+	failures := *outcome.FailureCount
+	if failures < 0 {
+		return nil
+	}
+	if failures > *outcome.SampleCount {
+		failures = *outcome.SampleCount
+	}
+	return strconv.FormatFloat(float64(failures)/float64(*outcome.SampleCount), 'f', 4, 64)
 }
 
 // parseID 校验并转换正整数标识。

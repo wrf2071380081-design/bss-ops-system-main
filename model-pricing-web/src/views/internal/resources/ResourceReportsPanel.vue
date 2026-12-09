@@ -319,8 +319,10 @@ onBeforeUnmount(() => { active = false; listRequest?.abort(); detailRequest?.abo
         <el-alert v-if="!detail.target_matches" title="本报告尚未确认适用于当前资源目标，不作为当前接入依据。" type="warning" :closable="false" />
         <!-- 压测结论（2026-12-09）：光给 RPS/TPS 看不出"通过没通过"。
              结论来自平台 pressure_passed，message 由后端按统一口径拼好（含指标全名）。 -->
-        <p v-if="detail.stress" class="stress-verdict" :class="detail.stress.passed ? 'is-pass' : 'is-fail'">
-          <strong>{{ detail.stress.passed ? "✅ 压测通过" : "❌ 压测未通过" }}</strong>
+        <!-- 三态：通过 / 未通过 / 待确认。判不了的时候绝不能写「未通过」——
+             平台可能实际 100%，只是没回成功率（资源 #190 实测）。 -->
+        <p v-if="detail.stress" class="stress-verdict" :class="detail.stress.passed ? 'is-pass' : detail.stress.pending ? 'is-pending' : 'is-fail'">
+          <strong>{{ detail.stress.passed ? "✅ 压测通过" : detail.stress.pending ? "⚠️ 压测结果待确认" : "❌ 压测未通过" }}</strong>
           <span v-if="!detail.stress.passed">—— {{ detail.stress.message }}</span>
           <span v-if="!detail.stress.passed" class="stress-next">（接入状态不会推进，需压测通过后才进入「待接入」）</span>
         </p>
@@ -448,6 +450,7 @@ onBeforeUnmount(() => { active = false; listRequest?.abort(); detailRequest?.abo
 .stress-verdict { margin: 8px 0 10px; padding: 8px 12px; border-radius: 6px; font-size: 13px; line-height: 1.6; }
 .stress-verdict.is-pass { background: #f0f9eb; color: #529b2e; }
 .stress-verdict.is-fail { background: #fef0f0; color: #c45656; }
+.stress-verdict.is-pending { background: #fdf6ec; color: #b88230; }
 .stress-next { color: #909399; }
 .is-below { color: #c45656; font-weight: 600; }
 </style>

@@ -21,6 +21,8 @@ export interface ResourceReport {
    */
   stress?: {
     passed: boolean;
+    /** 判不了（平台没回有效成功率）：界面用 ⚠️ 待确认，不要写「未通过」。 */
+    pending?: boolean;
     message: string;
     availability_percent?: string;
     threshold_percent?: string;
@@ -48,6 +50,8 @@ export function validateResourceReport(value: unknown, resourceID: string): Reso
   if (row.stress !== undefined) {
     const stress = row.stress;
     if (!stress || typeof stress !== "object" || typeof stress.passed !== "boolean" || typeof stress.message !== "string" || !stress.message.trim()) invalid();
+    if (stress.pending !== undefined && typeof stress.pending !== "boolean") invalid();
+    if (stress.pending && stress.passed) invalid();
     for (const key of ["availability_percent", "threshold_percent"] as const) {
       const value = stress[key];
       if (value !== undefined && (typeof value !== "string" || !/^(?:0|[1-9][0-9]?)(?:\.[0-9]{1,2})?$|^100(?:\.0{1,2})?$/.test(value))) invalid();
@@ -70,7 +74,7 @@ export function validateResourceReport(value: unknown, resourceID: string): Reso
   // Explicit safe projection. Never forward credentials or provider payloads.
   return { id: row.id, ...(row.test_job_id ? { test_job_id: row.test_job_id } : {}), ...(row.test_report_id ? { test_report_id: row.test_report_id } : {}), resource_id: resourceID, status: row.status, created_at: row.created_at, tested_at: row.tested_at, test_item: row.test_item.trim(), operator_name: row.operator_name.trim(), source: row.source, scene: row.scene.trim(), finished_at: row.finished_at, target_matches: row.target_matches,
     connectivity_passed: row.connectivity_passed, pressure_passed: row.pressure_passed,
-    ...(row.stress ? { stress: { passed: row.stress.passed, message: row.stress.message.trim(), ...(row.stress.availability_percent ? { availability_percent: row.stress.availability_percent } : {}), ...(row.stress.threshold_percent ? { threshold_percent: row.stress.threshold_percent } : {}), ...(row.stress.success_count !== undefined ? { success_count: row.stress.success_count } : {}), ...(row.stress.sample_count !== undefined ? { sample_count: row.stress.sample_count } : {}) } } : {}),
+    ...(row.stress ? { stress: { passed: row.stress.passed, ...(row.stress.pending ? { pending: true } : {}), message: row.stress.message.trim(), ...(row.stress.availability_percent ? { availability_percent: row.stress.availability_percent } : {}), ...(row.stress.threshold_percent ? { threshold_percent: row.stress.threshold_percent } : {}), ...(row.stress.success_count !== undefined ? { success_count: row.stress.success_count } : {}), ...(row.stress.sample_count !== undefined ? { sample_count: row.stress.sample_count } : {}) } } : {}),
     ...(row.data_complete !== undefined ? { data_complete: row.data_complete } : {}),
     metrics: { connection_ms: row.metrics.connection_ms, rps: row.metrics.rps, tps: row.metrics.tps },
     cache_stats: { status: row.cache_stats.status, report_id: row.id, ...(row.cache_stats.status === "PROVIDED" ? { hit_tokens: row.cache_stats.hit_tokens, input_tokens: row.cache_stats.input_tokens, hit_percent: row.cache_stats.hit_percent } : {}), scene: row.cache_stats.scene },

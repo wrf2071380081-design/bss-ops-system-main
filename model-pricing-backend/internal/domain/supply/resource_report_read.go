@@ -41,6 +41,9 @@ type ResourceReportView struct {
 // 只写「9% < 99.5%」等于没说（2026-12-09 用户明确要求）。
 type StressConclusion struct {
 	Passed bool `json:"passed"`
+	// Pending 表示"判不了"：平台没回有效成功率（或与平台判定矛盾），
+	// 这时候界面必须写「⚠️ 待确认」而不是「❌ 未通过」——说未通过是武断的。
+	Pending bool `json:"pending,omitempty"`
 	// Message 形如：「有效成功率 9.0%，低于要求 99.5%（成功 9 / 总计 91）」
 	Message string `json:"message"`
 	// AvailabilityPercent 是有效成功率（百分比，一位小数，如 "9.0"）。

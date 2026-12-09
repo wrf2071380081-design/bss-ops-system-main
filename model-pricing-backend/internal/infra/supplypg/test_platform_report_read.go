@@ -467,7 +467,14 @@ func buildStressConclusion(row reportRow, minSuccessRate float64) *supply.Stress
 	if passed {
 		return conclusion
 	}
+	// 未通过 / 判不了：分三种情况给不同结论（2026-12-09 口径）。
+	// 关键原则：**没有成功率就不要说"未通过"**，只能说"待确认"。
 	switch {
+	case ok && availability >= minSuccessRate:
+		// 平台给了成功率且达到要求，但 pressure_passed=false：两个事实矛盾，交给人工看。
+		conclusion.Pending = true
+		conclusion.Message = fmt.Sprintf("有效成功率 %s%%，但平台判定未通过（阈值 %s%%，建议联系平台核对）",
+			conclusion.AvailabilityPercent, thresholdText)
 	case ok && conclusion.SampleCount != nil:
 		conclusion.Message = fmt.Sprintf("有效成功率 %s%%，低于要求 %s%%（成功 %d / 总计 %d）",
 			conclusion.AvailabilityPercent, thresholdText, *conclusion.SuccessCount, *conclusion.SampleCount)
@@ -475,8 +482,9 @@ func buildStressConclusion(row reportRow, minSuccessRate float64) *supply.Stress
 		conclusion.Message = fmt.Sprintf("有效成功率 %s%%，低于要求 %s%%",
 			conclusion.AvailabilityPercent, thresholdText)
 	default:
-		// 平台没回有效成功率：只能如实说"判定未通过"，不编数字。
-		conclusion.Message = "平台判定压测未通过（未回传有效成功率，无法定位具体差距）"
+		// 平台没回有效成功率：判不了，只能说待确认，并把手头的指标摆出来。
+		conclusion.Pending = true
+		conclusion.Message = "平台未回传有效成功率，无法判断是否达标" + otherMetricsText(row)
 	}
 	return conclusion
 }
@@ -520,4 +528,25 @@ func parseRatio(raw sql.NullString) (float64, bool) {
 		return 0, false
 	}
 	return value, true
+}
+
+// otherMetricsText 在没有成功率时，把还拿得到的指标摆出来，别让结论只剩一句"不知道"。
+//
+// 形如：「（其他指标：RPS 6.72、缓存命中率 99.94%；接入状态不会推进）」
+// 一项都没有时只给后半句。
+func otherMetricsText(row reportRow) string {
+	var parts []string
+	if v := decimalPtr(row.rps); v != nil {
+		parts = append(parts, "RPS "+*v)
+	}
+	if row.ratioAvail.Valid && row.ratioAvail.Bool {
+		if v := decimalPtr(row.ratio); v != nil {
+			parts = append(parts, "缓存命中率 "+*v+"%")
+		}
+	}
+	detail := "；接入状态不会推进"
+	if len(parts) > 0 {
+		detail = "（其他指标：" + strings.Join(parts, "、") + "）" + detail
+	}
+	return detail
 }
