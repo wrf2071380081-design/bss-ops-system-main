@@ -36,7 +36,10 @@ const opsBody = `(i.snapshot || jsonb_build_object('id',i.id::text,'kind',i.kind
  'recovered_at',i.recovered_at,'is_closed',i.kind='CHANNEL_ERROR' AND i.severity='HIGH' AND i.status='RESOLVED' AND i.recovery_status='RECOVERED',
  'observation_count',(SELECT count(*) FROM ops_alert_observation WHERE incident_id=i.id),
  'sms_eligible',i.kind='CHANNEL_ERROR' AND i.severity='HIGH' AND i.status='OPEN' AND i.pending_count>=3,
- 'workflow_revision',i.workflow_revision,'owner_staff_id',i.owner_staff_id::text,'owner_name',coalesce(s.name,'待分派'),
+ 'workflow_revision',i.workflow_revision,'owner_staff_id',i.owner_staff_id::text,
+ 'owner_staff_ids',coalesce(i.snapshot->'owner_staff_ids',CASE WHEN i.owner_staff_id IS NULL THEN '[]'::jsonb ELSE jsonb_build_array(i.owner_staff_id::text) END),
+ 'owners',coalesce(i.snapshot->'owners',CASE WHEN i.owner_staff_id IS NULL THEN '[]'::jsonb ELSE jsonb_build_array(jsonb_build_object('staff_id',i.owner_staff_id::text,'name',s.name)) END),
+ 'owner_name',coalesce(s.name,nullif((SELECT string_agg(value->>'name','、') FROM jsonb_array_elements(coalesce(i.snapshot->'owners','[]'::jsonb))),''),'待分派'),
  'owner_color','#0e7490','timeline','[]'::jsonb,'latest',coalesce(o.payload,'{}'::jsonb) || jsonb_build_object('id',o.id::text,'observed_at',o.observed_at)))::text AS body `
 
 func opsAdvanceClosedWindow(tx *gorm.DB, id int64) error {
@@ -55,13 +58,16 @@ func registerOpsAlertRoutes(group *gin.RouterGroup, store *OpsAlertStore, idem m
 	read.GET("/ops-alerts/:id/observations", store.history)
 	read.GET("/ops-alerts/:id/timeline", store.timeline)
 	read.POST("/ops-alerts/:id/actions", middleware.Idempotency(idem, middleware.ClientKeyBizKey), store.action)
-	read.GET("/ops-owner-bindings", store.bindings)
-	read.GET("/ops-alert-owner-options", store.owners)
-	read.GET("/ops-owner-bindings/template", store.bindingTemplate)
-	read.GET("/ops-owner-bindings/export", store.bindingExport)
-	read.POST("/ops-owner-bindings/import/preview", store.bindingImportPreview)
-	read.POST("/ops-owner-bindings/import/confirm", middleware.Idempotency(idem, middleware.ClientKeyBizKey), store.bindingImportConfirm)
-	read.POST("/ops-owner-bindings", middleware.Idempotency(idem, middleware.ClientKeyBizKey), store.saveBinding)
+	bindings := group.Group("")
+	bindings.Use(requireSupplyInternalStaff)
+	bindings.GET("/ops-owner-bindings", store.bindings)
+	bindings.GET("/ops-alert-owner-options", store.owners)
+	bindings.GET("/ops-owner-bindings/template", store.bindingTemplate)
+	bindings.GET("/ops-owner-bindings/export", store.bindingExport)
+	bindings.POST("/ops-owner-bindings/import/preview", store.bindingImportPreview)
+	bindings.POST("/ops-owner-bindings/import/confirm", middleware.Idempotency(idem, middleware.ClientKeyBizKey), store.bindingImportConfirm)
+	bindings.POST("/ops-owner-bindings", middleware.Idempotency(idem, middleware.ClientKeyBizKey), store.saveBinding)
+	bindings.DELETE("/ops-owner-bindings/:id", middleware.Idempotency(idem, middleware.ClientKeyBizKey), store.deleteBinding)
 	read.POST("/ops-alerts/:id/reassign", middleware.Idempotency(idem, middleware.ClientKeyBizKey), store.reassign)
 }
 func (store *OpsAlertStore) database(c *gin.Context) *gorm.DB {
@@ -476,7 +482,12 @@ func (store *OpsAlertStore) owners(c *gin.Context) {
 		opsError(c, err)
 		return
 	}
-	response.Success(c, gin.H{"list": rows, "customers": customers})
+	platforms, err := opsBindingPlatforms(store.database(c))
+	if err != nil {
+		opsError(c, err)
+		return
+	}
+	response.Success(c, gin.H{"list": rows, "customers": customers, "platforms": platforms})
 }
 func (store *OpsAlertStore) bindings(c *gin.Context) {
 	size, offset, err := opsPaging(c, c.Query("cursor"))
@@ -484,22 +495,12 @@ func (store *OpsAlertStore) bindings(c *gin.Context) {
 		opsError(c, err)
 		return
 	}
-	where := " FROM ops_owner_binding b JOIN internal_staff s ON s.id=b.ops_staff_id LEFT JOIN customer_profile cp ON cp.id=b.customer_profile_id LEFT JOIN legal_subject ls ON ls.id=cp.subject_id WHERE true"
-	args := []any{}
-	if platform := c.Query("platform_id"); platform != "" {
-		where += " AND b.platform_id=?"
-		args = append(args, platform)
-	}
-	uid, err := opsBindingQueryIdentity(c)
+	where, args, err := opsBindingFilter(c)
 	if err != nil {
 		opsError(c, err)
 		return
 	}
-	if uid != "" {
-		where += " AND b.external_user_id=?"
-		args = append(args, uid)
-	}
-	result, err := opsRowsPage(store.database(c), `(to_jsonb(b) || jsonb_build_object('username',`+opsBindingUsernameSQL+`,'id',b.id::text,'ops_staff_id',b.ops_staff_id::text,'customer_profile_id',b.customer_profile_id::text,'owner_name',s.name,'customer_name',coalesce(ls.legal_name,'')))::text AS body `, where, "b.id DESC", args, size, offset)
+	result, err := opsRowsPage(store.database(c), opsBindingBody, where, "b.id DESC", args, size, offset)
 	if err != nil {
 		opsError(c, err)
 		return
@@ -508,12 +509,16 @@ func (store *OpsAlertStore) bindings(c *gin.Context) {
 }
 func (store *OpsAlertStore) saveBinding(c *gin.Context) {
 	var input struct {
+		ID       string  `json:"id"`
 		Platform string  `json:"platform_id"`
 		UID      string  `json:"external_user_id"`
 		Username *string `json:"username"`
 		Staff    string  `json:"ops_staff_id"`
 		Customer *string `json:"customer_profile_id"`
 		Revision int     `json:"expected_revision"`
+		Name     *string `json:"customer_name"`
+		Tag      *string `json:"customer_tag"`
+		Remark   *string `json:"remark"`
 	}
 	if c.ShouldBindJSON(&input) != nil || strings.TrimSpace(input.Platform) == "" || input.Revision < 0 {
 		opsError(c, apperr.ErrInvalidParams)
@@ -552,11 +557,40 @@ func (store *OpsAlertStore) saveBinding(c *gin.Context) {
 				return apperr.ErrInvalidParams
 			}
 		}
-		id, err := opsPersistBinding(tx, input.Platform, uid, staff, customer, input.Revision, middleware.OperatorFrom(c).StaffID)
+		platform, err := opsResolveBindingPlatform(tx, input.Platform)
 		if err != nil {
 			return err
 		}
-		return tx.Raw("SELECT (to_jsonb(b) || jsonb_build_object('username',"+opsBindingUsernameSQL+",'id',id::text,'ops_staff_id',ops_staff_id::text,'customer_profile_id',customer_profile_id::text))::text AS body FROM ops_owner_binding b WHERE id=?", id).Scan(&saved).Error
+		row := opsBindingImportRow{ID: input.ID, Platform: platform, UID: uid, Staff: input.Staff, Customer: input.Customer, Revision: input.Revision, Simple: input.ID != "" || input.Revision == 0 && input.Username != nil}
+		var existing struct{ Name, Tag, Remark string }
+		query := tx.Raw("SELECT customer_name AS name,customer_tag AS tag,remark FROM ops_owner_binding WHERE platform_id=? AND external_user_id=? AND ops_staff_id=?", platform, uid, staff)
+		if input.ID != "" {
+			id, err := opsNumber(input.ID)
+			if err != nil {
+				return err
+			}
+			query = tx.Raw("SELECT customer_name AS name,customer_tag AS tag,remark FROM ops_owner_binding WHERE id=?", id)
+		} else if input.Revision > 0 {
+			query = tx.Raw("SELECT customer_name AS name,customer_tag AS tag,remark FROM ops_owner_binding WHERE platform_id=? AND external_user_id=? AND revision=?", platform, uid, input.Revision)
+		}
+		if err := query.Scan(&existing).Error; err != nil {
+			return err
+		}
+		row.Name, row.CustomerTag, row.Remark = existing.Name, existing.Tag, existing.Remark
+		if input.Name != nil {
+			row.Name = strings.TrimSpace(*input.Name)
+		}
+		if input.Tag != nil {
+			row.CustomerTag = strings.TrimSpace(*input.Tag)
+		}
+		if input.Remark != nil {
+			row.Remark = strings.TrimSpace(*input.Remark)
+		}
+		id, err := opsPersistBindingRecord(tx, row, middleware.OperatorFrom(c).StaffID)
+		if err != nil {
+			return err
+		}
+		return tx.Raw("SELECT "+opsBindingBody+" FROM ops_owner_binding b JOIN internal_staff s ON s.id=b.ops_staff_id LEFT JOIN customer_profile cp ON cp.id=b.customer_profile_id LEFT JOIN legal_subject ls ON ls.id=cp.subject_id WHERE b.id=?", id).Scan(&saved).Error
 	})
 	if err != nil {
 		opsError(c, err)
@@ -589,7 +623,7 @@ func (store *OpsAlertStore) reassign(c *gin.Context) {
 		if err != nil {
 			return "", err
 		}
-		metadata, err := json.Marshal(gin.H{"assignment_status": "MANUAL", "assignment_reason": "员工指定负责人：" + strings.TrimSpace(input.Reason)})
+		metadata, err := json.Marshal(gin.H{"assignment_status": "MANUAL", "assignment_reason": "员工指定负责人：" + strings.TrimSpace(input.Reason), "owners": []gin.H{{"staff_id": opsID(staff), "name": name}}, "owner_staff_ids": []string{opsID(staff)}})
 		if err != nil {
 			return "", err
 		}

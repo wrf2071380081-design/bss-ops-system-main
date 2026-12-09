@@ -41,7 +41,8 @@ try {
     if (route.request().method() === 'POST') {
       const input = route.request().postDataJSON();
       saved.push(input);
-      assert.equal(input.customer_profile_id, '81');
+      assert.equal(input.customer_profile_id, input.id ? '81' : undefined);
+      assert.equal(input.customer_name, '客户甲');
       assert.equal(input.ops_staff_id, '7');
       return fulfill(route, { id: '2', ...input, revision: 1 });
     }
@@ -54,27 +55,21 @@ try {
   const panel = page.getByRole('region', { name: '用户运营归属', exact: true });
   await panel.getByRole('button', { name: '新增归属', exact: true }).waitFor();
   await panel.getByRole('button', { name: '导入 Excel', exact: true }).waitFor();
-  await panel.getByLabel('运营负责人', { exact: true }).locator('option').nth(1).waitFor({ state: 'attached' });
-  await panel.getByLabel('平台标识', { exact: true }).fill('platform');
-  await panel.getByLabel('平台用户名', { exact: true }).fill(' CaiH_ShuJiao ');
-  await panel.getByLabel('运营负责人', { exact: true }).selectOption('7');
-  await panel.getByRole('combobox', { name: 'BSS 客户（可选）' }).click();
-  await page.getByRole('option', { name: '客户甲（81）', exact: true }).click();
-  const usernameSaved = page.waitForResponse(response => response.request().method() === 'POST' && new URL(response.url()).pathname.endsWith('/ops-owner-bindings'));
+  const editor = page.getByRole('form', { name: '归属编辑', exact: true });
+  assert.equal(await editor.isVisible(), false);
   await panel.getByRole('button', { name: '新增归属', exact: true }).click();
+  await editor.getByLabel('负责运营', { exact: true }).locator('option').nth(1).waitFor({ state: 'attached' });
+  await editor.getByRole('combobox', { name: '归属平台', exact: true }).fill('platform');
+  await page.getByRole('option', { name: 'platform', exact: true }).click();
+  await editor.getByLabel('告警受影响用户名', { exact: true }).fill(' CaiH_ShuJiao ');
+  await editor.getByLabel('负责运营', { exact: true }).selectOption('7');
+  await editor.getByLabel('客户名称', { exact: true }).fill('客户甲');
+  const usernameSaved = page.waitForResponse(response => response.request().method() === 'POST' && new URL(response.url()).pathname.endsWith('/ops-owner-bindings'));
+  await editor.getByRole('button', { name: '新增归属', exact: true }).click();
   assert.equal((await usernameSaved).status(), 200);
   assert.equal(saved[0].username, 'CaiH_ShuJiao');
   assert.equal(saved[0].external_user_id, undefined);
-  await panel.getByLabel('标识类型', { exact: true }).selectOption('uid');
-  await panel.getByLabel('平台标识', { exact: true }).fill('platform');
-  await panel.getByLabel('平台 UID', { exact: true }).fill('000123');
-  await panel.getByLabel('运营负责人', { exact: true }).selectOption('7');
-  await panel.getByRole('combobox', { name: 'BSS 客户（可选）' }).click();
-  await page.getByRole('option', { name: '客户甲（81）', exact: true }).click();
-  const uidSaved = page.waitForResponse(response => response.request().method() === 'POST' && new URL(response.url()).pathname.endsWith('/ops-owner-bindings'));
-  await panel.getByRole('button', { name: '新增归属', exact: true }).click();
-  assert.equal((await uidSaved).status(), 200);
-  assert.equal(saved[1].external_user_id, '000123');
+  await editor.waitFor({ state: 'hidden' });
   const downloading = page.waitForEvent('download');
   await panel.getByRole('button', { name: '下载 Excel 模板', exact: true }).click();
   assert.equal((await downloading).suggestedFilename(), '用户运营归属模板.xlsx');
@@ -93,7 +88,16 @@ try {
   await preview.getByText('导入完成', { exact: true }).waitFor();
   assert.equal(confirmed, 1);
   await panel.locator('.owner-table:not(.preview-table) td').getByText('000123（旧 UID）', { exact: true }).waitFor();
-  await panel.getByText('客户甲（81）', { exact: true }).waitFor();
+  await panel.locator('.owner-table:not(.preview-table)').getByText('客户甲', { exact: true }).waitFor();
+  await panel.getByRole('button', { name: '编辑', exact: true }).click();
+  await editor.getByLabel('备注', { exact: true }).fill('保留旧 UID');
+  const uidSaved = page.waitForResponse(response => response.request().method() === 'POST' && new URL(response.url()).pathname.endsWith('/ops-owner-bindings'));
+  await editor.getByRole('button', { name: '保存修改', exact: true }).click();
+  assert.equal((await uidSaved).status(), 200);
+  assert.equal(saved[1].external_user_id, '000123');
+  assert.equal(saved[1].id, '1');
+  assert.equal(saved[1].expected_revision, 1);
+  await editor.waitFor({ state: 'hidden' });
   for (const role of ['LEADER', 'OPS_ADMIN', 'STAFF', 'AUDIT_READONLY', 'PLATFORM_ADMIN']) {
     await page.evaluate(role => {
       const session = document.querySelector('#app').__vue_app__.config.globalProperties.$pinia._s.get('session');
@@ -101,10 +105,11 @@ try {
     }, role);
     assert.equal(await panel.getByRole('button', { name: '新增归属', exact: true }).isVisible(), true);
     assert.equal(await panel.getByRole('button', { name: '编辑', exact: true }).isVisible(), true);
+    assert.equal(await panel.getByRole('button', { name: '删除', exact: true }).isVisible(), true);
     assert.equal(await panel.getByRole('button', { name: '导入 Excel', exact: true }).isVisible(), true);
   }
   assert.deepEqual(errors, []);
-  console.log('PASS owners: all employee roles can create, edit and import; role changes preserve access; Excel validation and text UID preserved');
+  console.log('PASS owners: board tool entry; all employee roles retain CRUD/import controls; Excel validation, free-text customer and legacy UID edits preserved');
 } finally {
   if (browser) await browser.close();
   await server.close();

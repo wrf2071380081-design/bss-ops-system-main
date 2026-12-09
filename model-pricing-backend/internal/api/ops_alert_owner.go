@@ -2,6 +2,8 @@ package api
 
 import (
 	"encoding/json"
+	"fmt"
+	"sort"
 	"strings"
 	"unicode"
 
@@ -79,11 +81,16 @@ func opsMatchOwner(tx *gorm.DB, id int64, input opsWindowInput, created bool) er
 	var current struct {
 		Owner  *int64
 		Reason string
+		Owners string
 	}
-	if err := tx.Raw("SELECT owner_staff_id AS owner,coalesce(snapshot->>'assignment_reason','') AS reason FROM ops_alert_incident WHERE id=?", id).Scan(&current).Error; err != nil {
+	if err := tx.Raw("SELECT owner_staff_id AS owner,coalesce(snapshot->>'assignment_reason','') AS reason,coalesce(snapshot->'owners','[]'::jsonb)::text AS owners FROM ops_alert_incident WHERE id=?", id).Scan(&current).Error; err != nil {
 		return err
 	}
-	if current.Owner != nil {
+	var assigned []json.RawMessage
+	if err := json.Unmarshal([]byte(current.Owners), &assigned); err != nil {
+		return err
+	}
+	if current.Owner != nil || len(assigned) > 0 {
 		return nil
 	}
 	uids := make([]string, 0, len(input.Users))
@@ -91,46 +98,70 @@ func opsMatchOwner(tx *gorm.DB, id int64, input opsWindowInput, created bool) er
 		uids = append(uids, user.ID)
 	}
 	links := []opsOwnerLink{}
-	if err := tx.Raw(`SELECT b.external_user_id AS uid,b.customer_profile_id::text AS customer,coalesce(ls.legal_name,'') AS name,b.ops_staff_id AS staff,s.name AS owner,s.status
+	if err := tx.Raw(`SELECT b.external_user_id AS uid,b.customer_profile_id::text AS customer,`+opsBindingCustomerNameSQL+` AS name,b.ops_staff_id AS staff,s.name AS owner,s.status
 		FROM ops_owner_binding b JOIN internal_staff s ON s.id=b.ops_staff_id
 		LEFT JOIN customer_profile cp ON cp.id=b.customer_profile_id LEFT JOIN legal_subject ls ON ls.id=cp.subject_id
-		WHERE b.platform_id=? AND b.external_user_id IN ? ORDER BY b.external_user_id`, input.PlatformID, uids).Scan(&links).Error; err != nil {
+		WHERE b.platform_id=? AND b.external_user_id IN ? ORDER BY b.external_user_id,b.ops_staff_id`, input.PlatformID, uids).Scan(&links).Error; err != nil {
 		return err
 	}
 	reason, status := "全部受影响用户对应同一有效运营，自动分派", "AUTO_ASSIGNED"
 	var owner *int64
-	if len(links) != len(uids) || len(links) == 0 {
-		reason = "部分平台用户尚未登记运营归属，请补充归属"
-	} else {
-		owner = links[0].Staff
-		for _, link := range links {
-			if link.Status != "ACTIVE" {
-				reason = "归属运营已停用，请调整归属"
-				owner = nil
-				break
-			}
-			if owner == nil || link.Staff == nil || *owner != *link.Staff {
-				reason = "受影响用户分属不同运营，请指定唯一负责人"
-				owner = nil
-				break
-			}
+	type matchedOwner struct {
+		StaffID string `json:"staff_id"`
+		Name    string `json:"name"`
+	}
+	matched := map[int64]string{}
+	covered := map[string]bool{}
+	bound := map[string]bool{}
+	for _, link := range links {
+		bound[link.UID] = true
+		if link.Status == "ACTIVE" && link.Staff != nil {
+			covered[link.UID] = true
+			matched[*link.Staff] = link.Owner
 		}
 	}
-	if owner == nil {
+	for _, uid := range uids {
+		if !covered[uid] {
+			status = "UNASSIGNED"
+			reason = "部分平台用户尚未登记运营归属，请补充归属"
+			if bound[uid] {
+				reason = "归属运营已停用，请调整归属"
+			}
+			break
+		}
+	}
+	owners := []matchedOwner{}
+	staffIDs := []string{}
+	if status == "AUTO_ASSIGNED" && len(matched) > 0 {
+		ids := make([]int64, 0, len(matched))
+		for staff := range matched {
+			ids = append(ids, staff)
+		}
+		sort.Slice(ids, func(first, second int) bool { return ids[first] < ids[second] })
+		for _, staff := range ids {
+			owners = append(owners, matchedOwner{StaffID: opsID(staff), Name: matched[staff]})
+			staffIDs = append(staffIDs, opsID(staff))
+		}
+		if len(ids) == 1 {
+			owner = &ids[0]
+		} else {
+			reason = fmt.Sprintf("受影响用户已匹配%d名有效运营，自动关联", len(ids))
+		}
+	} else {
 		status = "UNASSIGNED"
 	}
-	metadata, err := json.Marshal(map[string]any{"assignment_status": status, "assignment_reason": reason, "customer_links": links})
+	metadata, err := json.Marshal(map[string]any{"assignment_status": status, "assignment_reason": reason, "customer_links": links, "owners": owners, "owner_staff_ids": staffIDs})
 	if err != nil {
 		return err
 	}
 	increment := 0
-	if !created && owner != nil {
+	if !created && len(owners) > 0 {
 		increment = 1
 	}
 	if err := tx.Exec("UPDATE ops_alert_incident SET owner_staff_id=?,snapshot=snapshot||?::jsonb,workflow_revision=workflow_revision+? WHERE id=? AND owner_staff_id IS NULL", owner, string(metadata), increment, id).Error; err != nil {
 		return err
 	}
-	if created || current.Reason != reason || owner != nil {
+	if created || current.Reason != reason || len(owners) > 0 {
 		return tx.Exec("INSERT INTO ops_alert_timeline(incident_id,actor_name,action) VALUES (?,'BSS 系统',?)", id, "运营归属匹配："+reason).Error
 	}
 	return nil

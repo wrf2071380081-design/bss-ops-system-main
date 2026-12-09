@@ -145,8 +145,8 @@ func TestOpsAlertPostgres(t *testing.T) {
 	}
 	allowed = false
 	status, _ = call("GET", "/ops-owner-bindings", "", "")
-	if status != 403 {
-		t.Fatalf("bindings still require board permission: %d", status)
+	if status != 200 {
+		t.Fatalf("all internal staff may maintain bindings without board permission: %d", status)
 	}
 	status, _ = call("GET", "/ops-alerts/1", "", "")
 	if status != 403 {

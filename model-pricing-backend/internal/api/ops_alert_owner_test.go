@@ -52,7 +52,10 @@ func TestOpsOwnerAutomaticAssignmentPostgres(t *testing.T) {
 	input.Users = []opsWindowUser{{ID: "001", Name: "甲"}, {ID: "002", Name: "乙"}}
 	bind := func(uid string, owner int64) {
 		t.Helper()
-		if err := database.Exec(`INSERT INTO ops_owner_binding(platform_id,external_user_id,ops_staff_id,updated_by) VALUES ('platform',?,?,?) ON CONFLICT(platform_id,external_user_id) DO UPDATE SET ops_staff_id=excluded.ops_staff_id`, uid, owner, staff[0]).Error; err != nil {
+		if err := database.Exec("DELETE FROM ops_owner_binding WHERE platform_id='platform' AND external_user_id=?", uid).Error; err != nil {
+			t.Fatal(err)
+		}
+		if err := database.Exec(`INSERT INTO ops_owner_binding(platform_id,external_user_id,ops_staff_id,updated_by) VALUES ('platform',?,?,?)`, uid, owner, staff[0]).Error; err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -92,19 +95,27 @@ func TestOpsOwnerAutomaticAssignmentPostgres(t *testing.T) {
 	input.EventID = "mixed-owners"
 	mixed := send()
 	if owner(mixed) != "" {
-		t.Fatal("different operators must remain unassigned")
+		t.Fatal("multiple operators must not arbitrarily select a single owner")
 	}
 	bind("002", staff[0])
+	input.Users = append(input.Users, opsWindowUser{ID: "003", Name: "丙"})
+	input.ChannelID = "late-binding"
+	input.EventID = "waiting-for-binding"
+	late := send()
+	if owner(late) != "" {
+		t.Fatal("a missing user binding must remain unassigned")
+	}
+	bind("003", staff[0])
 	input.EventID = "owner-filled"
 	input.WindowEnd = input.WindowEnd.Add(3 * time.Minute)
 	input.WindowStart = input.WindowEnd.Add(-3 * time.Minute)
 	input.ObservedAt = input.WindowEnd
-	if send() != mixed || owner(mixed) != strconv.FormatInt(staff[0], 10) {
+	if send() != late || owner(late) != strconv.FormatInt(staff[0], 10) {
 		t.Fatal("unassigned incidents should match again on a new effective window")
 	}
 	input.ChannelID = "missing-binding"
 	input.EventID = "missing-owner"
-	input.Users = append(input.Users, opsWindowUser{ID: "003", Name: "丙"})
+	input.Users = append(input.Users, opsWindowUser{ID: "004", Name: "丁"})
 	if owner(send()) != "" {
 		t.Fatal("missing user bindings must not be randomly assigned")
 	}
@@ -114,7 +125,7 @@ func TestOpsOwnerAutomaticAssignmentPostgres(t *testing.T) {
 	if json.Unmarshal([]byte(snapshot), &metadata) != nil || metadata["assignment_status"] != "AUTO_ASSIGNED" {
 		t.Fatal("assignment metadata must survive later window updates", snapshot)
 	}
-	bind("003", staff[0])
+	bind("004", staff[0])
 	if err := database.Exec("UPDATE internal_staff SET status='INACTIVE' WHERE id=?", staff[0]).Error; err != nil {
 		t.Fatal(err)
 	}
@@ -173,6 +184,12 @@ func TestOpsOwnerExcelPostgres(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer book.Close()
+	for index, value := range []string{"平台标识", "平台UID", "运营员工ID", "运营姓名（核对）", "BSS客户ID（可选）", "客户名称（核对）", "版本号", "平台用户名"} {
+		cell, _ := excelize.CoordinatesToCellName(index+1, 1)
+		if err := book.SetCellStr(opsBindingSheet, cell, value); err != nil {
+			t.Fatal(err)
+		}
+	}
 	values := []string{"platform", "00012345678901234567890", staff.ID, staff.Name, customers[0].ID, customers[0].Name, "0"}
 	for index, value := range values {
 		cell, _ := excelize.CoordinatesToCellName(index+1, 2)
@@ -301,14 +318,18 @@ func TestOpsOwnerExcelPostgres(t *testing.T) {
 			portal, operator = "CUSTOMER", "CUSTOMER"
 		}
 		status, _ = call("confirm", map[string]any{"rows": []opsBindingImportRow{fresh}})
-		if status != 403 {
-			t.Fatal("board permission and internal staff identity are still required", status)
+		want := 200
+		if outside {
+			want = 403
+		}
+		if status != want {
+			t.Fatal("all internal employees may maintain ownership without board permission; external identities may not", status)
 		}
 		for _, path := range []string{"ops-owner-bindings", "ops-alert-owner-options", "ops-owner-bindings/template", "ops-owner-bindings/export"} {
 			response := httptest.NewRecorder()
 			router.ServeHTTP(response, httptest.NewRequest("GET", "/api/internal/"+path, nil))
-			if response.Code != 403 {
-				t.Fatal("maintenance cannot bypass board permission or internal identity", path, response.Code)
+			if response.Code != want {
+				t.Fatal("maintenance must check internal identity rather than role or board permission", path, response.Code)
 			}
 		}
 	}

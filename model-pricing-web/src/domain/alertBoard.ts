@@ -25,6 +25,8 @@ export interface BoardAlert {
   uid: string | null;
   owner_name: string;
   owner_staff_id?: string | null;
+  owner_staff_ids?: string[];
+  owners?: { staff_id: string; name: string }[];
   assignment_status?: 'AUTO_ASSIGNED' | 'UNASSIGNED' | 'MANUAL';
   assignment_reason?: string;
   customer_links?: { external_user_id: string; customer_profile_id: string | null; customer_name: string; owner_name: string }[];
@@ -49,8 +51,23 @@ export interface BoardAlert {
   timeline: { id?: string; at: string; actor: string; action: string }[];
   timeline_next_cursor?: string | null;
   timeline_total?: number;
+  timeline_refresh_cursor?: string;
 }
 export interface AlertPage<T> { total: number; items: T[]; next_cursor: string | null }
+export function mergeAlertTimeline(...pages: BoardAlert['timeline'][]): BoardAlert['timeline'] {
+  const records = new Map<string, BoardAlert['timeline'][number]>();
+  const withoutID: BoardAlert['timeline'] = [];
+  for (const item of pages.flat()) {
+    if (item.id) records.set(item.id, item);
+    else withoutID.push(item);
+  }
+  return [...records.values(), ...withoutID].sort((left, right) => {
+    if (left.id && right.id && /^\d+$/.test(left.id) && /^\d+$/.test(right.id)) {
+      return BigInt(left.id) < BigInt(right.id) ? -1 : BigInt(left.id) > BigInt(right.id) ? 1 : 0;
+    }
+    return Date.parse(left.at) - Date.parse(right.at);
+  });
+}
 export interface BoardQuery {
   kind: AlertKind; platform: string; severity: string; status: string; q: string;
   sort: string; ascending: boolean; pinned_cursor: string; other_cursor: string; resolved_cursor: string; size: number;

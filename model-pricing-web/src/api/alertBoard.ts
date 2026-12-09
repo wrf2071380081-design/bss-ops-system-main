@@ -1,12 +1,14 @@
 import { apiFileRequest, apiRequest } from './http';
 import type { AlertPage, AlertWindow, BoardAlert, BoardQuery, BoardResult } from '../domain/alertBoard';
+import { mergeAlertTimeline } from '../domain/alertBoard';
 
 export const alertBoardApi = {
   receipts: (params: { source_id: string; source_event_id: string; incident_id: string; outcome: string; cursor: string; size: number }) => apiRequest<AlertPage<AlertReceipt>>({ url: '/internal/ops-alert-receipts', params }),
-  owners: () => apiRequest<{ list: { staff_id: string; name: string }[]; customers?: { customer_profile_id: string; name: string }[] }>({ url: '/internal/ops-alert-owner-options' }),
-  bindings: (params: { platform_id: string; external_user_id?: string; username?: string; cursor: string; size: number }) => apiRequest<AlertPage<OwnerBinding>>({ url: '/internal/ops-owner-bindings', params }),
+  owners: () => apiRequest<{ list: { staff_id: string; name: string }[]; customers?: { customer_profile_id: string; name: string }[]; platforms?: { platform_id: string; platform_name: string }[] }>({ url: '/internal/ops-alert-owner-options' }),
+  bindings: (params: OwnerBindingFilters & { cursor: string; size: number }) => apiRequest<AlertPage<OwnerBinding>>({ url: '/internal/ops-owner-bindings', params }),
   saveBinding: (data: OwnerBindingInput) => apiRequest<OwnerBinding>({ url: '/internal/ops-owner-bindings', method: 'POST', data, idempotency: { scope: 'ops-owner-binding', payload: data } }),
-  bindingWorkbook: (exporting: boolean, params: { platform_id: string; external_user_id?: string; username?: string }) => apiFileRequest({ url: `/internal/ops-owner-bindings/${exporting ? 'export' : 'template'}`, params: exporting ? params : undefined }),
+  deleteBinding: (id: string) => apiRequest<{ id: string; deleted: true }>({ url: `/internal/ops-owner-bindings/${encodeURIComponent(id)}`, method: 'DELETE', idempotency: { scope: `ops-owner-binding:${id}:delete`, payload: { id } } }),
+  bindingWorkbook: (exporting: boolean, params: OwnerBindingFilters) => apiFileRequest({ url: `/internal/ops-owner-bindings/${exporting ? 'export' : 'template'}`, params: exporting ? params : undefined }),
   previewBindings: (file: File) => {
     const data = new FormData();
     data.append('file', file);
@@ -27,9 +29,24 @@ export const alertBoardApi = {
       apiRequest<BoardAlert>({ url: path }),
       apiRequest<AlertPage<BoardAlert['timeline'][number]>>({ url: `${path}/timeline`, params: { size: 50 } }),
     ]);
-    return { ...row, timeline: timeline.items, timeline_next_cursor: timeline.next_cursor, timeline_total: timeline.total };
+    return { ...row, timeline: timeline.items, timeline_next_cursor: timeline.next_cursor, timeline_total: timeline.total, timeline_refresh_cursor: String(timeline.total) };
   },
   timeline: (id: string, cursor: string) => apiRequest<AlertPage<BoardAlert['timeline'][number]>>({ url: `/internal/ops-alerts/${encodeURIComponent(id)}/timeline`, params: { cursor, size: 50 } }),
+  refreshDetail: async (previous: BoardAlert): Promise<BoardAlert> => {
+    let offset = Number(previous.timeline_refresh_cursor ?? previous.timeline_total ?? previous.timeline.length);
+    const [row, firstPage] = await Promise.all([
+      apiRequest<BoardAlert>({ url: `/internal/ops-alerts/${encodeURIComponent(previous.id)}` }),
+      alertBoardApi.timeline(previous.id, String(offset)),
+    ]);
+    let page = firstPage;
+    let timeline = mergeAlertTimeline(previous.timeline, page.items);
+    while (page.next_cursor) {
+      offset = Number(page.next_cursor);
+      page = await alertBoardApi.timeline(previous.id, page.next_cursor);
+      timeline = mergeAlertTimeline(timeline, page.items);
+    }
+    return { ...row, timeline, timeline_total: page.total, timeline_next_cursor: previous.timeline_next_cursor, timeline_refresh_cursor: String(offset + page.items.length) };
+  },
   history: (id: string, anchor: string, cursor = '') => apiRequest<AlertPage<AlertWindow>>({
     url: `/internal/ops-alerts/${encodeURIComponent(id)}/observations`,
     params: { latest_observation_id: anchor, cursor, size: 5 },
@@ -40,8 +57,9 @@ export const alertBoardApi = {
       idempotency: { scope: `ops-alert:${row.id}:${action}`, payload: data } });
   },
 };
-export interface OwnerBindingInput { platform_id: string; external_user_id?: string; username?: string; ops_staff_id: string; customer_profile_id: string | null; expected_revision: number }
+export interface OwnerBindingFilters { platform_id?: string; external_user_id?: string; username?: string; customer_name?: string; ops_staff_id?: string; customer_tag?: string; q?: string }
+export interface OwnerBindingInput { id?: string; platform_id: string; external_user_id?: string; username?: string; ops_staff_id: string; customer_name?: string; customer_tag?: string; remark?: string; customer_profile_id?: string | null; expected_revision?: number }
 export interface AlertReceipt { source_id: string; source_event_id: string; received_at: string; outcome: string; incident_id: string | null; observation_id: string | null }
-export interface OwnerBinding { id: string; platform_id: string; external_user_id: string; username?: string | null; ops_staff_id: string; customer_profile_id: string | null; revision: number; owner_name?: string; customer_name?: string }
+export interface OwnerBinding { id: string; platform_id: string; external_user_id: string; username?: string | null; ops_staff_id: string; customer_profile_id: string | null; revision: number; owner_name?: string; customer_name?: string; customer_tag?: string; remark?: string }
 export interface BindingImportRow extends OwnerBindingInput { row_no: number; owner_name: string; customer_name: string; action: 'CREATE' | 'UPDATE' | 'UNCHANGED' | ''; errors: string[] }
 export interface BindingPreview { rows: BindingImportRow[]; total: number; valid_count: number; error_count: number; create_count: number; update_count: number; unchanged_count: number; applied: boolean }
