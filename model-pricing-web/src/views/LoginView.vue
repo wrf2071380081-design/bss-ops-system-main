@@ -396,7 +396,6 @@ async function submitSupplierRegister() {
                        两个都是选填，只有国内主体填了才做 18 位校验。 -->
                   <label for="reg-credit">{{ creditCodeLabel }}</label>
                   <el-input id="reg-credit" v-model="creditCode" :placeholder="creditCodePlaceholder" :disabled="busy" />
-                  <p v-if="subjectAttribute === 'DOMESTIC'" class="login-hint">18 位数字或大写字母（不含 I O S V Z）；测试期不校验唯一性。</p>
                 </div>
                 <div>
                   <label for="reg-contact">对接负责人</label>

@@ -222,7 +222,12 @@ type otpRecord struct {
 	Tries int    `json:"tries"`
 }
 
-func otpCodeKey(scene, mobile string) string { return "otp:code:" + scene + ":" + mobile }
+// otpCodeKey 只按手机号存，不区分 scene。
+//
+// 原因（2026-12-09 实测）：原来按 scene 隔离，导致"在注册页拿的码，切到登录页
+// 用不了"——前端文案明确写着"用于登录或注册同一个手机号"，用户也会这样理解。
+// 验证码的语义是"证明你是这个手机号的机主"，与随后做登录还是注册无关。
+func otpCodeKey(_ string, mobile string) string { return "otp:code:" + mobile }
 func otpCooldownKey(mobile string) string    { return "otp:cd:" + mobile }
 
 // randomDigits 生成 n 位数字验证码（crypto/rand，左补零）。
