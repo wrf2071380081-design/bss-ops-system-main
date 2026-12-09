@@ -11,16 +11,16 @@ const platforms = ref<{ platform_id: string; platform_name: string }[]>([]);
 const importPreview = ref<BindingPreview>();
 const upload = ref<HTMLInputElement>();
 const rows = ref<AlertPage<OwnerBinding>>();
-const blankForm = () => ({ customer_name: '', username: '', platform_id: '', ops_staff_id: '', customer_tag: '', remark: '', reason: '' });
+const blankForm = () => ({ customer_name: '', username: '', platform_id: '', ops_staff_id: '', owner_phone: '', wecom_account: '', customer_tag: '', remark: '', reason: '' });
 const form = reactive(blankForm());
 const filters = reactive({ customer_name: '', username: '', platform_id: '', ops_staff_id: '', customer_tag: '', q: '' });
-const usernameOf = (row: { username?: string | null; external_user_id?: string }) => row.username || (row.external_user_id?.startsWith('username:') ? row.external_user_id.slice(9) : '');
-const identityLabel = (row: { username?: string | null; external_user_id?: string }) => usernameOf(row) || row.external_user_id || '';
+const usernameOf = (row: { username?: string | null; external_user_id?: string | null }) => row.username || (row.external_user_id?.startsWith('username:') ? row.external_user_id.slice(9) : '');
+const identityLabel = (row: { username?: string | null; external_user_id?: string | null }) => usernameOf(row) || row.external_user_id || '';
 const editing = ref<OwnerBinding>();
 const editorOpen = ref(false);
 const formError = ref('');
 const filterParams = () => Object.fromEntries(Object.entries(filters).map(([key, value]) => [key, value.trim()]).filter(([, value]) => value !== ''));
-const platformLabel = (id: string) => platforms.value.find(platform => platform.platform_id === id)?.platform_name || id;
+const platformLabel = (id?: string) => platforms.value.find(platform => platform.platform_id === id)?.platform_name || id;
 const busy = ref(false);
 const error = ref('');
 const cursors = ref(['']);
@@ -37,7 +37,7 @@ async function load() {
 function search() { cursors.value = ['']; void load(); }
 function page(next: boolean) { if (next && rows.value?.next_cursor) cursors.value.push(rows.value.next_cursor); else if (!next && cursors.value.length > 1) cursors.value.pop(); void load(); }
 function edit(row: OwnerBinding) {
-  Object.assign(form, blankForm(), { platform_id: row.platform_id, username: usernameOf(row), ops_staff_id: row.ops_staff_id, customer_name: row.customer_name || '', customer_tag: row.customer_tag || '', remark: row.remark || '' });
+  Object.assign(form, blankForm(), { platform_id: row.platform_id || '', username: usernameOf(row), ops_staff_id: row.ops_staff_id || '', owner_phone: row.owner_phone || '', wecom_account: row.wecom_account || '', customer_name: row.customer_name || '', customer_tag: row.customer_tag || '', remark: row.remark || '' });
   editing.value = row;
   formError.value = '';
   editorOpen.value = true;
@@ -54,12 +54,10 @@ async function save() {
     } else {
       const username = form.username.trim();
       const legacyUID = editing.value && !usernameOf(editing.value) ? editing.value.external_user_id : '';
-      if (!username && !legacyUID) throw new Error('请填写告警受影响用户名（区分大小写）');
-      if (!form.platform_id.trim() || !form.ops_staff_id) throw new Error('请选择归属平台和负责运营');
       await alertBoardApi.saveBinding({
-        platform_id: form.platform_id.trim(), ...(username ? { username } : { external_user_id: legacyUID }),
-        ops_staff_id: form.ops_staff_id, customer_name: form.customer_name.trim(), customer_tag: form.customer_tag.trim(), remark: form.remark.trim(),
-        ...(editing.value ? { id: editing.value.id, expected_revision: editing.value.revision, customer_profile_id: editing.value.customer_profile_id } : {}),
+        platform_id: form.platform_id.trim(), ...(legacyUID && !username ? { external_user_id: legacyUID } : { username }),
+        ops_staff_id: form.ops_staff_id, owner_phone: form.owner_phone.trim(), wecom_account: form.wecom_account.trim(), customer_name: form.customer_name.trim(), customer_tag: form.customer_tag.trim(), remark: form.remark.trim(),
+        ...(editing.value ? { id: editing.value.id, expected_revision: editing.value.revision, ownership_customer_id: editing.value.ownership_customer_id } : {}),
       });
       if (!disposed) { editorOpen.value = false; search(); }
     }
@@ -127,23 +125,23 @@ onBeforeUnmount(() => { disposed = true; });
 <template>
   <section class="owner-panel" :aria-label="row ? '变更负责人' : '用户运营归属'">
     <div class="owner-heading">
-      <div><h3>{{ row ? '变更负责人' : '用户运营归属' }}</h3><p v-if="!row">维护平台用户与负责运营的对应关系，同一用户可关联多名运营。</p></div>
+      <div><h3>{{ row ? '变更负责人' : '用户运营归属' }}</h3><p v-if="!row">按归属平台和用户名称匹配客户，再继承该客户的全部责任人；客户级归属和联系方式在同一客户的所有账号间共享。</p></div>
       <button v-if="!row" class="primary-button" :disabled="busy" @click="createBinding">新增归属</button>
     </div>
     <div v-if="!row" class="filter-heading"><h4>筛选条件</h4><span>仅查询下方记录，不会新增或修改归属</span></div>
     <form v-if="!row" class="owner-filters" aria-label="归属筛选" @submit.prevent="search">
+      <label>用户名称<input v-model="filters.username" :disabled="busy" /></label>
       <label>客户名称<input v-model="filters.customer_name" :disabled="busy" /></label>
-      <label>告警受影响用户名<input v-model="filters.username" :disabled="busy" /></label>
       <label>归属平台<el-select v-model="filters.platform_id" aria-label="归属平台" filterable allow-create default-first-option clearable :disabled="busy" style="width:100%"><el-option v-for="platform in platforms" :key="platform.platform_id" :value="platform.platform_id" :label="platform.platform_name || platform.platform_id" /></el-select></label>
-      <label>负责运营<select v-model="filters.ops_staff_id" aria-label="负责运营" :disabled="busy"><option value="">全部员工</option><option v-for="owner in owners" :key="owner.staff_id" :value="owner.staff_id">{{ owner.name }}</option></select></label>
+      <label>责任人<select v-model="filters.ops_staff_id" aria-label="责任人" :disabled="busy"><option value="">全部员工</option><option v-for="owner in owners" :key="owner.staff_id" :value="owner.staff_id">{{ owner.name }}</option></select></label>
       <label>客户标签<input v-model="filters.customer_tag" :disabled="busy" /></label>
       <label>关键词<input v-model="filters.q" :disabled="busy" /></label>
       <div class="filter-actions"><button type="button" :disabled="busy" @click="Object.assign(filters, { customer_name: '', username: '', platform_id: '', ops_staff_id: '', customer_tag: '', q: '' }); search()">重置筛选</button><button type="submit" class="query-button" :disabled="busy">查询归属</button></div>
     </form>
     <form v-if="row" class="owner-inline-editor" aria-label="归属编辑" @submit.prevent="save">
-      <label>负责运营<select v-model="form.ops_staff_id" aria-label="负责运营" required :disabled="busy"><option value="">请选择员工</option><option v-for="owner in owners" :key="owner.staff_id" :value="owner.staff_id">{{ owner.name }}</option></select></label>
+      <label>责任人<select v-model="form.ops_staff_id" aria-label="责任人" required :disabled="busy"><option value="">请选择员工</option><option v-for="owner in owners" :key="owner.staff_id" :value="owner.staff_id">{{ owner.name }}</option></select></label>
       <label>变更原因<input v-model="form.reason" required :disabled="busy" /></label>
-      <button type="submit" :disabled="busy || !owners.length">{{ busy ? '保存中…' : '保存负责人' }}</button>
+      <button type="submit" :disabled="busy">{{ busy ? '保存中…' : '保存负责人' }}</button>
       <p v-if="formError" role="alert">{{ formError }}</p>
     </form>
     <p v-if="error" role="alert">{{ error }}</p>
@@ -154,29 +152,31 @@ onBeforeUnmount(() => { disposed = true; });
         <h4>{{ importPreview.applied ? '导入完成' : '导入预览（尚未保存）' }}</h4>
         <p>共 {{ importPreview.total }} 条：新增 {{ importPreview.create_count }} 条，更新 {{ importPreview.update_count }} 条，无变化 {{ importPreview.unchanged_count }} 条，错误 {{ importPreview.error_count }} 条。</p>
         <p v-if="importPreview.error_count" role="alert">存在错误，未保存任何记录。请修正 Excel 后重新导入。</p>
-        <div class="owner-table preview-table"><table><thead><tr><th>Excel 行</th><th>客户名称</th><th>告警受影响用户名</th><th>归属平台</th><th>负责运营</th><th>客户标签</th><th>备注</th><th>校验结果</th></tr></thead><tbody><tr v-for="item in importPreview.rows" :key="item.row_no"><td>{{ item.row_no }}</td><td>{{ item.customer_name }}</td><td>{{ identityLabel(item) }}<small v-if="!usernameOf(item)">（旧 UID）</small></td><td>{{ platformLabel(item.platform_id) }}</td><td>{{ item.owner_name }}</td><td>{{ item.customer_tag }}</td><td>{{ item.remark }}</td><td :class="{invalid:item.errors.length}">{{ item.errors.length ? item.errors.join('；') : item.action === 'CREATE' ? '新增' : item.action === 'UPDATE' ? '更新' : '无变化' }}</td></tr></tbody></table></div>
+        <div class="owner-table preview-table"><table><thead><tr><th>用户名称</th><th>客户名称</th><th>归属平台</th><th>责任人</th><th>责任人电话</th><th>企业微信账号</th><th>客户标签</th><th>备注</th><th>Excel 行</th><th>校验结果</th></tr></thead><tbody><tr v-for="item in importPreview.rows" :key="item.row_no"><td>{{ identityLabel(item) }}<small v-if="!usernameOf(item) && item.external_user_id">（旧 UID）</small></td><td>{{ item.customer_name }}</td><td>{{ platformLabel(item.platform_id) }}</td><td>{{ item.owner_name }}</td><td>{{ item.owner_phone }}</td><td>{{ item.wecom_account }}</td><td>{{ item.customer_tag }}</td><td>{{ item.remark }}</td><td>{{ item.row_no }}</td><td :class="{invalid:item.errors.length}">{{ item.errors.length ? item.errors.join('；') : item.action === 'CREATE' ? '新增' : item.action === 'UPDATE' ? '更新' : '无变化' }}</td></tr></tbody></table></div>
         <div class="excel-tools"><button v-if="!importPreview.applied" :disabled="busy || importPreview.error_count > 0 || !importPreview.total" @click="confirmImport">确认导入</button><button :disabled="busy" @click="importPreview = undefined">关闭预览</button></div>
       </section>
     </template>
     <template v-if="!row && rows">
-      <div class="owner-table"><table><thead><tr><th>客户名称</th><th>告警受影响用户名</th><th>归属平台</th><th>负责运营</th><th>客户标签</th><th>备注</th><th>操作</th></tr></thead><tbody><tr v-for="binding in rows.items" :key="binding.id"><td>{{ binding.customer_name }}</td><td>{{ identityLabel(binding) }}<small v-if="!usernameOf(binding)">（旧 UID）</small></td><td>{{ platformLabel(binding.platform_id) }}</td><td>{{ binding.owner_name }}</td><td>{{ binding.customer_tag }}</td><td>{{ binding.remark }}</td><td><button :disabled="busy" @click="edit(binding)">编辑</button><button :disabled="busy" @click="remove(binding)">删除</button></td></tr></tbody></table></div>
+      <div class="owner-table"><table><thead><tr><th>用户名称</th><th>客户名称</th><th>归属平台</th><th>责任人</th><th>责任人电话</th><th>企业微信账号</th><th>客户标签</th><th>备注</th><th>操作</th></tr></thead><tbody><tr v-for="binding in rows.items" :key="binding.id"><td>{{ identityLabel(binding) }}<small v-if="!usernameOf(binding) && binding.external_user_id">（旧 UID）</small></td><td>{{ binding.customer_name }}</td><td>{{ platformLabel(binding.platform_id) }}</td><td>{{ binding.owner_name }}<small v-if="binding.customer_responsibles?.length" class="shared-contact">客户全部责任人：{{ binding.customer_responsibles.map(person => person.name).join('、') }}</small></td><td>{{ binding.owner_phone }}<small v-if="binding.customer_responsibles?.length" class="shared-contact">客户共享：{{ binding.customer_responsibles.map(person => `${person.name}：${person.phone || '未填写'}`).join('、') }}</small></td><td>{{ binding.wecom_account }}<small v-if="binding.customer_responsibles?.length" class="shared-contact">客户共享：{{ binding.customer_responsibles.map(person => `${person.name}：${person.wecom_account || '未填写'}`).join('、') }}</small></td><td>{{ binding.customer_tag }}</td><td>{{ binding.remark }}</td><td><button :disabled="busy" @click="edit(binding)">编辑</button><button :disabled="busy" @click="remove(binding)">删除</button></td></tr></tbody></table></div>
       <p v-if="!rows.items.length">暂无归属记录</p>
       <div class="owner-pages">共 {{ rows.total }} 条 <button :disabled="busy || cursors.length === 1" @click="page(false)">上一页</button><button :disabled="busy || !rows.next_cursor" @click="page(true)">下一页</button></div>
     </template>
     <el-dialog v-if="!row" v-model="editorOpen" :title="editing ? '编辑归属' : '新增归属'" width="min(640px, calc(100vw - 32px))" append-to-body destroy-on-close :close-on-click-modal="false" :close-on-press-escape="!busy" :show-close="!busy" @closed="!editorOpen && reset()">
       <form class="owner-editor" aria-label="归属编辑" @submit.prevent="save">
-        <p class="editor-hint">告警受影响用户名、归属平台和负责运营为必填项，保存后更新归属列表。</p>
-        <p v-if="editing && !usernameOf(editing)" class="editor-legacy-note">旧 UID：{{ editing.external_user_id }}。留空用户名保留旧匹配，填写后改用用户名匹配。</p>
+        <p class="editor-hint">可先保存已有信息，补齐用户、平台、客户及客户责任人后参与匹配。客户责任人和联系方式共享，账号行无需重复选择责任人。</p>
+        <p v-if="editing && !usernameOf(editing) && editing.external_user_id" class="editor-legacy-note">旧 UID：{{ editing.external_user_id }}。留空用户名保留旧匹配，填写后改用用户名匹配。</p>
         <div class="owner-edit-grid">
+          <label>用户名称<input v-model="form.username" :disabled="busy" placeholder="与告警中的用户名一致，区分大小写（选填）" /></label>
           <label>客户名称<input v-model="form.customer_name" :disabled="busy" placeholder="选填" /></label>
-          <label>告警受影响用户名<input v-model="form.username" :required="!editing || !!usernameOf(editing)" :disabled="busy" placeholder="与告警中的用户名一致" /></label>
           <label>归属平台<el-select v-model="form.platform_id" aria-label="归属平台" filterable allow-create default-first-option clearable :disabled="busy" style="width:100%"><el-option v-for="platform in platforms" :key="platform.platform_id" :value="platform.platform_id" :label="platform.platform_name || platform.platform_id" /></el-select></label>
-          <label>负责运营<select v-model="form.ops_staff_id" aria-label="负责运营" required :disabled="busy"><option value="">请选择员工</option><option v-for="owner in owners" :key="owner.staff_id" :value="owner.staff_id">{{ owner.name }}</option></select></label>
+          <label>责任人<select v-model="form.ops_staff_id" aria-label="责任人" :disabled="busy"><option value="">请选择员工</option><option v-for="owner in owners" :key="owner.staff_id" :value="owner.staff_id">{{ owner.name }}</option></select></label>
+          <label>责任人电话<input v-model="form.owner_phone" :disabled="busy" placeholder="选填" /></label>
+          <label>企业微信账号<input v-model="form.wecom_account" :disabled="busy" placeholder="选填，客户共享的联系账号" /></label>
           <label>客户标签<input v-model="form.customer_tag" :disabled="busy" placeholder="例如：正式用户、测试阶段" /></label>
           <label>备注<textarea v-model="form.remark" :disabled="busy" rows="2" placeholder="选填" /></label>
         </div>
         <p v-if="formError" role="alert">{{ formError }}</p>
-        <div class="editor-actions"><button type="button" :disabled="busy" @click="editorOpen = false">取消</button><button type="submit" class="primary-button" :disabled="busy || !owners.length">{{ busy ? '保存中…' : editing ? '保存修改' : '新增归属' }}</button></div>
+        <div class="editor-actions"><button type="button" :disabled="busy" @click="editorOpen = false">取消</button><button type="submit" class="primary-button" :disabled="busy">{{ busy ? '保存中…' : editing ? '保存修改' : '新增归属' }}</button></div>
       </form>
     </el-dialog>
   </section>
@@ -192,6 +192,7 @@ label{display:flex;flex-direction:column;gap:6px;min-width:0;color:var(--app-tex
 .primary-button{background:#3344aa;border-color:#3344aa;color:#fff;font-weight:600;padding:9px 16px}.query-button{border-color:#3344aa;color:#3344aa;background:#fff}.primary-button:hover:not(:disabled){background:#293b96}
 .records-toolbar{display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:12px;margin-top:20px}.records-toolbar h4 span{font-size:11px;color:var(--app-text-muted,#667085);font-weight:400;margin-left:8px}.excel-tools{display:flex;align-items:center;flex-wrap:wrap;gap:8px}.import-hint{font-size:11px;margin:7px 0 0}
 .import-preview{background:#f8fafc;border:1px solid #e7ecf2;border-radius:8px;padding:12px;margin-top:12px}.preview-table{max-height:300px}.invalid{color:#b42318}.owner-table{overflow:auto}table{width:100%;text-align:left;border-collapse:collapse;margin-top:12px}td,th{padding:11px 10px;border-bottom:1px solid var(--app-border,#e7ecf2)}th{background:var(--app-surface-muted,#f8fafc);font-weight:600}td:last-child{white-space:nowrap}td:last-child button+button{margin-left:6px}.owner-pages{display:flex;gap:8px;align-items:center;justify-content:flex-end;margin-top:14px}[role=alert]{color:#b42318}
+.shared-contact{display:block;margin-top:4px;color:var(--app-text-muted,#667085);line-height:1.6}
 .owner-editor{font-size:13px;color:var(--app-text-primary,#344054)}.editor-hint{font-size:12px;margin:0 0 18px}.editor-legacy-note{font-size:12px;background:#fffaeb;padding:10px;border-radius:6px}.owner-edit-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:18px 16px;align-items:start}.owner-edit-grid label{font-size:13px}.editor-actions{display:flex;justify-content:flex-end;gap:10px;border-top:1px solid var(--app-border,#e7ecf2);padding-top:16px;margin-top:22px}.editor-actions button{min-width:80px}.owner-inline-editor{display:flex;flex-wrap:wrap;gap:12px;align-items:end}
 @media(max-width:1100px){.owner-filters{grid-template-columns:repeat(3,minmax(0,1fr))}}@media(max-width:640px){.owner-panel{padding:14px}.owner-filters{grid-template-columns:repeat(2,minmax(0,1fr))}.owner-heading{gap:12px;align-items:flex-start}.owner-heading p{max-width:260px}.records-toolbar{align-items:flex-start}}@media(max-width:420px){.owner-filters,.owner-edit-grid{grid-template-columns:minmax(0,1fr)}.owner-heading{flex-wrap:wrap}}
 </style>

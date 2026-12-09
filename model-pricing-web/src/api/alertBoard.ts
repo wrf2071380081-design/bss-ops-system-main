@@ -58,8 +58,9 @@ export const alertBoardApi = {
   },
 };
 export interface OwnerBindingFilters { platform_id?: string; external_user_id?: string; username?: string; customer_name?: string; ops_staff_id?: string; customer_tag?: string; q?: string }
-export interface OwnerBindingInput { id?: string; platform_id: string; external_user_id?: string; username?: string; ops_staff_id: string; customer_name?: string; customer_tag?: string; remark?: string; customer_profile_id?: string | null; expected_revision?: number }
+export interface OwnerBindingInput { id?: string; platform_id?: string; external_user_id?: string | null; username?: string | null; ops_staff_id?: string | null; customer_name?: string; owner_name?: string; owner_phone?: string; wecom_account?: string; ownership_customer_id?: string; customer_tag?: string; remark?: string; customer_profile_id?: string | null; expected_revision?: number }
 export interface AlertReceipt { source_id: string; source_event_id: string; received_at: string; outcome: string; incident_id: string | null; observation_id: string | null }
-export interface OwnerBinding { id: string; platform_id: string; external_user_id: string; username?: string | null; ops_staff_id: string; customer_profile_id: string | null; revision: number; owner_name?: string; customer_name?: string; customer_tag?: string; remark?: string }
+export interface CustomerResponsible { staff_id: string; name: string; phone?: string; wecom_account?: string }
+export interface OwnerBinding extends OwnerBindingInput { id: string; revision: number; customer_responsibles?: CustomerResponsible[] }
 export interface BindingImportRow extends OwnerBindingInput { row_no: number; owner_name: string; customer_name: string; action: 'CREATE' | 'UPDATE' | 'UNCHANGED' | ''; errors: string[] }
 export interface BindingPreview { rows: BindingImportRow[]; total: number; valid_count: number; error_count: number; create_count: number; update_count: number; unchanged_count: number; applied: boolean }

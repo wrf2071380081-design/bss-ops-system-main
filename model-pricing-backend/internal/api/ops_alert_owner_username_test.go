@@ -99,7 +99,13 @@ func TestOpsOwnerUsernameAPIPostgres(t *testing.T) {
 			t.Fatal("invalid username query accepted", response.Body.String())
 		}
 	}
-	for _, username := range []any{"", " ", "a\nb", 123} {
+	for _, username := range []any{"", " "} {
+		response := call("POST", "/bindings", map[string]any{"platform_id": "platform", "username": username, "ops_staff_id": fmt.Sprint(staff)})
+		if response.Code != 200 {
+			t.Fatal("blank optional username must save without inventing an identity", response.Body.String())
+		}
+	}
+	for _, username := range []any{"a\nb", 123} {
 		response := call("POST", "/bindings", map[string]any{"platform_id": "platform", "username": username, "ops_staff_id": fmt.Sprint(staff)})
 		if response.Code != 400 {
 			t.Fatal("invalid username accepted", response.Body.String())
@@ -111,9 +117,9 @@ func TestOpsOwnerUsernameAPIPostgres(t *testing.T) {
 		t.Fatal("export failed", err, response.Body.String())
 	}
 	defer book.Close()
-	header, _ := book.GetCellValue(opsBindingSheet, "B1")
-	username, _ := book.GetCellValue(opsBindingSheet, "B2")
-	if header != "告警受影响用户名" || username != "CaiH_ShuJiao" {
+	header, _ := book.GetCellValue(opsBindingSheet, "A1")
+	username, _ := book.GetCellValue(opsBindingSheet, "A2")
+	if header != "用户名称" || username != "CaiH_ShuJiao" {
 		t.Fatal("simple Excel must show the affected username without an internal namespace", header, username)
 	}
 	rows, err := opsParseBindingWorkbook(response.Body.Bytes())
@@ -158,8 +164,14 @@ func TestOpsOwnerUsernameWorkbook(t *testing.T) {
 		}
 		buffer, _ = book.WriteToBuffer()
 		rows, err = opsParseBindingWorkbook(buffer.Bytes())
-		if err != nil || len(rows) != 1 || len(rows[0].Errors) == 0 {
-			t.Fatal("missing/invalid identity must be rejected", rows, err)
+		if err != nil || len(rows) != 1 {
+			t.Fatal("partial workbook rows must parse", rows, err)
+		}
+		if strings.TrimSpace(value) == "" && (len(rows[0].Errors) != 0 || rows[0].UID != "") {
+			t.Fatal("blank username must remain an incomplete record", rows)
+		}
+		if strings.TrimSpace(value) != "" && len(rows[0].Errors) == 0 {
+			t.Fatal("control characters must not form a matching identity", rows)
 		}
 	}
 	if err := book.SetCellInt(opsBindingSheet, "H2", 123); err != nil {

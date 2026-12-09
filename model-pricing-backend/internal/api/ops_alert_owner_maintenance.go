@@ -12,7 +12,7 @@ import (
 )
 
 const opsBindingCustomerNameSQL = "b.customer_name"
-const opsBindingBody = `(to_jsonb(b) || jsonb_build_object('username',` + opsBindingUsernameSQL + `,'id',b.id::text,'ops_staff_id',b.ops_staff_id::text,'customer_profile_id',b.customer_profile_id::text,'owner_name',s.name,'customer_name',` + opsBindingCustomerNameSQL + `))::text AS body `
+const opsBindingBody = `(to_jsonb(b) || jsonb_build_object('username',` + opsBindingUsernameSQL + `,'id',b.id::text,'ops_staff_id',b.ops_staff_id::text,'customer_profile_id',b.customer_profile_id::text,'ownership_customer_id',b.ownership_customer_id::text,'owner_name',coalesce(s.name,''),'customer_responsibles',` + opsCustomerResponsiblesSQL + `,'customer_name',` + opsBindingCustomerNameSQL + `))::text AS body `
 
 type opsBindingPlatform struct {
 	ID   string `json:"platform_id"`
@@ -57,7 +57,7 @@ func opsResolveBindingPlatform(database *gorm.DB, value string) (string, error) 
 }
 
 func opsBindingFilter(c *gin.Context) (string, []any, error) {
-	where := " FROM ops_owner_binding b JOIN internal_staff s ON s.id=b.ops_staff_id LEFT JOIN customer_profile cp ON cp.id=b.customer_profile_id LEFT JOIN legal_subject ls ON ls.id=cp.subject_id WHERE true"
+	where := " FROM ops_owner_binding b LEFT JOIN internal_staff s ON s.id=b.ops_staff_id LEFT JOIN customer_profile cp ON cp.id=b.customer_profile_id LEFT JOIN legal_subject ls ON ls.id=cp.subject_id WHERE true"
 	args := []any{}
 	if platform := strings.TrimSpace(c.Query("platform_id")); platform != "" {
 		where += " AND b.platform_id=?"
@@ -76,8 +76,8 @@ func opsBindingFilter(c *gin.Context) (string, []any, error) {
 		if err != nil {
 			return "", nil, err
 		}
-		where += " AND b.ops_staff_id=?"
-		args = append(args, id)
+		where += " AND (b.ops_staff_id=? OR EXISTS(SELECT 1 FROM ops_owner_customer_responsible cr WHERE cr.customer_id=b.ownership_customer_id AND cr.staff_id=?))"
+		args = append(args, id, id)
 	}
 	for _, filter := range []struct{ Query, SQL string }{{"customer_name", opsBindingCustomerNameSQL}, {"customer_tag", "b.customer_tag"}} {
 		if value := strings.TrimSpace(c.Query(filter.Query)); value != "" {
@@ -86,7 +86,7 @@ func opsBindingFilter(c *gin.Context) (string, []any, error) {
 		}
 	}
 	if value := strings.TrimSpace(c.Query("q")); value != "" {
-		where += " AND concat_ws(' ',b.platform_id,b.external_user_id,s.name," + opsBindingCustomerNameSQL + ",b.customer_tag,b.remark) ILIKE ?"
+		where += " AND concat_ws(' ',b.platform_id,b.external_user_id,s.name," + opsBindingCustomerNameSQL + ",b.owner_phone,b.wecom_account,b.customer_tag,b.remark) ILIKE ?"
 		args = append(args, "%"+value+"%")
 	}
 	return where, args, nil
@@ -98,7 +98,15 @@ func (store *OpsAlertStore) deleteBinding(c *gin.Context) {
 		opsError(c, err)
 		return
 	}
-	if err := store.database(c).Exec("DELETE FROM ops_owner_binding WHERE id=?", id).Error; err != nil {
+	if err := store.database(c).Transaction(func(tx *gorm.DB) error {
+		if err := opsOwnershipLock(tx); err != nil {
+			return err
+		}
+		if err := tx.Exec("DELETE FROM ops_owner_binding WHERE id=?", id).Error; err != nil {
+			return err
+		}
+		return opsPruneCustomerResponsibles(tx)
+	}); err != nil {
 		opsError(c, err)
 		return
 	}

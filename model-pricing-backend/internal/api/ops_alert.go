@@ -509,30 +509,37 @@ func (store *OpsAlertStore) bindings(c *gin.Context) {
 }
 func (store *OpsAlertStore) saveBinding(c *gin.Context) {
 	var input struct {
-		ID       string  `json:"id"`
-		Platform string  `json:"platform_id"`
-		UID      string  `json:"external_user_id"`
-		Username *string `json:"username"`
-		Staff    string  `json:"ops_staff_id"`
-		Customer *string `json:"customer_profile_id"`
-		Revision int     `json:"expected_revision"`
-		Name     *string `json:"customer_name"`
-		Tag      *string `json:"customer_tag"`
-		Remark   *string `json:"remark"`
+		ID                  string  `json:"id"`
+		Platform            string  `json:"platform_id"`
+		UID                 string  `json:"external_user_id"`
+		Username            *string `json:"username"`
+		Staff               string  `json:"ops_staff_id"`
+		Customer            *string `json:"customer_profile_id"`
+		Revision            int     `json:"expected_revision"`
+		Name                *string `json:"customer_name"`
+		Tag                 *string `json:"customer_tag"`
+		Remark              *string `json:"remark"`
+		OwnershipCustomerID string  `json:"ownership_customer_id"`
+		Phone               *string `json:"owner_phone"`
+		Wecom               *string `json:"wecom_account"`
 	}
-	if c.ShouldBindJSON(&input) != nil || strings.TrimSpace(input.Platform) == "" || input.Revision < 0 {
+	if c.ShouldBindJSON(&input) != nil || input.Revision < 0 {
 		opsError(c, apperr.ErrInvalidParams)
 		return
 	}
-	uid, err := opsBindingIdentity(input.UID, input.Username)
+	uid, err := opsOptionalBindingIdentity(input.UID, input.Username)
 	if err != nil {
 		opsError(c, err)
 		return
 	}
-	staff, err := opsNumber(input.Staff)
-	if err != nil {
-		opsError(c, err)
-		return
+	var staff any
+	if input.Staff != "" {
+		value, numberErr := opsNumber(input.Staff)
+		if numberErr != nil {
+			opsError(c, numberErr)
+			return
+		}
+		staff = value
 	}
 	var customer any
 	if input.Customer != nil && *input.Customer != "" {
@@ -545,8 +552,10 @@ func (store *OpsAlertStore) saveBinding(c *gin.Context) {
 	}
 	var saved opsJSONRow
 	err = store.database(c).Transaction(func(tx *gorm.DB) error {
-		if _, err := opsActor(tx, staff); err != nil {
-			return err
+		if staff != nil {
+			if _, err := opsActor(tx, staff.(int64)); err != nil {
+				return err
+			}
 		}
 		if customer != nil {
 			var count int64
@@ -557,26 +566,34 @@ func (store *OpsAlertStore) saveBinding(c *gin.Context) {
 				return apperr.ErrInvalidParams
 			}
 		}
-		platform, err := opsResolveBindingPlatform(tx, input.Platform)
-		if err != nil {
-			return err
+		platform := strings.TrimSpace(input.Platform)
+		if platform != "" {
+			var err error
+			platform, err = opsResolveBindingPlatform(tx, platform)
+			if err != nil {
+				return err
+			}
 		}
-		row := opsBindingImportRow{ID: input.ID, Platform: platform, UID: uid, Staff: input.Staff, Customer: input.Customer, Revision: input.Revision, Simple: input.ID != "" || input.Revision == 0 && input.Username != nil}
-		var existing struct{ Name, Tag, Remark string }
-		query := tx.Raw("SELECT customer_name AS name,customer_tag AS tag,remark FROM ops_owner_binding WHERE platform_id=? AND external_user_id=? AND ops_staff_id=?", platform, uid, staff)
+		row := opsBindingImportRow{ID: input.ID, Platform: platform, UID: uid, Staff: input.Staff, Customer: input.Customer, Revision: input.Revision, Simple: input.ID != "" || input.Revision == 0, OwnershipCustomerID: input.OwnershipCustomerID}
+		var existing struct{ Name, Tag, Remark, Phone, Wecom string }
+		query := tx.Raw("SELECT customer_name AS name,customer_tag AS tag,remark,owner_phone AS phone,wecom_account AS wecom FROM ops_owner_binding WHERE platform_id=? AND external_user_id=? AND ops_staff_id IS NOT DISTINCT FROM ?::bigint AND customer_name=?", platform, uid, staff, input.Name)
+		if (platform == "" || uid == "") && (input.Name == nil || strings.TrimSpace(*input.Name) == "" || staff == nil) {
+			query = tx.Raw("SELECT customer_name AS name,customer_tag AS tag,remark,owner_phone AS phone,wecom_account AS wecom FROM ops_owner_binding WHERE false")
+		}
 		if input.ID != "" {
 			id, err := opsNumber(input.ID)
 			if err != nil {
 				return err
 			}
-			query = tx.Raw("SELECT customer_name AS name,customer_tag AS tag,remark FROM ops_owner_binding WHERE id=?", id)
+			query = tx.Raw("SELECT customer_name AS name,customer_tag AS tag,remark,owner_phone AS phone,wecom_account AS wecom FROM ops_owner_binding WHERE id=?", id)
 		} else if input.Revision > 0 {
-			query = tx.Raw("SELECT customer_name AS name,customer_tag AS tag,remark FROM ops_owner_binding WHERE platform_id=? AND external_user_id=? AND revision=?", platform, uid, input.Revision)
+			query = tx.Raw("SELECT customer_name AS name,customer_tag AS tag,remark,owner_phone AS phone,wecom_account AS wecom FROM ops_owner_binding WHERE platform_id=? AND external_user_id=? AND revision=?", platform, uid, input.Revision)
 		}
 		if err := query.Scan(&existing).Error; err != nil {
 			return err
 		}
 		row.Name, row.CustomerTag, row.Remark = existing.Name, existing.Tag, existing.Remark
+		row.Phone, row.Wecom = existing.Phone, existing.Wecom
 		if input.Name != nil {
 			row.Name = strings.TrimSpace(*input.Name)
 		}
@@ -586,11 +603,17 @@ func (store *OpsAlertStore) saveBinding(c *gin.Context) {
 		if input.Remark != nil {
 			row.Remark = strings.TrimSpace(*input.Remark)
 		}
+		if input.Phone != nil {
+			row.Phone = strings.TrimSpace(*input.Phone)
+		}
+		if input.Wecom != nil {
+			row.Wecom = strings.TrimSpace(*input.Wecom)
+		}
 		id, err := opsPersistBindingRecord(tx, row, middleware.OperatorFrom(c).StaffID)
 		if err != nil {
 			return err
 		}
-		return tx.Raw("SELECT "+opsBindingBody+" FROM ops_owner_binding b JOIN internal_staff s ON s.id=b.ops_staff_id LEFT JOIN customer_profile cp ON cp.id=b.customer_profile_id LEFT JOIN legal_subject ls ON ls.id=cp.subject_id WHERE b.id=?", id).Scan(&saved).Error
+		return tx.Raw("SELECT "+opsBindingBody+" FROM ops_owner_binding b LEFT JOIN internal_staff s ON s.id=b.ops_staff_id LEFT JOIN customer_profile cp ON cp.id=b.customer_profile_id LEFT JOIN legal_subject ls ON ls.id=cp.subject_id WHERE b.id=?", id).Scan(&saved).Error
 	})
 	if err != nil {
 		opsError(c, err)

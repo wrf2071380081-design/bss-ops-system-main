@@ -66,12 +66,15 @@ func opsCustomerOptions(database *gorm.DB) ([]opsCustomerOption, error) {
 }
 
 type opsOwnerLink struct {
-	UID      string  `json:"external_user_id"`
-	Customer *string `json:"customer_profile_id"`
-	Name     string  `json:"customer_name"`
-	Staff    *int64  `json:"-"`
-	Owner    string  `json:"owner_name"`
-	Status   string  `json:"-"`
+	UID                 string  `json:"external_user_id"`
+	Customer            *string `json:"customer_profile_id"`
+	Name                string  `json:"customer_name"`
+	Staff               *int64  `json:"-"`
+	Owner               string  `json:"owner_name"`
+	Status              string  `json:"-"`
+	Phone               string  `json:"owner_phone"`
+	Wecom               string  `json:"wecom_account"`
+	OwnershipCustomerID *string `json:"ownership_customer_id"`
 }
 
 func opsMatchOwner(tx *gorm.DB, id int64, input opsWindowInput, created bool) error {
@@ -98,19 +101,25 @@ func opsMatchOwner(tx *gorm.DB, id int64, input opsWindowInput, created bool) er
 		uids = append(uids, user.ID)
 	}
 	links := []opsOwnerLink{}
-	if err := tx.Raw(`SELECT b.external_user_id AS uid,b.customer_profile_id::text AS customer,`+opsBindingCustomerNameSQL+` AS name,b.ops_staff_id AS staff,s.name AS owner,s.status
-		FROM ops_owner_binding b JOIN internal_staff s ON s.id=b.ops_staff_id
-		LEFT JOIN customer_profile cp ON cp.id=b.customer_profile_id LEFT JOIN legal_subject ls ON ls.id=cp.subject_id
-		WHERE b.platform_id=? AND b.external_user_id IN ? ORDER BY b.external_user_id,b.ops_staff_id`, input.PlatformID, uids).Scan(&links).Error; err != nil {
+	if err := tx.Raw(`SELECT DISTINCT b.external_user_id AS uid,b.customer_profile_id::text AS customer,b.customer_name AS name,
+ coalesce(r.staff_id,CASE WHEN NOT b.customer_based THEN b.ops_staff_id END) AS staff,s.name AS owner,s.status,
+ coalesce(r.phone,b.owner_phone) AS phone,coalesce(r.wecom_account,b.wecom_account) AS wecom,b.ownership_customer_id::text AS ownership_customer_id
+ FROM ops_owner_binding b
+ LEFT JOIN ops_owner_customer_responsible r ON r.customer_id=b.ownership_customer_id
+ LEFT JOIN internal_staff s ON s.id=coalesce(r.staff_id,CASE WHEN NOT b.customer_based THEN b.ops_staff_id END)
+ WHERE b.platform_id=? AND b.external_user_id IN ? ORDER BY uid,staff`, input.PlatformID, uids).Scan(&links).Error; err != nil {
 		return err
 	}
-	reason, status := "全部受影响用户对应同一有效运营，自动分派", "AUTO_ASSIGNED"
+	reason, status := "受影响用户已通过客户归属匹配责任人，自动关联", "AUTO_ASSIGNED"
 	var owner *int64
 	type matchedOwner struct {
 		StaffID string `json:"staff_id"`
 		Name    string `json:"name"`
+		Phone   string `json:"phone"`
+		Wecom   string `json:"wecom_account"`
 	}
 	matched := map[int64]string{}
+	contacts := map[int64]opsOwnerLink{}
 	covered := map[string]bool{}
 	bound := map[string]bool{}
 	for _, link := range links {
@@ -118,14 +127,15 @@ func opsMatchOwner(tx *gorm.DB, id int64, input opsWindowInput, created bool) er
 		if link.Status == "ACTIVE" && link.Staff != nil {
 			covered[link.UID] = true
 			matched[*link.Staff] = link.Owner
+			contacts[*link.Staff] = link
 		}
 	}
 	for _, uid := range uids {
 		if !covered[uid] {
 			status = "UNASSIGNED"
-			reason = "部分平台用户尚未登记运营归属，请补充归属"
+			reason = "部分用户尚未关联客户或客户责任人，请补充归属"
 			if bound[uid] {
-				reason = "归属运营已停用，请调整归属"
+				reason = "客户尚无有效责任人，请调整归属"
 			}
 			break
 		}
@@ -139,13 +149,13 @@ func opsMatchOwner(tx *gorm.DB, id int64, input opsWindowInput, created bool) er
 		}
 		sort.Slice(ids, func(first, second int) bool { return ids[first] < ids[second] })
 		for _, staff := range ids {
-			owners = append(owners, matchedOwner{StaffID: opsID(staff), Name: matched[staff]})
+			owners = append(owners, matchedOwner{StaffID: opsID(staff), Name: matched[staff], Phone: contacts[staff].Phone, Wecom: contacts[staff].Wecom})
 			staffIDs = append(staffIDs, opsID(staff))
 		}
 		if len(ids) == 1 {
 			owner = &ids[0]
 		} else {
-			reason = fmt.Sprintf("受影响用户已匹配%d名有效运营，自动关联", len(ids))
+			reason = fmt.Sprintf("受影响用户已通过客户归属匹配%d名责任人，自动关联", len(ids))
 		}
 	} else {
 		status = "UNASSIGNED"
