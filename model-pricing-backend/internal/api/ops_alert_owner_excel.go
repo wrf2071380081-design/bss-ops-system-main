@@ -20,25 +20,30 @@ import (
 const opsBindingSheet = "用户运营归属"
 const opsBindingMaxRows = 1000
 
-var opsBindingHeaders = []string{"客户名称", "告警受影响用户名", "归属平台", "负责运营", "客户标签", "备注"}
+var opsBindingHeaders = []string{"用户名称", "客户名称", "归属平台", "责任人", "责任人电话", "企业微信账号", "客户标签", "备注"}
+var opsBindingSixHeaders = []string{"客户名称", "告警受影响用户名", "归属平台", "负责运营", "客户标签", "备注"}
 var opsBindingLegacyHeaders = []string{"平台标识", "平台UID", "运营员工ID", "运营姓名（核对）", "BSS客户ID（可选）", "客户名称（核对）", "版本号", "平台用户名"}
+var opsBindingLegacyContactHeaders = append(append([]string{}, opsBindingLegacyHeaders...), "责任人电话", "企业微信账号", "客户标签", "备注")
 
 type opsBindingImportRow struct {
-	ID          string   `json:"id,omitempty"`
-	Row         int      `json:"row_no"`
-	Platform    string   `json:"platform_id"`
-	UID         string   `json:"external_user_id"`
-	Username    *string  `json:"username,omitempty" gorm:"-"`
-	Staff       string   `json:"ops_staff_id"`
-	Owner       string   `json:"owner_name"`
-	Customer    *string  `json:"customer_profile_id"`
-	Name        string   `json:"customer_name"`
-	CustomerTag string   `json:"customer_tag"`
-	Remark      string   `json:"remark"`
-	Simple      bool     `json:"simple,omitempty"`
-	Revision    int      `json:"expected_revision"`
-	Action      string   `json:"action"`
-	Errors      []string `json:"errors" gorm:"-"`
+	ID                  string   `json:"id,omitempty"`
+	Row                 int      `json:"row_no"`
+	Platform            string   `json:"platform_id"`
+	UID                 string   `json:"external_user_id"`
+	Username            *string  `json:"username,omitempty" gorm:"-"`
+	Staff               string   `json:"ops_staff_id"`
+	Owner               string   `json:"owner_name"`
+	Customer            *string  `json:"customer_profile_id"`
+	OwnershipCustomerID string   `json:"ownership_customer_id"`
+	Phone               string   `json:"owner_phone"`
+	Wecom               string   `json:"wecom_account"`
+	Name                string   `json:"customer_name"`
+	CustomerTag         string   `json:"customer_tag"`
+	Remark              string   `json:"remark"`
+	Simple              bool     `json:"simple,omitempty"`
+	Revision            int      `json:"expected_revision"`
+	Action              string   `json:"action"`
+	Errors              []string `json:"errors" gorm:"-"`
 }
 
 type opsBindingPreview struct {
@@ -92,25 +97,29 @@ func opsBindingWorkbook(database *gorm.DB, bindings []opsBindingImportRow) (*exc
 	}
 	headers := opsBindingHeaders
 	if legacy {
-		headers = opsBindingLegacyHeaders
+		headers = opsBindingLegacyContactHeaders
 	}
 	if err := write(opsBindingSheet, 1, headers); err != nil {
 		return fail(err)
 	}
 	for index, row := range bindings {
-		customer := ""
-		if row.Customer != nil {
-			customer = *row.Customer
-		}
-		uid, username := row.UID, ""
-		if value := opsBindingUsername(uid); value != nil {
-			uid, username = "", *value
-		} else if uid == "" && row.Username != nil {
+		username := ""
+		if value := opsBindingUsername(row.UID); value != nil {
+			username = *value
+		} else if row.Username != nil {
 			username = *row.Username
 		}
-		values := []string{row.Name, username, row.Platform, row.Owner, row.CustomerTag, row.Remark}
+		values := []string{username, row.Name, row.Platform, row.Owner, row.Phone, row.Wecom, row.CustomerTag, row.Remark}
 		if legacy {
+			uid, customer := row.UID, ""
+			if opsBindingUsername(uid) != nil {
+				uid = ""
+			}
+			if row.Customer != nil {
+				customer = *row.Customer
+			}
 			values = []string{row.Platform, uid, row.Staff, row.Owner, customer, row.Name, strconv.Itoa(row.Revision), username}
+			values = append(values, row.Phone, row.Wecom, row.CustomerTag, row.Remark)
 		}
 		if err := write(opsBindingSheet, index+2, values); err != nil {
 			return fail(err)
@@ -118,15 +127,16 @@ func opsBindingWorkbook(database *gorm.DB, bindings []opsBindingImportRow) (*exc
 	}
 	instructions := [][]string{
 		{"说明", "填写要求"},
-		{"必填项", "告警受影响用户名、归属平台、负责运营；客户名称、客户标签、备注为可选自由文本"},
+		{"可选填写", "全部八列均为可选，没有必填组合；不完整记录可保存，完全空白行忽略；客户名称、客户标签、备注为自由文本"},
 		{"用户名", "填写告警中的准确中文或英文用户名，区分大小写；保持文本格式以保留前导零；禁止公式"},
-		{"负责运营", "填写运营员工参考页中的在用员工准确姓名；重名无法导入，请联系管理员处理，不能随意选择"},
+		{"责任人", "可留空；填写时须使用运营员工参考页中的在用员工准确姓名；未知或重名无法导入，不能随意选择"},
+		{"客户责任", "仅客户名称、责任人及联系方式也可维护客户责任；同一客户同一责任人的联系方式同步；仅客户和用户名的记录继承客户责任人"},
 		{"归属平台", "填写平台参考页中的稳定标识，或唯一的平台名称；同名平台请使用稳定标识"},
-		{"增量维护", "相同平台、用户名、运营为同一归属；重复导入不新增，元数据变化仅更新该归属；新增其他运营不覆盖已有归属，文件省略记录不会删除"},
-		{"兼容旧格式", "含旧UID记录时导出旧7/8列表头格式；UID不是用户名，不会自动互认。旧格式修改需保留版本号；纯用户名导出及新模板使用六列，无需版本号"},
+		{"增量维护", "相同平台、用户名、客户名称、责任人为同一归属；重复导入不新增；新增其他责任人不覆盖已有归属，文件省略记录不会删除"},
+		{"兼容旧格式", "仍支持旧六列和七/八列UID模板；新模板和用户名记录导出使用新八列；含旧UID时采用兼容扩展格式，保留UID、版本及联系方式，不转换为用户名"},
 		{"导入", "仅支持.xlsx，每次最多1000条；先预览，校验全部通过后确认保存，不会部分导入"},
 		{"分派", "用户名区分大小写，与旧UID分别匹配，不会自动互认；全部受影响用户对应同一在用运营才自动分派，不覆盖已有负责人"},
-		{"示例（非数据）", "客户甲 / 中文用户AbC / platform-a / 张三 / 重点客户 / 跟进说明"},
+		{"示例（非数据）", "中文用户AbC / 客户甲 / platform-a / 张三 / 001234 / zhangsan / 重点客户 / 跟进说明"},
 	}
 	for index, values := range instructions {
 		if err := write("填写说明", index+1, values); err != nil {
@@ -137,7 +147,7 @@ func opsBindingWorkbook(database *gorm.DB, bindings []opsBindingImportRow) (*exc
 	if err := database.Raw("SELECT id::text AS id,name FROM internal_staff WHERE status='ACTIVE' ORDER BY name,id").Scan(&staff).Error; err != nil {
 		return fail(err)
 	}
-	if err := write("运营员工参考", 1, []string{"负责运营"}); err != nil {
+	if err := write("运营员工参考", 1, []string{"责任人"}); err != nil {
 		return fail(err)
 	}
 	for index, row := range staff {
@@ -158,13 +168,13 @@ func opsBindingWorkbook(database *gorm.DB, bindings []opsBindingImportRow) (*exc
 		}
 	}
 	for _, sheet := range sheets {
-		if err := book.SetColStyle(sheet, "A:H", textStyle); err != nil {
+		if err := book.SetColStyle(sheet, "A:L", textStyle); err != nil {
 			return fail(err)
 		}
-		if err := book.SetCellStyle(sheet, "A1", "H1", headerStyle); err != nil {
+		if err := book.SetCellStyle(sheet, "A1", "L1", headerStyle); err != nil {
 			return fail(err)
 		}
-		if err := book.SetColWidth(sheet, "A", "H", 24); err != nil {
+		if err := book.SetColWidth(sheet, "A", "L", 24); err != nil {
 			return fail(err)
 		}
 	}
@@ -201,7 +211,7 @@ func (store *OpsAlertStore) bindingExport(c *gin.Context) {
 		opsError(c, err)
 		return
 	}
-	query := `SELECT b.platform_id AS platform,b.external_user_id AS uid,b.ops_staff_id::text AS staff,s.name AS owner,b.customer_profile_id::text AS customer,` + opsBindingCustomerNameSQL + ` AS name,b.customer_tag,b.remark,b.revision`
+	query := `SELECT b.platform_id AS platform,b.external_user_id AS uid,coalesce(b.ops_staff_id::text,'') AS staff,coalesce(s.name,'') AS owner,b.customer_profile_id::text AS customer,b.ownership_customer_id::text AS ownership_customer_id,coalesce(b.owner_phone,'') AS phone,coalesce(b.wecom_account,'') AS wecom,` + opsBindingCustomerNameSQL + ` AS name,b.customer_tag,b.remark,b.revision`
 	if err := store.database(c).Raw(query+from+" ORDER BY b.platform_id,b.external_user_id,b.ops_staff_id", args...).Scan(&rows).Error; err != nil {
 		opsError(c, err)
 		return
@@ -229,39 +239,65 @@ func opsParseBindingWorkbook(data []byte) ([]opsBindingImportRow, error) {
 	rowNo := 0
 	legacy := false
 	simple := false
+	maintenance := false
+	extendedLegacy := false
 	columns := 8
 	for iterator.Next() {
 		rowNo++
-		if rowNo > opsBindingMaxRows+1 {
-			return nil, apperr.New(10001, "每次最多导入1000条，请分批导入", 400)
-		}
 		cells, err := iterator.Columns()
 		if err != nil {
 			return nil, err
 		}
-		values := make([]string, 8)
+		values := make([]string, 12)
 		copy(values, cells)
 		for index := range values {
 			values[index] = strings.TrimSpace(values[index])
 		}
 		if rowNo == 1 {
-			simple = len(cells) == 6 && strings.Join(values[:6], "\t") == strings.Join(opsBindingHeaders, "\t")
+			maintenance = len(cells) == 8 && strings.Join(values[:8], "\t") == strings.Join(opsBindingHeaders, "\t")
+			simple = len(cells) == 6 && strings.Join(values[:6], "\t") == strings.Join(opsBindingSixHeaders, "\t")
 			legacy = len(cells) == 7 && strings.Join(values[:7], "\t") == strings.Join(opsBindingLegacyHeaders[:7], "\t")
-			if !simple && !legacy && (len(cells) != 8 || strings.Join(values, "\t") != strings.Join(opsBindingLegacyHeaders, "\t")) {
+			extendedLegacy = len(cells) == 12 && strings.Join(values, "\t") == strings.Join(opsBindingLegacyContactHeaders, "\t")
+			if !maintenance && !simple && !legacy && !extendedLegacy && (len(cells) != 8 || strings.Join(values[:8], "\t") != strings.Join(opsBindingLegacyHeaders, "\t")) {
 				return nil, apperr.New(10001, "Excel表头不匹配，请使用最新模板", 400)
 			}
 			if simple {
 				columns = 6
 			} else if legacy {
 				columns = 7
+			} else if extendedLegacy {
+				columns = 12
 			}
 			continue
 		}
-		if strings.Join(values, "") == "" {
+		hasFormula := false
+		for index := 0; index < columns; index++ {
+			cell, _ := excelize.CoordinatesToCellName(index+1, rowNo)
+			formula, err := book.GetCellFormula(opsBindingSheet, cell)
+			if err != nil {
+				return nil, err
+			}
+			hasFormula = hasFormula || formula != ""
+		}
+		if strings.Join(values, "") == "" && !hasFormula {
 			continue
 		}
+		if len(rows) >= opsBindingMaxRows {
+			return nil, apperr.New(10001, "每次最多导入1000条，请分批导入", 400)
+		}
 		row := opsBindingImportRow{Row: rowNo, Platform: values[0], UID: values[1], Staff: values[2], Owner: values[3], Name: values[5], Errors: []string{}}
-		if simple {
+		if maintenance {
+			row = opsBindingImportRow{Row: rowNo, Simple: true, Username: &values[0], Platform: values[2], Owner: values[3], Phone: values[4], Wecom: values[5], Errors: []string{}}
+			if len(cells) > 1 {
+				row.Name = cells[1]
+			}
+			if len(cells) > 6 {
+				row.CustomerTag = cells[6]
+			}
+			if len(cells) > 7 {
+				row.Remark = cells[7]
+			}
+		} else if simple {
 			row = opsBindingImportRow{Row: rowNo, Simple: true, Name: cells[0], Username: &values[1], Platform: values[2], Owner: values[3], CustomerTag: values[4], Remark: values[5], Errors: []string{}}
 			row.UID = ""
 			if len(cells) > 4 {
@@ -273,45 +309,48 @@ func opsParseBindingWorkbook(data []byte) ([]opsBindingImportRow, error) {
 		} else if !legacy && values[7] != "" {
 			row.Username = &values[7]
 		}
+		if extendedLegacy {
+			row.Phone, row.Wecom, row.CustomerTag, row.Remark = values[8], values[9], values[10], values[11]
+		}
 		if row.UID != "" && row.Username != nil {
 			row.Errors = append(row.Errors, "平台UID和平台用户名只填一项")
 		}
+		if row.Username != nil && *row.Username == "" {
+			row.Username = nil
+		}
 		identity, identityErr := opsBindingIdentity(row.UID, row.Username)
+		if row.UID == "" && row.Username == nil {
+			identityErr = nil
+		}
 		if identityErr != nil {
-			row.Errors = append(row.Errors, "平台UID或平台用户名必填且不能包含控制字符")
+			row.Errors = append(row.Errors, "平台UID或平台用户名不能包含控制字符")
 		} else {
 			row.UID = identity
 			row.Username = opsBindingUsername(identity)
 		}
-		if !simple && values[4] != "" {
+		if !simple && !maintenance && values[4] != "" {
 			row.Customer = &values[4]
 		}
-		if !simple && values[6] != "" {
+		if !simple && !maintenance && values[6] != "" {
 			row.Revision, err = strconv.Atoi(values[6])
 			if err != nil || row.Revision < 0 {
 				row.Errors = append(row.Errors, "版本号必须是非负整数")
 			}
 		}
-		for index := 0; index < columns; index++ {
-			cell, _ := excelize.CoordinatesToCellName(index+1, rowNo)
-			formula, err := book.GetCellFormula(opsBindingSheet, cell)
-			if err != nil {
-				return nil, err
-			}
-			if formula != "" {
-				row.Errors = append(row.Errors, "不能使用公式，请填写文本值")
-				break
-			}
+		if hasFormula {
+			row.Errors = append(row.Errors, "不能使用公式，请填写文本值")
 		}
 		identityColumn := "B"
-		if !simple && values[1] == "" && !legacy {
+		if maintenance {
+			identityColumn = "A"
+		} else if !simple && values[1] == "" && !legacy {
 			identityColumn = "H"
 		}
 		uidType, err := book.GetCellType(opsBindingSheet, identityColumn+strconv.Itoa(rowNo))
 		if err != nil {
 			return nil, err
 		}
-		if uidType != excelize.CellTypeSharedString && uidType != excelize.CellTypeInlineString {
+		if row.UID != "" && uidType != excelize.CellTypeSharedString && uidType != excelize.CellTypeInlineString {
 			row.Errors = append(row.Errors, "平台UID或用户名必须为文本格式，避免前导零或长数字丢失")
 		}
 		rows = append(rows, row)
@@ -331,6 +370,8 @@ func opsValidateBindingRows(database *gorm.DB, rows []opsBindingImportRow) (opsB
 	for index := range preview.Rows {
 		row := &preview.Rows[index]
 		row.Platform, row.UID, row.Staff = strings.TrimSpace(row.Platform), strings.TrimSpace(row.UID), strings.TrimSpace(row.Staff)
+		row.Name, row.Owner = strings.TrimSpace(row.Name), strings.TrimSpace(row.Owner)
+		row.Phone, row.Wecom = strings.TrimSpace(row.Phone), strings.TrimSpace(row.Wecom)
 		row.Action = ""
 		if row.Errors == nil {
 			row.Errors = []string{}
@@ -339,10 +380,13 @@ func opsValidateBindingRows(database *gorm.DB, rows []opsBindingImportRow) (opsB
 			if err := opsValidateSimpleBindingRow(database, row); err != nil {
 				return preview, err
 			}
-			key := row.Platform + "\x00" + row.UID + "\x00" + row.Staff
+			key := row.Platform + "\x00" + row.UID + "\x00" + row.Name + "\x00" + row.Staff
+			if (row.Platform == "" || row.UID == "") && (row.Name == "" || row.Staff == "") {
+				key += "\x00" + row.Phone + "\x00" + row.Wecom + "\x00" + row.CustomerTag + "\x00" + row.Remark
+			}
 			if prior, exists := keys[key]; exists {
 				previous := &preview.Rows[prior]
-				if previous.Name == row.Name && previous.CustomerTag == row.CustomerTag && previous.Remark == row.Remark {
+				if previous.Name == row.Name && previous.CustomerTag == row.CustomerTag && previous.Remark == row.Remark && previous.Phone == row.Phone && previous.Wecom == row.Wecom {
 					row.Action = "UNCHANGED"
 				} else {
 					row.Errors = append(row.Errors, "文件内同一归属的客户信息不一致")
@@ -353,22 +397,49 @@ func opsValidateBindingRows(database *gorm.DB, rows []opsBindingImportRow) (opsB
 			}
 			continue
 		}
+		if row.Username != nil && strings.TrimSpace(*row.Username) == "" {
+			row.Username = nil
+		}
 		identity, identityErr := opsBindingIdentity(row.UID, row.Username)
-		if row.Platform == "" || identityErr != nil {
-			row.Errors = append(row.Errors, "平台标识和平台UID或用户名必填且有效")
+		if row.UID == "" && row.Username == nil {
+			identityErr = nil
+		}
+		if identityErr != nil {
+			row.Errors = append(row.Errors, "平台UID或用户名无效")
 		} else {
 			row.UID = identity
 			row.Username = opsBindingUsername(identity)
 		}
-		key := row.Platform + "\x00" + row.UID
+		key := row.Platform + "\x00" + row.UID + "\x00" + row.Name + "\x00" + row.Staff
+		if (row.Platform == "" || row.UID == "") && (row.Name == "" || row.Staff == "") {
+			key += "\x00" + row.Phone + "\x00" + row.Wecom + "\x00" + row.CustomerTag + "\x00" + row.Remark
+		}
 		if prior, exists := keys[key]; exists {
-			row.Errors = append(row.Errors, "文件内平台＋UID重复")
-			preview.Rows[prior].Errors = append(preview.Rows[prior].Errors, "文件内平台＋UID重复")
+			previous := &preview.Rows[prior]
+			if previous.CustomerTag == row.CustomerTag && previous.Remark == row.Remark && previous.Phone == row.Phone && previous.Wecom == row.Wecom {
+				row.Action = "UNCHANGED"
+				continue
+			}
+			row.Errors = append(row.Errors, "文件内同一归属的客户信息不一致")
+			previous.Errors = append(previous.Errors, "文件内同一归属的客户信息不一致")
 		} else {
 			keys[key] = index
 		}
 		staff, err := opsNumber(row.Staff)
-		if err != nil {
+		if row.Staff == "" && row.Owner == "" {
+		} else if row.Staff == "" {
+			var matches []struct{ ID string }
+			if err := database.Raw("SELECT id::text AS id FROM internal_staff WHERE status='ACTIVE' AND name=? ORDER BY id", row.Owner).Scan(&matches).Error; err != nil {
+				return preview, err
+			}
+			if len(matches) == 1 {
+				row.Staff = matches[0].ID
+			} else if len(matches) == 0 {
+				row.Errors = append(row.Errors, "责任人姓名不存在或已停用")
+			} else {
+				row.Errors = append(row.Errors, "责任人姓名对应多个在用员工，无法唯一确定")
+			}
+		} else if err != nil {
 			row.Errors = append(row.Errors, "运营员工ID无效")
 		} else {
 			var value struct{ Name, Status string }
@@ -400,27 +471,31 @@ func opsValidateBindingRows(database *gorm.DB, rows []opsBindingImportRow) (opsB
 		} else {
 			row.Customer = nil
 		}
+		if len(row.Errors) > 0 {
+			continue
+		}
 		var matches []struct {
 			ID                        int64
 			Staff                     string
 			Customer                  string
 			Revision                  int
 			Name, CustomerTag, Remark string
+			Phone, Wecom              string
 		}
-		query := "SELECT id,ops_staff_id::text AS staff,coalesce(customer_profile_id::text,'') AS customer,revision,customer_name AS name,customer_tag,remark FROM ops_owner_binding WHERE platform_id=? AND external_user_id=?"
+		query := "SELECT id,coalesce(ops_staff_id::text,'') AS staff,coalesce(customer_profile_id::text,'') AS customer,revision,customer_name AS name,customer_tag,remark,coalesce(owner_phone,'') AS phone,coalesce(wecom_account,'') AS wecom FROM ops_owner_binding WHERE platform_id=? AND external_user_id=?"
 		args := []any{row.Platform, row.UID}
 		if row.Revision > 0 {
 			query += " AND revision=?"
 			args = append(args, row.Revision)
 		} else {
-			query += " AND ops_staff_id=?"
-			args = append(args, staff)
+			query += " AND customer_name=? AND ops_staff_id IS NOT DISTINCT FROM NULLIF(?,'')::bigint"
+			args = append(args, row.Name, row.Staff)
 		}
 		if err := database.Raw(query, args...).Scan(&matches).Error; err != nil {
 			return preview, err
 		}
 		if len(matches) > 1 {
-			row.Errors = append(row.Errors, "归属存在多个运营，旧格式无法唯一修改，请使用六列模板")
+			row.Errors = append(row.Errors, "归属存在多条匹配，旧格式无法唯一修改，请使用八列模板")
 			continue
 		}
 		var existing struct {
@@ -428,15 +503,19 @@ func opsValidateBindingRows(database *gorm.DB, rows []opsBindingImportRow) (opsB
 			Staff, Customer           string
 			Revision                  int
 			Name, CustomerTag, Remark string
+			Phone, Wecom              string
 		}
 		if len(matches) == 1 {
 			existing = matches[0]
+			if row.Customer == nil && existing.Customer != "" {
+				row.Customer = &existing.Customer
+			}
 		}
 		customer := ""
 		if row.Customer != nil {
 			customer = *row.Customer
 		}
-		if existing.ID != 0 && existing.Staff == row.Staff && existing.Customer == customer && existing.Name == row.Name && existing.CustomerTag == row.CustomerTag && existing.Remark == row.Remark {
+		if existing.ID != 0 && existing.Staff == row.Staff && existing.Customer == customer && existing.Name == row.Name && existing.CustomerTag == row.CustomerTag && existing.Remark == row.Remark && existing.Phone == row.Phone && existing.Wecom == row.Wecom {
 			row.Action = "UNCHANGED"
 		} else if existing.Revision != row.Revision || row.Revision < 0 {
 			row.Errors = append(row.Errors, "版本已变更，请重新导出后修改")
@@ -518,12 +597,14 @@ func (store *OpsAlertStore) bindingImportConfirm(c *gin.Context) {
 			if row.Action == "UNCHANGED" {
 				continue
 			}
-			staff, err := opsNumber(row.Staff)
-			if err != nil {
-				return err
-			}
-			if _, err := opsActor(tx, staff); err != nil {
-				return err
+			if row.Staff != "" {
+				staff, err := opsNumber(row.Staff)
+				if err != nil {
+					return err
+				}
+				if _, err := opsActor(tx, staff); err != nil {
+					return err
+				}
 			}
 			if _, err := opsPersistBindingRecord(tx, row, middleware.OperatorFrom(c).StaffID); err != nil {
 				return err
@@ -566,134 +647,87 @@ func opsPersistBinding(tx *gorm.DB, platform, uid string, staff int64, customer 
 
 func opsValidateSimpleBindingRow(database *gorm.DB, row *opsBindingImportRow) error {
 	row.ID = ""
-	platform, err := opsResolveBindingPlatform(database, row.Platform)
-	if err != nil {
-		row.Errors = append(row.Errors, "归属平台无效或名称不唯一")
-	} else {
-		row.Platform = platform
+	if row.Platform != "" {
+		platform, err := opsResolveBindingPlatform(database, row.Platform)
+		if err != nil {
+			row.Errors = append(row.Errors, "归属平台无效或名称不唯一")
+		} else {
+			row.Platform = platform
+		}
+	}
+	if row.Username != nil && strings.TrimSpace(*row.Username) == "" {
+		row.Username = nil
 	}
 	identity, err := opsBindingIdentity("", row.Username)
-	if row.Username == nil || err != nil || (row.UID != "" && row.UID != identity) {
-		row.Errors = append(row.Errors, "告警受影响用户名必填且必须准确，不能包含控制字符")
+	if row.Username == nil && row.UID == "" {
+	} else if err != nil || (row.UID != "" && row.UID != identity) {
+		row.Errors = append(row.Errors, "用户名称必须准确，不能包含控制字符")
 	} else {
 		row.UID = identity
 		row.Username = opsBindingUsername(identity)
 	}
 	var staff []struct{ ID string }
-	if err := database.Raw("SELECT id::text AS id FROM internal_staff WHERE status='ACTIVE' AND name=? ORDER BY id", row.Owner).Scan(&staff).Error; err != nil {
-		return err
+	row.Owner = strings.TrimSpace(row.Owner)
+	if row.Owner != "" {
+		if err := database.Raw("SELECT id::text AS id FROM internal_staff WHERE status='ACTIVE' AND name=? ORDER BY id", row.Owner).Scan(&staff).Error; err != nil {
+			return err
+		}
 	}
 	row.Staff = ""
-	if row.Owner == "" || len(staff) == 0 {
-		row.Errors = append(row.Errors, "负责运营必须为在用员工的准确姓名")
+	if row.Owner == "" {
+	} else if len(staff) == 0 {
+		row.Errors = append(row.Errors, "责任人姓名不存在或已停用")
 	} else if len(staff) != 1 {
-		row.Errors = append(row.Errors, "负责运营姓名对应多个在用员工，无法唯一确定")
+		row.Errors = append(row.Errors, "责任人姓名对应多个在用员工，无法唯一确定")
 	} else {
 		row.Staff = staff[0].ID
 	}
-	row.Customer = nil
+	if row.Name != "" && row.Staff != "" && (row.Phone == "" || row.Wecom == "") {
+		var contact struct{ Phone, Wecom string }
+		if err := database.Raw("SELECT r.phone,r.wecom_account AS wecom FROM ops_owner_customer_responsible r JOIN ops_owner_customer c ON c.id=r.customer_id WHERE c.name=? AND r.staff_id=?", row.Name, row.Staff).Scan(&contact).Error; err != nil {
+			return err
+		}
+		if row.Phone == "" {
+			row.Phone = contact.Phone
+		}
+		if row.Wecom == "" {
+			row.Wecom = contact.Wecom
+		}
+	}
 	row.Revision = 0
 	var existing struct {
-		ID                        int64
-		Name, CustomerTag, Remark string
+		ID                                int64
+		Name, CustomerTag, Remark         string
+		Phone, Wecom, OwnershipCustomerID string
+		Customer                          *string
 	}
-	if row.Staff != "" {
-		if err := database.Raw("SELECT id,customer_name AS name,customer_tag,remark FROM ops_owner_binding WHERE platform_id=? AND external_user_id=? AND ops_staff_id=?", row.Platform, row.UID, row.Staff).Scan(&existing).Error; err != nil {
+	if len(row.Errors) == 0 {
+		query := "SELECT id,customer_name AS name,customer_tag,remark,coalesce(owner_phone,'') AS phone,coalesce(wecom_account,'') AS wecom,coalesce(ownership_customer_id::text,'') AS ownership_customer_id,customer_profile_id::text AS customer FROM ops_owner_binding WHERE platform_id=? AND external_user_id=? AND customer_name=? AND ops_staff_id IS NOT DISTINCT FROM NULLIF(?,'')::bigint"
+		args := []any{row.Platform, row.UID, row.Name, row.Staff}
+		if (row.Platform == "" || row.UID == "") && (row.Name == "" || row.Staff == "") {
+			query += " AND owner_phone=? AND wecom_account=? AND customer_tag=? AND remark=?"
+			args = append(args, row.Phone, row.Wecom, row.CustomerTag, row.Remark)
+		}
+		if err := database.Raw(query, args...).Scan(&existing).Error; err != nil {
 			return err
 		}
 	}
 	row.Action = "CREATE"
 	if existing.ID != 0 {
+		if row.Customer == nil {
+			row.Customer = existing.Customer
+		}
+		if row.OwnershipCustomerID == "" {
+			row.OwnershipCustomerID = existing.OwnershipCustomerID
+		}
 		row.Action = "UPDATE"
-		if existing.Name == row.Name && existing.CustomerTag == row.CustomerTag && existing.Remark == row.Remark {
+		if existing.Name == row.Name && existing.CustomerTag == row.CustomerTag && existing.Remark == row.Remark && existing.Phone == row.Phone && existing.Wecom == row.Wecom {
 			row.Action = "UNCHANGED"
 		}
 	}
 	return nil
 }
 
-type opsBindingStoredRecord struct {
-	ID                        int64
-	Platform, UID, Staff      string
-	Customer                  *string
-	Name, CustomerTag, Remark string
-	Revision                  int
-}
-
 func opsPersistBindingRecord(tx *gorm.DB, row opsBindingImportRow, actor int64) (int64, error) {
-	conflict := func() (int64, error) {
-		return 0, apperr.New(10005, "归属已变更或目标归属已存在，请刷新后重试", 409)
-	}
-	staff, err := opsNumber(row.Staff)
-	if err != nil {
-		return 0, err
-	}
-	row.Platform = strings.TrimSpace(row.Platform)
-	row.UID = strings.TrimSpace(row.UID)
-	if row.Platform == "" || row.UID == "" || row.Revision < 0 {
-		return 0, apperr.ErrInvalidParams
-	}
-	var existing []opsBindingStoredRecord
-	query := `SELECT id,platform_id AS platform,external_user_id AS uid,ops_staff_id::text AS staff,customer_profile_id::text AS customer,customer_name AS name,customer_tag,remark,revision FROM ops_owner_binding WHERE `
-	args := []any{}
-	if row.ID != "" {
-		id, err := opsNumber(row.ID)
-		if err != nil {
-			return 0, err
-		}
-		query += "id=?"
-		args = append(args, id)
-	} else if row.Simple || row.Revision == 0 {
-		var id int64
-		result := tx.Raw(`INSERT INTO ops_owner_binding(platform_id,external_user_id,ops_staff_id,customer_profile_id,customer_name,customer_tag,remark,updated_by) VALUES (?,?,?,?,?,?,?,?) ON CONFLICT(platform_id,external_user_id,ops_staff_id) DO NOTHING RETURNING id`, row.Platform, row.UID, staff, row.Customer, row.Name, row.CustomerTag, row.Remark, actor).Scan(&id)
-		if result.Error != nil {
-			return 0, result.Error
-		}
-		if id != 0 {
-			return id, nil
-		}
-		if !row.Simple {
-			return conflict()
-		}
-		query += "platform_id=? AND external_user_id=? AND ops_staff_id=?"
-		args = append(args, row.Platform, row.UID, staff)
-	} else {
-		query += "platform_id=? AND external_user_id=? AND revision=?"
-		args = append(args, row.Platform, row.UID, row.Revision)
-	}
-	if err := tx.Raw(query+" FOR UPDATE", args...).Scan(&existing).Error; err != nil {
-		return 0, err
-	}
-	if len(existing) != 1 {
-		return conflict()
-	}
-	current := existing[0]
-	if row.Revision > 0 && (row.ID != "" || !row.Simple) && current.Revision != row.Revision {
-		return conflict()
-	}
-	if row.Simple && row.Customer == nil {
-		row.Customer = current.Customer
-	}
-	sameCustomer := row.Customer == nil && current.Customer == nil || row.Customer != nil && current.Customer != nil && *row.Customer == *current.Customer
-	if row.Simple && current.Platform == row.Platform && current.UID == row.UID && current.Staff == row.Staff && sameCustomer && current.Name == row.Name && current.CustomerTag == row.CustomerTag && current.Remark == row.Remark {
-		return current.ID, nil
-	}
-	var target int64
-	if err := tx.Raw("SELECT id FROM ops_owner_binding WHERE platform_id=? AND external_user_id=? AND ops_staff_id=? AND id<>?", row.Platform, row.UID, staff, current.ID).Scan(&target).Error; err != nil {
-		return 0, err
-	}
-	if target != 0 {
-		return conflict()
-	}
-	result := tx.Exec(`UPDATE ops_owner_binding SET platform_id=?,external_user_id=?,ops_staff_id=?,customer_profile_id=?,customer_name=?,customer_tag=?,remark=?,updated_by=?,updated_at=now(),revision=revision+1 WHERE id=? AND revision=?`, row.Platform, row.UID, staff, row.Customer, row.Name, row.CustomerTag, row.Remark, actor, current.ID, current.Revision)
-	if result.Error != nil {
-		if strings.Contains(result.Error.Error(), "23505") || strings.Contains(result.Error.Error(), "duplicate key") {
-			return conflict()
-		}
-		return 0, result.Error
-	}
-	if result.RowsAffected != 1 {
-		return conflict()
-	}
-	return current.ID, nil
+	return opsSaveCustomerBinding(tx, row, actor)
 }

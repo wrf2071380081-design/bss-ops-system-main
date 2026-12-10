@@ -37,6 +37,11 @@ func opsOwnerTestDatabase(t *testing.T) *gorm.DB {
 	if err := database.Exec("TRUNCATE ops_alert_receipt,ops_alert_timeline,ops_alert_observation,ops_alert_incident,ops_alert_group,ops_owner_binding RESTART IDENTITY CASCADE").Error; err != nil {
 		t.Fatal(err)
 	}
+	if database.Migrator().HasTable("ops_owner_customer") {
+		if err := database.Exec("TRUNCATE ops_owner_customer_responsible,ops_owner_customer RESTART IDENTITY CASCADE").Error; err != nil {
+			t.Fatal(err)
+		}
+	}
 	return database
 }
 
@@ -241,8 +246,8 @@ func TestOpsOwnerExcelPostgres(t *testing.T) {
 		t.Fatal("invalid batch must not partially save")
 	}
 	duplicate, err := opsValidateBindingRows(database, []opsBindingImportRow{fresh, fresh})
-	if err != nil || duplicate.Errors != 2 {
-		t.Fatal("both duplicate rows must be flagged", duplicate, err)
+	if err != nil || duplicate.Errors != 0 || duplicate.Creates != 1 || duplicate.Unchanged != 1 {
+		t.Fatal("identical Excel rows must be deduplicated without rejecting the import", duplicate, err)
 	}
 	if err := book.SetCellInt(opsBindingSheet, "B2", 123); err != nil {
 		t.Fatal(err)

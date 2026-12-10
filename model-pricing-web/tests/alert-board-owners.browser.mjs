@@ -17,7 +17,7 @@ try {
   const fulfill = (route, data) => route.fulfill({ contentType: 'application/json', body: JSON.stringify({ code: 0, data }) });
   const bindings = [];
   const empty = { total: 0, items: [], next_cursor: null };
-  const row = { row_no: 2, platform_id: 'platform', external_user_id: '000123', ops_staff_id: '7', owner_name: '运营甲', customer_profile_id: '81', customer_name: '客户甲', expected_revision: 0, action: 'CREATE', errors: [] };
+  const row = { row_no: 2, platform_id: 'platform', external_user_id: '000123', ops_staff_id: '7', owner_name: '运营甲', customer_profile_id: '81', ownership_customer_id: 'customer-81', customer_name: '客户甲', expected_revision: 0, action: 'CREATE', errors: [] };
   let previewFails = true;
   let confirmed = 0;
   const saved = [];
@@ -41,7 +41,7 @@ try {
     if (route.request().method() === 'POST') {
       const input = route.request().postDataJSON();
       saved.push(input);
-      assert.equal(input.customer_profile_id, input.id ? '81' : undefined);
+      assert.equal(input.ownership_customer_id, input.id ? 'customer-81' : undefined);
       assert.equal(input.customer_name, '客户甲');
       assert.equal(input.ops_staff_id, '7');
       return fulfill(route, { id: '2', ...input, revision: 1 });
@@ -58,11 +58,11 @@ try {
   const editor = page.getByRole('form', { name: '归属编辑', exact: true });
   assert.equal(await editor.isVisible(), false);
   await panel.getByRole('button', { name: '新增归属', exact: true }).click();
-  await editor.getByLabel('负责运营', { exact: true }).locator('option').nth(1).waitFor({ state: 'attached' });
+  await editor.getByLabel('责任人', { exact: true }).locator('option').nth(1).waitFor({ state: 'attached' });
   await editor.getByRole('combobox', { name: '归属平台', exact: true }).fill('platform');
   await page.getByRole('option', { name: 'platform', exact: true }).click();
-  await editor.getByLabel('告警受影响用户名', { exact: true }).fill(' CaiH_ShuJiao ');
-  await editor.getByLabel('负责运营', { exact: true }).selectOption('7');
+  await editor.getByLabel('用户名称', { exact: true }).fill(' CaiH_ShuJiao ');
+  await editor.getByLabel('责任人', { exact: true }).selectOption('7');
   await editor.getByLabel('客户名称', { exact: true }).fill('客户甲');
   const usernameSaved = page.waitForResponse(response => response.request().method() === 'POST' && new URL(response.url()).pathname.endsWith('/ops-owner-bindings'));
   await editor.getByRole('button', { name: '新增归属', exact: true }).click();
@@ -97,6 +97,7 @@ try {
   assert.equal(saved[1].external_user_id, '000123');
   assert.equal(saved[1].id, '1');
   assert.equal(saved[1].expected_revision, 1);
+  assert.equal(Object.hasOwn(saved[1], 'revision'), false);
   await editor.waitFor({ state: 'hidden' });
   for (const role of ['LEADER', 'OPS_ADMIN', 'STAFF', 'AUDIT_READONLY', 'PLATFORM_ADMIN']) {
     await page.evaluate(role => {
