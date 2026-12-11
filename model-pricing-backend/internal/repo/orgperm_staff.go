@@ -368,6 +368,12 @@ func (r *StaffRepo) CreateStaffTx(ctx context.Context, p orgperm.CreateStaffTxPa
 			}
 		}
 
+		// 审批能力标记由角色推导：建号时给了 LEADER / PLATFORM_ADMIN，就要能审批，
+		// 否则会出现"待办看得到、点通过被拒"（2026-12-11 统一口径）。
+		if err := syncApproverFlags(tx, staff.ID); err != nil {
+			return err
+		}
+
 		after := map[string]any{
 			"name":        p.Name,
 			"mobile":      p.Mobile,
@@ -474,6 +480,9 @@ func (r *StaffRepo) GrantRolesTx(ctx context.Context, p orgperm.GrantRolesTxPara
 				return fmt.Errorf("insert role_grant role=%d: %w", role.ID, res.Error)
 			}
 		}
+		if err := syncApproverFlags(tx, p.StaffID); err != nil {
+			return err
+		}
 		after := map[string]any{"granted_roles": roleCodes(p.Roles)}
 		return insertStaffAudit(tx, p.Operator, "STAFF_ROLE_GRANT", "INTERNAL_STAFF", p.StaffID,
 			nil, after, now)
@@ -497,6 +506,10 @@ func (r *StaffRepo) RevokeRoleTx(ctx context.Context, p orgperm.RevokeRoleTxPara
 		}
 		if res.RowsAffected == 0 {
 			return orgperm.ErrRoleNotGranted
+		}
+		// 回收角色后重算：不再是 LEADER / PLATFORM_ADMIN 就不该继续持有审批能力。
+		if err := syncApproverFlags(tx, p.StaffID); err != nil {
+			return err
 		}
 		before := map[string]any{"revoked_role": p.RoleCode}
 		return insertStaffAudit(tx, p.Operator, "STAFF_ROLE_REVOKE", "INTERNAL_STAFF", p.StaffID,
@@ -553,4 +566,38 @@ func roleCodes(roles []orgperm.RoleRefRow) []string {
 		out = append(out, r.Code)
 	}
 	return out
+}
+
+// approveRoleCodes 是「审批责任岗位」：这两类角色的人天然要审批（2026-12-11 口径）。
+//
+// 与 workbench 收件箱的可见性判据必须一致（那里写的是 LEADER/PLATFORM_ADMIN），
+// 否则会出现"看得到待办但点通过被拒"或者反过来"有权限却看不到"。
+var approveRoleCodes = []string{"LEADER", "PLATFORM_ADMIN"}
+
+// syncApproverFlags 把 internal_staff 的两个审批能力标记**按角色重算**。
+//
+// 背景：000066 引入 can_approve_* 时只按当时的角色回填了一次，
+// 后来通过账号管理新建的领导没有这两个标记 → 待办里看不到审批（2026-12-11 反馈）。
+// 现在角色是唯一事实源：授/收角色、建号都调这里同步，两边不会再漂。
+func syncApproverFlags(tx *gorm.DB, staffID int64) error {
+	if tx == nil || staffID <= 0 {
+		return nil
+	}
+	// 同一段 EXISTS 用两次：两个标记目前完全同源，分开写是为了将来能各自演化。
+	const query = `
+UPDATE internal_staff st SET
+  can_approve_supplier = EXISTS (
+    SELECT 1 FROM role_grant g JOIN role r ON r.id = g.role_id
+     WHERE g.staff_id = st.id AND (g.expires_at IS NULL OR g.expires_at > now())
+       AND r.code IN ?),
+  can_approve_customer_quote = EXISTS (
+    SELECT 1 FROM role_grant g JOIN role r ON r.id = g.role_id
+     WHERE g.staff_id = st.id AND (g.expires_at IS NULL OR g.expires_at > now())
+       AND r.code IN ?),
+  updated_at = now()
+WHERE st.id = ?`
+	if err := tx.Exec(query, approveRoleCodes, approveRoleCodes, staffID).Error; err != nil {
+		return fmt.Errorf("sync approver flags: %w", err)
+	}
+	return nil
 }

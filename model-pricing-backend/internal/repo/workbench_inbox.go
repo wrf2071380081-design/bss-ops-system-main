@@ -188,7 +188,14 @@ SELECT DISTINCT
   JOIN customer_quote q ON q.id = a.customer_quote_id
   JOIN customer_profile cp ON cp.id = q.customer_id
   LEFT JOIN legal_subject ls ON ls.id = cp.subject_id
-  JOIN internal_staff st ON st.status = 'ACTIVE' AND st.can_approve_customer_quote = true
+  -- 审批待办的责任人是「领导」这个岗位，不是某个人（2026-12-11）。
+  -- 判据 = 审批能力标记 OR 持有 LEADER/PLATFORM_ADMIN 角色：
+  --   只在账号管理里加了角色、没同步能力标记的新领导也要看得到待办；
+  --   标记仍保留（API 的审批权校验用它），两边不再各说各话。
+  JOIN internal_staff st ON st.status = 'ACTIVE' AND (st.can_approve_customer_quote = true OR EXISTS (
+           SELECT 1 FROM role_grant g JOIN role r ON r.id = g.role_id
+            WHERE g.staff_id = st.id AND (g.expires_at IS NULL OR g.expires_at > now())
+              AND r.code IN ('LEADER','PLATFORM_ADMIN')))
  WHERE (a.status = 'PENDING' AND st.id <> a.submitted_by)
     OR (a.status <> 'PENDING' AND a.decided_by = st.id)
 UNION ALL
@@ -207,12 +214,18 @@ SELECT st.id AS assignee_id,
 FROM quote_sheet qs
 JOIN supplier_profile sp ON sp.id = qs.supplier_id
 JOIN legal_subject ls ON ls.id = sp.subject_id
-JOIN internal_staff st ON st.status = 'ACTIVE' AND st.can_approve_supplier = true
+JOIN internal_staff st ON st.status = 'ACTIVE' AND (st.can_approve_supplier = true OR EXISTS (
+           SELECT 1 FROM role_grant g JOIN role r ON r.id = g.role_id
+            WHERE g.staff_id = st.id AND (g.expires_at IS NULL OR g.expires_at > now())
+              AND r.code IN ('LEADER','PLATFORM_ADMIN')))
 WHERE qs.status = 'APPROVING'
 UNION ALL
 SELECT st.id,'TODO'::varchar(8),CASE WHEN s.status='PENDING_APPROVAL' THEN 'TODO' ELSE 'DONE' END::varchar(16),
  'SUBMISSION_APPROVAL'::varchar(32),s.id,'供应商模型申报审批'::varchar(256),sp.name || ' · ' || s.submission_no,s.region,'MID'::varchar(8),coalesce(s.submitted_at,s.created_at),NULL::bigint,'PLATFORM_ADMIN'::varchar(32)
- FROM submission s JOIN supplier sp ON sp.id=s.supplier_id JOIN internal_staff st ON st.status='ACTIVE' AND st.can_approve_supplier
+ FROM submission s JOIN supplier sp ON sp.id=s.supplier_id JOIN internal_staff st ON st.status='ACTIVE' AND (st.can_approve_supplier = true OR EXISTS (
+           SELECT 1 FROM role_grant g JOIN role r ON r.id = g.role_id
+            WHERE g.staff_id = st.id AND (g.expires_at IS NULL OR g.expires_at > now())
+              AND r.code IN ('LEADER','PLATFORM_ADMIN')))
  LEFT JOIN LATERAL(SELECT operator_id FROM operation_log WHERE entity_type='submission' AND entity_id=s.id AND (action='REJECT' OR (action='APPROVE' AND "after"->>'contract'='supply.handling_approval')) ORDER BY id DESC LIMIT 1) decided ON TRUE
  WHERE (s.status='PENDING_APPROVAL'
         -- 2026-11-21：只有本次申报的**所有模型都通过连通性测试**才进领导待办。
