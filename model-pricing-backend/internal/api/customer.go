@@ -3,7 +3,7 @@
 //
 // 权限：
 //   - GET  /customers           M8:V + 行级过滤（SALES 只看自己的客户）
-//   - POST /customers/:id/transfer  M8:E + 仅主管（OPS_ADMIN/PLATFORM_ADMIN）+ 幂等
+//   - POST /customers/:id/transfer  M8:E + 仅主管（OPS/LEADER）+ 幂等
 //   - POST /customer-quotes     M9:E + 幂等
 //
 // 红线：
@@ -79,7 +79,7 @@ func scopeOf(op *middleware.Operator) customer.OwnerScope {
 
 // ListCustomers 客户列表（M8:V + 行级过滤）。
 //
-// @Summary 客户列表（M8:V；行级过滤：SALES 只看自己的客户，OPS_ADMIN/PLATFORM_ADMIN 看部门及下级）
+// @Summary 客户列表（M8:V；行级过滤：SALES 只看自己的客户，OPS/LEADER 看部门及下级）
 // @Description 返回 customer_profile + legal_subject.legal_name + internal_staff.name 联表。keyword 按 legal_name ILIKE 搜索。行级过滤按 owner_sales_operator_id（销售归属），与 supplier.applyOwnerScope 同形态。
 // @Tags 客户报价
 // @Produce json
@@ -175,9 +175,9 @@ func (h *CustomerHandler) TransferCustomer(c *gin.Context) {
 		response.Error(c, apperr.ErrUnauthorized)
 		return
 	}
-	// 主管校验（红线：鉴权不能只看主角色）——OPS_ADMIN / PLATFORM_ADMIN 任一命中。
+	// 主管校验（红线：鉴权不能只看主角色）——OPS / LEADER 任一命中。
 	if !perm.AnyRoleCan(op.Roles, func(code string) bool {
-		return code == perm.RoleOpsAdmin || code == perm.RolePlatformAdmin
+		return code == perm.RoleOps || code == perm.RoleLeader
 	}) {
 		response.Error(c, customerErrToAppErr(customer.ErrTransferNotAllowed))
 		return

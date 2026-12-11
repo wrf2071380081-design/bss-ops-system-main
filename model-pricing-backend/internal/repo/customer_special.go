@@ -84,27 +84,11 @@ func (r *CustomerSpecialRepo) MarkQuoteExported(ctx context.Context, quoteID, op
 // 与 CustomerRepo.applyCustomerOwnerScope 同形态（照抄四种分支），差别只在表名与别名：
 // 归属字段是 customer_quote.owner_sales_operator_id（销售归属），不是 customer_profile 的。
 func applyQuoteOwnerScope(tx *gorm.DB, scope customer.OwnerScope) *gorm.DB {
-	switch scope.DataScope {
-	case "ALL":
-		return tx
-	case "DEPT", "DEPT_SUB":
-		tx = tx.Joins("JOIN internal_staff os_ ON os_.id = cq.owner_sales_operator_id")
-		if scope.DataScope == "DEPT" {
-			return tx.Where("os_.org_unit_id = ?", scope.MyOrgID)
-		}
-		// DEPT_SUB：负责人可见下属整棵子树。
-		if len(scope.ScopePaths) == 0 {
-			return tx.Where("os_.org_unit_id = ?", scope.MyOrgID)
-		}
-		patterns := make([]string, 0, len(scope.ScopePaths))
-		for _, p := range scope.ScopePaths {
-			patterns = append(patterns, p+"%")
-		}
-		return tx.Joins("JOIN org_unit ou_ ON ou_.id = os_.org_unit_id").
-			Where("ou_.path LIKE ANY(?)", patterns)
-	default: // SELF
-		return tx.Where("cq.owner_sales_operator_id = ?", scope.StaffID)
-	}
+	// 2026-12-11：客户与客户报价对所有内部角色可见（产品口径「看全开、改按责任」）。
+	// 「谁能改」由 subject_owner / 当前办理人那层写校验管，和"看得见"是两件事。
+	// 数据域（data_scope）原来这里按 SELF/DEPT 过滤，但实测从未生效，已不再参与。
+	_ = scope
+	return tx
 }
 
 // CheckQuoteOwnerScope 校验某条 customer_quote 是否落在数据域内。

@@ -57,18 +57,16 @@ func (e fakeError) Error() string { return string(e) }
 // 但 MODEL_OPS / RETRO_OP 是历史越权（补录专员能改成本参数就是越权）。
 // 必须锁在 pkg/perm 一处，并用表驱动测试把允许/禁止集合钉死。
 
-// allSeedRoles 列出 role 表里的全部 11 个角色 code（用于穷举断言，防漏判）。
-// 批次 3a 补齐了此前漏掉的 OPS_ADMIN / AUDIT_READONLY——穷举不全等于漏判。
+// allSeedRoles 列出 role 表里的全部业务角色 code（用于穷举断言，防漏判）。
+// 2026-12-11 收敛后是 6 个业务角色 + 2 个门户角色；新增角色时要同步加进来，
+// 否则穷举断言会漏掉它（穷举不全等于漏判）。
 var allSeedRoles = []string{
-	RolePlatformAdmin,
-	RoleModelOps,
-	RoleProcurement,
-	RolePricingOp,
+	RoleLeader,
 	RoleSales,
+	RoleOps,
 	RoleFinance,
-	RoleOpsAdmin,
-	RoleRetroOp,
-	RoleAuditReadOnly,
+	RoleTech,
+	RoleBusiness,
 	RoleSupplier,
 	RoleCustomer,
 }
@@ -76,23 +74,23 @@ var allSeedRoles = []string{
 func TestCanEditCostParam(t *testing.T) {
 	for _, role := range allSeedRoles {
 		got := CanEditCostParam(role)
-		want := role == RolePricingOp
+		want := role == RoleOps
 		require.Equalf(t, want, got, "CanEditCostParam(%s)", role)
 	}
 	// 显式断言越权角色（红线条款）
-	require.False(t, CanEditCostParam(RoleModelOps), "MODEL_OPS 不能改成本参数（越权持有 M5:E）")
-	require.False(t, CanEditCostParam(RoleRetroOp), "RETRO_OP 不能改成本参数（越权持有 M5:E）")
+	require.False(t, CanEditCostParam(RoleSales), "销售不能改成本参数")
+	require.False(t, CanEditCostParam(RoleFinance), "财务不能改成本参数")
 	require.False(t, CanEditCostParam(""), "空 role 必须拒绝")
 }
 
 func TestCanLockPrimary(t *testing.T) {
 	for _, role := range allSeedRoles {
 		got := CanLockPrimary(role)
-		want := role == RoleProcurement
+		want := role == RoleBusiness
 		require.Equalf(t, want, got, "CanLockPrimary(%s)", role)
 	}
-	require.False(t, CanLockPrimary(RoleModelOps), "MODEL_OPS 不能锁主供应商")
-	require.False(t, CanLockPrimary(RoleRetroOp), "RETRO_OP 不能锁主供应商")
+	require.False(t, CanLockPrimary(RoleOps), "运营不能锁主供应商")
+	require.False(t, CanLockPrimary(RoleFinance), "财务不能锁主供应商")
 	require.False(t, CanLockPrimary(""), "空 role 必须拒绝")
 }
 
@@ -102,23 +100,22 @@ func TestCanLockFx(t *testing.T) {
 		want := role == RoleFinance
 		require.Equalf(t, want, got, "CanLockFx(%s)", role)
 	}
-	require.False(t, CanLockFx(RoleModelOps), "MODEL_OPS 不能锁汇率")
-	require.False(t, CanLockFx(RoleRetroOp), "RETRO_OP 不能锁汇率")
+	require.False(t, CanLockFx(RoleOps), "运营不能锁汇率")
+	require.False(t, CanLockFx(RoleSales), "销售不能锁汇率")
 	require.False(t, CanLockFx(""), "空 role 必须拒绝")
 }
 
-// TestCanManageStaff 账号管理只允许 PLATFORM_ADMIN。
-// 这是最高危写操作（能改任何人的权限包），除平台管理员外一律拒绝——
-// 含 OPS_ADMIN（000031 已收掉它的 M11 写权限）、MODEL_OPS、AUDIT_READONLY。
+// TestCanManageStaff 账号管理只允许 LEADER（领导）。
+// 这是最高危写操作（能改任何人的权限包），除领导外一律拒绝。
 func TestCanManageStaff(t *testing.T) {
 	for _, role := range allSeedRoles {
 		got := CanManageStaff(role)
-		want := role == RolePlatformAdmin
+		want := role == RoleLeader
 		require.Equalf(t, want, got, "CanManageStaff(%s)", role)
 	}
-	require.False(t, CanManageStaff(RoleOpsAdmin), "OPS_ADMIN 不能管理账号（000031 已收敛 M11 写权限）")
-	require.False(t, CanManageStaff(RoleModelOps), "MODEL_OPS 不能管理账号")
-	require.False(t, CanManageStaff(RoleAuditReadOnly), "AUDIT_READONLY 不能管理账号")
+	require.False(t, CanManageStaff(RoleOps), "运营不能管理账号（M11 写权限只归领导）")
+	require.False(t, CanManageStaff(RoleFinance), "财务不能管理账号")
+	require.False(t, CanManageStaff(RoleBusiness), "商务不能管理账号")
 	require.False(t, CanManageStaff(RoleSupplier), "SUPPLIER 不能管理账号")
 	require.False(t, CanManageStaff(""), "空 role 必须拒绝")
 }
@@ -150,8 +147,8 @@ var costActions = []struct {
 
 func TestCostActions_ExactlyOneRoleEach(t *testing.T) {
 	wantOwner := map[string]string{
-		"成本参数配置": RolePricingOp,
-		"主供应商锁定": RoleProcurement,
+		"成本参数配置": RoleOps,
+		"主供应商锁定": RoleBusiness,
 		"汇率锁定":   RoleFinance,
 	}
 	for _, a := range costActions {
@@ -188,17 +185,17 @@ func TestCostActions_MultiRoleOperator(t *testing.T) {
 		wantLockPrimary bool // 主供应商锁定
 		wantLockFx      bool // 汇率锁定
 	}{
-		// 批次 3a 验收口径：smoke_admin 持 PRICING_OP → 能改参数，但锁不了主供应商
-		{"smoke_admin 真值形状", []string{RolePlatformAdmin, RoleModelOps, RolePricingOp}, true, false, false},
-		// 纯平台管理员：全权限角色也持 M5:C / M5:E，但角色不符，服务层必须拦住
-		{"纯 PLATFORM_ADMIN", []string{RolePlatformAdmin}, false, false, false},
-		// 历史越权组合（000030 已从这两个角色收回 M5:E）：三个动作全禁
-		{"MODEL_OPS + RETRO_OP", []string{RoleModelOps, RoleRetroOp}, false, false, false},
+		// 领导同时兼运营：能改成本参数，但锁不了主供应商
+		{"领导 + 运营", []string{RoleLeader, RoleOps}, true, false, false},
+		// 纯领导：全权限角色也持 M5:C / M5:E，但角色不符，服务层必须拦住
+		{"纯 LEADER", []string{RoleLeader}, false, false, false},
+		// 销售 + 技术：三个动作全禁
+		{"销售 + 技术", []string{RoleSales, RoleTech}, false, false, false},
 		// buyer_a：采购只能锁主供应商，改不了成本参数
-		{"buyer_a 采购", []string{RoleProcurement}, false, true, false},
+		{"buyer_a 采购", []string{RoleBusiness}, false, true, false},
 		{"财务：只能锁汇率", []string{RoleFinance}, false, false, true},
-		// PRICING_OP × PROCUREMENT 有 role_mutex，但若真被同授，AnyRoleCan 会各放行各的
-		{"PRICING_OP + PROCUREMENT", []string{RolePricingOp, RoleProcurement}, true, true, false},
+		// 运营 × 商务 有 role_mutex，但若真被同授，AnyRoleCan 会各放行各的
+		{"运营 + 商务", []string{RoleOps, RoleBusiness}, true, true, false},
 		{"空角色", nil, false, false, false},
 	}
 	for _, tc := range cases {
@@ -218,11 +215,11 @@ func TestCanReadSupplierCommercial(t *testing.T) {
 		ownerID int64
 		want    bool
 	}{
-		{"归属采购", []string{RoleProcurement}, 7, 7, true},
+		{"归属采购", []string{RoleBusiness}, 7, 7, true},
 		{"归属员工无需角色特例", []string{RoleSales}, 7, 7, true},
 		{"财务在第二角色", []string{RoleSales, RoleFinance}, 8, 7, true},
-		{"非归属采购", []string{RoleProcurement}, 8, 7, false},
-		{"管理员不自动放行", []string{RolePlatformAdmin}, 8, 7, false},
+		{"非归属采购", []string{RoleBusiness}, 8, 7, false},
+		{"管理员不自动放行", []string{RoleLeader}, 8, 7, false},
 		{"空角色", nil, 8, 7, false},
 		{"空 ID 不算归属", nil, 0, 0, false},
 	}
@@ -239,18 +236,18 @@ func TestAnyRoleCan(t *testing.T) {
 		roles []string
 		want  bool
 	}{
-		{"smoke_admin 真值形状：多角色命中一个即放行", []string{RolePlatformAdmin, RoleModelOps, RolePricingOp}, true},
-		{"只有越权角色：拒绝", []string{RoleModelOps, RoleRetroOp}, false},
+		{"领导真值形状：多角色命中一个即放行", []string{RoleLeader, RoleOps}, true},
+		{"只有越权角色：拒绝", []string{RoleSales, RoleBusiness}, false},
 		{"空列表：拒绝", nil, false},
-		{"全部角色都不命中：拒绝", []string{RoleSales, RoleFinance, RoleProcurement}, false},
-		{"单角色命中：放行", []string{RolePricingOp}, true},
+		{"全部角色都不命中：拒绝", []string{RoleSales, RoleFinance, RoleBusiness}, false},
+		{"单角色命中：放行", []string{RoleOps}, true},
 		{"空串角色：拒绝", []string{""}, false},
-		{"命中不在首位也要看到", []string{RoleSales, RolePricingOp}, true},
+		{"命中不在首位也要看到", []string{RoleSales, RoleOps}, true},
 	}
 	for _, tc := range cases {
 		require.Equalf(t, tc.want, AnyRoleCan(tc.roles, CanEditCostParam),
 			"AnyRoleCan(%v)", tc.roles)
 	}
 	// single 为 nil 绝不调用（防御：不能把 nil 函数当判定器）
-	require.False(t, AnyRoleCan([]string{RolePricingOp}, nil))
+	require.False(t, AnyRoleCan([]string{RoleOps}, nil))
 }

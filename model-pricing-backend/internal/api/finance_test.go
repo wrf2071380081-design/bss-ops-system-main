@@ -8,7 +8,7 @@
 // 本文件用真 handler + 真 middleware.Operator 上下文打真实 HTTP 调用：
 //   - 只含 FINANCE → 200；
 //   - 含 FINANCE 但不为首元素 → 必须放行（AnyRoleCan 扫全角色的实证）；
-//   - 不含 FINANCE（PLATFORM_ADMIN/MODEL_OPS/PRICING_OP）→ 403；
+//   - 不含 FINANCE（LEADER/OPS）→ 403；
 //   - 空角色 → 403；
 //   - FINANCE + 非法档位 → 400（档位白名单在 service 层）。
 package api_test
@@ -80,15 +80,15 @@ func TestPostFxLock_FinanceAllowed(t *testing.T) {
 
 // TestPostFxLock_FinanceNotFirstAllowed: FINANCE 不在 Roles[0] 也必须放行（AnyRoleCan 分水岭）。
 func TestPostFxLock_FinanceNotFirstAllowed(t *testing.T) {
-	rec := performPostFxLock(t, []string{"PLATFORM_ADMIN", "FINANCE"}, `{"fx_tier":"7.0"}`)
+	rec := performPostFxLock(t, []string{"LEADER", "FINANCE"}, `{"fx_tier":"7.0"}`)
 	require.Equal(t, http.StatusOK, rec.Code,
 		"AnyRoleCan 应放行；若 handler 用 Roles[0]，PLATFORM_ADMIN 会导致 403")
 }
 
-// TestPostFxLock_NonFinanceDenied: PLATFORM_ADMIN/MODEL_OPS/PRICING_OP 均不含 FINANCE → 403。
+// TestPostFxLock_NonFinanceDenied: LEADER/OPS 均不含 FINANCE → 403。
 func TestPostFxLock_NonFinanceDenied(t *testing.T) {
 	for _, roles := range [][]string{
-		{"PLATFORM_ADMIN", "MODEL_OPS", "PRICING_OP"},
+		{"LEADER", "OPS", "OPS"},
 		{"PROCUREMENT"},
 		{"SALES"},
 		{},

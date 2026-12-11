@@ -159,41 +159,45 @@ func ValidateInDB(store permStore) error {
 //	本层兜住中间件放行但角色不符的残余情况（如 PLATFORM_ADMIN 单人账号）。
 //	如果散落在 service 里逐处写 `roleCode=="PRICING_OP"` 之类的字面值，
 //	很容易漏写或多写——所以集中在本包，并用单测锁住允许/禁止集合。
+// 业务角色收敛成 6 个（2026-12-11 产品决定）：领导 / 销售 / 运营 / 财务 / 技术 / 商务。
+//
+// 历史角色的去向见迁移 000107：
+//   PLATFORM_ADMIN + LEADER → LEADER（「超管」不再单独存在）
+//   MODEL_OPS + PRICING_OP + OPS_ADMIN + RETRO_OP → OPS
+//   PROCUREMENT → BUSINESS；STAFF / AUDIT_READONLY 取消
+// 角色表仍允许新增角色（data_scope 不再参与判定，只需要配权限点）。
 const (
-	RolePlatformAdmin = "PLATFORM_ADMIN"
-	RoleModelOps      = "MODEL_OPS"
-	RoleProcurement   = "PROCUREMENT"
-	RolePricingOp     = "PRICING_OP"
-	RoleSales         = "SALES"
-	RoleFinance       = "FINANCE"
-	RoleRetroOp       = "RETRO_OP"
-	RoleSupplier      = "SUPPLIER"
-	RoleCustomer      = "CUSTOMER"
-	RoleOpsAdmin      = "OPS_ADMIN"
-	RoleAuditReadOnly = "AUDIT_READONLY"
+	RoleLeader   = "LEADER"
+	RoleSales    = "SALES"
+	RoleOps      = "OPS"
+	RoleFinance  = "FINANCE"
+	RoleTech     = "TECH"
+	RoleBusiness = "BUSINESS"
+	RoleSupplier = "SUPPLIER"
+	RoleCustomer = "CUSTOMER"
 )
 
-// CanEditCostParam 成本参数（cost_param 表）只允许 PRICING_OP 编辑。
+// CanEditCostParam 成本参数（cost_param 表）只允许 OPS（运营）编辑。
 // 第一层：中间件 RequirePerm(M5:C)（批次 3a 起；此前是 M5:E）；
 // 第二层（本函数）：防御性冗余——纯 PLATFORM_ADMIN 等全权限角色也持 M5:C，
 // 但角色不符仍拒绝。两层都不能单删。
-func CanEditCostParam(roleCode string) bool { return roleCode == RolePricingOp }
+func CanEditCostParam(roleCode string) bool { return roleCode == RoleOps }
 
-// CanLockPrimary 主供应商锁定（cost_baseline.locked_manual）只允许 PROCUREMENT 调用。
+// CanLockPrimary 主供应商锁定（cost_baseline.locked_manual）只允许 BUSINESS（商务）调用。
 // 第一层 RequirePerm(M5:E)（批次 3a 后 M5:E 只归 PROCUREMENT + PLATFORM_ADMIN）；
 // 第二层（本函数）同上，是防御性冗余。
-func CanLockPrimary(roleCode string) bool { return roleCode == RoleProcurement }
+func CanLockPrimary(roleCode string) bool { return roleCode == RoleBusiness }
 
 // CanLockFx 汇率锁定（fx_rate_lock）只允许 FINANCE 调用。
 // 汇率锁定接口属批次 6（尚未实现）；实现时应挂 RequirePerm(M10:E)，
 // 000030 已把 FINANCE 的汇率动作从 M5:E 挪到 M10:E。
 func CanLockFx(roleCode string) bool { return roleCode == RoleFinance }
 
-// CanManageStaff 账号管理（M11 写侧：建人/改人/重置口令/授权/回收）只允许 PLATFORM_ADMIN。
+// CanManageStaff 账号管理（M11 写侧：建人/改人/重置口令/授权/回收）只允许 LEADER（领导）。
 // 第一层：中间件 RequirePerm(M11:E)（000031 后仅 PLATFORM_ADMIN 持该点）；
 // 第二层（本函数）：防御性冗余——将来若把 M11:E 授给别的角色，这里仍按角色 code 拦住。
 // 账号管理能改任何人的权限包，属最高危写操作，两层都不能单删。
-func CanManageStaff(roleCode string) bool { return roleCode == RolePlatformAdmin }
+func CanManageStaff(roleCode string) bool { return roleCode == RoleLeader }
 
 // CanReadSupplierCommercial 供应商商务字段仅财务或档案归属采购可读。
 // 归属以登录员工 ID 与档案 owner ID 比较；空 ID 不构成归属。

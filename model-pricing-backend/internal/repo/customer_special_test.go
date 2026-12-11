@@ -33,46 +33,22 @@ func scopeSQLOf(t *testing.T, scope customer.OwnerScope) string {
 	})
 }
 
-func TestApplyQuoteOwnerScope_SELF(t *testing.T) {
-	// SELF 必须拼归属人等值条件——批次 2b 修的三个 IDOR 就靠这一句。
-	sql := scopeSQLOf(t, customer.OwnerScope{DataScope: auth.ScopeSELF, StaffID: 7})
-	if !strings.Contains(sql, "cq.owner_sales_operator_id = 7") {
-		t.Fatalf("SELF 缺归属过滤：%s", sql)
+// 2026-12-11：客户报价不再按数据域过滤（「看全开、改按责任」）。
+// 这组用例改成锁住新口径：任何 scope 都不生成归属过滤条件。
+func TestApplyQuoteOwnerScope_NoFilteringForAnyScope(t *testing.T) {
+	for _, scope := range []customer.OwnerScope{
+		{DataScope: auth.ScopeSELF, StaffID: 7},
+		{DataScope: auth.ScopeDEPT, StaffID: 7, MyOrgID: 3},
+		{DataScope: auth.ScopeDEPTSUB, StaffID: 7, MyOrgID: 3, ScopePaths: []string{"/1/3/"}},
+		{DataScope: auth.ScopeALL, StaffID: 7},
+	} {
+		sql := scopeSQLOf(t, scope)
+		if strings.Contains(sql, "owner_sales_operator_id") || strings.Contains(sql, "org_unit") {
+			t.Fatalf("客户报价不应再按数据域过滤（scope=%s）：%s", scope.DataScope, sql)
+		}
 	}
 }
 
-func TestApplyQuoteOwnerScope_DEPT(t *testing.T) {
-	sql := scopeSQLOf(t, customer.OwnerScope{DataScope: auth.ScopeDEPT, StaffID: 7, MyOrgID: 3})
-	if !strings.Contains(sql, "JOIN internal_staff os_ ON os_.id = cq.owner_sales_operator_id") {
-		t.Fatalf("DEPT 缺 internal_staff JOIN：%s", sql)
-	}
-	if !strings.Contains(sql, "os_.org_unit_id = 3") {
-		t.Fatalf("DEPT 缺本部门过滤：%s", sql)
-	}
-}
-
-func TestApplyQuoteOwnerScope_DeptSub(t *testing.T) {
-	sql := scopeSQLOf(t, customer.OwnerScope{
-		DataScope: auth.ScopeDEPTSUB, StaffID: 7, MyOrgID: 3, ScopePaths: []string{"/1/3/"},
-	})
-	if !strings.Contains(sql, "JOIN org_unit ou_ ON ou_.id = os_.org_unit_id") {
-		t.Fatalf("DEPT_SUB 缺 org_unit JOIN：%s", sql)
-	}
-	if !strings.Contains(sql, "ou_.path LIKE ANY") {
-		t.Fatalf("DEPT_SUB 缺子树 LIKE ANY：%s", sql)
-	}
-}
-
-func TestApplyQuoteOwnerScope_DeptSubEmptyPathsFallsBackToMyOrg(t *testing.T) {
-	// ScopePaths 为空时退回本部门（与 customer.applyCustomerOwnerScope 同口径）。
-	sql := scopeSQLOf(t, customer.OwnerScope{DataScope: auth.ScopeDEPTSUB, StaffID: 7, MyOrgID: 3})
-	if strings.Contains(sql, "ou_.path LIKE ANY") {
-		t.Fatalf("paths 为空不应走 LIKE ANY：%s", sql)
-	}
-	if !strings.Contains(sql, "os_.org_unit_id = 3") {
-		t.Fatalf("paths 为空应退回本部门：%s", sql)
-	}
-}
 
 func TestApplyQuoteOwnerScope_ALL(t *testing.T) {
 	// ALL 不加任何归属条件。

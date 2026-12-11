@@ -122,27 +122,11 @@ func (r *CustomerRepo) txOf(ctx context.Context) *gorm.DB {
 // applyCustomerOwnerScope 把数据域过滤应用到「JOIN customer_profile cp 之后」的查询上。
 // 与 supplier.applyOwnerScope 同形态；差别在指向 owner_sales_operator_id（销售归属）。
 func applyCustomerOwnerScope(tx *gorm.DB, scope customer.OwnerScope) *gorm.DB {
-	switch scope.DataScope {
-	case "ALL":
-		return tx
-	case "DEPT", "DEPT_SUB":
-		tx = tx.Joins("JOIN internal_staff os_ ON os_.id = cp.owner_sales_operator_id")
-		if scope.DataScope == "DEPT" {
-			return tx.Where("os_.org_unit_id = ?", scope.MyOrgID)
-		}
-		// DEPT_SUB：负责人可见下属整棵子树。
-		if len(scope.ScopePaths) == 0 {
-			return tx.Where("os_.org_unit_id = ?", scope.MyOrgID)
-		}
-		patterns := make([]string, 0, len(scope.ScopePaths))
-		for _, p := range scope.ScopePaths {
-			patterns = append(patterns, p+"%")
-		}
-		return tx.Joins("JOIN org_unit ou_ ON ou_.id = os_.org_unit_id").
-			Where("ou_.path LIKE ANY(?)", patterns)
-	default: // SELF
-		return tx.Where("cp.owner_sales_operator_id = ?", scope.StaffID)
-	}
+	// 2026-12-11：客户与客户报价对所有内部角色可见（产品口径「看全开、改按责任」）。
+	// 「谁能改」由 subject_owner / 当前办理人那层写校验管，和"看得见"是两件事。
+	// 数据域（data_scope）原来这里按 SELF/DEPT 过滤，但实测从未生效，已不再参与。
+	_ = scope
+	return tx
 }
 
 // ============================================================

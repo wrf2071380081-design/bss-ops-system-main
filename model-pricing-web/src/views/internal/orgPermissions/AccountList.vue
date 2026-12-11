@@ -245,6 +245,43 @@ async function submitForm() {
 }
 
 // ============================================================
+// 修改登录名（2026-12-11）
+// ============================================================
+const loginIDOpen = ref(false);
+const loginIDSubmitting = ref(false);
+const loginIDError = ref("");
+const loginIDTarget = ref<StaffSummaryDTO>();
+const loginIDForm = reactive({ loginId: "" });
+
+function openLoginID(row: StaffSummaryDTO) {
+  loginIDTarget.value = row;
+  loginIDForm.loginId = row.account?.loginId || "";
+  loginIDError.value = "";
+  loginIDOpen.value = true;
+}
+
+async function submitLoginID() {
+  if (!loginIDTarget.value) return;
+  const next = loginIDForm.loginId.trim();
+  if (!/^[a-z][a-z0-9_]{3,31}$/.test(next)) {
+    loginIDError.value = "登录名须为 4-32 位小写字母、数字或下划线，且以小写字母开头。";
+    return;
+  }
+  loginIDSubmitting.value = true;
+  loginIDError.value = "";
+  try {
+    await orgPermissionsApi.changeStaffLoginID(loginIDTarget.value.id, next);
+    ElMessage.success("登录名已更新，该账号的登录状态已失效，请用新登录名重新登录。");
+    loginIDOpen.value = false;
+    await load();
+  } catch (value) {
+    loginIDError.value = message(value);
+  } finally {
+    loginIDSubmitting.value = false;
+  }
+}
+
+// ============================================================
 // 重置口令
 // ============================================================
 const passwordOpen = ref(false);
@@ -463,6 +500,7 @@ async function revokeRole(roleId: string, roleName: string) {
       <el-table-column label="操作" width="230" fixed="right">
         <template #default="{ row }">
           <el-button link type="primary" @click="openEdit(row)">编辑资料</el-button>
+          <el-button link type="primary" @click="openLoginID(row)">改登录名</el-button>
           <el-button link type="primary" @click="openPassword(row)">重置口令</el-button>
           <el-button link type="primary" @click="openRoles(row)">角色</el-button>
         </template>
@@ -532,6 +570,26 @@ async function revokeRole(roleId: string, roleName: string) {
       </div>
     </el-form>
   </el-drawer>
+
+  <!-- 修改登录名 -->
+  <el-dialog v-model="loginIDOpen" title="修改登录名" width="min(460px, 96vw)">
+    <el-alert
+      :title="`修改「${loginIDTarget?.name || ''}」的登录名。保存后该账号当前登录状态立即失效，需要用新登录名重新登录。`"
+      type="warning"
+      show-icon
+      :closable="false"
+    />
+    <el-form label-position="top" class="account-gap">
+      <el-form-item label="登录名" required>
+        <el-input v-model="loginIDForm.loginId" maxlength="32" placeholder="4-32 位小写字母开头，可含数字与下划线" />
+      </el-form-item>
+      <el-alert v-if="loginIDError" :title="loginIDError" type="error" show-icon :closable="false" />
+    </el-form>
+    <template #footer>
+      <el-button @click="loginIDOpen = false">取消</el-button>
+      <el-button type="primary" :loading="loginIDSubmitting" @click="submitLoginID">确认修改</el-button>
+    </template>
+  </el-dialog>
 
   <!-- 重置口令 -->
   <el-dialog v-model="passwordOpen" title="重置口令" width="min(460px, 96vw)">

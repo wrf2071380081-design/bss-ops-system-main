@@ -766,6 +766,11 @@ func registerPortal(api *gin.RouterGroup, portal string, deps Deps) {
 				middleware.Idempotency(deps.IdemStore, middleware.DefaultBizKey),
 				sh.ResetStaffPassword,
 			)
+			protected.POST("/org-permissions/staff/:id/login-id",
+				middleware.RequirePerm(perm.M11Edit),
+				middleware.Idempotency(deps.IdemStore, middleware.DefaultBizKey),
+				sh.ChangeStaffLoginID,
+			)
 			protected.POST("/org-permissions/staff/:id/roles",
 				middleware.RequirePerm(perm.M11Edit),
 				middleware.Idempotency(deps.IdemStore, middleware.DefaultBizKey),

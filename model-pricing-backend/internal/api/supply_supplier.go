@@ -578,7 +578,7 @@ func (h *supplySupplierHandler) changeBuyer(c *gin.Context) {
 		return
 	}
 	op := middleware.OperatorFrom(c)
-	if op == nil || !perm.AnyRoleCan(op.Roles, func(code string) bool { return code == perm.RolePlatformAdmin }) {
+	if op == nil || !perm.AnyRoleCan(op.Roles, func(code string) bool { return code == perm.RoleLeader }) {
 		response.Error(c, apperr.New(apperr.ErrForbidden.Code, "仅平台管理员可以变更归属采购人", apperr.ErrForbidden.Status))
 		return
 	}

@@ -13,7 +13,9 @@ package repo
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"strings"
 	"time"
@@ -301,7 +303,7 @@ func (r *StaffRepo) CountActivePlatformAdmins(ctx context.Context) (int64, error
 		Joins("JOIN role r ON r.id = g.role_id").
 		Joins("JOIN internal_staff s ON s.id = g.staff_id").
 		Where("r.code = ? AND s.status = ? AND (g.expires_at IS NULL OR g.expires_at > now())",
-			orgperm.RolePlatformAdmin, orgperm.StaffStatusActive).
+			orgperm.RoleLeader, orgperm.StaffStatusActive).
 		Count(&n).Error; err != nil {
 		return 0, fmt.Errorf("count active platform admins: %w", err)
 	}
@@ -572,7 +574,7 @@ func roleCodes(roles []orgperm.RoleRefRow) []string {
 //
 // 与 workbench 收件箱的可见性判据必须一致（那里写的是 LEADER/PLATFORM_ADMIN），
 // 否则会出现"看得到待办但点通过被拒"或者反过来"有权限却看不到"。
-var approveRoleCodes = []string{"LEADER", "PLATFORM_ADMIN"}
+var approveRoleCodes = []string{"LEADER"}
 
 // syncApproverFlags 把 internal_staff 的两个审批能力标记**按角色重算**。
 //
@@ -600,4 +602,50 @@ WHERE st.id = ?`
 		return fmt.Errorf("sync approver flags: %w", err)
 	}
 	return nil
+}
+
+// ChangeLoginIDTx 单事务改登录名：校验唯一 → 改 account → 吊销会话 → 审计。
+//
+// 为什么必须吊销会话（2026-12-11）：登录态快照里带着旧 login_id，改完之后
+// 会话仍然"有效"，但凡是拿 login_id 做二次校验的地方都会 401 ——
+// 用户看到的是"明明登录着，点哪都掉线"。踢掉让他用新名重登最干净。
+func (r *StaffRepo) ChangeLoginIDTx(ctx context.Context, p orgperm.ChangeLoginIDTxParams) error {
+	now := time.Now().UTC()
+	return r.txOf(ctx).Transaction(func(tx *gorm.DB) error {
+		var accountID int64
+		var current string
+		err := tx.Raw(`SELECT id, login_id FROM account
+		                WHERE portal_type = ? AND owner_type = ? AND owner_id = ?
+		                FOR UPDATE`, orgperm.PortalInternalAccount, orgperm.OwnerTypeStaff, p.StaffID).
+			Row().Scan(&accountID, &current)
+		if err != nil {
+			if errors.Is(err, sql.ErrNoRows) || errors.Is(err, gorm.ErrRecordNotFound) {
+				return orgperm.ErrStaffNotFound
+			}
+			return fmt.Errorf("load internal account: %w", err)
+		}
+
+		var taken bool
+		if err := tx.Raw(`SELECT EXISTS (
+		    SELECT 1 FROM account
+		     WHERE portal_type = ? AND login_id = ? AND id <> ?)`,
+			orgperm.PortalInternalAccount, p.LoginID, accountID).Row().Scan(&taken); err != nil {
+			return fmt.Errorf("check login id: %w", err)
+		}
+		if taken {
+			return orgperm.ErrLoginIDTaken
+		}
+
+		if err := tx.Exec(`UPDATE account SET login_id = ?, updated_at = ? WHERE id = ?`,
+			p.LoginID, now, accountID).Error; err != nil {
+			return fmt.Errorf("update login id: %w", err)
+		}
+		// 吊销全部会话（所有门户类型：同一账号的会话都要重登）。
+		if err := tx.Exec(`DELETE FROM login_session WHERE account_id = ? OR (operator_type = ? AND operator_id = ?)`,
+			accountID, orgperm.OwnerTypeStaff, p.StaffID).Error; err != nil {
+			return fmt.Errorf("revoke sessions: %w", err)
+		}
+		return insertStaffAudit(tx, p.Operator, "LOGIN_ID_CHANGED", "ACCOUNT", p.StaffID,
+			map[string]any{"login_id": current}, map[string]any{"login_id": p.LoginID}, now)
+	})
 }

@@ -154,19 +154,25 @@ export const SOURCE_LABELS: Record<string, string> = {
 
 /** 角色码（operator_role / approval_step.required_role / 权限快照）。 */
 export const ROLE_LABELS: Record<string, string> = {
-  PLATFORM_ADMIN: "超级管理员",
-  MODEL_OPS: "模型运营",
-  PROCUREMENT: "采购",
-  PRICING_OP: "定价运营",
+  // 六个业务角色（2026-12-11 收敛，迁移 000107）：领导 / 销售 / 运营 / 财务 / 技术 / 商务。
+  LEADER: "领导",
   SALES: "销售",
+  OPS: "运营",
   FINANCE: "财务",
-  OPS_ADMIN: "运维管理员",
-  RETRO_OP: "补录专员",
-  AUDIT_READONLY: "审计只读",
+  TECH: "技术",
+  BUSINESS: "商务",
   SUPPLIER: "供应商",
   CUSTOMER: "客户",
-  STAFF: "普通员工",
   SYSTEM: "系统",
+  // ---- 以下为历史 code：只用于显示老审计/老操作记录，不再出现在角色选择里 ----
+  PLATFORM_ADMIN: "领导（历史：平台管理员）",
+  MODEL_OPS: "运营（历史：模型运营）",
+  PRICING_OP: "运营（历史：定价运营）",
+  OPS_ADMIN: "运营（历史：运营管理员）",
+  RETRO_OP: "运营（历史：补录专员）",
+  PROCUREMENT: "商务（历史：采购）",
+  STAFF: "员工（历史）",
+  AUDIT_READONLY: "审计只读（历史）",
 };
 
 /** 单据状态（申报单、报价单、变更单共用一套词表，未收录的原样显示）。 */

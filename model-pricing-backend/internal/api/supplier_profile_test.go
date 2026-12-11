@@ -67,9 +67,9 @@ func TestVisibleSupplierProfileCommercialFields(t *testing.T) {
 		show bool
 	}{
 		{"财务多角色", middleware.Operator{Roles: []string{perm.RoleSales, perm.RoleFinance}, StaffID: 8}, true},
-		{"归属采购", middleware.Operator{Roles: []string{perm.RoleProcurement}, StaffID: 7}, true},
-		{"非归属采购", middleware.Operator{Roles: []string{perm.RoleProcurement}, StaffID: 8}, false},
-		{"管理员", middleware.Operator{Roles: []string{perm.RolePlatformAdmin}, StaffID: 8}, false},
+		{"归属采购", middleware.Operator{Roles: []string{perm.RoleBusiness}, StaffID: 7}, true},
+		{"非归属采购", middleware.Operator{Roles: []string{perm.RoleBusiness}, StaffID: 8}, false},
+		{"管理员", middleware.Operator{Roles: []string{perm.RoleLeader}, StaffID: 8}, false},
 		{"无角色", middleware.Operator{StaffID: 8}, false},
 	}
 	for _, tc := range cases {
@@ -88,7 +88,7 @@ func TestVisibleSupplierProfileCommercialFields(t *testing.T) {
 			}
 		})
 	}
-	maskedOwner := &middleware.Operator{Roles: []string{perm.RoleProcurement}, StaffID: 7, FieldMask: []string{"credit_line"}}
+	maskedOwner := &middleware.Operator{Roles: []string{perm.RoleBusiness}, StaffID: 7, FieldMask: []string{"credit_line"}}
 	got := visibleSupplierProfile(detail, maskedOwner)
 	b, err := json.Marshal(got)
 	require.NoError(t, err)
