@@ -329,12 +329,6 @@ func main() {
 		platformServiceSvc = nil
 	}
 	supplyRoutes.SupplierPlatformServices = platformServiceSvc
-	// 内部人员业务岗位（000070）：只用于展示，不影响权限。
-	staffPositionStore, err := api.NewStaffPositionStore(rawDB, "public")
-	if err != nil {
-		log.Warn("initialize staff position store", zap.Error(err))
-		staffPositionStore = nil
-	}
 	api.SetBuildInfo(buildSHA, buildAt)
 	loadStressTemplate(cfg, log)
 	router := api.New(api.Deps{
@@ -349,7 +343,6 @@ func main() {
 		Objects:                  newObjectStore(log),
 		SessionReader:            authRepo,
 		IdemStore:                idemStore,
-		StaffPositions:           staffPositionStore,
 		TestJobs:                 testJobStarter(testPlatform),
 		ManualTests:              api.NewManualTestStore(rawDB),
 		TestCallbacks:            testCallbackReceiver(testPlatform),
