@@ -4,14 +4,15 @@
 //   - 不可变版本（红线 3）：customer_quote 刷新 = 同事务新版本 INSERT + 旧版本 EXPIRED。
 //     禁止原地 UPDATE unit_price / floor_price。
 //   - 事务边界（红线 8）：单事务内 DML + audit_log，跨表；事件出站用 event_outbox。
-//   - 行级过滤（红线 7）：detail 访问（导出 / 刷新 / 特价申请）按 customer_quote
-//     .owner_sales_operator_id 做数据域校验，由 service 层在写库前调用
-//     CheckQuoteOwnerScope 收口。9a 时期的"后台接口无需 scope"口径已被
-//     docs/行级数据域过滤稽核报告-20261010.md §3.1 实测证伪（3 个 IDOR），见批次 2b。
+//   - 可见与可写（红线 7）：客户报价对全部内部角色可见（CheckQuoteOwnerScope 只判存在）；
+//     写侧（导出 / 刷新 / 特价申请）由 service 在写库前调用 CheckQuoteWritable 收口，
+//     口径为「主体责任人 / 当前办理人 / 领导 / 运营」。9a 时期的"后台接口无需 scope"
+//     口径已被 docs/行级数据域过滤稽核报告-20261010.md §3.1 实测证伪（3 个 IDOR），见批次 2b。
 package repo
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -76,27 +77,13 @@ func (r *CustomerSpecialRepo) MarkQuoteExported(ctx context.Context, quoteID, op
 }
 
 // ============================================================
-// 行级过滤 Scope（红线 7）
+// 可见 / 可写（红线 7：看全开、改按责任）
 // ============================================================
 
-// applyQuoteOwnerScope 把数据域过滤应用到「别名为 cq 的 customer_quote」查询上。
+// CheckQuoteOwnerScope 判某条 customer_quote 是否存在（读侧）。
 //
-// 与 CustomerRepo.applyCustomerOwnerScope 同形态（照抄四种分支），差别只在表名与别名：
-// 归属字段是 customer_quote.owner_sales_operator_id（销售归属），不是 customer_profile 的。
-func applyQuoteOwnerScope(tx *gorm.DB, scope customer.OwnerScope) *gorm.DB {
-	// 2026-12-11：客户与客户报价对所有内部角色可见（产品口径「看全开、改按责任」）。
-	// 「谁能改」由 subject_owner / 当前办理人那层写校验管，和"看得见"是两件事。
-	// 数据域（data_scope）原来这里按 SELF/DEPT 过滤，但实测从未生效，已不再参与。
-	_ = scope
-	return tx
-}
-
-// CheckQuoteOwnerScope 校验某条 customer_quote 是否落在数据域内。
-//
-// 形态照抄 CustomerRepo.CheckCustomerScope：先 WHERE id=? 判存在（found），
-// 再同一行按数据域计数（inScope）——命中 0 行即越域。
-// 调用方（三个 service）在 found=false 时按各自 NotFound 错误返回，inScope=false 时返回
-// customer.ErrCustomerOutOfScope（→ 403）。
+// 2026-12-11 起语义只剩「存在」：客户报价对所有内部角色可见（"看全开"）。
+// 写侧（导出 / 刷新 / 特价 / 提交审批）一律走 CheckQuoteWritable，别用这个方法。
 func (r *CustomerSpecialRepo) CheckQuoteOwnerScope(ctx context.Context, quoteID int64, scope customer.OwnerScope) (found bool, inScope bool, err error) {
 	var cnt int64
 	if err := r.txOf(ctx).Table("customer_quote cq").
@@ -107,13 +94,37 @@ func (r *CustomerSpecialRepo) CheckQuoteOwnerScope(ctx context.Context, quoteID 
 	if cnt == 0 {
 		return false, false, nil
 	}
-	var inScopeCnt int64
-	tx := r.txOf(ctx).Table("customer_quote cq").Where("cq.id = ?", quoteID)
-	tx = applyQuoteOwnerScope(tx, scope)
-	if err := tx.Count(&inScopeCnt).Error; err != nil {
-		return true, false, fmt.Errorf("check quote scope: %w", err)
+	return true, true, nil
+}
+
+// CheckQuoteWritable 判「能不能改这份报价」（看全开、改按责任）。
+//
+// 口径同 CustomerRepo.CheckCustomerWritable：主体责任人 / 当前办理人 / 领导 / 运营。
+// 报价的"当前办理人"取该客户进行中开通流程的启用节点办理人——审批通过后
+// 派给运营、商务的办理人就是从这里进来的，与 f12 合同/授信的 authorizeSubjectOwner 一致。
+func (r *CustomerSpecialRepo) CheckQuoteWritable(ctx context.Context, quoteID int64, scope customer.OwnerScope) (found bool, allowed bool, err error) {
+	var ownerID sql.NullInt64
+	var customerID int64
+	if err := r.txOf(ctx).Raw(`SELECT owner_sales_operator_id, customer_id FROM customer_quote WHERE id = ?`, quoteID).
+		Row().Scan(&ownerID, &customerID); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return false, false, nil
+		}
+		return false, false, fmt.Errorf("load quote owner: %w", err)
 	}
-	return true, inScopeCnt > 0, nil
+	if scope.CanWriteOwner(ownerID.Int64) {
+		return true, true, nil
+	}
+	var handler bool
+	if err := r.txOf(ctx).Raw(`SELECT EXISTS(
+		SELECT 1 FROM onboarding_flow f
+		  JOIN onboarding_node nd ON nd.flow_id = f.id
+		 WHERE f.kind = 'CUSTOMER' AND f.owner_id = ? AND f.status = 'PROCESSING'
+		   AND nd.enabled AND nd.assignee_id = ?)`, customerID, scope.StaffID).
+		Row().Scan(&handler); err != nil {
+		return true, false, fmt.Errorf("check quote handler: %w", err)
+	}
+	return true, handler, nil
 }
 
 // ------------------------------------------------------------

@@ -99,6 +99,9 @@ type fakeApprovalStore struct {
 func (f *fakeApprovalStore) CheckQuoteOwnerScope(context.Context, int64, OwnerScope) (bool, bool, error) {
 	return true, true, nil
 }
+func (f *fakeApprovalStore) CheckQuoteWritable(context.Context, int64, OwnerScope) (bool, bool, error) {
+	return true, true, nil
+}
 func (f *fakeApprovalStore) SubmitQuoteApprovalTx(context.Context, int64, int64, []int64, int64, string) (*QuoteApproval, error) {
 	panic("unused")
 }

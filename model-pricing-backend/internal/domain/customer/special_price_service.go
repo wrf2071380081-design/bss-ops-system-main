@@ -91,10 +91,10 @@ func NewSpecialPriceService(store SpecialPriceStore) *SpecialPriceService {
 
 // SpecialPriceStore 是特价审批所需的最小仓储。
 type SpecialPriceStore interface {
-	// CheckQuoteOwnerScope 行级数据域校验（红线 7）：越域 → inScope=false。
+	// CheckQuoteWritable 写权限校验（红线 7）：非责任人不允许写 → allowed=false。
 	// service 必须在 LoadQuote 之后、RequestSpecialPriceTx 之前调用——特价是写操作，
 	// 漏校验会对他人报价发起审批单。
-	CheckQuoteOwnerScope(ctx context.Context, quoteID int64, scope OwnerScope) (found, inScope bool, err error)
+	CheckQuoteWritable(ctx context.Context, quoteID int64, scope OwnerScope) (found, allowed bool, err error)
 	// LoadQuote 读 customer_quote 主表（含 quote_type / status / special_price_status / customer_id）。
 	LoadQuote(ctx context.Context, quoteID int64) (*QuoteRow, error)
 	// LoadQuoteItems 读 customer_quote_item（skew_id, unit_price, floor_price）。
@@ -220,7 +220,7 @@ func (s *SpecialPriceService) Request(ctx context.Context, scope OwnerScope, in 
 		return nil, ErrQuoteNotFound
 	}
 	// 数据域校验：紧跟 LoadQuote，必须早于 RequestSpecialPriceTx。
-	if err := checkQuoteOwnerScope(ctx, s.store, scope, in.QuoteID, ErrQuoteNotFound); err != nil {
+	if err := checkQuoteWritable(ctx, s.store, scope, in.QuoteID, ErrQuoteNotFound); err != nil {
 		return nil, err
 	}
 	if quote.Status != QuoteStatusDraft {

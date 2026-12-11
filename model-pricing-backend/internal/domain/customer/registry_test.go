@@ -240,24 +240,25 @@ func TestRegistryProfileScope(t *testing.T) {
 	})
 }
 
-// TestOwnerScopeAllowsOwner 数据域判定与客户列表口径一致。
-func TestOwnerScopeAllowsOwner(t *testing.T) {
+// TestOwnerScopeWriteGuard 2026-12-11 起读侧全开，写侧按责任判定。
+// 原来的 AllowsOwner（按 data_scope 判可见）已删除：它和客户列表、客户工作台
+// 是三处独立实现，改一处漏两处。现在只有 CanWriteOwner / CanWriteAny。
+func TestOwnerScopeWriteGuard(t *testing.T) {
 	cases := []struct {
 		name  string
 		scope OwnerScope
 		owner int64
 		want  bool
 	}{
-		{"SELF 命中自己", OwnerScope{DataScope: auth.ScopeSELF, StaffID: 7}, 7, true},
-		{"SELF 看别人", OwnerScope{DataScope: auth.ScopeSELF, StaffID: 7}, 8, false},
-		{"SELF 未注入 staff", OwnerScope{DataScope: auth.ScopeSELF}, 0, false},
-		{"DEPT_SUB 命中自己", OwnerScope{DataScope: auth.ScopeDEPTSUB, StaffID: 7}, 7, true},
-		{"DEPT_SUB 看别人", OwnerScope{DataScope: auth.ScopeDEPTSUB, StaffID: 7}, 8, false},
-		{"ALL 全量可见", OwnerScope{DataScope: auth.ScopeALL}, 99, true},
-		{"未注入数据域时全量可见（系统内部调用）", OwnerScope{}, 99, true},
+		{"责任人本人", OwnerScope{StaffID: 7}, 7, true},
+		{"SELF 销售看别人（不可改）", OwnerScope{DataScope: auth.ScopeSELF, StaffID: 7, Roles: []string{"SALES"}}, 8, false},
+		{"领导可改全部", OwnerScope{DataScope: auth.ScopeALL, StaffID: 7, Roles: []string{"LEADER"}}, 99, true},
+		{"运营可改全部", OwnerScope{StaffID: 7, Roles: []string{"OPS"}}, 99, true},
+		{"财务不可改别人", OwnerScope{StaffID: 7, Roles: []string{"FINANCE"}}, 99, false},
+		{"无角色无归属", OwnerScope{}, 99, false},
 	}
 	for _, c := range cases {
-		if got := c.scope.AllowsOwner(c.owner); got != c.want {
+		if got := c.scope.CanWriteOwner(c.owner); got != c.want {
 			t.Fatalf("%s：got %v want %v", c.name, got, c.want)
 		}
 	}

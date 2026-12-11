@@ -67,13 +67,16 @@ func customerErrToAppErr(err error) apperr.Error {
 	}
 }
 
-// scopeOf 把 middleware.Operator 投影到 customer.OwnerScope（行级过滤）。
+// scopeOf 把 middleware.Operator 投影到 customer.OwnerScope。
+//
+// Roles 用于"改按责任"的角色例外（领导/运营可改全部）；可见性已不按数据域过滤。
 func scopeOf(op *middleware.Operator) customer.OwnerScope {
 	return customer.OwnerScope{
 		DataScope:  op.DataScope,
 		StaffID:    op.StaffID,
 		MyOrgID:    op.MyOrgID,
 		ScopePaths: op.ScopePaths,
+		Roles:      op.Roles,
 	}
 }
 

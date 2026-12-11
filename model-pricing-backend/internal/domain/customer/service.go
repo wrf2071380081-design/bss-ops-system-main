@@ -90,33 +90,41 @@ type OwnerScope struct {
 	StaffID    int64
 	MyOrgID    int64
 	ScopePaths []string
+	// Roles 用于"改按责任"的角色例外判定（领导/运营可改全部）。
+	// 2026-12-11 起 data_scope 不再参与任何判定，写权限靠它 + 责任归属。
+	Roles []string
 }
 
-// QuoteScopeChecker 是「能对 customer_quote 做数据域校验」的最小接口。
+// QuoteWriteChecker 是「能判定某份 customer_quote 是否允许本人修改」的最小接口。
 //
 // 9b 的三个 Store（ExportStore / RefreshStore / SpecialPriceStore）都实现了它，
-// 于是三个 service 能共用 checkQuoteOwnerScope，避免各写一份导致口径漂移。
-type QuoteScopeChecker interface {
-	CheckQuoteOwnerScope(ctx context.Context, quoteID int64, scope OwnerScope) (found, inScope bool, err error)
+// 于是三个 service 能共用 checkQuoteWritable，避免各写一份导致口径漂移。
+//
+// 注意：这里校验的是**写**（"改按责任"），不是"看"。
+// 看是全开的，走 CheckCustomerScope / GetQuoteForEdit。
+type QuoteWriteChecker interface {
+	CheckQuoteWritable(ctx context.Context, quoteID int64, scope OwnerScope) (found, allowed bool, err error)
 }
 
-// checkQuoteOwnerScope 9b 三个 detail 级操作（导出 / 刷新 / 特价）的统一数据域收口。
+// checkQuoteWritable 9b 三个 detail 级写操作（导出 / 刷新 / 特价）的统一责任收口。
 //
 // **调用位置是硬要求**：LoadQuote 之后、任何业务逻辑与写库之前。
-// 刷新与特价是写操作，晚一步就会为他人报价生成新版本 / 发起审批单
-// （批次 2b 修的就是这个：docs/行级数据域过滤稽核报告-20261010.md §3.1）。
+// 刷新、特价、导出都会写库（导出即定稿），晚一步就会为他人报价生成新版本 /
+// 发起审批单 / 把别人的报价定稿（批次 2b 修的就是这个：
+// docs/行级数据域过滤稽核报告-20261010.md §3.1）。
 //
-// notFoundErr 由调用方给（三个 service 的 NotFound 文案不同）；越域一律返回
+// 判定口径见 write_scope.go：主体责任人 / 当前办理人 / 领导 / 运营。
+// notFoundErr 由调用方给（三个 service 的 NotFound 文案不同）；无写权限一律返回
 // ErrCustomerOutOfScope（handler 映射为 403）。
-func checkQuoteOwnerScope(ctx context.Context, store QuoteScopeChecker, scope OwnerScope, quoteID int64, notFoundErr error) error {
-	found, inScope, err := store.CheckQuoteOwnerScope(ctx, quoteID, scope)
+func checkQuoteWritable(ctx context.Context, store QuoteWriteChecker, scope OwnerScope, quoteID int64, notFoundErr error) error {
+	found, allowed, err := store.CheckQuoteWritable(ctx, quoteID, scope)
 	if err != nil {
-		return fmt.Errorf("check quote owner scope %d: %w", quoteID, err)
+		return fmt.Errorf("check quote writable %d: %w", quoteID, err)
 	}
 	if !found {
 		return notFoundErr
 	}
-	if !inScope {
+	if !allowed {
 		return ErrCustomerOutOfScope
 	}
 	return nil
@@ -330,9 +338,12 @@ type Store interface {
 	// ---- 客户列表 ----
 	ListCustomers(ctx context.Context, scope OwnerScope, keyword string, page, size int) (*CustomerListResult, error)
 	LoadCustomerByID(ctx context.Context, id int64) (*CustomerItem, error)
-	// CheckCustomerScope 归属校验（移交/生成报价前）。
-	// found=false → 404；inScope=false → 403。
+	// CheckCustomerScope 可见性校验：客户是否存在。2026-12-11 起对所有内部角色可见，
+	// 只判存在（found=false → 404）。
 	CheckCustomerScope(ctx context.Context, customerID int64, scope OwnerScope) (found bool, inScope bool, err error)
+	// CheckCustomerWritable 写权限校验（"改按责任"）：主体责任人 / 当前办理人 / 领导 / 运营。
+	// allowed=false → 403；不能拿 CheckCustomerScope 代替。
+	CheckCustomerWritable(ctx context.Context, customerID int64, scope OwnerScope) (found bool, allowed bool, err error)
 
 	// ---- 客户移交 ----
 	// LoadTransferImpact 首次 confirm=false 用：读 customer + 关联 staff 名 + 随迁行数。
@@ -600,15 +611,15 @@ func (s *Service) GenerateQuote(ctx context.Context, in GenerateQuoteInput, scop
 	if !ValidQuoteType(in.QuoteType) {
 		return nil, ErrInvalidQuoteType
 	}
-	// 2. 归属校验。
-	found, inScope, err := s.store.CheckCustomerScope(ctx, in.CustomerID, scope)
+	// 2. 写权限校验（看全开、改按责任）。
+	found, allowed, err := s.store.CheckCustomerWritable(ctx, in.CustomerID, scope)
 	if err != nil {
-		return nil, fmt.Errorf("check customer scope: %w", err)
+		return nil, fmt.Errorf("check customer writable: %w", err)
 	}
 	if !found {
 		return nil, ErrCustomerNotFound
 	}
-	if !inScope {
+	if !allowed {
 		return nil, ErrCustomerOutOfScope
 	}
 	// 3. 客户 level + owner。

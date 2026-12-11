@@ -77,6 +77,9 @@ func (f *fakeStore) LoadCustomerByID(_ context.Context, _ int64) (*CustomerItem,
 func (f *fakeStore) CheckCustomerScope(_ context.Context, _ int64, _ OwnerScope) (bool, bool, error) {
 	return f.scopeFound, f.scopeInScope, f.scopeErr
 }
+func (f *fakeStore) CheckCustomerWritable(_ context.Context, _ int64, _ OwnerScope) (bool, bool, error) {
+	return f.scopeFound, f.scopeInScope, f.scopeErr
+}
 func (f *fakeStore) LoadTransferImpact(_ context.Context, _, _ int64) (*TransferImpact, error) {
 	return f.impact, f.impactErr
 }

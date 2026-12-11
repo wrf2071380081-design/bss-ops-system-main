@@ -65,9 +65,9 @@ func NewExportService(store ExportStore, now func() time.Time, loc *time.Locatio
 
 // ExportStore 是导出所需只读视图。
 type ExportStore interface {
-	// CheckQuoteOwnerScope 行级数据域校验（红线 7）：越域 → inScope=false。
-	// service 必须在 LoadQuote 之后、渲染之前调用，越域返回 ErrCustomerOutOfScope。
-	CheckQuoteOwnerScope(ctx context.Context, quoteID int64, scope OwnerScope) (found, inScope bool, err error)
+	// CheckQuoteWritable 写权限校验（红线 7）：非责任人不允许写 → allowed=false。
+	// service 必须在 LoadQuote 之后、渲染/写库之前调用，无权返回 ErrCustomerOutOfScope。
+	CheckQuoteWritable(ctx context.Context, quoteID int64, scope OwnerScope) (found, allowed bool, err error)
 	// LoadQuote 同 SpecialPriceStore 的读取口径。
 	LoadQuote(ctx context.Context, quoteID int64) (*QuoteRow, error)
 	// LoadQuoteItemsDetail 读明细（含模型名、区域、官方价，导出算系数要用）。
@@ -118,7 +118,7 @@ func (s *ExportService) GenerateXLSX(ctx context.Context, scope OwnerScope, quot
 		return nil, ErrQuoteForExportNotFound
 	}
 	// 数据域校验：紧跟 LoadQuote，早于任何后续取数（含 items）。
-	if err := checkQuoteOwnerScope(ctx, s.store, scope, quoteID, ErrQuoteForExportNotFound); err != nil {
+	if err := checkQuoteWritable(ctx, s.store, scope, quoteID, ErrQuoteForExportNotFound); err != nil {
 		return nil, err
 	}
 	// TEMP 才校验 valid_until（其余类型是长期价格条目，不该因临时校验被拒）。
