@@ -106,6 +106,10 @@ func registerCatalogBusiness(r *gin.Engine, store *CatalogBusinessStore, session
 			c.JSON(400, gin.H{"error": "CATALOG_REQUEST_INVALID"})
 			return
 		}
+		if captureFlag("MODEL_BSS_MODEL_CAPTURE_ENABLED") && !captureLegacyRead(q.Operation) {
+			c.JSON(http.StatusConflict, gin.H{"error": "CATALOG_LEGACY_READ_ONLY"})
+			return
+		}
 		actor := catalogActor{}
 		if token := c.GetHeader("X-BSS-Employee-Token"); token != "" {
 			h := sha256.Sum256([]byte(token))

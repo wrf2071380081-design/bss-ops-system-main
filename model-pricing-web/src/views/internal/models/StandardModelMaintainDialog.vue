@@ -12,8 +12,12 @@ import StandardPriceEditor from "./StandardPriceEditor.vue";
 import { formatDateTime } from "../../../domain/date";
 import { modelFactText, modelParameterLabel, modelPriceGroups } from "../../../api/standardModelPresentation";
 
+import CatalogUpdateDialog from "./CatalogUpdateDialog.vue";
+import { useSessionStore } from "../../../stores/session";
+
+const session = useSessionStore();
 const props = defineProps<{ id?: string; initialPanel?: 'profile' | 'history' | 'records' | 'advanced' }>();
-const emit = defineEmits<{ close: []; saved: [] }>();
+const emit = defineEmits<{ close: []; saved: []; started: [] }>();
 const current = ref<StandardModelDTO>();
 
 /**
@@ -59,7 +63,7 @@ const historyLoading = ref(false), historyError = ref("");
 const records = ref<Awaited<ReturnType<typeof standardModelsApi.records>>>([]), recordsLoading = ref(false), recordsError = ref("");
 const readonly = computed(() => current.value ? !current.value.permissions.can_edit : !!props.id);
 /**
- * 详情/编辑两态（对齐原型）：进入先是只读详情，编辑走底部「手动更新」。
+ * 详情和人工编辑独立于采集流程。
  * 原型详情页底部只有 关闭 / 手动更新 / 补充资料线索，没有直接的编辑控件。
  */
 const detailMode = ref(true);
@@ -230,19 +234,7 @@ async function close() { if (await canLeave()) emit("close"); }
  * 涉及资料下拉对应原型：全部资料 / 基本信息 / 技术规格 / 核心能力 / 官方计费 / API / 生命周期。
  */
 const clueOpen = ref(false);
-/**
- * 手动更新的「更新范围」弹窗（原型同名）：先选模型，再开始更新。
- * 真正的自动拉取尚未接入（规划中的采集 Agent），这里只保留入口与范围选择，
- * 点「开始更新」时明确告知能力未接入，不伪造成功。
- */
 const updateScopeOpen = ref(false);
-const updateScopeModel = ref("");
-function startManualUpdate() {
-  ElMessage.info(updateScopeModel.value
-    ? `已记录「${updateScopeModel.value}」的更新意图；自动拉取能力尚未接入。`
-    : "请先选择更新范围。");
-  updateScopeOpen.value = false;
-}
 const clueBusy = ref(false);
 const clueError = ref("");
 const clueScope = ref("全部资料");
@@ -435,9 +427,7 @@ onBeforeUnmount(() => { active = false; detailRequest?.abort(); historyRequest?.
     </div>
     <template #footer><div class="dialog-actions">
       <el-button :disabled="saving" @click="detailMode ? close() : (detailMode = true)">{{ detailMode ? '关闭' : '取消' }}</el-button>
-      <!-- 原型：详情态底部三个动作。手动更新=进入编辑（自动拉取接入后由它触发更新流程）。 -->
-      <!-- 手动更新：原型行为是打开「更新范围」（自动拉取接入前只记录意图）。 -->
-      <el-button v-if="detailMode" @click="updateScopeOpen = true">手动更新</el-button>
+      <el-button v-if="detailMode && current && session.permissionCodes.includes('M1:E')" @click="updateScopeOpen = true">手动更新</el-button>
       <!-- 编辑资料：原型详情页没有这个按钮，但异常/缺失资料必须有人工补齐的入口，
            否则「异常了不能改」的死锁会重现。仅对有维护权限的人显示。 -->
       <el-button v-if="detailMode && !readonly" type="primary" plain @click="detailMode = false">编辑资料</el-button>
@@ -445,17 +435,8 @@ onBeforeUnmount(() => { active = false; detailRequest?.abort(); historyRequest?.
       <el-button v-if="!detailMode" type="primary" :disabled="blocked" :loading="saving" @click="save">保存并留痕</el-button>
     </div></template>
   </el-dialog>
-  <!-- 手动更新（原型同名弹窗）：更新范围 → 开始更新；自动拉取能力待接入，先留入口 -->
-  <el-dialog v-if="updateScopeOpen" :model-value="true" title="手动更新" width="min(720px, 95vw)" append-to-body :close-on-click-modal="false" @close="updateScopeOpen = false">
-    <p class="muted">更新范围</p>
-    <el-select v-model="updateScopeModel" filterable style="width: 100%" placeholder="选择要更新的模型">
-      <el-option v-if="current" :label="`${current.name} · ${current.official_id || '官方 ID 待补齐'}`" :value="String(current.id)" />
-    </el-select>
-    <template #footer>
-      <el-button @click="updateScopeOpen = false">取消</el-button>
-      <el-button type="primary" @click="startManualUpdate">开始更新</el-button>
-    </template>
-  </el-dialog>
+  <CatalogUpdateDialog v-if="updateScopeOpen && current && session.permissionCodes.includes('M1:E')"
+    :initial-model-id="current.id" @close="updateScopeOpen = false" @started="emit('started')" />
 
   <!-- 补充资料线索（原型同名弹窗）：涉及资料 + 官方链接/可回查线索 + 补充说明 -->
   <!-- 确认 / 换版商业基准：先让人看清"确认的是什么"，再提交（不做一步点完） -->

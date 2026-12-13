@@ -16,6 +16,7 @@ import {
 import { OPERATION_ACTION_LABELS, OPERATION_ENTITY_LABELS, OPERATION_ENTITY_CATEGORY, OPERATION_ENTITY_CATEGORY_ORDER, ROLE_LABELS } from "../../../domain/labels";
 import NoticeDetailDialog from "../resources/NoticeDetailDialog.vue";
 import SubmissionFlowDialog from "./SubmissionFlowDialog.vue";
+import CatalogReviewCard from "../models/CatalogReviewCard.vue";
 import { submissionFlowsApi } from "../../../api/submissionFlows";
 
 const router = useRouter();
@@ -452,6 +453,7 @@ onBeforeUnmount(() => { ++inboxGeneration; ++operationsGeneration; });
     <el-tabs v-model="activeTab">
       <el-tab-pane label="待办事项" name="todo">
         <div class="wb-toolbar">
+          <CatalogReviewCard v-if="activeTab === 'todo'" :initially-open="route.query.catalogReview === '1'" />
           <div class="wb-state-options" role="group" aria-label="事项状态筛选">
             <label v-for="tab in stateTabs" :key="tab.value">
               <input type="checkbox" :checked="selectedStates.includes(tab.value)" @change="toggleStateFromEvent(tab.value, $event)">

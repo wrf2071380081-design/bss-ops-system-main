@@ -1,41 +1,25 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from "vue";
+import { computed, onBeforeUnmount, onMounted, reactive, ref } from "vue";
 import { ElMessage } from "element-plus";
-import { ApiError } from "../../../domain/common";
 import { formatDateTime } from "../../../domain/date";
 import { standardModelsApi } from "../../../api/standardModels";
-import { factLabels, modelTypeLabels } from "../../../api/standardModels.contract";
-import type { ModelFilterOptions, StandardFact, StandardModelDTO, StandardModelQuery } from "../../../api/standardModels.types";
+import { modelTypeLabels } from "../../../api/standardModels.contract";
+import type { ModelFilterOptions, StandardModelDTO, StandardModelQuery } from "../../../api/standardModels.types";
 import { supplierEntitiesApi } from "../../../api/supplierEntities";
 import StandardModelMaintainDialog from "./StandardModelMaintainDialog.vue";
 import StandardModelOperationRecords from "./StandardModelOperationRecords.vue";
 import CatalogFilterSelect from "./CatalogFilterSelect.vue";
 import { modelParameterLabel, modelPriceGroups, modelFactText } from "../../../api/standardModelPresentation";
-import { agentCatalog, catalogVendors, type Source, type Task, type Vendor } from "../../../api/agentCatalog";
 import { useSessionStore } from "../../../stores/session";
-import CatalogScheduleDialog from "./CatalogScheduleDialog.vue";
-import CatalogCrawlReview from "./CatalogCrawlReview.vue";
-import type {ModelCrawlStatus} from '../../../api/agentCatalog';
-const modelStatuses=ref<Record<string,ModelCrawlStatus>>({});
-const modelStateLabels:Record<string,string>={COMPLETE:'完整抓取',PARTIAL:'部分成功',UNAVAILABLE:'读取失败',NOT_OBSERVED:'本批未观察到',RUNNING:'抓取中',UNKNOWN:'状态待核实'};
-async function loadModelStatuses(list:StandardModelDTO[],signal:AbortSignal){
-  const states:Record<string,ModelCrawlStatus>={};
-  try {for(let start=0;start<list.length;start+=100)Object.assign(states,await agentCatalog.modelStatus(list.slice(start,start+100).map(m=>m.id),signal));}
-  catch { /* Model records remain readable when collection history is unavailable. */ }
-  if(!signal.aborted)modelStatuses.value=states;
-}
+import CatalogUpdateDialog from "./CatalogUpdateDialog.vue";
+import CatalogReviewCard from "./CatalogReviewCard.vue";
+const reviewRefresh = ref(0);
+
+const updateOpen = ref(false);
 const activeTab = ref("models");
-const modelNames = ref<Record<string, string>>({});
 const companyOptions = computed(() => options.value.companies.map(value => ({ label: value, value })));
 const typeOptions = Object.entries(modelTypeLabels).map(([value, label]) => ({ label, value }));
 const regionOptions = [{ label: "国内", value: "CN" }, { label: "海外", value: "OVERSEAS" }];
-/**
- * 抓取相关 UI 开关。
- *
- * 2026-12-03：自动抓取（采集 Agent）还没接进来，产品要求先隐藏「上次成功抓取 / 定时抓取 /
- * 模型抓取」这些入口，避免页面上出现永远跑不通的按钮。代码保留，Agent 接入后置 true 即可。
- */
-const crawlUiEnabled = false;
 // 原型的筛选只有「厂商 / 类型 / 生命周期」，部署节点筛选不属于标准模型库口径，已下线。
 void regionOptions;
 let keywordTimer: ReturnType<typeof setTimeout> | undefined;
@@ -73,8 +57,7 @@ async function load(reset = false) {
       if (list.length === total) break;
       if (!result.list.length || list.length > total) throw new Error("模型资料分页不完整，请重新加载。");
     }
-    data.value = { list, total: total! }; for (const model of list) modelNames.value[model.id] = model.name;
-    modelStatuses.value={};void loadModelStatuses(list,currentRequest.signal);
+    data.value = { list, total: total! };
   }
   catch (value) { if (active && !currentRequest.signal.aborted) { data.value = undefined; error.value = value instanceof Error ? value.message : "模型资料暂时无法加载，请重试。"; } }
   finally { if (active && !currentRequest.signal.aborted) loading.value = false; }
@@ -134,159 +117,27 @@ async function submitManualResource() {
 const factText = modelFactText;
 const session = useSessionStore();
 const canCrawl = computed(() => session.permissionCodes.includes("M1:E"));
-const crawlStorage = computed(() => "bss-catalog-crawl:" + session.user?.id);
-const vendorIds = Object.keys(catalogVendors) as Vendor[];
-function vendorFor(company: string) {
-  const name = company.trim().toLowerCase();
-  const aliases: Record<string, Vendor> = { alibaba: "aliyun", "alibaba cloud": "aliyun", "阿里巴巴": "aliyun", "智谱ai": "zhipu" };
-  return aliases[name] ?? vendorIds.find(id => id === name || catalogVendors[id].toLowerCase() === name);
-}
-type PendingCrawl = { requestId: string; vendors: Vendor[]; sessionId?: string };
-const batch = ref<PendingCrawl>(), task = ref<Task>(), crawlError = ref("");
-const startOpen = ref(false), scheduleOpen = ref(false), starting = ref(false);
-const selectedVendors = ref<Vendor[]>([]), reviewSources = ref<Source[]>([]);
-const statusLabels: Record<string, string> = {
-  RUNNING: "抓取中", SUCCEEDED: "抓取完成", UNKNOWN: "暂未确认结果", PARTIAL: "部分厂商成功", FAILED: "抓取失败", SUPERSEDED: "已有更新批次",
-};
-const runResults = computed(() => {
-  const result = task.value?.result;
-  return result ? "runs" in result ? result.runs : [{ vendor: "deepseek" as const, crawl: result }] : [];
-});
-const completedSources = computed(() => runResults.value.flatMap(({ vendor, crawl }) =>
-  crawl?.status === "SUCCEEDED" ? [{ vendor, runId: crawl.runId }] : []));
-const latestAttempt = computed(() => {
-  const times = runResults.value.flatMap(({ crawl }) => crawl?.run?.startedAt ? [crawl.run.startedAt] : []);
-  return times.sort().at(-1);
-});
-const latestSuccess = computed(() => {
-  const times = runResults.value.flatMap(({ crawl }) => crawl?.status === "SUCCEEDED" && crawl.run?.finishedAt ? [crawl.run.finishedAt] : []);
-  return times.sort().at(-1);
-});
-function modelRun(model: StandardModelDTO) {
-  return runResults.value.find(item => item.vendor === vendorFor(model.company))?.crawl;
-}
-const taskRunning = computed(() => task.value?.status === "RUNNING" || (Boolean(batch.value?.sessionId) && !task.value && !crawlError.value));
-let crawlPoll: ReturnType<typeof setTimeout> | undefined;
-let crawlRequest: AbortController | undefined;
-function saveBatch(value: PendingCrawl) {
-  batch.value = value;
-  sessionStorage.setItem(crawlStorage.value, JSON.stringify(value));
-}
-function openStart() {
-  if (batch.value && !batch.value.sessionId) {
-    selectedVendors.value = batch.value.vendors.slice();
-  } else {
-    const filtered = (query.companies || []).map(vendorFor).filter((vendor): vendor is Vendor => !!vendor);
-    selectedVendors.value = query.companies?.length ? [...new Set(filtered)] : vendorIds.slice();
-  }
-  startOpen.value = true;
-}
-async function track(id: string, openReview: boolean, failures = 0) {
-  clearTimeout(crawlPoll);
-  crawlRequest?.abort();
-  const controller = crawlRequest = new AbortController();
-  try {
-    const result = await agentCatalog.task(id, controller.signal);
-    if (controller.signal.aborted) return;
-    if (!result.task) throw Error("暂时无法读取该采集任务。");
-    task.value = result.task;
-    crawlError.value = "";
-    if (["RUNNING", "UNKNOWN"].includes(result.task.status)) {
-      crawlPoll = setTimeout(() => void track(id, openReview), result.task.status === "RUNNING" ? 2200 : 8000);
-    } else if (openReview && completedSources.value.length && !scheduleOpen.value && !reviewSources.value.length) {
-      reviewSources.value = completedSources.value;
-    }
-  } catch (cause) {
-    if (controller.signal.aborted) return;
-    crawlError.value = cause instanceof Error ? cause.message : "读取采集进度失败。";
-    if (failures < 3) crawlPoll = setTimeout(() => void track(id, openReview, failures + 1), 4000);
-  }
-}
-async function startCrawl() {
-  if (starting.value || !selectedVendors.value.length) return;
-  const randomId = () => {
-    const bytes = crypto.getRandomValues(new Uint8Array(16));
-    bytes[6] = (bytes[6] & 15) | 64;
-    bytes[8] = (bytes[8] & 63) | 128;
-    const hex = Array.from(bytes, byte => byte.toString(16).padStart(2, "0")).join("");
-    return [hex.slice(0, 8), hex.slice(8, 12), hex.slice(12, 16), hex.slice(16, 20), hex.slice(20)].join("-");
-  };
-  const pending = batch.value && !batch.value.sessionId ? batch.value : { requestId: randomId(), vendors: selectedVendors.value.slice() };
-  saveBatch(pending);
-  task.value = undefined;
-  starting.value = true;
-  crawlError.value = "";
-  const controller = crawlRequest = new AbortController();
-  try {
-    const { sessionId } = await agentCatalog.start(pending.requestId, pending.vendors, controller.signal);
-    if (controller.signal.aborted) return;
-    saveBatch({ ...pending, sessionId });
-    startOpen.value = false;
-    void track(sessionId, true);
-  } catch (cause) {
-    if (!controller.signal.aborted) {
-      crawlError.value = cause instanceof Error ? cause.message : "暂未取得受理回执，可重试确认。";
-      if (cause instanceof ApiError && [400, 401, 403, 404].includes(cause.httpStatus)) {
-        batch.value = undefined;
-        sessionStorage.removeItem(crawlStorage.value);
-      }
-    }
-  } finally {
-    starting.value = false;
-  }
-}
-function openScheduledReview(sources: Source[]) {
-  scheduleOpen.value = false;
-  reviewSources.value = sources;
-}
-watch([crawlStorage, canCrawl], () => {
-  clearTimeout(crawlPoll);
-  crawlRequest?.abort();
-  task.value = undefined; batch.value = undefined; crawlError.value = "";
-  startOpen.value = false; scheduleOpen.value = false; reviewSources.value = [];
-  if (!canCrawl.value) return;
-  try {
-    const saved = JSON.parse(sessionStorage.getItem(crawlStorage.value) || "null") as PendingCrawl | null;
-    if (saved) {
-      batch.value = saved;
-      if (saved.sessionId) void track(saved.sessionId, false);
-    }
-  } catch {
-    sessionStorage.removeItem(crawlStorage.value);
-  }
-}, { immediate: true });
 onMounted(() => { void load(); void loadOptions(); });
-onBeforeUnmount(() => { active = false; clearTimeout(keywordTimer); request?.abort(); optionsRequest?.abort(); clearTimeout(crawlPoll); crawlRequest?.abort(); });
+onBeforeUnmount(() => { active = false; clearTimeout(keywordTimer); request?.abort(); optionsRequest?.abort(); });
 </script>
 
 <template>
   <section class="standard-library">
-    <el-tabs v-model="activeTab" class="catalog-tabs"><el-tab-pane label="标准模型" name="models" /><el-tab-pane label="操作记录" name="records" /></el-tabs>
-    <section v-if="activeTab === 'records'" class="catalog-panel records-panel"><header class="catalog-heading"><h2>操作记录</h2></header><StandardModelOperationRecords  /></section>
-    <template v-else>
-      <div class="crawl-status" role="status">
-        <!-- 2026-12-03：自动抓取（采集 Agent）尚未接入，按要求先把抓取相关的状态与入口隐藏。
-             恢复时把 crawlUiEnabled 置 true 即可，不需要改模板。 -->
-        <template v-if="crawlUiEnabled">
-        <span>上次成功抓取：{{ formatDateTime(latestSuccess, '暂无成功记录', false) }}</span>
-        <span>最近尝试：{{ formatDateTime(latestAttempt, '尚未执行', false) }}</span>
-        <span v-if="starting">正在发起采集…</span>
-        <span v-if="task">{{ statusLabels[task.status] || '进度待确认' }} · 成功 {{ completedSources.length }}/{{ batch?.vendors.length ?? runResults.length }} 家</span>
-        <span v-else-if="taskRunning">正在读取采集进度…</span>
-        <el-button v-if="crawlError && batch?.sessionId" size="small" @click="track(batch.sessionId, true)">重新读取进度</el-button>
-        <span v-if="crawlError" class="crawl-unavailable">{{ crawlError }}</span>
-        <div class="crawl-actions">
-        <el-button size="small" @click="scheduleOpen = true">定时抓取</el-button>
-        <el-button v-if="canCrawl" size="small" :disabled="taskRunning || starting" @click="openStart">模型抓取</el-button>
-        <el-button v-if="completedSources.length" size="small" @click="reviewSources = completedSources">查看变更与审核</el-button>
-        </div>
-        </template>
-        <el-button v-if="canCrawl" class="add-model" type="primary" size="small" @click="open()">＋ 新增模型</el-button>
-        <div v-if="crawlUiEnabled && runResults.length" class="crawl-vendors"><el-tag v-for="{ vendor, crawl } in runResults" :key="vendor" size="small"
-          :type="crawl?.status === 'SUCCEEDED' ? 'success' : crawl?.status === 'FAILED' ? 'danger' : 'info'">
-          {{ catalogVendors[vendor] }} · {{ statusLabels[crawl?.status ?? 'UNKNOWN'] || '待确认' }}
-        </el-tag></div>
+    <div class="catalog-toolbar">
+      <el-tabs v-model="activeTab" class="catalog-tabs">
+        <el-tab-pane label="标准模型" name="models" />
+        <el-tab-pane label="操作记录" name="records" />
+      </el-tabs>
+      <div v-if="activeTab === 'models' || canCrawl" class="catalog-actions">
+        <CatalogReviewCard v-if="activeTab === 'models'" :refresh-key="reviewRefresh" @synced="load()" />
+        <el-button v-if="canCrawl && activeTab === 'models'" @click="updateOpen = true">手动更新</el-button>
+        <el-button v-if="canCrawl" type="primary" @click="open()">＋ 新增模型</el-button>
       </div>
+    </div>
+    <section v-if="activeTab === 'records'" class="catalog-panel records-panel">
+      <StandardModelOperationRecords />
+    </section>
+    <template v-else>
       <section class="catalog-panel">
       <form class="catalog-filters" @submit.prevent="load(true)">
         <CatalogFilterSelect v-model="query.companies!" label="厂商" :options="companyOptions" :loading="optionsLoading" remote @search="loadOptions" @change="filtersChanged" />
@@ -327,23 +178,10 @@ onBeforeUnmount(() => { active = false; clearTimeout(keywordTimer); request?.abo
 
       </section>
     </template>
-    <StandardModelMaintainDialog v-if="editorOpen" :id="editID" :initial-panel="editorPanel" @close="editorOpen = false" @saved="load()" />
+    <StandardModelMaintainDialog v-if="editorOpen" :id="editID" :initial-panel="editorPanel" @close="editorOpen = false" @saved="load()" @started="reviewRefresh++" />
   </section>
 
-  <el-dialog v-model="startOpen" title="选择抓取厂商" width="min(480px, 94vw)" :show-close="!starting"
-    :close-on-press-escape="!starting" :close-on-click-modal="false">
-    <p>采集完成后，可在当前页核对变化并审核。</p>
-    <el-checkbox-group v-model="selectedVendors" :disabled="starting || !!(batch && !batch.sessionId)">
-      <el-checkbox v-for="(name, id) in catalogVendors" :key="id" :value="id">{{ name }}</el-checkbox>
-    </el-checkbox-group>
-    <el-alert v-if="crawlError" :title="crawlError" :closable="false" type="error" />
-    <template #footer><el-button :disabled="starting" @click="startOpen = false">关闭</el-button>
-      <el-button type="primary" :loading="starting" :disabled="!selectedVendors.length" @click="startCrawl">
-        {{ batch && !batch.sessionId ? '重试确认' : '开始抓取' }}
-      </el-button></template>
-  </el-dialog>
-  <CatalogScheduleDialog v-if="scheduleOpen" @close="scheduleOpen = false" @review="openScheduledReview" />
-  <CatalogCrawlReview v-if="reviewSources.length" :sources="reviewSources" @close="reviewSources = []" @saved="load()" />
+  <CatalogUpdateDialog v-if="updateOpen && canCrawl" @close="updateOpen = false" @started="reviewRefresh++" />
 
   <!-- 登记货源：零货源模型手工补一条资源（待接入，不等于准入） -->
   <el-dialog v-model="resOpen" :title="`登记货源 · ${resModel?.name || ''}`" width="min(560px, 94vw)">
@@ -384,16 +222,14 @@ onBeforeUnmount(() => { active = false; clearTimeout(keywordTimer); request?.abo
 .library-heading{display:flex;justify-content:space-between;align-items:center;gap:20px;margin-bottom:16px}
 .library-heading h1{font-size:22px;margin:0 0 7px}
 .library-heading p{color:#8a9099;font-size:12px;margin:0}
-.catalog-tabs{margin-bottom:16px;padding:16px 10px 0}
-.records-panel{margin:0 10px 16px}.records-panel .catalog-heading{padding:18px 22px}
+.catalog-toolbar{display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;margin:10px 10px 16px;border-bottom:1px solid #e6e8eb}
+.catalog-tabs{min-width:175px}
+.catalog-actions{display:flex;align-items:center;flex-wrap:wrap;gap:10px;padding:6px 0}.catalog-actions .el-button+.el-button{margin-left:0}
+.records-panel{margin:0 10px 16px}
 .catalog-tabs:deep(.el-tabs__header){margin:0}
 .catalog-tabs:deep(.el-tabs__item){font-size:13px;height:44px;font-weight:500}
 .catalog-tabs:deep(.el-tabs__nav-wrap:after){height:1px}
-.crawl-status{display:flex;align-items:center;gap:12px;flex-wrap:wrap;padding:12px 14px;border:1px solid #e6e8eb;border-radius:6px;background:#fafbfc;font-size:12px;margin-bottom:16px}
-.crawl-unavailable{color:#9a761d}
 .catalog-panel{border:1px solid #e6e8eb;background:#fff;border-radius:8px;overflow:hidden}
-.catalog-heading{padding:14px 16px;border-bottom:1px solid #e6e8eb}
-.catalog-heading h2{font-size:15px;font-weight:600;margin:0;line-height:20px}
 .catalog-filters{display:flex;align-items:center;gap:8px;flex-wrap:wrap;padding:12px 16px;border-bottom:1px solid #e6e8eb}
 .catalog-search{flex:1;min-width:180px;width:220px}
 .catalog-filters>.el-button{margin:0}
@@ -418,8 +254,6 @@ onBeforeUnmount(() => { active = false; clearTimeout(keywordTimer); request?.abo
 .source-link{display:block;color:#2f6fdd;text-decoration:none;line-height:1.6}
 .source-link:hover{text-decoration:underline}
 .model-id{margin:2px 0 0;color:#8b9299;font-size:12px}
-.update-state{display:inline-block;font-size:10px;padding:2px 6px;border-radius:5px;background:#f0f1f4;color:#727985;margin-bottom:4px;line-height:18px}
-.meta{display:block;font-size:12px;color:#8b9098;margin-top:3px;line-height:16px}
 .unknown,.price-condition{color:#8b9299}
 .price-group+.price-group{margin-top:10px}
 .official-table td.empty-row{text-align:center;padding:40px 20px;color:#8b9098}
@@ -439,20 +273,11 @@ onBeforeUnmount(() => { active = false; clearTimeout(keywordTimer); request?.abo
 
 .price-cell:hover { background: #f5f9ff; }
 
-.crawl-vendors{flex-basis:100%;display:flex;gap:6px;flex-wrap:wrap}
-
-
 .model-type{display:inline-block;font-size:10px;line-height:18px;background:#f0f1f4;border-radius:5px;padding:2px 6px;color:#727985;margin-bottom:4px}
-
-.crawl-actions{display:flex;align-items:center;gap:10px;flex-wrap:wrap}
-
-.crawl-status :deep(.el-button){margin-left:0}
-
-.crawl-status :deep(.add-model){margin-left:auto}
 
 .standard-library :deep(.el-button){border-radius:6px;font-weight:400}
 
-.official-table :deep(.el-button),.crawl-status :deep(.el-button),.catalog-filters>.el-button{height:28px;padding:4px 9px;font-size:12px}
+.official-table :deep(.el-button),.catalog-filters>.el-button{height:28px;padding:4px 9px;font-size:12px}
 
 .catalog-search :deep(.el-input__wrapper){min-height:34px;font-size:12px}
 </style>
