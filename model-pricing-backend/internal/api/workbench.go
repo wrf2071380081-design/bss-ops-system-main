@@ -1,7 +1,7 @@
 // Package api 的 workbench.go：10a §2 待办聚合 + §3 指标卡。
 //
 // 权限模型（裁决 10）：已认证即可，**不挂模块权限点**——按角色自动裁剪。
-// 数据域：中间件 DataScope 注入；服务层根据角色决定是否应用行级过滤（PLATFORM_ADMIN 看全部）。
+// 数据可见性：2026-12-14 起读侧全开（data_scope 已退役），待办按责任人分发。
 package api
 
 import (

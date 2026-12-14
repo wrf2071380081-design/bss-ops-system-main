@@ -99,7 +99,6 @@ type StaffRoleRef struct {
 	ID        string `json:"id"`
 	Code      string `json:"code"`
 	Name      string `json:"name"`
-	DataScope string `json:"dataScope"`
 	Portal    string `json:"portal"` // 由 role.code 推导，见 service.portalOf
 }
 
@@ -688,7 +687,6 @@ func toStaffSummary(r *StaffRow) StaffSummary {
 			ID:        strconv.FormatInt(r.Roles[i].ID, 10),
 			Code:      r.Roles[i].Code,
 			Name:      r.Roles[i].Name,
-			DataScope: r.Roles[i].DataScope,
 			Portal:    portalOf(r.Roles[i].Code),
 		})
 	}
@@ -746,18 +744,16 @@ type StaffRow struct {
 
 // StaffRoleRow 员工持有的角色行。
 type StaffRoleRow struct {
-	ID        int64
-	Code      string
-	Name      string
-	DataScope string
+	ID   int64
+	Code string
+	Name string
 }
 
 // RoleRefRow 角色引用行（授权用）。
 type RoleRefRow struct {
-	ID        int64
-	Code      string
-	Name      string
-	DataScope string
+	ID   int64
+	Code string
+	Name string
 }
 
 // OrgUnitRefRow 组织节点引用行。

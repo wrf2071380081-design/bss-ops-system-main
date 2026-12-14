@@ -1,8 +1,9 @@
-// Package middleware（internal/api/middleware）提供鉴权三件套：AuthN / AuthZ / DataScope。
+// Package middleware（internal/api/middleware）提供鉴权两件套：AuthN / AuthZ。
+// DataScope 已于 2026-12-14 退役（role.data_scope 列已删）。
 //
 // 注册顺序（gin r.Use 顺序即执行顺序）必须为：
 //
-//	Recovery → RequestID → AccessLog → AuthN → AuthZ → DataScope → handler
+//	Recovery → RequestID → AccessLog → AuthN → AuthZ → handler
 //
 // AuthZ 依赖 AuthN 注入的会话快照，顺序颠倒会拿到 nil。
 //
@@ -36,7 +37,7 @@ type SessionStore = auth.SessionReader
 // SessionWithSnapshot 会话 + 权限包快照的读取结果，直接复用 domain/auth.SessionView。
 type SessionWithSnapshot = auth.SessionView
 
-// Operator 是经过鉴权后注入请求上下文的操作员信息（DataScope 中间件与 repo 层 GORM Scope 使用）。
+// Operator 是经过鉴权后注入请求上下文的操作员信息（角色集合用于写校验的「领导/运营」判定）。
 type Operator struct {
 	PortalType   string
 	OperatorType string // STAFF / SUPPLIER / CUSTOMER

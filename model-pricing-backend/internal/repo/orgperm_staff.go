@@ -381,7 +381,7 @@ func (r *StaffRepo) CreateStaffTx(ctx context.Context, p orgperm.CreateStaffTxPa
 	roles := make([]orgperm.StaffRoleRow, 0, len(p.Roles))
 	for _, role := range p.Roles {
 		roles = append(roles, orgperm.StaffRoleRow{
-			ID: role.ID, Code: role.Code, Name: role.Name, DataScope: role.DataScope,
+			ID: role.ID, Code: role.Code, Name: role.Name,
 		})
 	}
 	return &orgperm.StaffRow{

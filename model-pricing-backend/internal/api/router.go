@@ -566,7 +566,7 @@ func registerPortal(api *gin.RouterGroup, portal string, deps Deps) {
 	}
 
 	// 业务接口：供应商门户（05-quotes.md §2 可报价 SKU 列表 / §3 提交报价 / §4 历史 / §5 详情）。
-	// SUPPLIER 角色零内部权限点，不挂 RequirePerm；只走 AuthN + DataScope，
+	// SUPPLIER 角色零内部权限点，不挂 RequirePerm；只走 AuthN，
 	// 隔离靠服务层按 supplier_id（登录态解析）硬过滤。
 	if portal == "supplier" && deps.SupplierSvc != nil {
 		// v0.2.3 原型里供应商门户只有「申报 / 模型管理 / 账户设置」三个模块：
