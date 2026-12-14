@@ -175,7 +175,8 @@ function openEdit(row: StaffSummaryDTO) {
 
 function validate(): string {
   if (!form.name.trim()) return "请填写姓名。";
-  if (!MOBILE_RE.test(form.mobile.trim())) return "手机号须为 11 位、1 开头且第二位为 3-9。";
+  // 手机号选填（2026-12-14）：内部人员用登录名登录，手机号只是联系方式。
+  if (form.mobile.trim() && !MOBILE_RE.test(form.mobile.trim())) return "手机号须为 11 位、1 开头且第二位为 3-9。";
   // 「所属组织」不再由用户选择：没有可选组织时也不拦（后端会落到默认根节点）。
   if (formMode.value === "create") {
     if (!LOGIN_ID_RE.test(form.loginId.trim()))
@@ -492,7 +493,7 @@ async function revokeRole(roleId: string, roleName: string) {
       <el-form-item label="姓名" required>
         <el-input v-model="form.name" maxlength="32" placeholder="真实姓名" />
       </el-form-item>
-      <el-form-item label="手机号" required>
+      <el-form-item label="手机号（选填）">
         <el-input v-model="form.mobile" maxlength="11" placeholder="11 位手机号，全平台唯一" />
       </el-form-item>
       <el-form-item label="登录名" :required="formMode === 'create'">

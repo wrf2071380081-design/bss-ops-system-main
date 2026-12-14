@@ -322,8 +322,12 @@ func (s *Service) CreateStaff(ctx context.Context, in CreateStaffInput, op Opera
 	if err := ValidateName(in.Name); err != nil {
 		return nil, err
 	}
-	if err := ValidateMobile(in.Mobile); err != nil {
-		return nil, err
+	// 内部员工手机号是选填的联系方式。
+	mobile := strings.TrimSpace(in.Mobile)
+	if mobile != "" {
+		if err := ValidateMobile(mobile); err != nil {
+			return nil, err
+		}
 	}
 	if err := ValidateLoginID(in.LoginID); err != nil {
 		return nil, err
@@ -353,12 +357,14 @@ func (s *Service) CreateStaff(ctx context.Context, in CreateStaffInput, op Opera
 	if taken {
 		return nil, ErrLoginIDTaken
 	}
-	taken, err = s.staffStore.ExistsMobile(ctx, strings.TrimSpace(in.Mobile))
-	if err != nil {
-		return nil, err
-	}
-	if taken {
-		return nil, ErrMobileTaken
+	if mobile != "" {
+		taken, err = s.staffStore.ExistsMobile(ctx, mobile)
+		if err != nil {
+			return nil, err
+		}
+		if taken {
+			return nil, ErrMobileTaken
+		}
 	}
 
 	roles, err := s.loadInternalRoles(ctx, in.RoleIDs)
@@ -371,7 +377,7 @@ func (s *Service) CreateStaff(ctx context.Context, in CreateStaffInput, op Opera
 
 	row, err := s.staffStore.CreateStaffTx(ctx, CreateStaffTxParams{
 		Name:     strings.TrimSpace(in.Name),
-		Mobile:   strings.TrimSpace(in.Mobile),
+		Mobile:   mobile,
 		OrgID:    in.OrgUnitID,
 		OrgName:  org.Name,
 		LoginID:  strings.TrimSpace(in.LoginID),
@@ -392,8 +398,11 @@ func (s *Service) UpdateStaff(ctx context.Context, id int64, in UpdateStaffInput
 	if err := ValidateName(in.Name); err != nil {
 		return nil, err
 	}
-	if err := ValidateMobile(in.Mobile); err != nil {
-		return nil, err
+	mobile := strings.TrimSpace(in.Mobile)
+	if mobile != "" {
+		if err := ValidateMobile(mobile); err != nil {
+			return nil, err
+		}
 	}
 	if err := ValidateStaffStatus(in.Status); err != nil {
 		return nil, err
@@ -418,8 +427,7 @@ func (s *Service) UpdateStaff(ctx context.Context, id int64, in UpdateStaffInput
 		return nil, ErrOrgUnitNotFound
 	}
 
-	mobile := strings.TrimSpace(in.Mobile)
-	if mobile != cur.Mobile {
+	if mobile != "" && mobile != cur.Mobile {
 		taken, err := s.staffStore.ExistsMobile(ctx, mobile)
 		if err != nil {
 			return nil, err
