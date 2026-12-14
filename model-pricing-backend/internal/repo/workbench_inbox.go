@@ -220,6 +220,41 @@ JOIN internal_staff st ON st.status = 'ACTIVE' AND (st.can_approve_supplier = tr
               AND r.code = 'LEADER'))
 WHERE qs.status = 'APPROVING'
 UNION ALL
+-- 报价审批通过 → 技术办理人：供应与资源接入（补压测、接口配置）。
+-- 完成判据：该供应商没有「还没办完的 CONFIG 节点」；连接入流程都没有就等于没活干，直接进已办。
+SELECT qs.tech_assignee_id,'TODO'::varchar(8),
+       CASE WHEN EXISTS(SELECT 1 FROM onboarding_node n JOIN onboarding_flow f ON f.id=n.flow_id
+                         WHERE f.kind='SUPPLIER' AND f.owner_id=qs.supplier_id AND n.enabled
+                           AND n.node_key='CONFIG' AND n.status IN ('IN_PROGRESS','WAITING_PREDECESSOR'))
+            THEN 'TODO' ELSE 'DONE' END::varchar(16),
+       'QUOTE_TECH'::varchar(32), qs.id,'供应资源接入'::varchar(256),
+       ls.legal_name||' · V'||qs.version_no::text,
+       NULL::varchar(16),'MID'::varchar(8),COALESCE(qs.approved_at,qs.created_at),
+       NULL::bigint,'TECH'::varchar(32)
+  FROM quote_sheet qs
+  JOIN supplier_profile sp ON sp.id=qs.supplier_id
+  JOIN legal_subject ls ON ls.id=sp.subject_id
+ WHERE qs.tech_assignee_id IS NOT NULL AND qs.status IN ('APPROVED_PENDING','EFFECTIVE')
+UNION ALL
+-- 报价审批通过 → 商务办理人：上传合同与授信（只有首次申报、主体还没合同授信时才会被指派）。
+-- 完成判据与 domain/supply.SubjectBusinessCoverageSQL 同口径：已有资料或正在办理即算覆盖。
+SELECT qs.business_assignee_id,'TODO'::varchar(8),
+       CASE WHEN EXISTS(SELECT 1 FROM contract c WHERE c.subject_type='SUPPLIER' AND c.subject_id=qs.supplier_id
+                          AND c.status IN ('PROCESSING','ARCHIVED') AND coalesce(c.file_id,'')<>'')
+              OR EXISTS(SELECT 1 FROM credit_line l WHERE l.subject_type='SUPPLIER' AND l.subject_id=qs.supplier_id)
+              OR EXISTS(SELECT 1 FROM onboarding_node n JOIN onboarding_flow f ON f.id=n.flow_id
+                         WHERE f.kind='SUPPLIER' AND f.owner_id=qs.supplier_id AND n.enabled
+                           AND n.node_key='CONTRACT' AND n.status IN ('IN_PROGRESS','COMPLETED'))
+            THEN 'DONE' ELSE 'TODO' END::varchar(16),
+       'QUOTE_CONTRACT'::varchar(32), qs.id,'合同与授信办理'::varchar(256),
+       ls.legal_name||' · V'||qs.version_no::text,
+       NULL::varchar(16),'MID'::varchar(8),COALESCE(qs.approved_at,qs.created_at),
+       NULL::bigint,'BUSINESS'::varchar(32)
+  FROM quote_sheet qs
+  JOIN supplier_profile sp ON sp.id=qs.supplier_id
+  JOIN legal_subject ls ON ls.id=sp.subject_id
+ WHERE qs.business_assignee_id IS NOT NULL AND qs.status IN ('APPROVED_PENDING','EFFECTIVE')
+UNION ALL
 SELECT st.id,'TODO'::varchar(8),CASE WHEN s.status='PENDING_APPROVAL' THEN 'TODO' ELSE 'DONE' END::varchar(16),
  'SUBMISSION_APPROVAL'::varchar(32),s.id,'供应商模型申报审批'::varchar(256),sp.name || ' · ' || s.submission_no,s.region,'MID'::varchar(8),coalesce(s.submitted_at,s.created_at),NULL::bigint,'LEADER'::varchar(32)
  FROM submission s JOIN supplier sp ON sp.id=s.supplier_id JOIN internal_staff st ON st.status='ACTIVE' AND (st.can_approve_supplier = true OR EXISTS (
