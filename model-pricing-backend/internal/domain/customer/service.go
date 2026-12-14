@@ -66,7 +66,9 @@ const (
 // 领域错误。
 var (
 	ErrCustomerNotFound         = errors.New("客户不存在")
-	ErrCustomerOutOfScope       = errors.New("客户不在当前操作员的数据域内")
+	// ErrCustomerOutOfScope 2026-12-11 起只由**写**路径产生（读侧全开）：
+	// 语义已从「不在数据域」变成「不在你的办理范围内」，文案也按这个口径给。
+	ErrCustomerOutOfScope       = errors.New("需主体责任人或当前办理人才能修改")
 	ErrNoEffectivePriceBook     = errors.New("该客户等级暂无生效价目表")
 	ErrSourceQuoteNotFound      = errors.New("源报价不存在")
 	ErrSourceQuoteCrossCustomer = errors.New("不能克隆其他客户的报价")

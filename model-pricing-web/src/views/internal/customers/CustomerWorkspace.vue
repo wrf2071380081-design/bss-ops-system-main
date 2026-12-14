@@ -25,6 +25,26 @@ const session = useSessionStore();
 const canTransfer = computed(() => permissions.canAction(PERMISSIONS.CUSTOMER_EDIT));
 const canQuote = computed(() => permissions.canAction(PERMISSIONS.CUSTOMER_QUOTE_EDIT));
 
+// 「看全开、改按责任」：客户对所有人可见，但报价只能由
+// 主体责任人（客户归属销售）/ 领导 / 运营 修改与导出（2026-12-11 产品口径）。
+// 当前办理人（运营/商务派单）后端放行；前端拿不到派单信息，这里按角色覆盖最常见的运营场景。
+const quoteOwnerID = computed(() => {
+  if (!form.customerId || form.isNewCustomer) return 0;
+  const row = rows.value.find(item => String(item.id) === String(form.customerId));
+  return Number(row?.owner_sales_operator_id || 0);
+});
+const canWriteAnyQuote = computed(() => {
+  const roles = session.user?.roleCodes ?? [];
+  return roles.includes("LEADER") || roles.includes("OPS");
+});
+const canEditQuote = computed(() => {
+  if (!canQuote.value) return false;
+  // 新建客户：建完归属就是本人，放行。
+  if (form.isNewCustomer || !form.customerId) return true;
+  if (canWriteAnyQuote.value) return true;
+  return Boolean(quoteOwnerID.value) && Number(session.user?.staffId) === quoteOwnerID.value;
+});
+
 const message = (value: unknown) => value instanceof ApiError ? value.message : value instanceof Error ? value.message : "操作失败，请稍后重试。";
 const positiveId = (value: string) => /^[1-9]\d*$/.test(value.trim()) && Number.isSafeInteger(Number(value));
 
@@ -1137,7 +1157,7 @@ onMounted(async () => {
           <button class="tab" :class="{ active: quoteView === 'records' }" @click="switchQuoteView('records')">报价记录</button>
           <button class="tab" :class="{ active: quoteView === 'logs' }" @click="switchQuoteView('logs')">报价操作日志</button>
         </div>
-        <el-button v-if="canQuote" @click="startNewQuote()">新建报价单</el-button>
+        <el-button v-if="canQuote" :disabled="!canEditQuote" @click="startNewQuote()">新建报价单</el-button>
       </div>
 
       <template v-if="quoteView === 'edit'">
@@ -1179,8 +1199,9 @@ onMounted(async () => {
         <div class="card">
           <div class="card-head">
             <div class="card-head-left">
-              <el-button type="primary" :disabled="!canQuote" @click="openPicker">＋ 添加 / 选择模型</el-button>
+              <el-button type="primary" :disabled="!canEditQuote" @click="openPicker">＋ 添加 / 选择模型</el-button>
               <span class="muted">已选 {{ lines.length }} 个</span>
+              <span v-if="canQuote && !canEditQuote" class="hint">该客户由其他销售负责，仅可查看</span>
             </div>
             <div class="card-head-right">
               <el-select v-model="pricingMode" style="width: 150px" aria-label="统一定价方式" @change="onPricingModeChange">
@@ -1279,10 +1300,10 @@ onMounted(async () => {
 
             </div>
             <div class="foot-actions">
-              <el-button :loading="submitting" :disabled="!canQuote" @click="requestSave(false)">保存草稿</el-button>
+              <el-button :loading="submitting" :disabled="!canEditQuote" @click="requestSave(false)">保存草稿</el-button>
               <el-button :disabled="!canQuote" @click="switchQuoteView('records')">查看草稿</el-button>
-              <el-button :loading="submitting" :disabled="!canQuote" @click="requestSave(true)">导出正式报价</el-button>
-              <el-button :loading="submitting" :disabled="!canQuote" @click="requestSave(true, 'detail')">导出报价详单</el-button>
+              <el-button :loading="submitting" :disabled="!canEditQuote" @click="requestSave(true)">导出正式报价</el-button>
+              <el-button :loading="submitting" :disabled="!canEditQuote" @click="requestSave(true, 'detail')">导出报价详单</el-button>
             </div>
           </div>
         </div>
