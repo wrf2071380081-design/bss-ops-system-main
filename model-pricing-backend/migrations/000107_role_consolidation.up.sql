@@ -133,6 +133,15 @@ SELECT v.a, v.b
       WHERE (m.role_a = v.a AND m.role_b = v.b) OR (m.role_a = v.b AND m.role_b = v.a)
  );
 
+-- 4b) 去重：同一员工同一角色只留一行
+--    上面的 SELECT DISTINCT 含 granted_at/created_at，时间戳不同就合并不掉，
+--    一个人同时有 MODEL_OPS + PRICING_OP 时会插入两条 OPS（2026-12-14 测试服务器实测）。
+DELETE FROM role_grant a
+ USING role_grant b
+ WHERE a.staff_id = b.staff_id
+   AND a.role_id  = b.role_id
+   AND a.id > b.id;
+
 -- ---------------------------------------------------------------
 -- 5) 删除被合并/取消的角色（先清子表，角色行最后删）
 -- ---------------------------------------------------------------
