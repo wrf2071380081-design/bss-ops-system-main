@@ -281,24 +281,15 @@ func (s *Service) buildSnapshot(ctx context.Context, acct *Account) (*Snapshot, 
 		OperatorID:   operatorID,
 		Roles:        []RoleSnap{},
 		Perms:        []string{},
-		DataScope:    ScopeSELF,
-		ScopePaths:   nil,
 	}
 
-	roleDecls := make([]RoleDecl, 0, len(grants))
 	fieldSet := map[string]struct{}{}
 	for _, g := range grants {
 		role := g.Role
-		roleDecls = append(roleDecls, RoleDecl{
-			Code:         role.Code,
-			IsFunctional: role.IsFunctional,
-			DataScope:    role.DataScope,
-		})
 		snap.Roles = append(snap.Roles, RoleSnap{
 			Code:         role.Code,
 			Name:         role.Name,
 			IsFunctional: role.IsFunctional,
-			DataScope:    role.DataScope,
 			FieldMask:    role.FieldMask,
 		})
 		for _, f := range role.FieldMask {
@@ -327,21 +318,8 @@ func (s *Service) buildSnapshot(ctx context.Context, acct *Account) (*Snapshot, 
 		}
 	}
 
-	// 数据域合成
-	leaderPaths := []string{}
-	if operatorType == "STAFF" {
-		nodes, err := s.store.ListOrgNodesByLeader(ctx, operatorID)
-		if err != nil {
-			return nil, fmt.Errorf("list leader nodes: %w", err)
-		}
-		for _, n := range nodes {
-			leaderPaths = append(leaderPaths, n.Path)
-		}
-	}
-
-	res := Synthesize(roleDecls, leaderPaths)
-	snap.DataScope = res.Scope
-	snap.ScopePaths = res.Paths
+	// 2026-12-14：data_scope 已退役（角色收敛后它从未生效，且"看全开、改按责任"
+	// 不再需要数据域）。这里只剩 perms 并集与审批标记，不做任何范围合成。
 
 	// perms 去重（并集语义）
 	snap.Perms = dedupe(snap.Perms)

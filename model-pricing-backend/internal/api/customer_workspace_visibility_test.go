@@ -5,7 +5,6 @@ import (
 	"testing"
 
 	"model_bss/internal/api/middleware"
-	"model_bss/internal/domain/auth"
 	"model_bss/internal/domain/customer"
 	"model_bss/internal/infra/supplypg"
 )
@@ -33,7 +32,7 @@ func TestCustomerWorkspaceVisibleToAllRoles(t *testing.T) {
 
 	// 模拟「销售本人但非归属」：DataScope=SELF + 一个不存在的 staff_id。
 	// 修复前这种情况会因为 owner 过滤而返回 0。
-	sales := &middleware.Operator{DataScope: auth.ScopeSELF, StaffID: -1, Roles: []string{"SALES"}}
+	sales := &middleware.Operator{StaffID: -1, Roles: []string{"SALES"}}
 	_, gotCustomers, err := rt.ListCustomers(ctx, sales, "", 1, 200)
 	if err != nil {
 		t.Fatalf("list customers: %v", err)
@@ -66,7 +65,7 @@ func TestCustomerWorkspaceVisibleToAllRoles(t *testing.T) {
 		t.Fatalf("registry store: %v", err)
 	}
 	_, found, visible, err := registry.GetCustomerProfile(ctx, someCustomer, customer.OwnerScope{
-		DataScope: auth.ScopeSELF, StaffID: -1, Roles: []string{"SALES"},
+		StaffID: -1, Roles: []string{"SALES"},
 	})
 	if err != nil {
 		t.Fatalf("get profile: %v", err)

@@ -2,7 +2,7 @@
 //
 // 中间件顺序（gin r.Use 即执行顺序）：
 //
-//	Recovery → CORS → RequestID → AccessLog → [受保护组] AuthN → DataScope → AuthZ → handler
+//	Recovery → CORS → RequestID → AccessLog → [受保护组] AuthN → AuthZ → handler
 //
 // AuthZ 依赖 AuthN 注入的会话快照，故必须排在 AuthN 之后。
 package api
@@ -235,10 +235,9 @@ func registerPortal(api *gin.RouterGroup, portal string, deps Deps) {
 		}
 	}
 
-	// ---- 受保护路由：AuthN → DataScope（顺序固定，AuthZ 在路由级追加） ----
+	// ---- 受保护路由：AuthN（AuthZ 在路由级追加） ----
 	protected := g.Group("")
 	protected.Use(middleware.AuthN(deps.SessionReader))
-	protected.Use(middleware.DataScope())
 
 	if portal == "internal" {
 		protected.GET("/auth/session", employeeSessionSnapshot)

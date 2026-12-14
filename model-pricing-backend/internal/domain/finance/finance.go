@@ -23,7 +23,6 @@ import (
 
 	"github.com/shopspring/decimal"
 
-	"model_bss/internal/domain/auth"
 	"model_bss/pkg/fxtier"
 )
 
@@ -77,13 +76,10 @@ var (
 
 // ---- 数据域 ----
 
-// OwnerScope 是行级过滤所需的操作员数据域视图（与 customer.OwnerScope 对齐）。
-// ScopePaths 元素形如 "/1/3/"（与 org_unit.path 一致，含首尾斜杠）。
+// OwnerScope 只剩"谁在看"：财务账户对内部全开（2026-12-14 撤掉 data_scope），
+// 写操作（汇率锁等）仍按角色 CanLockFx 收敛。
 type OwnerScope struct {
-	DataScope  auth.DataScope
-	StaffID    int64
-	MyOrgID    int64
-	ScopePaths []string
+	StaffID int64
 }
 
 // ---- 响应 DTO ----

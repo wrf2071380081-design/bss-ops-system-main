@@ -62,7 +62,6 @@ type opRoleRow struct {
 	ID        int64  `gorm:"column:id"`
 	Code      string `gorm:"column:code"`
 	Name      string `gorm:"column:name"`
-	DataScope string `gorm:"column:data_scope"`
 	FieldMask []byte `gorm:"column:field_mask"`
 }
 
@@ -114,7 +113,7 @@ func opQueryStaffNames(tx *gorm.DB, ids []int64) *gorm.DB {
 // opQueryRoles 全部角色，按 id 升序。
 func opQueryRoles(tx *gorm.DB) *gorm.DB {
 	return tx.Table("role").
-		Select("id, code, name, data_scope, field_mask").
+		Select("id, code, name, field_mask").
 		Order("id ASC")
 }
 
@@ -215,7 +214,6 @@ func (r *OrgPermRepo) ListRoles(ctx context.Context) ([]orgperm.RoleRow, error) 
 			ID:         row.ID,
 			Code:       row.Code,
 			Name:       row.Name,
-			DataScope:  row.DataScope,
 			HideFields: parseHideFields(row.FieldMask),
 		})
 	}

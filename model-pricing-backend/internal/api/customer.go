@@ -22,7 +22,6 @@ import (
 	"github.com/gin-gonic/gin"
 
 	"model_bss/internal/api/middleware"
-	"model_bss/internal/domain/auth"
 	"model_bss/internal/domain/customer"
 	"model_bss/pkg/apperr"
 	"model_bss/pkg/perm"
@@ -71,13 +70,8 @@ func customerErrToAppErr(err error) apperr.Error {
 //
 // Roles 用于"改按责任"的角色例外（领导/运营可改全部）；可见性已不按数据域过滤。
 func scopeOf(op *middleware.Operator) customer.OwnerScope {
-	return customer.OwnerScope{
-		DataScope:  op.DataScope,
-		StaffID:    op.StaffID,
-		MyOrgID:    op.MyOrgID,
-		ScopePaths: op.ScopePaths,
-		Roles:      op.Roles,
-	}
+	// 读侧全开、写侧按责任：只带"我是谁 + 我有哪些角色"。
+	return customer.OwnerScope{StaffID: op.StaffID, Roles: op.Roles}
 }
 
 // ListCustomers 客户列表（M8:V + 行级过滤）。
@@ -298,5 +292,3 @@ func (h *CustomerHandler) GenerateQuote(c *gin.Context) {
 	response.Success(c, res)
 }
 
-// 引用避免 unused——实际不动 auth 包（scopeOf 用了 op.DataScope 已是 auth.DataScope）。
-var _ = auth.ScopeSELF

@@ -10,8 +10,6 @@ import (
 	"time"
 
 	"github.com/xuri/excelize/v2"
-
-	"model_bss/internal/domain/auth"
 )
 
 // ============================================================
@@ -77,7 +75,7 @@ func (f *fakeExportStore) LoadQuoteHeaderInfo(_ context.Context, _, _ int64) (Qu
 
 // selfScope 构造 SELF 数据域（批次 2b 用例用）。
 func selfScope(staffID int64) OwnerScope {
-	return OwnerScope{DataScope: auth.ScopeSELF, StaffID: staffID}
+	return OwnerScope{StaffID: staffID}
 }
 
 // ============================================================

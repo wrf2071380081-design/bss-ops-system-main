@@ -35,12 +35,7 @@ func NewFinanceHandler(svc *finance.ReadService, lockSvc *finance.LockService) *
 
 // financeScopeOf 把 middleware.Operator 投影到 finance.OwnerScope（行级过滤）。
 func financeScopeOf(op *middleware.Operator) finance.OwnerScope {
-	return finance.OwnerScope{
-		DataScope:  op.DataScope,
-		StaffID:    op.StaffID,
-		MyOrgID:    op.MyOrgID,
-		ScopePaths: op.ScopePaths,
-	}
+	return finance.OwnerScope{StaffID: op.StaffID}
 }
 
 // financeErrToAppErr 领域错误 → HTTP 错误码。

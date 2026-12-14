@@ -7,7 +7,6 @@ import (
 
 	"github.com/gin-gonic/gin"
 	"model_bss/internal/api/middleware"
-	"model_bss/internal/domain/auth"
 	"model_bss/internal/domain/customer"
 	"model_bss/internal/domain/supply"
 	"model_bss/pkg/perm"
@@ -51,7 +50,7 @@ ORDER BY s.name, r.id LIMIT 101`
 func registerModelSupplierDirectory(group *gin.RouterGroup, runtime *SupplyChainRuntime) {
 	group.GET("/model-suppliers", middleware.RequirePerm(perm.M1View), middleware.RequirePerm(perm.M3View), func(c *gin.Context) {
 		op := middleware.OperatorFrom(c)
-		if op == nil || op.StaffID <= 0 || (op.DataScope != auth.ScopeALL && op.DataScope != auth.ScopeSELF) {
+		if op == nil || op.StaffID <= 0 {
 			supplyHTTPError(c, supply.ErrForbidden)
 			return
 		}
@@ -95,7 +94,7 @@ func registerModelSupplierDirectory(group *gin.RouterGroup, runtime *SupplyChain
 			supplyHTTPError(c, supply.ErrDependencyUnavailable)
 			return
 		}
-		rows, err := runtime.raw.QueryContext(c.Request.Context(), modelSupplierDirectorySQL, model, region, op.DataScope == auth.ScopeALL, op.StaffID, cost)
+		rows, err := runtime.raw.QueryContext(c.Request.Context(), modelSupplierDirectorySQL, model, region, true, op.StaffID, cost)
 		if err != nil {
 			supplyHTTPError(c, err)
 			return

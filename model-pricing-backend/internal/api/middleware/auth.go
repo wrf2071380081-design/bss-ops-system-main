@@ -44,8 +44,6 @@ type Operator struct {
 	AccountID    int64
 	StaffID      int64
 	MyOrgID      int64
-	DataScope    auth.DataScope
-	ScopePaths   []string
 	FieldMask    []string // 响应剔除并集（DTO 序列前 fieldmask.Apply 用）
 	Perms        []string
 	Roles        []string // 角色 code 列表（审批 required_role 匹配用）
@@ -92,8 +90,6 @@ func AuthN(reader auth.SessionReader) gin.HandlerFunc {
 			AccountID:    snap.AccountID,
 			StaffID:      snap.StaffID,
 			MyOrgID:      snap.MyOrgID,
-			DataScope:    snap.DataScope,
-			ScopePaths:   snap.ScopePaths,
 			FieldMask:    snap.FieldMask(),
 			Perms:        snap.Perms,
 			Roles:        roleCodesOf(snap),
@@ -136,16 +132,6 @@ func contains(list []string, target string) bool {
 	return false
 }
 
-// DataScope 把操作员上下文（data_scope / scope_paths / operator_type / operator_id）
-// 放进 gin.Context，供 repo 层 GORM Scope 统一取用。
-// 本阶段不实现具体业务表过滤；取值函数 OperatorFrom 是本阶段预留的统一出口。
-func DataScope() gin.HandlerFunc {
-	return func(c *gin.Context) {
-		// 公开路由（login 等）不经过 AuthN；DataScope 仅对已鉴权请求有意义，
-		// 未鉴权时不做拒绝，保持中间件可复用在公开组之后。
-		c.Next()
-	}
-}
 
 // OperatorFrom 从 gin.Context 取操作员信息；未鉴权时返回 nil。
 // repo 层 GORM Scope 的统一取值入口：op := middleware.OperatorFrom(c)

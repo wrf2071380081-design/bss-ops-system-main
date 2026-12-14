@@ -272,24 +272,10 @@ func (r *StaffRepo) FindRolesByID(ctx context.Context, ids []int64) ([]orgperm.R
 		Scan(&rows).Error; err != nil {
 		return nil, fmt.Errorf("find roles by id: %w", err)
 	}
-	// data_scope 单独取（role 表该列与上面的别名列混在一句里会让 GORM 扫描歧义）
-	scopes := make(map[int64]string, len(rows))
-	var scopeRows []struct {
-		ID   int64  `gorm:"column:id"`
-		Desc string `gorm:"column:data_scope"`
-	}
-	if err := r.txOf(ctx).Table("role").
-		Select("id, data_scope").Where("id IN ?", ids).Scan(&scopeRows).Error; err != nil {
-		return nil, fmt.Errorf("find role data_scope: %w", err)
-	}
-	for _, s := range scopeRows {
-		scopes[s.ID] = s.Desc
-	}
-
 	out := make([]orgperm.RoleRefRow, 0, len(rows))
 	for _, row := range rows {
 		out = append(out, orgperm.RoleRefRow{
-			ID: row.RoleID, Code: row.Code, Name: row.Name, DataScope: scopes[row.RoleID],
+			ID: row.RoleID, Code: row.Code, Name: row.Name,
 		})
 	}
 	return out, nil

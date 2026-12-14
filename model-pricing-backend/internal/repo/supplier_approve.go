@@ -36,33 +36,6 @@ var _ supplier.ApproveStore = (*ApproveRepo)(nil)
 
 // ---- 数据域 Scope（设计 §3.2 图 D-3） ----
 
-// applyOwnerScope 把数据域过滤应用到「JOIN supplier_profile sp 之后」的查询上。
-// 调用方必须已 JOIN supplier_profile sp。ScopePaths 元素形如 "/1/3/"（含首尾斜杠），
-// 与 org_unit.path 格式一致，DEPT_SUB 用 u.path LIKE ANY(paths || '%')。
-func applyOwnerScope(tx *gorm.DB, scope supplier.OwnerScope) *gorm.DB {
-	switch scope.DataScope {
-	case "ALL":
-		return tx
-	case "DEPT", "DEPT_SUB":
-		tx = tx.Joins("JOIN internal_staff os_ ON os_.id = sp.owner_procurement_operator_id")
-		if scope.DataScope == "DEPT" {
-			return tx.Where("os_.org_unit_id = ?", scope.MyOrgID)
-		}
-		// DEPT_SUB：负责人可见下属整棵子树
-		if len(scope.ScopePaths) == 0 {
-			// 无下属节点的负责人：退化为仅本部门（与 Synthesize 语义一致）
-			return tx.Where("os_.org_unit_id = ?", scope.MyOrgID)
-		}
-		patterns := make([]string, 0, len(scope.ScopePaths))
-		for _, p := range scope.ScopePaths {
-			patterns = append(patterns, p+"%")
-		}
-		return tx.Joins("JOIN org_unit ou_ ON ou_.id = os_.org_unit_id").
-			Where("ou_.path LIKE ANY(?)", patterns)
-	default: // SELF
-		return tx.Where("sp.owner_procurement_operator_id = ?", scope.StaffID)
-	}
-}
 
 // ---- 行模型（复用 supplier_quote.go 的 quoteSheetRow / quoteItemRow / todoTaskRow） ----
 
@@ -126,7 +99,7 @@ func (r *ApproveRepo) ListPendingQuotes(ctx context.Context, scope supplier.Owne
 		if q.SupplierID != nil {
 			tx = tx.Where("qs.supplier_id = ?", *q.SupplierID)
 		}
-		return applyOwnerScope(tx, scope)
+		return tx
 	}
 
 	var total int64
@@ -189,7 +162,7 @@ func (r *ApproveRepo) CheckQuoteScope(ctx context.Context, quoteID int64, scope 
 	}
 
 	var m int64
-	if err := applyOwnerScope(base(), scope).Count(&m).Error; err != nil {
+	if err := base().Count(&m).Error; err != nil {
 		return true, false, fmt.Errorf("check quote scope filter: %w", err)
 	}
 	return true, m > 0, nil

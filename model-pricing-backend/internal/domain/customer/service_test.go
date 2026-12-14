@@ -7,8 +7,6 @@ import (
 	"time"
 
 	"github.com/shopspring/decimal"
-
-	"model_bss/internal/domain/auth"
 )
 
 // ============================================================
@@ -140,13 +138,10 @@ func (f *fakeStore) GenerateQuoteTx(_ context.Context, in GenerateQuoteTxInput, 
 
 func fixedNow() time.Time { return time.Date(2026, 9, 16, 12, 0, 0, 0, time.UTC) }
 
-func scopeALL() OwnerScope {
-	return OwnerScope{DataScope: auth.ScopeALL, StaffID: 1, MyOrgID: 1}
-}
+// 2026-12-14：OwnerScope 只剩"我是谁 + 角色"，不再有数据域。
+func scopeALL() OwnerScope { return OwnerScope{Roles: []string{"LEADER"}} }
 
-func scopeSELF(staffID int64) OwnerScope {
-	return OwnerScope{DataScope: auth.ScopeSELF, StaffID: staffID, MyOrgID: 1}
-}
+func scopeSELF(staffID int64) OwnerScope { return OwnerScope{StaffID: staffID, Roles: []string{"SALES"}} }
 
 func dec(s string) decimal.Decimal {
 	d, err := decimal.NewFromString(s)

@@ -86,7 +86,7 @@ func (f *fakeApproveStore) GetSysConfigDecimal(_ context.Context, _ string) (dec
 	return f.minMargin, nil
 }
 
-var scopeALL = OwnerScope{DataScope: "ALL", StaffID: 4, MyOrgID: 1}
+var scopeALL = OwnerScope{StaffID: 4, }
 
 func TestApprove_OK(t *testing.T) {
 	store := &fakeApproveStore{
@@ -209,7 +209,7 @@ func TestApprove_NotApprovable_409(t *testing.T) {
 func TestApprove_ForbiddenScope_403(t *testing.T) {
 	store := &fakeApproveStore{scopeFound: true, scopeIn: false}
 	svc := NewApproveService(store)
-	_, err := svc.Approve(context.Background(), 1, OwnerScope{DataScope: "SELF", StaffID: 99}, 99, "PROCUREMENT", "req-1", ApproveInput{TechAssigneeID: 52, Comment: "ok"})
+	_, err := svc.Approve(context.Background(), 1, OwnerScope{StaffID: 99}, 99, "PROCUREMENT", "req-1", ApproveInput{TechAssigneeID: 52, Comment: "ok"})
 	require.ErrorIs(t, err, ErrQuoteScopeForbidden)
 	require.False(t, store.approveCalled)
 }
@@ -366,7 +366,7 @@ func TestDiff_MarginPreview(t *testing.T) {
 func TestDiff_ScopeForbidden(t *testing.T) {
 	store := &fakeApproveStore{scopeFound: true, scopeIn: false}
 	svc := NewApproveService(store)
-	_, err := svc.Diff(context.Background(), 1, OwnerScope{DataScope: "SELF", StaffID: 99})
+	_, err := svc.Diff(context.Background(), 1, OwnerScope{StaffID: 99})
 	require.ErrorIs(t, err, ErrQuoteScopeForbidden)
 }
 
@@ -410,7 +410,7 @@ func TestListPending_PagingNormalize(t *testing.T) {
 func TestApproveRequiresTechAssignee(t *testing.T) {
 	store := &fakeApproveStore{scopeFound: true, scopeIn: true, approveRes: &ApproveResult{}}
 	svc := NewApproveService(store)
-	_, err := svc.Approve(context.Background(), 1, OwnerScope{DataScope: "ALL"}, 9, "LEADER", "req",
+	_, err := svc.Approve(context.Background(), 1, OwnerScope{}, 9, "LEADER", "req",
 		ApproveInput{Comment: "ok"})
 	if !errors.Is(err, ErrQuoteTechAssigneeRequired) {
 		t.Fatalf("want ErrQuoteTechAssigneeRequired, got %v", err)
@@ -423,7 +423,7 @@ func TestApproveRequiresTechAssignee(t *testing.T) {
 func TestApproveRequiresBusinessWhenUncovered(t *testing.T) {
 	store := &fakeApproveStore{scopeFound: true, scopeIn: true, approveRes: &ApproveResult{}, businessUncovered: true}
 	svc := NewApproveService(store)
-	_, err := svc.Approve(context.Background(), 1, OwnerScope{DataScope: "ALL"}, 9, "LEADER", "req",
+	_, err := svc.Approve(context.Background(), 1, OwnerScope{}, 9, "LEADER", "req",
 		ApproveInput{Comment: "ok", TechAssigneeID: 52})
 	if !errors.Is(err, ErrQuoteBusinessAssigneeRequired) {
 		t.Fatalf("want ErrQuoteBusinessAssigneeRequired, got %v", err)
@@ -433,7 +433,7 @@ func TestApproveRequiresBusinessWhenUncovered(t *testing.T) {
 func TestApproveAllowsEmptyBusinessWhenCovered(t *testing.T) {
 	store := &fakeApproveStore{scopeFound: true, scopeIn: true, approveRes: &ApproveResult{}}
 	svc := NewApproveService(store)
-	if _, err := svc.Approve(context.Background(), 1, OwnerScope{DataScope: "ALL"}, 9, "LEADER", "req",
+	if _, err := svc.Approve(context.Background(), 1, OwnerScope{}, 9, "LEADER", "req",
 		ApproveInput{Comment: "ok", TechAssigneeID: 52}); err != nil {
 		t.Fatalf("已有合同授信时不该强制商务：%v", err)
 	}

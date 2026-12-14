@@ -35,15 +35,12 @@ var (
 	ErrQuoteAssigneeInvalid = errors.New("办理人必须是有效的在职内部员工")
 )
 
-// ---- 数据域（设计 §3.2，与 middleware.Operator 字段对齐） ----
+// ---- 责任归属（2026-12-14：不再有数据域） ----
 
-// OwnerScope 是行级过滤所需的操作员数据域视图。
-// ScopePaths 元素形如 "/1/3/"（与 org_unit.path 一致，含首尾斜杠）。
+// OwnerScope 只剩"谁在看"——供应商报价列表对内部全开，
+// 审批/改写由 M4 权限点 + can_approve_supplier 把关，不靠范围过滤。
 type OwnerScope struct {
-	DataScope  string   // SELF / DEPT / DEPT_SUB / ALL
-	StaffID    int64    // internal_staff.id（owner_procurement_operator_id 的匹配键）
-	MyOrgID    int64    // internal_staff.org_unit_id
-	ScopePaths []string // DEPT_SUB 用：org_unit.path LIKE ANY(paths || '%')
+	StaffID int64 // internal_staff.id（审计与"我的"筛选用）
 }
 
 // ---- DTO ----

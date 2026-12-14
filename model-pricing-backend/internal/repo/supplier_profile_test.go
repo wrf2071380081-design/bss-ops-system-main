@@ -24,10 +24,7 @@ func TestProfileQueryUsesExistingOwnerScope(t *testing.T) {
 		scope supplier.OwnerScope
 		want  string
 	}{
-		{"self", supplier.OwnerScope{DataScope: "SELF", StaffID: 7}, "sp.owner_procurement_operator_id ="},
-		{"dept", supplier.OwnerScope{DataScope: "DEPT", MyOrgID: 3}, "os_.org_unit_id ="},
-		{"subtree", supplier.OwnerScope{DataScope: "DEPT_SUB", MyOrgID: 3, ScopePaths: []string{"/1/3/"}}, "ou_.path LIKE ANY"},
-		{"all", supplier.OwnerScope{DataScope: "ALL"}, "JOIN legal_subject"},
+								{"all", supplier.OwnerScope{}, "JOIN legal_subject"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -50,7 +47,7 @@ func TestProfileListCountsOnlyCurrentlyEffectiveQuotes(t *testing.T) {
 	require.NoError(t, err)
 	r := NewSupplierRepo(db)
 	var rows []supplier.ProfileSummary
-	tx := profileListPageQuery(r.profileQuery(context.Background(), supplier.OwnerScope{DataScope: "ALL"}),
+	tx := profileListPageQuery(r.profileQuery(context.Background(), supplier.OwnerScope{}),
 		supplier.ProfileQuery{Page: 1, Size: 20}).Find(&rows)
 	require.NoError(t, tx.Error)
 	sql := tx.Statement.SQL.String()

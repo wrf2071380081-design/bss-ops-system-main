@@ -127,7 +127,7 @@ func TestLogin_SuccessWithSnapshot(t *testing.T) {
 		LoginID: "ops1", PasswordHash: hashOf("secret"), Status: "ACTIVE",
 	}
 	store.roles = []RoleGranted{
-		{Role: RoleRow{ID: 2, Code: "PROCUREMENT", DataScope: ScopeDEPT, IsFunctional: false, FieldMask: []string{}}},
+		{Role: RoleRow{ID: 2, Code: "PROCUREMENT", IsFunctional: false, FieldMask: []string{}}},
 	}
 	store.permsByRole[2] = []string{"M4:A", "M3:V", "M4:E"}
 	store.staff = &StaffRow{ID: 10, OrgUnitID: 7}
@@ -146,8 +146,6 @@ func TestLogin_SuccessWithSnapshot(t *testing.T) {
 	require.Equal(t, int64(7), snap.MyOrgID)
 	require.ElementsMatch(t, []string{"M4:A", "M3:V", "M4:E"}, snap.Perms)
 	// 非职能 + 负责人 + 声明 DEPT → min(DEPT, DEPT_SUB) = DEPT
-	require.Equal(t, ScopeDEPT, snap.DataScope)
-	require.Equal(t, []string{"/1/2/"}, snap.ScopePaths)
 
 	// 库中只存 hash，且明文不在任何持久化字段
 	require.NotEqual(t, res.Token, snap.AccountID)
@@ -260,17 +258,14 @@ func TestLogin_FunctionalRoleGrantsALL(t *testing.T) {
 		LoginID: "pricer", PasswordHash: hashOf("pw"), Status: "ACTIVE",
 	}
 	store.roles = []RoleGranted{
-		{Role: RoleRow{ID: 3, Code: "PRICING_OP", DataScope: ScopeALL, IsFunctional: true}},
+		{Role: RoleRow{ID: 3, Code: "PRICING_OP", IsFunctional: true}},
 	}
 	store.permsByRole[3] = []string{"M5:E", "M6:V", "M7:E"}
 	store.staff = &StaffRow{ID: 10, OrgUnitID: 1}
 	svc := NewService(store, newFakeLimiter(), Config{})
 
-	res, err := svc.Login(context.Background(), "INTERNAL", "pricer", "pw", "127.0.0.1")
+	_, err := svc.Login(context.Background(), "INTERNAL", "pricer", "pw", "127.0.0.1")
 	require.NoError(t, err)
-	// 职能角色即使非负责人也必须是 ALL
-	require.Equal(t, ScopeALL, res.Snapshot.DataScope)
-	require.Empty(t, res.Snapshot.ScopePaths)
 }
 
 func TestLogout_RevokesByTokenHash(t *testing.T) {

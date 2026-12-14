@@ -11,8 +11,6 @@ import (
 	"time"
 
 	_ "github.com/jackc/pgx/v5/stdlib"
-
-	"model_bss/internal/domain/auth"
 	"model_bss/internal/domain/customer"
 )
 
@@ -187,7 +185,7 @@ SELECT count(*) FILTER (WHERE action = 'CREATE'), max(action), max(request_id), 
 
 	// 详情读：
 	found, inScope := false, false
-	read, found, inScope, err := store.GetCustomerProfile(ctx, profile.ID, customer.OwnerScope{DataScope: auth.ScopeALL})
+	read, found, inScope, err := store.GetCustomerProfile(ctx, profile.ID, customer.OwnerScope{})
 	if err != nil {
 		t.Fatalf("get profile: %v", err)
 	}
@@ -199,17 +197,17 @@ SELECT count(*) FILTER (WHERE action = 'CREATE'), max(action), max(request_id), 
 	}
 
 	// SELF：只有归属人能看。
-	_, found, inScope, err = store.GetCustomerProfile(ctx, profile.ID, customer.OwnerScope{DataScope: auth.ScopeSELF, StaffID: f.ownerID})
+	_, found, inScope, err = store.GetCustomerProfile(ctx, profile.ID, customer.OwnerScope{StaffID: f.ownerID})
 	if err != nil || !found || !inScope {
 		t.Fatalf("归属人应可见：err=%v found=%v inScope=%v", err, found, inScope)
 	}
-	_, found, inScope, err = store.GetCustomerProfile(ctx, profile.ID, customer.OwnerScope{DataScope: auth.ScopeSELF, StaffID: f.ownerID + 999999})
+	_, found, inScope, err = store.GetCustomerProfile(ctx, profile.ID, customer.OwnerScope{StaffID: f.ownerID + 999999})
 	if err != nil || !found || inScope {
 		t.Fatalf("非归属人应不可见：err=%v found=%v inScope=%v", err, found, inScope)
 	}
 
 	// 不存在的客户：found=false。
-	_, found, _, err = store.GetCustomerProfile(ctx, 9223372036854775806, customer.OwnerScope{DataScope: auth.ScopeALL})
+	_, found, _, err = store.GetCustomerProfile(ctx, 9223372036854775806, customer.OwnerScope{})
 	if err != nil || found {
 		t.Fatalf("不存在的客户应 found=false：err=%v found=%v", err, found)
 	}
@@ -424,7 +422,7 @@ SELECT cp.id FROM public.customer_profile cp JOIN public.legal_subject ls ON ls.
 	}
 	_ = rows.Close()
 	for _, id := range ids {
-		got, found, inScope, err := store.GetCustomerProfile(ctx, id, customer.OwnerScope{DataScope: auth.ScopeALL})
+		got, found, inScope, err := store.GetCustomerProfile(ctx, id, customer.OwnerScope{})
 		if err != nil || !found || !inScope || got == nil || got.ID != id {
 			t.Fatalf("profile %d 读不回：err=%v found=%v inScope=%v", id, err, found, inScope)
 		}

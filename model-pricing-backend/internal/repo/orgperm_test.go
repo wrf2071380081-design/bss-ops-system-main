@@ -57,7 +57,7 @@ func TestOpQueryRoles_NoSensitiveColumns(t *testing.T) {
 	sql := opSQLOf(t, func(tx *gorm.DB) *gorm.DB {
 		return opQueryRoles(tx).Scan(&[]opRoleRow{})
 	})
-	for _, want := range []string{"role", "data_scope", "field_mask"} {
+	for _, want := range []string{"role", "field_mask"} {
 		if !strings.Contains(sql, want) {
 			t.Fatalf("缺 %q：%s", want, sql)
 		}

@@ -33,7 +33,6 @@ import (
 
 	"github.com/shopspring/decimal"
 
-	"model_bss/internal/domain/auth"
 	"model_bss/internal/domain/cost"
 )
 
@@ -85,15 +84,11 @@ var (
 // DTO
 // ============================================================
 
-// OwnerScope 是行级过滤所需的操作员数据域视图（与 supplier.OwnerScope 对齐）。
-// ScopePaths 元素形如 "/1/3/"（与 org_unit.path 一致，含首尾斜杠）。
+// OwnerScope 是「改按责任」的判定输入（2026-12-14 起与 data_scope 无关）。
+// 读侧全开，不需要任何范围字段；写侧只认主体责任人 / 当前办理人 / 角色例外。
 type OwnerScope struct {
-	DataScope  auth.DataScope
-	StaffID    int64
-	MyOrgID    int64
-	ScopePaths []string
-	// Roles 用于"改按责任"的角色例外判定（领导/运营可改全部）。
-	// 2026-12-11 起 data_scope 不再参与任何判定，写权限靠它 + 责任归属。
+	StaffID int64
+	// Roles 用于角色例外判定（领导/运营可改全部）。
 	Roles []string
 }
 

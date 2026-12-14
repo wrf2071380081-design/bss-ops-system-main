@@ -96,7 +96,7 @@ func (f *fakeStaffStore) CreateStaffTx(_ context.Context, p CreateStaffTxParams)
 	// 与真实 repo 对齐：建完回查一次，所以 Roles 是查回来的而不是入参回显
 	roles := make([]StaffRoleRow, 0, len(p.Roles))
 	for _, r := range p.Roles {
-		roles = append(roles, StaffRoleRow{ID: r.ID, Code: r.Code, Name: r.Name, DataScope: r.DataScope})
+		roles = append(roles, StaffRoleRow{ID: r.ID, Code: r.Code, Name: r.Name, })
 	}
 	f.staff[id] = &StaffRow{
 		ID: id, Name: p.Name, Mobile: p.Mobile, OrgUnitID: p.OrgID,
@@ -143,13 +143,13 @@ func newSvc(fs *fakeStaffStore) *Service {
 }
 
 func seedRoles(fs *fakeStaffStore) {
-	fs.roles[1] = RoleRefRow{ID: 1, Code: perm.RoleLeader, Name: "平台管理员", DataScope: "ALL"}
-	fs.roles[2] = RoleRefRow{ID: 2, Code: perm.RoleOps, Name: "模型运营", DataScope: "ALL"}
-	fs.roles[3] = RoleRefRow{ID: 3, Code: perm.RoleOps, Name: "定价运营", DataScope: "ALL"}
-	fs.roles[4] = RoleRefRow{ID: 4, Code: perm.RoleSales, Name: "销售", DataScope: "SELF"}
-	fs.roles[5] = RoleRefRow{ID: 5, Code: perm.RoleBusiness, Name: "采购", DataScope: "SELF"}
-	fs.roles[6] = RoleRefRow{ID: 6, Code: perm.RoleSupplier, Name: "供应商", DataScope: "SELF"}
-	fs.roles[7] = RoleRefRow{ID: 7, Code: perm.RoleCustomer, Name: "客户", DataScope: "SELF"}
+	fs.roles[1] = RoleRefRow{ID: 1, Code: perm.RoleLeader, Name: "平台管理员", }
+	fs.roles[2] = RoleRefRow{ID: 2, Code: perm.RoleOps, Name: "模型运营", }
+	fs.roles[3] = RoleRefRow{ID: 3, Code: perm.RoleOps, Name: "定价运营", }
+	fs.roles[4] = RoleRefRow{ID: 4, Code: perm.RoleSales, Name: "销售", }
+	fs.roles[5] = RoleRefRow{ID: 5, Code: perm.RoleBusiness, Name: "采购", }
+	fs.roles[6] = RoleRefRow{ID: 6, Code: perm.RoleSupplier, Name: "供应商", }
+	fs.roles[7] = RoleRefRow{ID: 7, Code: perm.RoleCustomer, Name: "客户", }
 	fs.orgs[1] = OrgUnitRefRow{ID: 1, Name: "总部"}
 }
 

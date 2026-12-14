@@ -5,8 +5,6 @@ import (
 	"errors"
 	"strings"
 	"testing"
-
-	"model_bss/internal/domain/auth"
 )
 
 // 客户创建与基础档案的领域测试（G4-B1）。
@@ -221,15 +219,12 @@ func TestRegistryProfileScope(t *testing.T) {
 	t.Run("正常返回", func(t *testing.T) {
 		store := &fakeRegistryStore{profile: profile, found: true, inScope: true}
 		svc := NewRegistryService(store)
-		got, err := svc.Profile(context.Background(), 3, OwnerScope{DataScope: auth.ScopeALL})
+		got, err := svc.Profile(context.Background(), 3, OwnerScope{})
 		if err != nil {
 			t.Fatalf("unexpected: %v", err)
 		}
 		if got.LegalName != "蓝海电商" {
 			t.Fatalf("got %+v", got)
-		}
-		if store.scopeSeen.DataScope != auth.ScopeALL {
-			t.Fatal("数据域应原样传给仓储")
 		}
 	})
 	t.Run("非法 id", func(t *testing.T) {
@@ -251,8 +246,8 @@ func TestOwnerScopeWriteGuard(t *testing.T) {
 		want  bool
 	}{
 		{"责任人本人", OwnerScope{StaffID: 7}, 7, true},
-		{"SELF 销售看别人（不可改）", OwnerScope{DataScope: auth.ScopeSELF, StaffID: 7, Roles: []string{"SALES"}}, 8, false},
-		{"领导可改全部", OwnerScope{DataScope: auth.ScopeALL, StaffID: 7, Roles: []string{"LEADER"}}, 99, true},
+		{"SELF 销售看别人（不可改）", OwnerScope{StaffID: 7, Roles: []string{"SALES"}}, 8, false},
+		{"领导可改全部", OwnerScope{StaffID: 7, Roles: []string{"LEADER"}}, 99, true},
 		{"运营可改全部", OwnerScope{StaffID: 7, Roles: []string{"OPS"}}, 99, true},
 		{"财务不可改别人", OwnerScope{StaffID: 7, Roles: []string{"FINANCE"}}, 99, false},
 		{"无角色无归属", OwnerScope{}, 99, false},

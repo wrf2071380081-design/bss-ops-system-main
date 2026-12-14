@@ -178,6 +178,10 @@ func (f *fakeApproveStore) ListPendingQuotes(ctx context.Context, _ supplier.Own
 func (f *fakeApproveStore) CheckQuoteScope(ctx context.Context, _ int64, _ supplier.OwnerScope) (bool, bool, error) {
 	return true, true, nil
 }
+func (f *fakeApproveStore) EnsureActiveStaff(context.Context, int64) error { return nil }
+func (f *fakeApproveStore) SupplierBusinessCovered(context.Context, int64) (bool, error) {
+	return true, nil
+}
 func (f *fakeApproveStore) ApproveQuote(ctx context.Context, _ supplier.ApproveParams) (*supplier.ApproveResult, error) {
 	return &supplier.ApproveResult{}, nil
 }
