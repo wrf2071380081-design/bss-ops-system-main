@@ -54,7 +54,7 @@ func (e fakeError) Error() string { return string(e) }
 // ---- 6b-1：CanEditCostParam / CanLockPrimary / CanLockFx 按角色 code 收敛 ----
 //
 // 背景（06-cost §11-1）：M5:E 权限点在 000007_seed 里被 6 个角色持有，
-// 但 MODEL_OPS / RETRO_OP 是历史越权（补录专员能改成本参数就是越权）。
+// 但 OPS / OPS 是历史越权（补录专员能改成本参数就是越权）。
 // 必须锁在 pkg/perm 一处，并用表驱动测试把允许/禁止集合钉死。
 
 // allSeedRoles 列出 role 表里的全部业务角色 code（用于穷举断言，防漏判）。
@@ -131,7 +131,7 @@ func TestCanManageStaff(t *testing.T) {
 //   1. 每个动作恰好允许一个角色（单一职责，不多不少）
 //   2. 每个角色最多允许一个成本动作（互斥，防一个角色通吃）
 //   3. 多角色账号走 AnyRoleCan 后的实际放行结果（对应批次 3a 验收口径）
-// 若有人把某个 Can* 放宽成多角色（如给 CanEditCostParam 加上 MODEL_OPS），此处立刻红。
+// 若有人把某个 Can* 放宽成多角色（如给 CanEditCostParam 加上 OPS），此处立刻红。
 
 // costActions 成本域三个动作，perm 字段记录批次 3a 后该动作挂载的权限点
 // （router.go 里 RequirePerm 用的就是这三个常量，不是新写的字面值）。

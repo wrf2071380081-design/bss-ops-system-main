@@ -189,7 +189,7 @@ SELECT DISTINCT
   JOIN customer_profile cp ON cp.id = q.customer_id
   LEFT JOIN legal_subject ls ON ls.id = cp.subject_id
   -- 审批待办的责任人是「领导」这个岗位，不是某个人（2026-12-11）。
-  -- 判据 = 审批能力标记 OR 持有 LEADER/PLATFORM_ADMIN 角色：
+  -- 判据 = 审批能力标记 OR 持有 LEADER/LEADER 角色：
   --   只在账号管理里加了角色、没同步能力标记的新领导也要看得到待办；
   --   标记仍保留（API 的审批权校验用它），两边不再各说各话。
   JOIN internal_staff st ON st.status = 'ACTIVE' AND (st.can_approve_customer_quote = true OR EXISTS (

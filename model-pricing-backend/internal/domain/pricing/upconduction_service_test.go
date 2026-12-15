@@ -366,7 +366,7 @@ func TestDecide_Follow_SetsStatus(t *testing.T) {
 		OperatorID: 1,
 		Decision:   DecisionFollow,
 		Reason:     "跟涨",
-	}, "PRICING_OP")
+	}, "OPS")
 	require.NoError(t, err)
 	assert.Equal(t, UpconductionStatusFollowed, res.Status)
 	assert.Equal(t, int64(1), res.DecidedBy)
@@ -392,7 +392,7 @@ func TestDecide_NotFollowBelowFloor_Rejected(t *testing.T) {
 		QueueID:    qid,
 		OperatorID: 1,
 		Decision:   DecisionNotFollow,
-	}, "PRICING_OP")
+	}, "OPS")
 	require.Error(t, err)
 	assert.True(t, errors.Is(err, ErrUpconductionBelowFloor))
 	assert.True(t, strings.Contains(err.Error(), "特价审批"))
@@ -420,7 +420,7 @@ func TestDecide_NotFollowAboveFloor_OK(t *testing.T) {
 		OperatorID: 1,
 		Decision:   DecisionNotFollow,
 		Reason:     "暂不跟涨",
-	}, "PRICING_OP")
+	}, "OPS")
 	require.NoError(t, err)
 	assert.Equal(t, UpconductionStatusNotFollowed, res.Status)
 }
@@ -428,7 +428,7 @@ func TestDecide_NotFollowAboveFloor_OK(t *testing.T) {
 func TestDecide_NotFound(t *testing.T) {
 	store := newFakeUpcStore()
 	svc := NewUpconductionService(store, nil)
-	_, err := svc.Decide(context.Background(), DecideInput{QueueID: 9999, OperatorID: 1, Decision: DecisionFollow}, "PRICING_OP")
+	_, err := svc.Decide(context.Background(), DecideInput{QueueID: 9999, OperatorID: 1, Decision: DecisionFollow}, "OPS")
 	require.Error(t, err)
 	assert.True(t, errors.Is(err, ErrUpconductionNotFound))
 }
@@ -447,10 +447,10 @@ func TestDecide_NotPending_Rejected(t *testing.T) {
 	qid := genRes.QueueIDs[0]
 
 	// 第一次 FOLLOW 成功
-	_, err := svc.Decide(context.Background(), DecideInput{QueueID: qid, OperatorID: 1, Decision: DecisionFollow}, "PRICING_OP")
+	_, err := svc.Decide(context.Background(), DecideInput{QueueID: qid, OperatorID: 1, Decision: DecisionFollow}, "OPS")
 	require.NoError(t, err)
 	// 第二次再决策 → 409 已被决策
-	_, err = svc.Decide(context.Background(), DecideInput{QueueID: qid, OperatorID: 1, Decision: DecisionFollow}, "PRICING_OP")
+	_, err = svc.Decide(context.Background(), DecideInput{QueueID: qid, OperatorID: 1, Decision: DecisionFollow}, "OPS")
 	require.Error(t, err)
 	assert.True(t, errors.Is(err, ErrUpconductionNotPending))
 }
@@ -458,7 +458,7 @@ func TestDecide_NotPending_Rejected(t *testing.T) {
 func TestDecide_InvalidAction(t *testing.T) {
 	store := newFakeUpcStore()
 	svc := NewUpconductionService(store, nil)
-	_, err := svc.Decide(context.Background(), DecideInput{QueueID: 1, OperatorID: 1, Decision: "HOLD"}, "PRICING_OP")
+	_, err := svc.Decide(context.Background(), DecideInput{QueueID: 1, OperatorID: 1, Decision: "HOLD"}, "OPS")
 	require.Error(t, err)
 	assert.True(t, errors.Is(err, ErrUpconductionInvalidAction))
 }
@@ -482,7 +482,7 @@ func TestDecide_FollowedWithOverridePrice(t *testing.T) {
 		Decision:      DecisionFollow,
 		OverridePrice: decimal.RequireFromString("3.60"),
 		HasOverride:   true,
-	}, "PRICING_OP")
+	}, "OPS")
 	require.NoError(t, err)
 	row, _ := store.LoadQueueRowByID(context.Background(), qid)
 	require.NotNil(t, row.OverridePrice)

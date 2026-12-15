@@ -238,7 +238,7 @@ func RegisterSupplyRoutes(internal *gin.RouterGroup, deps SupplyDeps) {
 	supplierEntities.POST("/:id/merge-preview", mergePreview.preview)
 	supplierEntities.POST("", idem, seh.create)
 	supplierEntities.PUT("/:id", idem, seh.update)
-	// 归属采购人变更（v2 任务 06）：写接口，必须有幂等键；权限在 handler 里收敛到 PLATFORM_ADMIN。
+	// 归属采购人变更（v2 任务 06）：写接口，必须有幂等键；权限在 handler 里收敛到 LEADER。
 	supplierEntities.POST("/:id/buyer", idem, seh.changeBuyer)
 	contracts := internal.Group("/contracts")
 	contracts.Use(requireSupplyInternalStaff)

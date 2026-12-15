@@ -300,7 +300,7 @@ func TestPublish_SkuIDNull(t *testing.T) {
 	require.Contains(t, payload, "sku_ids")
 }
 
-// TestRollback_ApprovalRoles 校验审批角色链 PRICING_OP → FINANCE（B2）。
+// TestRollback_ApprovalRoles 校验审批角色链 OPS → FINANCE（B2）。
 func TestRollback_ApprovalRoles(t *testing.T) {
 	// 这个测试在 repo 层（Publish 方法）写 approval_step 时保证。
 	// 领域层只负责编排，角色链是 repo 层的实现细节。

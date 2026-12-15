@@ -111,8 +111,8 @@ func (f *fakeModelStore) StartDeprecate(ctx context.Context, skuID int64, in Dep
 	f.nextCR++
 	f.crs[crID] = &fakeChangeRequest{ID: crID, SkuID: skuID, ChangeType: ChangeDeprecate, Status: CRPending,
 		Payload: map[string]any{"sunset_date": in.SunsetDate}}
-	f.steps[fmt.Sprintf("%d-1", crID)] = &fakeApprovalStep{stepNo: 1, requiredRole: "MODEL_OPS"}
-	f.steps[fmt.Sprintf("%d-2", crID)] = &fakeApprovalStep{stepNo: 2, requiredRole: "PRICING_OP"}
+	f.steps[fmt.Sprintf("%d-1", crID)] = &fakeApprovalStep{stepNo: 1, requiredRole: "OPS"}
+	f.steps[fmt.Sprintf("%d-2", crID)] = &fakeApprovalStep{stepNo: 2, requiredRole: "OPS"}
 	return &DeprecateResult{SkuID: skuID, ApprovalID: crID, SunsetDate: in.SunsetDate, LifecycleStatus: sku.LifecycleStatus}, nil
 }
 
@@ -859,10 +859,10 @@ func TestDecideApproval_SelfApprovalBlocked(t *testing.T) {
 	impact, _ := svc.AnalyzeDeprecation(context.Background(), sku.ID, 1)
 	dep, _ := svc.StartDeprecate(context.Background(), sku.ID, DeprecateInput{ImpactSnapshotID: impact.SnapshotID, SunsetDate: "2027-01-01", Reason: "下线"}, 1, "req-d4")
 	// 第一步由 operator 1 审批通过
-	_, err := svc.DecideApproval(context.Background(), dep.ApprovalID, DecisionInput{StepNo: 1, Decision: DecisionApproved}, 1, []string{"MODEL_OPS"}, "req-a1", nil)
+	_, err := svc.DecideApproval(context.Background(), dep.ApprovalID, DecisionInput{StepNo: 1, Decision: DecisionApproved}, 1, []string{"OPS"}, "req-a1", nil)
 	require.NoError(t, err)
 	// 同一操作员审批第二步 → 被拒
-	_, err = svc.DecideApproval(context.Background(), dep.ApprovalID, DecisionInput{StepNo: 2, Decision: DecisionApproved}, 1, []string{"PRICING_OP"}, "req-a2", nil)
+	_, err = svc.DecideApproval(context.Background(), dep.ApprovalID, DecisionInput{StepNo: 2, Decision: DecisionApproved}, 1, []string{"OPS"}, "req-a2", nil)
 	require.ErrorIs(t, err, ErrSelfApproval)
 }
 
@@ -875,9 +875,9 @@ func TestDecideApproval_TwoStepsApprovedTransitionsSku(t *testing.T) {
 	store.skus[sku.ID].LifecycleStatus = LifecyclePublished
 	impact, _ := svc.AnalyzeDeprecation(context.Background(), sku.ID, 1)
 	dep, _ := svc.StartDeprecate(context.Background(), sku.ID, DeprecateInput{ImpactSnapshotID: impact.SnapshotID, SunsetDate: "2027-01-01", Reason: "下线"}, 1, "req-d5")
-	_, err := svc.DecideApproval(context.Background(), dep.ApprovalID, DecisionInput{StepNo: 1, Decision: DecisionApproved}, 1, []string{"MODEL_OPS"}, "req-a1", nil)
+	_, err := svc.DecideApproval(context.Background(), dep.ApprovalID, DecisionInput{StepNo: 1, Decision: DecisionApproved}, 1, []string{"OPS"}, "req-a1", nil)
 	require.NoError(t, err)
-	res, err := svc.DecideApproval(context.Background(), dep.ApprovalID, DecisionInput{StepNo: 2, Decision: DecisionApproved}, 2, []string{"PRICING_OP"}, "req-a2", nil)
+	res, err := svc.DecideApproval(context.Background(), dep.ApprovalID, DecisionInput{StepNo: 2, Decision: DecisionApproved}, 2, []string{"OPS"}, "req-a2", nil)
 	require.NoError(t, err)
 	require.Equal(t, CRApproved, res.FinalStatus)
 	require.Equal(t, LifecycleDeprecating, store.skus[sku.ID].LifecycleStatus)
@@ -893,7 +893,7 @@ func TestDecideApproval_OneRejectedTerminates(t *testing.T) {
 	store.skus[sku.ID].LifecycleStatus = LifecyclePublished
 	impact, _ := svc.AnalyzeDeprecation(context.Background(), sku.ID, 1)
 	dep, _ := svc.StartDeprecate(context.Background(), sku.ID, DeprecateInput{ImpactSnapshotID: impact.SnapshotID, SunsetDate: "2027-01-01", Reason: "下线"}, 1, "req-d6")
-	_, err := svc.DecideApproval(context.Background(), dep.ApprovalID, DecisionInput{StepNo: 1, Decision: DecisionRejected}, 1, []string{"MODEL_OPS"}, "req-a1", nil)
+	_, err := svc.DecideApproval(context.Background(), dep.ApprovalID, DecisionInput{StepNo: 1, Decision: DecisionRejected}, 1, []string{"OPS"}, "req-a1", nil)
 	require.NoError(t, err)
 	require.Equal(t, CRRejected, store.crs[dep.ApprovalID].Status)
 	require.Equal(t, LifecyclePublished, store.skus[sku.ID].LifecycleStatus)
@@ -909,7 +909,7 @@ func TestDecideApprovalByType_DispatchesHook(t *testing.T) {
 	svc := NewService(store)
 	// 构造一条 PRICE_UP 的 change_request（fake：直接种 crs + 1 步审批）。
 	store.crs[50] = &fakeChangeRequest{ID: 50, SkuID: 1, ChangeType: "PRICE_UP", Status: CRPending}
-	store.steps["50-1"] = &fakeApprovalStep{stepNo: 1, requiredRole: "MODEL_OPS"}
+	store.steps["50-1"] = &fakeApprovalStep{stepNo: 1, requiredRole: "OPS"}
 	// 注册 hook：PRICE_UP → 触发回调。
 	called := false
 	svc.ApprovedHook = func(changeType string) func(context.Context, int64, int64, string) error {
@@ -925,7 +925,7 @@ func TestDecideApprovalByType_DispatchesHook(t *testing.T) {
 		return nil
 	}
 	// 审批唯一一步 → 全步通过 → 回调触发。
-	res, err := svc.DecideApprovalByType(context.Background(), 50, DecisionInput{StepNo: 1, Decision: DecisionApproved}, 7, []string{"MODEL_OPS"}, "req-hook")
+	res, err := svc.DecideApprovalByType(context.Background(), 50, DecisionInput{StepNo: 1, Decision: DecisionApproved}, 7, []string{"OPS"}, "req-hook")
 	require.NoError(t, err)
 	require.Equal(t, CRApproved, res.FinalStatus)
 	require.True(t, called, "PRICE_UP 全步通过必须触发 ApprovedHook 回调")
@@ -938,11 +938,11 @@ func TestDecideApprovalByType_UnregisteredTypeNoHook(t *testing.T) {
 	store.families[10] = 1
 	svc := NewService(store)
 	store.crs[60] = &fakeChangeRequest{ID: 60, SkuID: 1, ChangeType: "CAPABILITY", Status: CRPending}
-	store.steps["60-1"] = &fakeApprovalStep{stepNo: 1, requiredRole: "MODEL_OPS"}
+	store.steps["60-1"] = &fakeApprovalStep{stepNo: 1, requiredRole: "OPS"}
 	svc.ApprovedHook = func(changeType string) func(context.Context, int64, int64, string) error {
 		return nil // 未注册任何类型
 	}
-	res, err := svc.DecideApprovalByType(context.Background(), 60, DecisionInput{StepNo: 1, Decision: DecisionApproved}, 7, []string{"MODEL_OPS"}, "req-x")
+	res, err := svc.DecideApprovalByType(context.Background(), 60, DecisionInput{StepNo: 1, Decision: DecisionApproved}, 7, []string{"OPS"}, "req-x")
 	require.NoError(t, err)
 	require.Equal(t, CRApproved, res.FinalStatus)
 }

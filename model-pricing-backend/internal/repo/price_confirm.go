@@ -218,7 +218,7 @@ func (r *PriceConfirmRepo) ConfirmStaging(ctx context.Context, p price.ConfirmSt
 			return fmt.Errorf("insert change_request: %w", err)
 		}
 		changeRequestID = cr.ID
-		// 2. approval_steps：涨价 2 步（MODEL_OPS→PRICING_OP）、降价 1 步（MODEL_OPS）。
+		// 2. approval_steps：涨价 2 步（OPS→OPS）、降价 1 步（OPS）。
 		steps := approvalStepsFor(p.ChangeType, changeRequestID, now, p.OperatorID, p.RequestID)
 		if err := tx.Create(&steps).Error; err != nil {
 			return fmt.Errorf("insert approval_steps: %w", err)
@@ -263,13 +263,13 @@ func riskOf(changeType string) string {
 	return "MID"
 }
 
-// approvalStepsFor 按涨跌方向生成审批步（涨价 2 步 MODEL_OPS→PRICING_OP、降价 1 步 MODEL_OPS）。
+// approvalStepsFor 按涨跌方向生成审批步（涨价 2 步 OPS→OPS、降价 1 步 OPS）。
 // approval_step.biz_type 与 change_request.change_type 同值（PRICE_UP/PRICE_DOWN）——
 // 与 M4 退役的 "DEPRECATE" 同款口径（DecideApproval 按 change_request.change_type 查步骤）。
 func approvalStepsFor(changeType string, changeRequestID int64, now time.Time, operatorID int64, requestID string) []approvalStepRow {
-	roles := []string{"MODEL_OPS"}
+	roles := []string{"OPS"}
 	if changeType == price.ChangePriceUp {
-		roles = []string{"MODEL_OPS", "PRICING_OP"}
+		roles = []string{"OPS", "OPS"}
 	}
 	steps := make([]approvalStepRow, 0, len(roles))
 	for i, role := range roles {

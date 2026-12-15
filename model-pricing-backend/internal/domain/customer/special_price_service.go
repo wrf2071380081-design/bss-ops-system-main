@@ -1,7 +1,7 @@
 // Package customer 的 special_price_service.go：9b §3 特价审批申请。
 //
 // 业务：把 DRAFT 客户报价标记为「特价审批中」，创建 change_request[SPECIAL_PRICE]
-// + 2 步 approval_step（PRICING_OP → FINANCE），customer_quote.special_price_status := 'PENDING'。
+// + 2 步 approval_step（OPS → FINANCE），customer_quote.special_price_status := 'PENDING'。
 //
 // 关键裁决（与 stage9b 提示词对齐）：
 //   - 审批链固定 2 步，不按破线幅度分档（9b-① 登记为遗留）

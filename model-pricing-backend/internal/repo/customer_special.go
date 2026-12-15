@@ -440,8 +440,8 @@ func (r *CustomerSpecialRepo) RequestSpecialPriceTx(ctx context.Context, quote c
 			return fmt.Errorf("load change_request id: %w", err)
 		}
 
-		// 4. 2 步 approval_step（PRICING_OP → FINANCE，biz_type=change_type，裁决 7）。
-		for i, role := range []string{"PRICING_OP", "FINANCE"} {
+		// 4. 2 步 approval_step（OPS → FINANCE，biz_type=change_type，裁决 7）。
+		for i, role := range []string{"OPS", "FINANCE"} {
 			step := approvalStepRow{
 				BizType:      customer.ChangeSpecialPrice,
 				BizID:        crID,

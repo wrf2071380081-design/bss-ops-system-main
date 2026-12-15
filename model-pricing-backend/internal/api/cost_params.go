@@ -82,7 +82,7 @@ func (h *CostParamHandler) UpdateCostParams(c *gin.Context) {
 	if !perm.AnyRoleCan(op.Roles, perm.CanEditCostParam) {
 		response.Error(c, apperr.New(
 			apperr.ErrForbidden.Code,
-			fmt.Sprintf("角色 %v 不含 PRICING_OP，不允许修改成本参数（M5:C 服务层角色收敛）", op.Roles),
+			fmt.Sprintf("角色 %v 不含 OPS，不允许修改成本参数（M5:C 服务层角色收敛）", op.Roles),
 			apperr.ErrForbidden.Status,
 		))
 		return

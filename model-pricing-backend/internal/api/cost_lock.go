@@ -66,7 +66,7 @@ func (h *CostLockHandler) LockPrimary(c *gin.Context) {
 	if !perm.AnyRoleCan(op.Roles, perm.CanLockPrimary) {
 		response.Error(c, apperr.New(
 			apperr.ErrForbidden.Code,
-			fmt.Sprintf("角色 %v 不含 PROCUREMENT，不允许锁定主供应商（M5:E 服务层角色收敛）", op.Roles),
+			fmt.Sprintf("角色 %v 不含 BUSINESS，不允许锁定主供应商（M5:E 服务层角色收敛）", op.Roles),
 			apperr.ErrForbidden.Status,
 		))
 		return

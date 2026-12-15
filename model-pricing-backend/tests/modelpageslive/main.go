@@ -45,7 +45,7 @@ func main() {
 	must(err)
 	exec(`INSERT INTO org_unit(id,name,unit_type,path) OVERRIDING SYSTEM VALUE VALUES(1,'A页面真实联调','COMPANY','/1/')`)
 	exec(`INSERT INTO internal_staff(id,org_unit_id,name,mobile) OVERRIDING SYSTEM VALUE VALUES(1,1,'A联调维护人','19900000101'),(2,1,'A联调只读人','19900000102')`)
-	role := scalar(`INSERT INTO role(code,name,data_scope,is_functional) VALUES('PLATFORM_ADMIN','仅隔离库联调','ALL',true) RETURNING id::text`)
+	role := scalar(`INSERT INTO role(code,name,data_scope,is_functional) VALUES('LEADER','仅隔离库联调','ALL',true) RETURNING id::text`)
 	for _, code := range perm.All() {
 		pair := strings.Split(code, ":")
 		id := scalar(`INSERT INTO permission_point(module_code,action_code,name) VALUES($1,$2,$3) RETURNING id::text`, pair[0], pair[1], "联调权限"+code)

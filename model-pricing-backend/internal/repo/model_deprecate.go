@@ -220,8 +220,8 @@ func (r *ModelRepo) StartDeprecate(ctx context.Context, skuID int64, in model.De
 		return nil, fmt.Errorf("insert change_request: %w", err)
 	}
 
-	// 2 步审批：step_no=1/2，required_role=MODEL_OPS / PRICING_OP（设计文档 §7.2 双人审批）
-	for i, role := range []string{"MODEL_OPS", "PRICING_OP"} {
+	// 2 步审批：step_no=1/2，required_role=OPS / OPS（设计文档 §7.2 双人审批）
+	for i, role := range []string{"OPS", "OPS"} {
 		step := approvalStepRow{
 			BizType:      "DEPRECATE",
 			BizID:        cr.ID,

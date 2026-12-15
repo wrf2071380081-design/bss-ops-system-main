@@ -1,7 +1,7 @@
 // Package orgperm 的 staff.go：M11 组织与权限的**账号管理写侧**（2026-10-13 补）。
 //
 // 背景：本包原为全只读（批次 5），导致平台**没有任何账号管理入口**——
-// 连 PLATFORM_ADMIN 都无法在界面上建人、授权、改口令，只能手工插库。
+// 连 LEADER 都无法在界面上建人、授权、改口令，只能手工插库。
 // 本文件补齐写侧，与只读侧共用同一个 Service。
 //
 // 硬口径：
@@ -9,9 +9,9 @@
 //     授权只靠路由级 RequirePerm(M11:E) + 服务层角色兜底（见 Service 方法注释）。
 //  2. **单事务**。建人 = internal_staff + account + role_grant + audit_log 四连写，
 //     事务边界在 repo（红线 8：与业务写同事务）。
-//  3. **role_mutex 必须拦**。库里 SALES↔PRICING_OP、SALES↔PROCUREMENT 互斥，
+//  3. **role_mutex 必须拦**。库里 SALES↔OPS、SALES↔BUSINESS 互斥，
 //     授权前查全量已授角色做两两比对，不允许半途提交。
-//  4. **不许把最后一个 PLATFORM_ADMIN 收掉/停用**。否则平台无人可管理，属不可逆事故。
+//  4. **不许把最后一个 LEADER 收掉/停用**。否则平台无人可管理，属不可逆事故。
 //  5. **外部门户角色（SUPPLIER / CUSTOMER）不允许在这里授**——那两个角色的 owner
 //     是 subject_operator 而不是 internal_staff，必须走供应商/客户自己的入驻流程。
 package orgperm
@@ -260,7 +260,7 @@ type StaffStore interface {
 	FindOrgUnit(ctx context.Context, id int64) (*OrgUnitRefRow, error)
 	// FindRolesByID 批量取角色（不存在的 id 不出现在结果里）。
 	FindRolesByID(ctx context.Context, ids []int64) ([]RoleRefRow, error)
-	// CountActivePlatformAdmins 未过期授权中持 PLATFORM_ADMIN 的**在职**员工数。
+	// CountActivePlatformAdmins 未过期授权中持 LEADER 的**在职**员工数。
 	CountActivePlatformAdmins(ctx context.Context) (int64, error)
 	// StaffHasRole 员工是否已持某角色（未过期授权）。
 	StaffHasRole(ctx context.Context, staffID, roleID int64) (bool, error)
@@ -316,7 +316,7 @@ func (s *Service) GetStaff(ctx context.Context, id int64) (*StaffDetail, error) 
 
 // CreateStaff 新建员工（人 + 账号 + 角色 + 审计，单事务）。
 //
-// 服务层二次鉴权由 handler 做（perm.AnyRoleCan 收窄到 PLATFORM_ADMIN），
+// 服务层二次鉴权由 handler 做（perm.AnyRoleCan 收窄到 LEADER），
 // 这里只做业务规则校验。
 func (s *Service) CreateStaff(ctx context.Context, in CreateStaffInput, op Operator) (*StaffDetail, error) {
 	if err := ValidateName(in.Name); err != nil {
@@ -393,7 +393,7 @@ func (s *Service) CreateStaff(ctx context.Context, in CreateStaffInput, op Opera
 
 // UpdateStaff 修改员工基础信息与状态。
 //
-// 停用保护：若该员工是**唯一**的持 PLATFORM_ADMIN 在职员工，不允许置为 DISABLED。
+// 停用保护：若该员工是**唯一**的持 LEADER 在职员工，不允许置为 DISABLED。
 func (s *Service) UpdateStaff(ctx context.Context, id int64, in UpdateStaffInput, op Operator) (*StaffDetail, error) {
 	if err := ValidateName(in.Name); err != nil {
 		return nil, err
@@ -554,7 +554,7 @@ func (s *Service) GrantRole(ctx context.Context, id int64, in GrantRoleInput, op
 
 // RevokeRole 回收员工的一个角色。
 //
-// 保护：不允许收掉最后一个 PLATFORM_ADMIN 授权。
+// 保护：不允许收掉最后一个 LEADER 授权。
 func (s *Service) RevokeRole(ctx context.Context, id, roleID int64, op Operator) error {
 	cur, err := s.staffStore.FindStaff(ctx, id)
 	if err != nil {
@@ -627,7 +627,7 @@ func (s *Service) loadInternalRoles(ctx context.Context, ids []int64) ([]RoleRef
 
 // checkMutex 校验候选角色与已持角色之间无互斥。
 //
-// 互斥表来自 role_mutex（当前库内互斥对：SALES↔PRICING_OP、SALES↔PROCUREMENT）。
+// 互斥表来自 role_mutex（当前库内互斥对：SALES↔OPS、SALES↔BUSINESS）。
 // 互斥是**无向**的，两边都要比。
 func checkMutex(candidateCodes, heldCodes []string) error {
 	for _, c := range candidateCodes {
@@ -664,7 +664,7 @@ func isMutexPair(a, b string) bool {
 	return false
 }
 
-// ensureNotLastAdmin 确认该员工不是最后一个在职持 PLATFORM_ADMIN 的人。
+// ensureNotLastAdmin 确认该员工不是最后一个在职持 LEADER 的人。
 func (s *Service) ensureNotLastAdmin(ctx context.Context, row *StaffRow) error {
 	isAdmin := false
 	for _, r := range row.Roles {

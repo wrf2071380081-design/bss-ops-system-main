@@ -26,7 +26,7 @@ func NewWorkbenchHandler(workSvc *workbench.Service) *WorkbenchHandler {
 // ListTodos 待办聚合。
 //
 // @Summary 工作台待办聚合（按角色裁剪）
-// @Description 已认证即可；采购/销售/定价/财务看自己的待办（assignee_id=operator_id），PLATFORM_ADMIN 看全部。按 (biz_type,biz_id,priority) 去重。deeplink 按 biz_type 生成。
+// @Description 已认证即可；采购/销售/定价/财务看自己的待办（assignee_id=operator_id），LEADER 看全部。按 (biz_type,biz_id,priority) 去重。deeplink 按 biz_type 生成。
 // @Tags 工作台
 // @Produce json
 // @Security BearerAuth
@@ -61,7 +61,7 @@ func (h *WorkbenchHandler) ListTodos(c *gin.Context) {
 // ListMetrics 指标卡。
 //
 // @Summary 工作台指标卡（按角色裁剪）
-// @Description 已认证即可；按的角色裁剪：PROCUREMENT 4 卡（待审批报价/本月生效/30天内到期/单点依赖）、PRICING_OP 3 卡（待发布价目表/破 floor/成本上涨待决策）、SALES 3 卡（客户/待确认报价/季度成交额占位）、FINANCE 2 卡（汇率锁定占位/押金未付）。多角色取并集。**本接口不返回 unit_cost/floor_price/margin 等字段**（成本数据只在 service 内部用于破 floor 判定）。
+// @Description 已认证即可；按的角色裁剪：BUSINESS 4 卡（待审批报价/本月生效/30天内到期/单点依赖）、OPS 3 卡（待发布价目表/破 floor/成本上涨待决策）、SALES 3 卡（客户/待确认报价/季度成交额占位）、FINANCE 2 卡（汇率锁定占位/押金未付）。多角色取并集。**本接口不返回 unit_cost/floor_price/margin 等字段**（成本数据只在 service 内部用于破 floor 判定）。
 // @Tags 工作台
 // @Produce json
 // @Security BearerAuth

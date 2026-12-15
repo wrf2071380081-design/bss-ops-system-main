@@ -2,7 +2,7 @@
 //
 // 关键裁决（与 stage10a 提示词一致）：
 //   - 销售/采购/财务 角色：行级过滤 operator_id（采购 assignee_id=staff_id / 销售 owner_sales_operator_id=staff_id）。
-//   - **PLATFORM_ADMIN 看全部**（不按 assignee 过滤），其他角色按 ownerScope=true 过滤。
+//   - **LEADER 看全部**（不按 assignee 过滤），其他角色按 ownerScope=true 过滤。
 //   - 成本/毛利字段（unit_cost/floor_price/margin）**SQL 层就不 SELECT**（裁决 9）。
 //   - 破 floor 计算所需字段（unit_cost/loss_rate/channel_rate/min_gross_margin）是**内部计算数据**，
 //     只在 repo → service 间流动，**绝不透到 API DTO**。
@@ -43,7 +43,7 @@ func (r *WorkbenchRepo) txOf(ctx context.Context) *gorm.DB {
 // ListTodos：待办列表（行级过滤可选 + JOIN internal_staff 取 assignee_name）
 // ------------------------------------------------------------
 
-// ListTodos 待办分页列表。ownerScope=true 时按 assignee_id=operatorID 过滤（PLATFORM_ADMIN 除外）。
+// ListTodos 待办分页列表。ownerScope=true 时按 assignee_id=operatorID 过滤（LEADER 除外）。
 // 联 internal_staff 取 name；SERVICE 层负责按 (biz_type, biz_id, priority) 去重和 deeplink。
 func (r *WorkbenchRepo) ListTodos(ctx context.Context, q workbench.TodoQuery, ownerScope bool, operatorID int64) ([]workbench.TodoItem, int64, error) {
 	tx := r.txOf(ctx).Table("todo_task tt").
@@ -109,7 +109,7 @@ func (r *WorkbenchRepo) ListTodos(ctx context.Context, q workbench.TodoQuery, ow
 
 // CountPendingQuotes 待审批报价数。采购行级过滤：
 // supplier_profile.owner_procurement_operator_id = operatorID → 该 buyer 的供应商 → 其 quote_sheet 待审批数。
-// ownerScope=false（PLATFORM_ADMIN）时查全库待审批。
+// ownerScope=false（LEADER）时查全库待审批。
 func (r *WorkbenchRepo) CountPendingQuotes(ctx context.Context, operatorID int64, ownerScope bool) (int64, error) {
 	tx := r.txOf(ctx).Table("quote_sheet qs").
 		Where("qs.status IN ('SUBMITTED_PENDING','APPROVED_PENDING')")

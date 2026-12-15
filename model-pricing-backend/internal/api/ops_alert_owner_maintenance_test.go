@@ -84,7 +84,7 @@ func TestOpsOwnerMaintenanceAllStaffPostgres(t *testing.T) {
 	if status != 200 || result["data"].(map[string]any)["id"] != ids[0] {
 		t.Fatal("editing by record ID must allow changing platform, username and metadata", status, result)
 	}
-	for _, value := range []string{"STAFF", "SALES", "FINANCE", "AUDIT_READONLY", "PLATFORM_ADMIN"} {
+	for _, value := range []string{"STAFF", "SALES", "FINANCE", "LEADER", "LEADER"} {
 		role = value
 		for _, path := range []string{"ops-owner-bindings", "ops-alert-owner-options"} {
 			if status, result = call("GET", path, nil); status != 200 {

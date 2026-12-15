@@ -98,7 +98,7 @@ func TestApprove_OK(t *testing.T) {
 		approveRes: &ApproveResult{ID: 1, Status: "APPROVED_PENDING", ApprovedAt: time.Now(), ActivateAt: time.Now().Add(24 * time.Hour), Immediate: false},
 	}
 	svc := NewApproveService(store)
-	res, err := svc.Approve(context.Background(), 1, scopeALL, 4, "PROCUREMENT", "req-1", ApproveInput{TechAssigneeID: 52})
+	res, err := svc.Approve(context.Background(), 1, scopeALL, 4, "BUSINESS", "req-1", ApproveInput{TechAssigneeID: 52})
 	require.NoError(t, err)
 	require.True(t, store.approveCalled)
 	require.Equal(t, "APPROVED_PENDING", res.Status)
@@ -126,12 +126,12 @@ func TestApprove_MarginViolationRequiresComment(t *testing.T) {
 	}
 	svc := NewApproveService(store)
 
-	_, err := svc.Approve(context.Background(), 1, scopeALL, 4, "PROCUREMENT", "req-1", ApproveInput{TechAssigneeID: 52})
+	_, err := svc.Approve(context.Background(), 1, scopeALL, 4, "BUSINESS", "req-1", ApproveInput{TechAssigneeID: 52})
 	require.ErrorIs(t, err, ErrQuoteMarginCommentRequired)
 	require.False(t, store.approveCalled, "被拦下时不该落库")
 
 	// 填了理由 → 放行，且理由要透传到仓储（写 audit_log.reason）
-	_, err = svc.Approve(context.Background(), 1, scopeALL, 4, "PROCUREMENT", "req-1", ApproveInput{TechAssigneeID: 52, Comment: "市场倒挂，战略亏损承接"})
+	_, err = svc.Approve(context.Background(), 1, scopeALL, 4, "BUSINESS", "req-1", ApproveInput{TechAssigneeID: 52, Comment: "市场倒挂，战略亏损承接"})
 	require.NoError(t, err)
 	require.True(t, store.approveCalled)
 	require.Equal(t, "市场倒挂，战略亏损承接", store.approveParams.Comment, "审批理由必须透传到仓储落审计")
@@ -149,7 +149,7 @@ func TestApprove_MarginUnknownNotBlocked(t *testing.T) {
 		minMargin:  dec("0.15"),
 		approveRes: &ApproveResult{ID: 1, Status: "APPROVED_PENDING"},
 	}
-	_, err := NewApproveService(store).Approve(context.Background(), 1, scopeALL, 4, "PROCUREMENT", "req-1", ApproveInput{TechAssigneeID: 52})
+	_, err := NewApproveService(store).Approve(context.Background(), 1, scopeALL, 4, "BUSINESS", "req-1", ApproveInput{TechAssigneeID: 52})
 	require.NoError(t, err, "margin_ok=nil 不应拦")
 }
 
@@ -165,7 +165,7 @@ func TestApprove_CommentTrimmed(t *testing.T) {
 		minMargin:  dec("0.15"),
 		approveRes: &ApproveResult{ID: 1, Status: "APPROVED_PENDING"},
 	}
-	_, err := NewApproveService(store).Approve(context.Background(), 1, scopeALL, 4, "PROCUREMENT", "req-1", ApproveInput{TechAssigneeID: 52, Comment: "   \t "})
+	_, err := NewApproveService(store).Approve(context.Background(), 1, scopeALL, 4, "BUSINESS", "req-1", ApproveInput{TechAssigneeID: 52, Comment: "   \t "})
 	require.ErrorIs(t, err, ErrQuoteMarginCommentRequired)
 }
 
@@ -182,7 +182,7 @@ func TestApprove_ImmediateSyncActivate(t *testing.T) {
 		activateErr: map[int64]error{},
 	}
 	svc := NewApproveService(store)
-	res, err := svc.Approve(context.Background(), 1, scopeALL, 4, "PROCUREMENT", "req-1", ApproveInput{TechAssigneeID: 52, Comment: "ok"})
+	res, err := svc.Approve(context.Background(), 1, scopeALL, 4, "BUSINESS", "req-1", ApproveInput{TechAssigneeID: 52, Comment: "ok"})
 	require.NoError(t, err)
 	require.True(t, res.Immediate)
 	require.Equal(t, []int64{1}, store.activateCalls)
@@ -191,7 +191,7 @@ func TestApprove_ImmediateSyncActivate(t *testing.T) {
 func TestApprove_NotFound_404(t *testing.T) {
 	store := &fakeApproveStore{scopeFound: false}
 	svc := NewApproveService(store)
-	_, err := svc.Approve(context.Background(), 999, scopeALL, 4, "PROCUREMENT", "req-1", ApproveInput{TechAssigneeID: 52, Comment: "ok"})
+	_, err := svc.Approve(context.Background(), 999, scopeALL, 4, "BUSINESS", "req-1", ApproveInput{TechAssigneeID: 52, Comment: "ok"})
 	require.ErrorIs(t, err, ErrQuoteNotFound)
 	require.False(t, store.approveCalled)
 }
@@ -202,14 +202,14 @@ func TestApprove_NotApprovable_409(t *testing.T) {
 		approveErr: ErrQuoteNotApprovable,
 	}
 	svc := NewApproveService(store)
-	_, err := svc.Approve(context.Background(), 1, scopeALL, 4, "PROCUREMENT", "req-1", ApproveInput{TechAssigneeID: 52, Comment: "ok"})
+	_, err := svc.Approve(context.Background(), 1, scopeALL, 4, "BUSINESS", "req-1", ApproveInput{TechAssigneeID: 52, Comment: "ok"})
 	require.ErrorIs(t, err, ErrQuoteNotApprovable)
 }
 
 func TestApprove_ForbiddenScope_403(t *testing.T) {
 	store := &fakeApproveStore{scopeFound: true, scopeIn: false}
 	svc := NewApproveService(store)
-	_, err := svc.Approve(context.Background(), 1, OwnerScope{StaffID: 99}, 99, "PROCUREMENT", "req-1", ApproveInput{TechAssigneeID: 52, Comment: "ok"})
+	_, err := svc.Approve(context.Background(), 1, OwnerScope{StaffID: 99}, 99, "BUSINESS", "req-1", ApproveInput{TechAssigneeID: 52, Comment: "ok"})
 	require.ErrorIs(t, err, ErrQuoteScopeForbidden)
 	require.False(t, store.approveCalled)
 }
@@ -221,7 +221,7 @@ func TestReject_OK(t *testing.T) {
 	}
 	svc := NewApproveService(store)
 	in := RejectInput{Reason: "output 组件高于市场最低价 32%，请复核后重新提交"}
-	res, err := svc.Reject(context.Background(), 1, scopeALL, in, 4, "PROCUREMENT", "req-2")
+	res, err := svc.Reject(context.Background(), 1, scopeALL, in, 4, "BUSINESS", "req-2")
 	require.NoError(t, err)
 	require.True(t, store.rejectCalled)
 	require.Equal(t, "REJECTED", res.Status)
@@ -230,7 +230,7 @@ func TestReject_OK(t *testing.T) {
 func TestReject_ReasonTooShort(t *testing.T) {
 	store := &fakeApproveStore{scopeFound: true, scopeIn: true}
 	svc := NewApproveService(store)
-	_, err := svc.Reject(context.Background(), 1, scopeALL, RejectInput{Reason: "太短"}, 4, "PROCUREMENT", "req-2")
+	_, err := svc.Reject(context.Background(), 1, scopeALL, RejectInput{Reason: "太短"}, 4, "BUSINESS", "req-2")
 	require.ErrorIs(t, err, ErrQuoteRejectReasonInvalid)
 	require.False(t, store.rejectCalled)
 }
@@ -242,7 +242,7 @@ func TestReject_ReasonRuneCount(t *testing.T) {
 		rejectRes: &RejectResult{ID: 1, Status: "REJECTED"},
 	}
 	svc := NewApproveService(store)
-	_, err := svc.Reject(context.Background(), 1, scopeALL, RejectInput{Reason: "一二三四五六七八九十"}, 4, "PROCUREMENT", "req-2")
+	_, err := svc.Reject(context.Background(), 1, scopeALL, RejectInput{Reason: "一二三四五六七八九十"}, 4, "BUSINESS", "req-2")
 	require.NoError(t, err)
 }
 

@@ -284,7 +284,7 @@ func TestListRoles_AssemblesAllFields(t *testing.T) {
 		t.Fatalf("角色基础字段不符：%+v", admin)
 	}
 	if admin.Portal != PortalInternal {
-		t.Fatalf("PLATFORM_ADMIN 应 internal，实际 %s", admin.Portal)
+		t.Fatalf("LEADER 应 internal，实际 %s", admin.Portal)
 	}
 	if admin.MemberCount != 1 {
 		t.Fatalf("memberCount 应取 role_grant 计数=1，实际 %d", admin.MemberCount)

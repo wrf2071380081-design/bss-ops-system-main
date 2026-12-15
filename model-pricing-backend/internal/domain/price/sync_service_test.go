@@ -208,7 +208,7 @@ func stagingInput(items ...StagingItemInput) CreateStagingInput {
 	return CreateStagingInput{SyncJobID: 3, Items: items}
 }
 
-func op7a() Operator { return Operator{OperatorID: 1, OperatorRole: "MODEL_OPS"} }
+func op7a() Operator { return Operator{OperatorID: 1, OperatorRole: "OPS"} }
 
 func TestCreateStaging_SKUIDNotFound(t *testing.T) {
 	f := newFakeSyncStore()

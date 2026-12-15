@@ -303,7 +303,7 @@ func TestOpsOwnerExcelPostgres(t *testing.T) {
 			t.Fatal("all internal staff with board permission must be able to query bindings", response.Code, response.Body.String())
 		}
 	}
-	for _, value := range []string{"STAFF", "LEADER", "OPS_ADMIN", "MODEL_OPS", "PRICING_OP", "PROCUREMENT", "SALES", "FINANCE", "RETRO_OP", "AUDIT_READONLY", "PLATFORM_ADMIN"} {
+	for _, value := range []string{"STAFF", "LEADER", "OPS", "OPS", "OPS", "BUSINESS", "SALES", "FINANCE", "OPS", "LEADER", "LEADER"} {
 		role = value
 		status, result = call("confirm", map[string]any{"rows": []opsBindingImportRow{fresh}})
 		if status != 200 || !result.Applied {

@@ -7,7 +7,7 @@
 //	                          --撤回-----> DRAFT
 //
 // 与「特价审批」（change_request[SPECIAL_PRICE]）区分：
-//   - 特价审批批的是「允许破线」，两步 PRICING_OP → FINANCE，走 approval_step；
+//   - 特价审批批的是「允许破线」，两步 OPS → FINANCE，走 approval_step；
 //   - 这里批的是「这张报价单这批模型可以对外」，一步、超管（M9:A）、逐模型。
 //
 // 为什么不用 approval_step：那套是「一步一个决定」，而这里要「一个模型一个决定 + 驳回原因」，

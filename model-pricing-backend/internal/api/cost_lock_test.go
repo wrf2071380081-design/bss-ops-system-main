@@ -136,7 +136,7 @@ func TestLockPrimary_RoleGate_FinanceDenied(t *testing.T) {
 
 // TestLockPrimary_RoleGate_ModelOpsDenied OPS 同样持 M5:E 但必须被拒。
 func TestLockPrimary_RoleGate_ModelOpsDenied(t *testing.T) {
-	rec := performLockPrimary(t, []string{"MODEL_OPS"}, `{"supplier_id":1,"reason":"x"}`)
+	rec := performLockPrimary(t, []string{"OPS"}, `{"supplier_id":1,"reason":"x"}`)
 	require.Equal(t, http.StatusForbidden, rec.Code)
 }
 

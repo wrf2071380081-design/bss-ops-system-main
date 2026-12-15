@@ -134,7 +134,7 @@ func seedParams() []Param {
 //   - overrides 按 scope_type, scope_id 稳定排序。
 
 func opPricingOp() PutOperator {
-	return PutOperator{OperatorID: 1, OperatorRole: "PRICING_OP"} // 字面值：测试不与 pkg/perm 解耦
+	return PutOperator{OperatorID: 1, OperatorRole: "OPS"} // 字面值：测试不与 pkg/perm 解耦
 }
 
 // TestListParams_Golden 锁 GET 输出精确形状：比率一律原样透传（fake 经 StoredParamOf

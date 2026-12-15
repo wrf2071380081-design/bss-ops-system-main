@@ -21,14 +21,14 @@ import (
 //
 //	GET /org-permissions/organizations → perm.M11View（M11:V）
 //	GET /org-permissions/roles         → perm.M11View（M11:V）
-//	写侧（2026-10-13 账号管理）→ perm.M11Edit（M11:E），且服务层再收敛到 PLATFORM_ADMIN
+//	写侧（2026-10-13 账号管理）→ perm.M11Edit（M11:E），且服务层再收敛到 LEADER
 //
 // 2026-10-13 变更说明（原第三条硬约束已按本条放宽）：
 // 批次 5 时 M11 写权限点零挂载，因为**当时平台没有任何账号管理入口**——
-// 连 PLATFORM_ADMIN 都无法在界面上建人/授权/改口令，只能手工插库。
+// 连 LEADER 都无法在界面上建人/授权/改口令，只能手工插库。
 // 本批补齐账号管理写侧（/org-permissions/staff*），授权口径：
-//   - 第一层：中间件 RequirePerm(M11:E)，000031 后该点仅 PLATFORM_ADMIN 持有；
-//   - 第二层：服务层 perm.AnyRoleCan(CanManageStaff) 按角色 code 收敛到 PLATFORM_ADMIN
+//   - 第一层：中间件 RequirePerm(M11:E)，000031 后该点仅 LEADER 持有；
+//   - 第二层：服务层 perm.AnyRoleCan(CanManageStaff) 按角色 code 收敛到 LEADER
 //     （见 StaffHandler.canManage / pkg/perm.CanManageStaff，防御性冗余）。
 //   - 数据域：不做行级过滤（账号管理是全系统职能，无「谁的员工」归属概念）。
 //   - 审计：STAFF_CREATE / STAFF_UPDATE / STAFF_PASSWORD_RESET / STAFF_ROLE_GRANT /

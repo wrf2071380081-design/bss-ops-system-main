@@ -52,7 +52,7 @@ func sessionWithPerms(perms []string, expires time.Time) *SessionWithSnapshot {
 			StaffID:      10,
 			MyOrgID:      7,
 			Roles: []auth.RoleSnap{
-				{Code: "PROCUREMENT", IsFunctional: false, },
+				{Code: "BUSINESS", IsFunctional: false, },
 			},
 			Perms:      perms,
 			},

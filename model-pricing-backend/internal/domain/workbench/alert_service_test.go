@@ -84,7 +84,7 @@ func TestHandleAlert_NotFound(t *testing.T) {
 	_, err := svc.HandleAlert(context.Background(), AlertActionInput{
 		AlertID: 999,
 		Action:  "HANDLE",
-	}, 1, "PLATFORM_ADMIN")
+	}, 1, "LEADER")
 	if !errors.Is(err, ErrAlertNotFound) {
 		t.Fatalf("err=%v, want ErrAlertNotFound", err)
 	}
@@ -102,7 +102,7 @@ func TestHandleAlert_Terminal(t *testing.T) {
 	_, err := svc.HandleAlert(context.Background(), AlertActionInput{
 		AlertID: 1,
 		Action:  "HANDLE",
-	}, 1, "PLATFORM_ADMIN")
+	}, 1, "LEADER")
 	if !errors.Is(err, ErrAlertTerminal) {
 		t.Fatalf("err=%v, want ErrAlertTerminal", err)
 	}
@@ -127,7 +127,7 @@ func TestHandleAlert_Handle(t *testing.T) {
 		AlertID: 1,
 		Action:  "HANDLE",
 		Note:    "处理中",
-	}, 1, "PLATFORM_ADMIN")
+	}, 1, "LEADER")
 	if err != nil {
 		t.Fatalf("err=%v", err)
 	}
@@ -155,7 +155,7 @@ func TestHandleAlert_Resolve(t *testing.T) {
 		AlertID: 1,
 		Action:  "RESOLVE",
 		Note:    "已解决",
-	}, 1, "PLATFORM_ADMIN")
+	}, 1, "LEADER")
 	if err != nil {
 		t.Fatalf("err=%v", err)
 	}
@@ -187,7 +187,7 @@ func TestHandleAlert_ToTicket(t *testing.T) {
 		AlertID:    1,
 		Action:     "TO_TICKET",
 		CreateTodo: false, // 显式 false，应被强制改 true
-	}, 1, "PLATFORM_ADMIN")
+	}, 1, "LEADER")
 	if err != nil {
 		t.Fatalf("err=%v", err)
 	}
@@ -212,7 +212,7 @@ func TestHandleAlert_InvalidAction(t *testing.T) {
 	_, err := svc.HandleAlert(context.Background(), AlertActionInput{
 		AlertID: 1,
 		Action:  "INVALID",
-	}, 1, "PLATFORM_ADMIN")
+	}, 1, "LEADER")
 	if !errors.Is(err, ErrAlertActionInvalid) {
 		t.Fatalf("err=%v, want ErrAlertActionInvalid", err)
 	}
@@ -234,7 +234,7 @@ func TestHandleAlert_WithNow(t *testing.T) {
 	_, err := svc.HandleAlert(context.Background(), AlertActionInput{
 		AlertID: 1,
 		Action:  "HANDLE",
-	}, 1, "PLATFORM_ADMIN")
+	}, 1, "LEADER")
 	if err != nil {
 		t.Fatalf("err=%v", err)
 	}

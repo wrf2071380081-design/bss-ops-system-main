@@ -3,7 +3,7 @@
 //  1. Unchanged() 新判定（锁状态变化必产新版本）；
 //  2. RecalcSKU 锁定继承（prev.LockedManual=true + 正常触发 → next 维持锁；失效 → 报错不产版本）；
 //  3. LockPrimary 校验四项（reason 空 / supplier 不存在 / 无 EFFECTIVE 报价 / 冻结）；
-//  4. 服务层角色收敛（AnyRoleCan 对 PROCUREMENT 放行、对 smoke_admin 三角色拒绝）；
+//  4. 服务层角色收敛（AnyRoleCan 对 BUSINESS 放行、对 smoke_admin 三角色拒绝）；
 //  5. LockPrimary 业务逻辑（有效换锁 / 重复锁定同对象 no-op）；
 //  6. calc_snapshot.primary_selection_rule（MANUAL_LOCK→"manual-lock"、其他→"four-factor"）。
 package cost
@@ -278,22 +278,22 @@ func TestLockPrimary_NoEffectiveQuote(t *testing.T) {
 	require.ErrorIs(t, err, ErrLockNoEffectiveQuote)
 }
 
-// ---- 4. 服务层角色收敛（AnyRoleCan 钉住 PROCUREMENT 唯一放行） ----
+// ---- 4. 服务层角色收敛（AnyRoleCan 钉住 BUSINESS 唯一放行） ----
 
 func TestLockPrimary_RoleGateAnyRoleCan(t *testing.T) {
-	// smoke_admin 的真值形状：PLATFORM_ADMIN + MODEL_OPS + PRICING_OP——不含 PROCUREMENT，必须拒绝
-	require.False(t, roleCanLockPrimary([]string{"PLATFORM_ADMIN", "MODEL_OPS", "PRICING_OP"}))
-	// buyer_a/buyer_b：PROCUREMENT 单角色，必须放行
-	require.True(t, roleCanLockPrimary([]string{"PROCUREMENT"}))
-	// 多角色含 PROCUREMENT 也放行（AnyRoleCan 是 OR，不是"首角色"）
-	require.True(t, roleCanLockPrimary([]string{"FINANCE", "PROCUREMENT"}))
-	// 空集必须拒绝（任何含 PROCUREMENT 的子集都不存在）
+	// smoke_admin 的真值形状：LEADER + OPS + OPS——不含 BUSINESS，必须拒绝
+	require.False(t, roleCanLockPrimary([]string{"LEADER", "OPS", "OPS"}))
+	// buyer_a/buyer_b：BUSINESS 单角色，必须放行
+	require.True(t, roleCanLockPrimary([]string{"BUSINESS"}))
+	// 多角色含 BUSINESS 也放行（AnyRoleCan 是 OR，不是"首角色"）
+	require.True(t, roleCanLockPrimary([]string{"FINANCE", "BUSINESS"}))
+	// 空集必须拒绝（任何含 BUSINESS 的子集都不存在）
 	require.False(t, roleCanLockPrimary(nil))
 	require.False(t, roleCanLockPrimary([]string{}))
 	// 其他单角色必须拒绝
-	require.False(t, roleCanLockPrimary([]string{"PRICING_OP"}))
-	require.False(t, roleCanLockPrimary([]string{"MODEL_OPS"}))
-	require.False(t, roleCanLockPrimary([]string{"RETRO_OP"}))
+	require.False(t, roleCanLockPrimary([]string{"OPS"}))
+	require.False(t, roleCanLockPrimary([]string{"OPS"}))
+	require.False(t, roleCanLockPrimary([]string{"OPS"}))
 	require.False(t, roleCanLockPrimary([]string{"FINANCE"}))
 }
 
@@ -301,7 +301,7 @@ func TestLockPrimary_RoleGateAnyRoleCan(t *testing.T) {
 // 不引 pkg/perm（避免测试里再绕一层），直接调用同包断言函数。
 func roleCanLockPrimary(roles []string) bool {
 	for _, r := range roles {
-		if r == "PROCUREMENT" {
+		if r == "BUSINESS" {
 			return true
 		}
 	}
@@ -332,7 +332,7 @@ func TestLockPrimary_SuccessCreatesVersion(t *testing.T) {
 	svc := NewLockService(NewService(recalcStore, nil, nil), lockStore, func() time.Time { return now })
 	res, err := svc.LockPrimary(context.Background(),
 		LockPrimaryInput{SkuID: 40, SupplierID: 1, Reason: "该供应商 SLA 更优，锁定一年"},
-		PutOperator{OperatorID: 7, OperatorRole: "PROCUREMENT"}, "req-202")
+		PutOperator{OperatorID: 7, OperatorRole: "BUSINESS"}, "req-202")
 	require.NoError(t, err)
 	require.False(t, res.Unchanged)
 	require.Equal(t, int64(40), res.SkuID)
@@ -354,7 +354,7 @@ func TestLockPrimary_SuccessCreatesVersion(t *testing.T) {
 	e := lockStore.auditEntries[0]
 	require.Equal(t, int64(12345), e.TargetID, "target_id 必须是新版本 id（RecalcOutcome.BaselineID 回填）")
 	require.Equal(t, int64(7), e.OperatorID)
-	require.Equal(t, "PROCUREMENT", e.OperatorRole)
+	require.Equal(t, "BUSINESS", e.OperatorRole)
 	require.Equal(t, "该供应商 SLA 更优，锁定一年", e.Reason)
 	require.Equal(t, "req-202", e.RequestID)
 	require.Equal(t, map[string]any{
@@ -381,7 +381,7 @@ func TestLockPrimary_FirstVersionBaselineIDReturned(t *testing.T) {
 	svc := NewLockService(NewService(recalcStore, nil, nil), lockStore, func() time.Time { return now })
 	res, err := svc.LockPrimary(context.Background(),
 		LockPrimaryInput{SkuID: 40, SupplierID: 2, Reason: "首锁"},
-		PutOperator{OperatorID: 1, OperatorRole: "PROCUREMENT"}, "req-203")
+		PutOperator{OperatorID: 1, OperatorRole: "BUSINESS"}, "req-203")
 	require.NoError(t, err)
 	require.Equal(t, 1, res.Version)
 	require.Len(t, lockStore.auditEntries, 1)
@@ -414,7 +414,7 @@ func TestLockPrimary_RepeatLockSameSupplierNoOp(t *testing.T) {
 	svc := NewLockService(NewService(recalcStore, nil, nil), lockStore, nil)
 	res, err := svc.LockPrimary(context.Background(),
 		LockPrimaryInput{SkuID: 40, SupplierID: 2, Reason: "再锁一次"},
-		PutOperator{OperatorID: 7, OperatorRole: "PROCUREMENT"}, "req-204")
+		PutOperator{OperatorID: 7, OperatorRole: "BUSINESS"}, "req-204")
 	require.NoError(t, err)
 	require.True(t, res.Unchanged)
 	require.Equal(t, 10, res.Version, "Unchanged 时 Version 是旧值")
@@ -475,7 +475,7 @@ func TestLockPrimary_UnchangedWithUnlockedPrevIsError(t *testing.T) {
 	svc := NewLockService(NewService(recalcStore, nil, nil), lockStore, nil)
 	_, err := svc.LockPrimary(context.Background(),
 		LockPrimaryInput{SkuID: 40, SupplierID: 1, Reason: "换锁到 supplier1"},
-		PutOperator{OperatorID: 1, OperatorRole: "PROCUREMENT"}, "req-205")
+		PutOperator{OperatorID: 1, OperatorRole: "BUSINESS"}, "req-205")
 	require.Error(t, err, "RecalcSKU 返回 UNCHANGED 时 LockService 必须报错")
 	require.Contains(t, err.Error(), "UNCHANGED")
 }
@@ -573,7 +573,7 @@ func TestLockPrimary_AuditWriteFailsRollsBack(t *testing.T) {
 	svc := NewLockService(NewService(recalcStore, nil, nil), lockStore, func() time.Time { return now })
 	_, err := svc.LockPrimary(context.Background(),
 		LockPrimaryInput{SkuID: 40, SupplierID: 1, Reason: "x"},
-		PutOperator{OperatorID: 1, OperatorRole: "PROCUREMENT"}, "r")
+		PutOperator{OperatorID: 1, OperatorRole: "BUSINESS"}, "r")
 	require.Error(t, err)
 	require.Contains(t, err.Error(), "audit")
 }

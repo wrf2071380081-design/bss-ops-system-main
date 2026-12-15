@@ -121,7 +121,7 @@ func TestDetectDirection_MultiSKUAnyUpIsUp(t *testing.T) {
 
 func TestConfirm_EmptyStagingIDs(t *testing.T) {
 	svc := NewConfirmService(&fakeConfirmStore{}, nil)
-	_, err := svc.Confirm(context.Background(), ConfirmInput{SyncJobID: 1, EffectiveTime: time.Now().UTC().Format(time.RFC3339)}, 1, "MODEL_OPS", "req")
+	_, err := svc.Confirm(context.Background(), ConfirmInput{SyncJobID: 1, EffectiveTime: time.Now().UTC().Format(time.RFC3339)}, 1, "OPS", "req")
 	require.ErrorIs(t, err, ErrConfirmStagingsEmpty)
 }
 
@@ -130,13 +130,13 @@ func TestConfirm_FutureEffectiveTime(t *testing.T) {
 	svc := NewConfirmService(&fakeConfirmStore{
 		stagings: map[int64]ConfirmStagingRow{1: {ID: 1, SyncJobID: 1, SKUID: int64Ptr(40), Payload: map[string]string{"input": "2.80"}}},
 	}, nil)
-	_, err := svc.Confirm(context.Background(), ConfirmInput{SyncJobID: 1, StagingIDs: []int64{1}, EffectiveTime: future}, 1, "MODEL_OPS", "req")
+	_, err := svc.Confirm(context.Background(), ConfirmInput{SyncJobID: 1, StagingIDs: []int64{1}, EffectiveTime: future}, 1, "OPS", "req")
 	require.ErrorIs(t, err, ErrConfirmEffectiveFuture)
 }
 
 func TestConfirm_StagingNotFound(t *testing.T) {
 	svc := NewConfirmService(&fakeConfirmStore{stagings: map[int64]ConfirmStagingRow{}}, nil)
-	_, err := svc.Confirm(context.Background(), ConfirmInput{SyncJobID: 1, StagingIDs: []int64{99}, EffectiveTime: time.Now().UTC().Format(time.RFC3339)}, 1, "MODEL_OPS", "req")
+	_, err := svc.Confirm(context.Background(), ConfirmInput{SyncJobID: 1, StagingIDs: []int64{99}, EffectiveTime: time.Now().UTC().Format(time.RFC3339)}, 1, "OPS", "req")
 	require.ErrorIs(t, err, ErrConfirmStagingNotFound)
 }
 
@@ -144,7 +144,7 @@ func TestConfirm_StagingProcessed(t *testing.T) {
 	svc := NewConfirmService(&fakeConfirmStore{
 		stagings: map[int64]ConfirmStagingRow{1: {ID: 1, SyncJobID: 1, Processed: true, SKUID: int64Ptr(40), Payload: map[string]string{"input": "2.80"}}},
 	}, nil)
-	_, err := svc.Confirm(context.Background(), ConfirmInput{SyncJobID: 1, StagingIDs: []int64{1}, EffectiveTime: time.Now().UTC().Format(time.RFC3339)}, 1, "MODEL_OPS", "req")
+	_, err := svc.Confirm(context.Background(), ConfirmInput{SyncJobID: 1, StagingIDs: []int64{1}, EffectiveTime: time.Now().UTC().Format(time.RFC3339)}, 1, "OPS", "req")
 	require.ErrorIs(t, err, ErrConfirmStagingProcessed)
 }
 
@@ -152,7 +152,7 @@ func TestConfirm_StagingJobMismatch(t *testing.T) {
 	svc := NewConfirmService(&fakeConfirmStore{
 		stagings: map[int64]ConfirmStagingRow{1: {ID: 1, SyncJobID: 2, SKUID: int64Ptr(40), Payload: map[string]string{"input": "2.80"}}},
 	}, nil)
-	_, err := svc.Confirm(context.Background(), ConfirmInput{SyncJobID: 1, StagingIDs: []int64{1}, EffectiveTime: time.Now().UTC().Format(time.RFC3339)}, 1, "MODEL_OPS", "req")
+	_, err := svc.Confirm(context.Background(), ConfirmInput{SyncJobID: 1, StagingIDs: []int64{1}, EffectiveTime: time.Now().UTC().Format(time.RFC3339)}, 1, "OPS", "req")
 	require.ErrorIs(t, err, ErrConfirmStagingJobMismatch)
 }
 
@@ -160,7 +160,7 @@ func TestConfirm_UnmatchedSKURejected(t *testing.T) {
 	svc := NewConfirmService(&fakeConfirmStore{
 		stagings: map[int64]ConfirmStagingRow{1: {ID: 1, SyncJobID: 1, SKUID: nil, Payload: map[string]string{"input": "2.80"}}},
 	}, nil)
-	_, err := svc.Confirm(context.Background(), ConfirmInput{SyncJobID: 1, StagingIDs: []int64{1}, EffectiveTime: time.Now().UTC().Format(time.RFC3339)}, 1, "MODEL_OPS", "req")
+	_, err := svc.Confirm(context.Background(), ConfirmInput{SyncJobID: 1, StagingIDs: []int64{1}, EffectiveTime: time.Now().UTC().Format(time.RFC3339)}, 1, "OPS", "req")
 	require.ErrorIs(t, err, ErrConfirmStagingNotFound)
 }
 
@@ -180,7 +180,7 @@ func TestConfirm_PriceUpTwoStepsWithMarginPreview(t *testing.T) {
 		margin: decimal.NewFromFloat(0.15),
 	}
 	svc := NewConfirmService(store, nil)
-	res, err := svc.Confirm(context.Background(), ConfirmInput{SyncJobID: 1, StagingIDs: []int64{1}, EffectiveTime: time.Now().UTC().Format(time.RFC3339)}, 1, "MODEL_OPS", "req")
+	res, err := svc.Confirm(context.Background(), ConfirmInput{SyncJobID: 1, StagingIDs: []int64{1}, EffectiveTime: time.Now().UTC().Format(time.RFC3339)}, 1, "OPS", "req")
 	require.NoError(t, err)
 	require.Equal(t, int64(9001), res.ChangeRequestID)
 	require.Equal(t, 2, res.StepCount)
@@ -201,7 +201,7 @@ func TestConfirm_PriceDownOneStepNoMarginPreview(t *testing.T) {
 		margin: decimal.NewFromFloat(0.15),
 	}
 	svc := NewConfirmService(store, nil)
-	res, err := svc.Confirm(context.Background(), ConfirmInput{SyncJobID: 1, StagingIDs: []int64{1}, EffectiveTime: time.Now().UTC().Format(time.RFC3339)}, 1, "MODEL_OPS", "req")
+	res, err := svc.Confirm(context.Background(), ConfirmInput{SyncJobID: 1, StagingIDs: []int64{1}, EffectiveTime: time.Now().UTC().Format(time.RFC3339)}, 1, "OPS", "req")
 	require.NoError(t, err)
 	require.Equal(t, 1, res.StepCount)
 	require.Equal(t, ChangePriceDown, store.confirmed.ChangeType)
@@ -226,7 +226,7 @@ func TestConfirm_MarginPreviewFloorAnchor(t *testing.T) {
 		margin: decimal.RequireFromString("0.15"),
 	}
 	svc := NewConfirmService(store, nil)
-	_, err := svc.Confirm(context.Background(), ConfirmInput{SyncJobID: 1, StagingIDs: []int64{1}, EffectiveTime: time.Now().UTC().Format(time.RFC3339)}, 1, "MODEL_OPS", "req")
+	_, err := svc.Confirm(context.Background(), ConfirmInput{SyncJobID: 1, StagingIDs: []int64{1}, EffectiveTime: time.Now().UTC().Format(time.RFC3339)}, 1, "OPS", "req")
 	require.NoError(t, err)
 	require.Contains(t, string(store.confirmed.MarginPreview), "3.42687059")
 }
@@ -242,7 +242,7 @@ func TestConfirm_MarginPreviewDegradeOnReadFail(t *testing.T) {
 		marginErr: errors.New("sys_config read fail"),
 	}
 	svc := NewConfirmService(store, nil)
-	res, err := svc.Confirm(context.Background(), ConfirmInput{SyncJobID: 1, StagingIDs: []int64{1}, EffectiveTime: time.Now().UTC().Format(time.RFC3339)}, 1, "MODEL_OPS", "req")
+	res, err := svc.Confirm(context.Background(), ConfirmInput{SyncJobID: 1, StagingIDs: []int64{1}, EffectiveTime: time.Now().UTC().Format(time.RFC3339)}, 1, "OPS", "req")
 	require.NoError(t, err)                       // 读失败降级不阻断
 	require.Equal(t, 2, res.StepCount)            // 涨价仍 2 步
 	require.Nil(t, store.confirmed.MarginPreview) // 但 margin_preview 为 nil
@@ -262,7 +262,7 @@ func TestConfirm_PayloadContainsMergedPrices(t *testing.T) {
 		margin: decimal.NewFromFloat(0.15),
 	}
 	svc := NewConfirmService(store, nil)
-	_, err := svc.Confirm(context.Background(), ConfirmInput{SyncJobID: 1, StagingIDs: []int64{1, 2}, EffectiveTime: time.Now().UTC().Format(time.RFC3339)}, 1, "MODEL_OPS", "req")
+	_, err := svc.Confirm(context.Background(), ConfirmInput{SyncJobID: 1, StagingIDs: []int64{1, 2}, EffectiveTime: time.Now().UTC().Format(time.RFC3339)}, 1, "OPS", "req")
 	require.NoError(t, err)
 	payload := string(store.confirmed.Payload)
 	require.Contains(t, payload, `"2.90000000"`) // max id=2 的价
@@ -280,7 +280,7 @@ func TestConfirm_StoreErrorPropagates(t *testing.T) {
 		confirmErr: fmt.Errorf("db down"),
 	}
 	svc := NewConfirmService(store, nil)
-	_, err := svc.Confirm(context.Background(), ConfirmInput{SyncJobID: 1, StagingIDs: []int64{1}, EffectiveTime: time.Now().UTC().Format(time.RFC3339)}, 1, "MODEL_OPS", "req")
+	_, err := svc.Confirm(context.Background(), ConfirmInput{SyncJobID: 1, StagingIDs: []int64{1}, EffectiveTime: time.Now().UTC().Format(time.RFC3339)}, 1, "OPS", "req")
 	require.ErrorContains(t, err, "db down")
 }
 

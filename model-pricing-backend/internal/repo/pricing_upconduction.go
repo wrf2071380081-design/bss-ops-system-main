@@ -330,7 +330,7 @@ func (r *PricingUpconductionRepo) InsertQueueRow(ctx context.Context, row *prici
 		}
 		arow := auditLogRow{
 			OperatorID:   operatorID,
-			OperatorRole: "PRICING_OP", // 手工触发时操作员持 M7:E 的默认角色（PRICING_OP）
+			OperatorRole: "OPS", // 手工触发时操作员持 M7:E 的默认角色（OPS）
 			Action:       "PRICE_UPCONDUCTION_GENERATE",
 			TargetType:   "PRICE_UPCONDUCTION",
 			TargetID:     insertedID,

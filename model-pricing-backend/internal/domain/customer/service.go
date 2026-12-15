@@ -76,7 +76,7 @@ var (
 	ErrInvalidQuoteType         = errors.New("quote_type 非法（9a 仅支持 APPLY/CLONE/TEMP）")
 	ErrInvalidTransferTarget    = errors.New("移交目标必须是 ACTIVE 销售")
 	ErrTransferToSelf           = errors.New("移交目标就是当前归属（no-op）")
-	ErrTransferNotAllowed       = errors.New("仅主管（OPS_ADMIN / PLATFORM_ADMIN）可移交客户")
+	ErrTransferNotAllowed       = errors.New("仅主管（OPS / LEADER）可移交客户")
 	ErrConfirmRequired          = errors.New("请带 confirm=true 二次确认")
 )
 

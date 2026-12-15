@@ -82,14 +82,14 @@ func TestPostFxLock_FinanceAllowed(t *testing.T) {
 func TestPostFxLock_FinanceNotFirstAllowed(t *testing.T) {
 	rec := performPostFxLock(t, []string{"LEADER", "FINANCE"}, `{"fx_tier":"7.0"}`)
 	require.Equal(t, http.StatusOK, rec.Code,
-		"AnyRoleCan 应放行；若 handler 用 Roles[0]，PLATFORM_ADMIN 会导致 403")
+		"AnyRoleCan 应放行；若 handler 用 Roles[0]，LEADER 会导致 403")
 }
 
 // TestPostFxLock_NonFinanceDenied: LEADER/OPS 均不含 FINANCE → 403。
 func TestPostFxLock_NonFinanceDenied(t *testing.T) {
 	for _, roles := range [][]string{
 		{"LEADER", "OPS", "OPS"},
-		{"PROCUREMENT"},
+		{"BUSINESS"},
 		{"SALES"},
 		{},
 	} {

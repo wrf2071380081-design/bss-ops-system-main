@@ -127,7 +127,7 @@ func TestLogin_SuccessWithSnapshot(t *testing.T) {
 		LoginID: "ops1", PasswordHash: hashOf("secret"), Status: "ACTIVE",
 	}
 	store.roles = []RoleGranted{
-		{Role: RoleRow{ID: 2, Code: "PROCUREMENT", IsFunctional: false, FieldMask: []string{}}},
+		{Role: RoleRow{ID: 2, Code: "BUSINESS", IsFunctional: false, FieldMask: []string{}}},
 	}
 	store.permsByRole[2] = []string{"M4:A", "M3:V", "M4:E"}
 	store.staff = &StaffRow{ID: 10, OrgUnitID: 7}
@@ -258,7 +258,7 @@ func TestLogin_FunctionalRoleGrantsALL(t *testing.T) {
 		LoginID: "pricer", PasswordHash: hashOf("pw"), Status: "ACTIVE",
 	}
 	store.roles = []RoleGranted{
-		{Role: RoleRow{ID: 3, Code: "PRICING_OP", IsFunctional: true}},
+		{Role: RoleRow{ID: 3, Code: "OPS", IsFunctional: true}},
 	}
 	store.permsByRole[3] = []string{"M5:E", "M6:V", "M7:E"}
 	store.staff = &StaffRow{ID: 10, OrgUnitID: 1}

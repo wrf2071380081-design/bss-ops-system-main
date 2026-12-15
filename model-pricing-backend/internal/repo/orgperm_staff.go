@@ -281,7 +281,7 @@ func (r *StaffRepo) FindRolesByID(ctx context.Context, ids []int64) ([]orgperm.R
 	return out, nil
 }
 
-// CountActivePlatformAdmins 未过期授权中持 PLATFORM_ADMIN 的在职员工数。
+// CountActivePlatformAdmins 未过期授权中持 LEADER 的在职员工数。
 func (r *StaffRepo) CountActivePlatformAdmins(ctx context.Context) (int64, error) {
 	var n int64
 	if err := r.txOf(ctx).
@@ -356,7 +356,7 @@ func (r *StaffRepo) CreateStaffTx(ctx context.Context, p orgperm.CreateStaffTxPa
 			}
 		}
 
-		// 审批能力标记由角色推导：建号时给了 LEADER / PLATFORM_ADMIN，就要能审批，
+		// 审批能力标记由角色推导：建号时给了 LEADER / LEADER，就要能审批，
 		// 否则会出现"待办看得到、点通过被拒"（2026-12-11 统一口径）。
 		if err := syncApproverFlags(tx, staff.ID); err != nil {
 			return err
@@ -495,7 +495,7 @@ func (r *StaffRepo) RevokeRoleTx(ctx context.Context, p orgperm.RevokeRoleTxPara
 		if res.RowsAffected == 0 {
 			return orgperm.ErrRoleNotGranted
 		}
-		// 回收角色后重算：不再是 LEADER / PLATFORM_ADMIN 就不该继续持有审批能力。
+		// 回收角色后重算：不再是 LEADER / LEADER 就不该继续持有审批能力。
 		if err := syncApproverFlags(tx, p.StaffID); err != nil {
 			return err
 		}
@@ -558,7 +558,7 @@ func roleCodes(roles []orgperm.RoleRefRow) []string {
 
 // approveRoleCodes 是「审批责任岗位」：这两类角色的人天然要审批（2026-12-11 口径）。
 //
-// 与 workbench 收件箱的可见性判据必须一致（那里写的是 LEADER/PLATFORM_ADMIN），
+// 与 workbench 收件箱的可见性判据必须一致（那里写的是 LEADER/LEADER），
 // 否则会出现"看得到待办但点通过被拒"或者反过来"有权限却看不到"。
 var approveRoleCodes = []string{"LEADER"}
 

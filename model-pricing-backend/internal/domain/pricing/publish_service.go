@@ -9,7 +9,7 @@ package pricing
 //     审批驳回回 DRAFT；旧版被替代 → RETIRED + valid_to。
 //   - A3：发布 = 草稿行原地升格（不 INSERT 新行，version_no 不变）；只有回滚才复制新行。
 //   - B1-2：回滚用当前成本基线重算的 floor 校验（不是历史快照的 floor），违规 → 409。
-//   - B2：审批角色链 PRICING_OP → FINANCE（FINANCE 无 M7 权限也能审批——通用审批入口
+//   - B2：审批角色链 OPS → FINANCE（FINANCE 无 M7 权限也能审批——通用审批入口
 //     不挂模块权限点，审批权由 approval_step.required_role 决定）。
 //   - B3：只支持 IMMEDIATE（effective_time > now → 400）；GRAY → 400。
 //   - B4：floor_violation 是 bool + 硬 409（必须重新定价或走特价审批）。
