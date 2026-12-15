@@ -27,17 +27,20 @@ var (
 	ErrQuoteMarginCommentRequired = errors.New("毛利预演不满足，通过审批时必须填写理由")
 	// ErrQuoteScopeForbidden 归属校验失败：该单不在当前操作员数据域内。
 	ErrQuoteScopeForbidden = errors.New("无权限操作该供应商的报价单")
+	// ErrQuoteTechAssigneeRequired 通过报价必须指定技术办理人（接入/压测/接口配置）。
+	ErrQuoteTechAssigneeRequired = errors.New("请指定技术办理人（报价通过后由他做接入与配置）")
+	// ErrQuoteBusinessAssigneeRequired 首次申报（主体还没有合同与授信）必须指定商务办理人。
+	ErrQuoteBusinessAssigneeRequired = errors.New("该供应商主体还没有合同与授信，请指定商务办理人去上传")
+	// ErrQuoteAssigneeInvalid 指定的办理人不是在职内部员工。
+	ErrQuoteAssigneeInvalid = errors.New("办理人必须是有效的在职内部员工")
 )
 
-// ---- 数据域（设计 §3.2，与 middleware.Operator 字段对齐） ----
+// ---- 责任归属（2026-12-14：不再有数据域） ----
 
-// OwnerScope 是行级过滤所需的操作员数据域视图。
-// ScopePaths 元素形如 "/1/3/"（与 org_unit.path 一致，含首尾斜杠）。
+// OwnerScope 只剩"谁在看"——供应商报价列表对内部全开，
+// 审批/改写由 M4 权限点 + can_approve_supplier 把关，不靠范围过滤。
 type OwnerScope struct {
-	DataScope  string   // SELF / DEPT / DEPT_SUB / ALL
-	StaffID    int64    // internal_staff.id（owner_procurement_operator_id 的匹配键）
-	MyOrgID    int64    // internal_staff.org_unit_id
-	ScopePaths []string // DEPT_SUB 用：org_unit.path LIKE ANY(paths || '%')
+	StaffID int64 // internal_staff.id（审计与"我的"筛选用）
 }
 
 // ---- DTO ----
@@ -93,6 +96,11 @@ type RejectInput struct {
 // 该理由会写入 audit_log.reason 留痕，便于事后核查放行依据。
 type ApproveInput struct {
 	Comment string `json:"comment"`
+	// TechAssigneeID 技术办理人（必填）：报价通过后做供应与资源接入、补压测、接口配置。
+	TechAssigneeID int64 `json:"tech_assignee_id"`
+	// BusinessAssigneeID 商务办理人：给供应商上传合同与授信。
+	// **首次才必填** —— 该主体已有合同/授信（含正在办理）时可不填，避免重复派人。
+	BusinessAssigneeID int64 `json:"business_assignee_id"`
 }
 
 // RejectResult 是审批驳回的响应。
@@ -203,6 +211,11 @@ type ApproveStore interface {
 	// + todo_task DONE + task_job(ACTIVATE_QUOTE) 入队 + audit_log(QUOTE_APPROVE)。
 	// immediate=true 由 service 在事务提交后另开事务同步激活（契约 §8 实现要求）。
 	ApproveQuote(ctx context.Context, p ApproveParams) (*ApproveResult, error)
+	// EnsureActiveStaff 校验 internal_staff 存在且状态 ACTIVE（办理人合法性）。
+	EnsureActiveStaff(ctx context.Context, staffID int64) error
+	// SupplierBusinessCovered 该报价所属主体是否已有合同/授信（含正在办理）。
+	// true → 商务办理人可不填；false → 首次申报，必须指定。
+	SupplierBusinessCovered(ctx context.Context, quoteID int64) (bool, error)
 	// RejectQuote 事务内：APPROVING→REJECTED（条件更新）+ rejected_at=now()
 	// + todo_task DONE + audit_log(QUOTE_REJECT)。
 	RejectQuote(ctx context.Context, p RejectParams) (*RejectResult, error)
@@ -224,6 +237,8 @@ type ApproveStore interface {
 // ApproveParams 是 ApproveQuote 的参数。
 type ApproveParams struct {
 	QuoteID      int64
+	TechAssigneeID     int64 // 技术办理人（必填）
+	BusinessAssigneeID int64 // 商务办理人（首次必填）
 	OperatorID   int64 // internal_staff.id（approved_by）
 	OperatorRole string
 	Comment      string // 审批意见，写 audit_log.reason（毛利不满足时由 service 强制非空）
@@ -340,6 +355,28 @@ func (s *ApproveService) Approve(ctx context.Context, quoteID int64, scope Owner
 	//
 	// 为什么放在 service 而不是中间件/前端：UI 只能"提示"，绕过前端直接调接口同样要拦。
 	// 复用 Diff()（与审批页看到的是同一次计算），避免两处各算一份导致"页面说满足、后端说不满足"。
+	// 办理人校验（2026-12-14 产品口径）：
+	//   技术办理人必填——报价通过后由他做接入（补压测、接口配置）；
+	//   商务办理人只在主体还没有合同与授信时必填，已有（含正在办理）就沿用，不重复派人。
+	if in.TechAssigneeID <= 0 {
+		return nil, ErrQuoteTechAssigneeRequired
+	}
+	if err := s.store.EnsureActiveStaff(ctx, in.TechAssigneeID); err != nil {
+		return nil, err
+	}
+	if in.BusinessAssigneeID > 0 {
+		if err := s.store.EnsureActiveStaff(ctx, in.BusinessAssigneeID); err != nil {
+			return nil, err
+		}
+	} else {
+		covered, err := s.store.SupplierBusinessCovered(ctx, quoteID)
+		if err != nil {
+			return nil, err
+		}
+		if !covered {
+			return nil, ErrQuoteBusinessAssigneeRequired
+		}
+	}
 	comment := strings.TrimSpace(in.Comment)
 	if comment == "" {
 		diff, err := s.Diff(ctx, quoteID, scope)
@@ -353,6 +390,8 @@ func (s *ApproveService) Approve(ctx context.Context, quoteID int64, scope Owner
 
 	res, err := s.store.ApproveQuote(ctx, ApproveParams{
 		QuoteID:      quoteID,
+		TechAssigneeID:     in.TechAssigneeID,
+		BusinessAssigneeID: in.BusinessAssigneeID,
 		OperatorID:   operatorID,
 		OperatorRole: operatorRole,
 		Comment:      comment,

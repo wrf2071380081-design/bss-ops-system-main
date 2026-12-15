@@ -5,8 +5,6 @@ import (
 	"errors"
 	"strings"
 	"testing"
-
-	"model_bss/internal/domain/auth"
 	"model_bss/internal/domain/customer"
 	"model_bss/internal/infra/supplypg"
 )
@@ -104,10 +102,10 @@ func TestCustomerOperationLogsTimeline(t *testing.T) {
 
 	// 不存在 / 越权：复用档案服务的 404 / 403 语义（HTTP 层由既有映射测试覆盖）。
 	registrySvc := customer.NewRegistryService(registry)
-	if _, err := registrySvc.Profile(ctx, 9223372036854775806, customer.OwnerScope{DataScope: auth.ScopeALL}); !errors.Is(err, customer.ErrCustomerProfileNotFound) {
+	if _, err := registrySvc.Profile(ctx, 9223372036854775806, customer.OwnerScope{}); !errors.Is(err, customer.ErrCustomerProfileNotFound) {
 		t.Fatalf("不存在的客户应返回 ErrCustomerProfileNotFound，got %v", err)
 	}
-	if _, err := registrySvc.Profile(ctx, profile.ID, customer.OwnerScope{DataScope: auth.ScopeSELF, StaffID: f.ownerID + 999999}); !errors.Is(err, customer.ErrCustomerOutOfScope) {
+	if _, err := registrySvc.Profile(ctx, profile.ID, customer.OwnerScope{StaffID: f.ownerID + 999999}); !errors.Is(err, customer.ErrCustomerOutOfScope) {
 		t.Fatalf("非归属销售应返回 ErrCustomerOutOfScope，got %v", err)
 	}
 }

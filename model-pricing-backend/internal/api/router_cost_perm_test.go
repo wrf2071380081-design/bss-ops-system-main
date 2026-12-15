@@ -19,8 +19,8 @@ import (
 //
 // 守的是什么（与迁移 000030_split_m5_permission、pkg/perm 的三个 Can* 一致）：
 //
-//	PUT  /cost/params                      → perm.M5Config（M5:C）成本参数配置，仅 PRICING_OP
-//	POST /cost/baselines/:sku/lock-primary → perm.M5Edit  （M5:E）主供应商锁定，仅 PROCUREMENT
+//	PUT  /cost/params                      → perm.M5Config（M5:C）成本参数配置，仅 OPS
+//	POST /cost/baselines/:sku/lock-primary → perm.M5Edit  （M5:E）主供应商锁定，仅 BUSINESS
 //
 // 两者必须是**不同**的权限点——共用就退回了 3a 之前「三个动作共用一个 M5:E」的状态。
 //

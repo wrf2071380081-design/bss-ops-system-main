@@ -27,12 +27,7 @@ func NewQuoteHandler(approveSvc *supplier.ApproveService) *QuoteHandler {
 
 // ownerScopeOf 从登录态提取数据域视图（设计 §3.2 图 D-3 的查询期输入）。
 func ownerScopeOf(op *middleware.Operator) supplier.OwnerScope {
-	return supplier.OwnerScope{
-		DataScope:  string(op.DataScope),
-		StaffID:    op.StaffID,
-		MyOrgID:    op.MyOrgID,
-		ScopePaths: op.ScopePaths,
-	}
+	return supplier.OwnerScope{StaffID: op.StaffID}
 }
 
 // operatorRoleOf 取操作员主角色 code（审计 operator_role 用）；无角色时兜底 STAFF。

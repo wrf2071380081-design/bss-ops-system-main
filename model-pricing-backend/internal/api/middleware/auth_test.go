@@ -1,6 +1,7 @@
 package middleware
 
 import (
+	"model_bss/internal/domain/auth"
 	"context"
 	"net/http"
 	"net/http/httptest"
@@ -9,8 +10,6 @@ import (
 
 	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/require"
-
-	"model_bss/internal/domain/auth"
 	"model_bss/pkg/apperr"
 )
 
@@ -53,12 +52,10 @@ func sessionWithPerms(perms []string, expires time.Time) *SessionWithSnapshot {
 			StaffID:      10,
 			MyOrgID:      7,
 			Roles: []auth.RoleSnap{
-				{Code: "PROCUREMENT", IsFunctional: false, DataScope: auth.ScopeDEPT},
+				{Code: "BUSINESS", IsFunctional: false, },
 			},
 			Perms:      perms,
-			DataScope:  auth.ScopeDEPT,
-			ScopePaths: []string{"/1/2/"},
-		},
+			},
 	}
 }
 
@@ -133,8 +130,6 @@ func TestAuthN_ValidTokenInjectsOperator(t *testing.T) {
 		op := OperatorFrom(c)
 		require.NotNil(t, op, "operator should be injected")
 		require.Equal(t, int64(10), op.OperatorID)
-		require.Equal(t, auth.ScopeDEPT, op.DataScope)
-		require.Equal(t, []string{"/1/2/"}, op.ScopePaths)
 		c.Status(http.StatusOK)
 	})
 

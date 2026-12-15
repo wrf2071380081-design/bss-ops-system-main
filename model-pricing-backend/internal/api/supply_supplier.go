@@ -570,7 +570,7 @@ type supplyBuyerChangeDTO struct {
 
 // changeBuyer 变更归属采购人（POST /supplier-entities/:id/buyer）。
 //
-// 权限口径：**仅 PLATFORM_ADMIN**。理由：归属变更等于「把这个主体派给谁」，
+// 权限口径：**仅 LEADER**。理由：归属变更等于「把这个主体派给谁」，
 // 属于管理动作；如果放开给当前归属人（转交），一旦误转就没人能改回来——
 // 当前归属人自己无权再改，只有超管能救。本批按最小面实现，产品若要「可转交」再单独放开。
 func (h *supplySupplierHandler) changeBuyer(c *gin.Context) {
@@ -578,7 +578,7 @@ func (h *supplySupplierHandler) changeBuyer(c *gin.Context) {
 		return
 	}
 	op := middleware.OperatorFrom(c)
-	if op == nil || !perm.AnyRoleCan(op.Roles, func(code string) bool { return code == perm.RolePlatformAdmin }) {
+	if op == nil || !perm.AnyRoleCan(op.Roles, func(code string) bool { return code == perm.RoleLeader }) {
 		response.Error(c, apperr.New(apperr.ErrForbidden.Code, "仅平台管理员可以变更归属采购人", apperr.ErrForbidden.Status))
 		return
 	}

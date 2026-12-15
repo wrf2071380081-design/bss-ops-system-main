@@ -244,7 +244,6 @@ func (s *Service) ListRoles(ctx context.Context) ([]RoleSummary, error) {
 			Description:       "", // role 表无该列，不编造；前端按空串兜底
 			Portal:            portalOf(r.Code),
 			MemberCount:       grants[r.ID],
-			DataScope:         r.DataScope,
 			Permissions:       perms,
 			FieldRestrictions: restrictions,
 		})

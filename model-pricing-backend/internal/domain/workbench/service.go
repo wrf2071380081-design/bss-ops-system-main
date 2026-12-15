@@ -3,7 +3,7 @@
 // 设计裁决（全部与 stage10a 提示词对齐）：
 //  1. **权限**：已认证即可，不挂模块权限点（裁决 10）；按角色自动裁剪返回内容。
 //  2. **行级过滤**（裁决 1）：采购/定价/销售/财务/管理看自己的待办（assignee_id=operator_id）；
-//     **PLATFORM_ADMIN 看全部**（不按 assignee 过滤）。
+//     **LEADER 看全部**（不按 assignee 过滤）。
 //  3. **去重**：按 (biz_type, biz_id, priority) 去重（契约 §1 已声明）。
 //  4. **指标卡实时聚合，不缓存**（裁决 2）——数据量小（各 <30 行），缓存是 10c 的事。
 //  5. **破 floor**（裁决 3）：对每个 SKU，用 cost.Floor(unit_cost, min_gross_margin) 算 floor，
@@ -75,7 +75,7 @@ type MetricsResult struct {
 // Store 工作台所需仓储。
 type Store interface {
 	// ListTodos 待办列表（含按 ownerScope 的行级过滤 + 分页 + JOIN internal_staff 填 assignee_name）。
-	// ownerScope=true 时按 assignee_id=operatorID 过滤；false 时不过滤（PLATFORM_ADMIN）。
+	// ownerScope=true 时按 assignee_id=operatorID 过滤；false 时不过滤（LEADER）。
 	// 返回列表已按 (biz_type, biz_id, priority) 去重（SQL 或服务层均可，服务层兜底）。
 	ListTodos(ctx context.Context, q TodoQuery, ownerScope bool, operatorID int64) ([]TodoItem, int64, error)
 
@@ -156,7 +156,7 @@ func NewService(store Store, now func() time.Time) *Service {
 // ListTodos 待办聚合。
 //
 // 裁剪规则：
-//   - PLATFORM_ADMIN：看全部（ownerScope=false）
+//   - LEADER：看全部（ownerScope=false）
 //   - 其他角色：看自己的待办（ownerScope=true, assignee_id=operatorID）
 //
 // 去重：按 (biz_type, biz_id, priority) 保留 id 最小的一条。
@@ -173,7 +173,7 @@ func (s *Service) ListTodos(ctx context.Context, operatorRoles []string, operato
 	if q.Size > 200 {
 		q.Size = 200
 	}
-	ownerScope := !hasRole(operatorRoles, "PLATFORM_ADMIN")
+	ownerScope := !hasRole(operatorRoles, "LEADER")
 	list, total, err := s.store.ListTodos(ctx, q, ownerScope, operatorID)
 	if err != nil {
 		return nil, fmt.Errorf("list todos: %w", err)
@@ -218,15 +218,15 @@ func hasRole(roles []string, code string) bool {
 // ListMetrics 指标卡（按角色裁剪）。
 //
 // 优先级规则（多角色合并）：返回**所有**已拥有角色的卡片并集（不重复 key）。
-// 例如 smoke_admin 有 PLATFORM_ADMIN+MODEL_OPS+PRICING_OP → 返回 PRICING_OP 的 3 张卡
-// （PLATFORM_ADMIN/MODEL_OPS 当前未配置卡片）。
+// 例如 smoke_admin 有 LEADER+OPS+OPS → 返回 OPS 的 3 张卡
+// （LEADER/OPS 当前未配置卡片）。
 func (s *Service) ListMetrics(ctx context.Context, operatorRoles []string, operatorID int64) (*MetricsResult, error) {
-	ownerScope := !hasRole(operatorRoles, "PLATFORM_ADMIN")
+	ownerScope := !hasRole(operatorRoles, "LEADER")
 	cards := make([]MetricCard, 0, 8)
 	addedKeys := make(map[string]struct{})
 
 	// 采购 4 卡
-	if hasRole(operatorRoles, "PROCUREMENT") {
+	if hasRole(operatorRoles, "BUSINESS") {
 		pend, err := s.store.CountPendingQuotes(ctx, operatorID, ownerScope)
 		if err != nil {
 			return nil, fmt.Errorf("count pending quotes: %w", err)
@@ -257,7 +257,7 @@ func (s *Service) ListMetrics(ctx context.Context, operatorRoles []string, opera
 	}
 
 	// 定价运营 3 卡
-	if hasRole(operatorRoles, "PRICING_OP") {
+	if hasRole(operatorRoles, "OPS") {
 		pbPending, err := s.store.CountPriceBooksPending(ctx)
 		if err != nil {
 			return nil, fmt.Errorf("count price books pending: %w", err)

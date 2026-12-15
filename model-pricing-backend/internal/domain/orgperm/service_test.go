@@ -260,10 +260,10 @@ func TestUnitTypeOf(t *testing.T) {
 func TestListRoles_AssemblesAllFields(t *testing.T) {
 	st := &fakeStore{
 		roles: []RoleRow{
-			{ID: 23, Code: perm.RolePlatformAdmin, Name: "平台管理员", DataScope: "ALL", HideFields: nil},
-			{ID: 30, Code: perm.RoleSales, Name: "销售", DataScope: "SELF", HideFields: []string{"unit_cost", "margin_before"}},
-			{ID: 31, Code: perm.RoleSupplier, Name: "供应商操作员", DataScope: "SELF"},
-			{ID: 32, Code: perm.RoleCustomer, Name: "客户操作员", DataScope: "SELF"},
+			{ID: 23, Code: perm.RoleLeader, Name: "平台管理员", HideFields: nil},
+			{ID: 30, Code: perm.RoleSales, Name: "销售", HideFields: []string{"unit_cost", "margin_before"}},
+			{ID: 31, Code: perm.RoleSupplier, Name: "供应商操作员", },
+			{ID: 32, Code: perm.RoleCustomer, Name: "客户操作员", },
 		},
 		perms: []RolePermissionRow{
 			{RoleID: 23, Code: perm.M1View, PointName: "模型管理·查看"},
@@ -280,11 +280,11 @@ func TestListRoles_AssemblesAllFields(t *testing.T) {
 	}
 
 	admin := got[0]
-	if admin.ID != "23" || admin.Name != "平台管理员" || admin.DataScope != "ALL" {
+	if admin.ID != "23" || admin.Name != "平台管理员" {
 		t.Fatalf("角色基础字段不符：%+v", admin)
 	}
 	if admin.Portal != PortalInternal {
-		t.Fatalf("PLATFORM_ADMIN 应 internal，实际 %s", admin.Portal)
+		t.Fatalf("LEADER 应 internal，实际 %s", admin.Portal)
 	}
 	if admin.MemberCount != 1 {
 		t.Fatalf("memberCount 应取 role_grant 计数=1，实际 %d", admin.MemberCount)
@@ -327,7 +327,7 @@ func TestListRoles_AssemblesAllFields(t *testing.T) {
 // M1..M12 语义顺序，不能按 DB 字典序（字典序会排出 M1,M10,M11,M12,M2…）。
 func TestListRoles_PermissionOrderFollowsPermAll(t *testing.T) {
 	st := &fakeStore{
-		roles: []RoleRow{{ID: 1, Code: perm.RolePlatformAdmin, Name: "平台管理员", DataScope: "ALL"}},
+		roles: []RoleRow{{ID: 1, Code: perm.RoleLeader, Name: "平台管理员", }},
 		perms: []RolePermissionRow{
 			{RoleID: 1, Code: perm.M12Privilege, PointName: "审计·特权"},
 			{RoleID: 1, Code: perm.M10View, PointName: "财务结算·查看"},
@@ -358,7 +358,7 @@ func TestListRoles_AllPermCodesAreDeclaredInPerm(t *testing.T) {
 		rows = append(rows, RolePermissionRow{RoleID: 1, Code: code, PointName: "模块·操作"})
 	}
 	st := &fakeStore{
-		roles: []RoleRow{{ID: 1, Code: perm.RolePlatformAdmin, Name: "全权限", DataScope: "ALL"}},
+		roles: []RoleRow{{ID: 1, Code: perm.RoleLeader, Name: "全权限", }},
 		perms: rows,
 	}
 	got, err := NewService(st, nil).ListRoles(context.Background())
@@ -403,7 +403,7 @@ func TestPortalOf(t *testing.T) {
 	if got := portalOf(perm.RoleCustomer); got != PortalCustomer {
 		t.Fatalf("CUSTOMER→customer，实际 %s", got)
 	}
-	for _, code := range []string{perm.RolePlatformAdmin, perm.RoleSales, perm.RoleFinance, perm.RoleOpsAdmin, "UNKNOWN_NEW_ROLE"} {
+	for _, code := range []string{perm.RoleLeader, perm.RoleSales, perm.RoleFinance, perm.RoleOps, "UNKNOWN_NEW_ROLE"} {
 		if got := portalOf(code); got != PortalInternal {
 			t.Fatalf("%s 应 internal，实际 %s", code, got)
 		}

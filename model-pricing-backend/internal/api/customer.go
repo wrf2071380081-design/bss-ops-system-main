@@ -3,7 +3,7 @@
 //
 // 权限：
 //   - GET  /customers           M8:V + 行级过滤（SALES 只看自己的客户）
-//   - POST /customers/:id/transfer  M8:E + 仅主管（OPS_ADMIN/PLATFORM_ADMIN）+ 幂等
+//   - POST /customers/:id/transfer  M8:E + 仅主管（OPS/LEADER）+ 幂等
 //   - POST /customer-quotes     M9:E + 幂等
 //
 // 红线：
@@ -22,7 +22,6 @@ import (
 	"github.com/gin-gonic/gin"
 
 	"model_bss/internal/api/middleware"
-	"model_bss/internal/domain/auth"
 	"model_bss/internal/domain/customer"
 	"model_bss/pkg/apperr"
 	"model_bss/pkg/perm"
@@ -67,19 +66,17 @@ func customerErrToAppErr(err error) apperr.Error {
 	}
 }
 
-// scopeOf 把 middleware.Operator 投影到 customer.OwnerScope（行级过滤）。
+// scopeOf 把 middleware.Operator 投影到 customer.OwnerScope。
+//
+// Roles 用于"改按责任"的角色例外（领导/运营可改全部）；可见性已不按数据域过滤。
 func scopeOf(op *middleware.Operator) customer.OwnerScope {
-	return customer.OwnerScope{
-		DataScope:  op.DataScope,
-		StaffID:    op.StaffID,
-		MyOrgID:    op.MyOrgID,
-		ScopePaths: op.ScopePaths,
-	}
+	// 读侧全开、写侧按责任：只带"我是谁 + 我有哪些角色"。
+	return customer.OwnerScope{StaffID: op.StaffID, Roles: op.Roles}
 }
 
 // ListCustomers 客户列表（M8:V + 行级过滤）。
 //
-// @Summary 客户列表（M8:V；行级过滤：SALES 只看自己的客户，OPS_ADMIN/PLATFORM_ADMIN 看部门及下级）
+// @Summary 客户列表（M8:V；行级过滤：SALES 只看自己的客户，OPS/LEADER 看部门及下级）
 // @Description 返回 customer_profile + legal_subject.legal_name + internal_staff.name 联表。keyword 按 legal_name ILIKE 搜索。行级过滤按 owner_sales_operator_id（销售归属），与 supplier.applyOwnerScope 同形态。
 // @Tags 客户报价
 // @Produce json
@@ -175,9 +172,9 @@ func (h *CustomerHandler) TransferCustomer(c *gin.Context) {
 		response.Error(c, apperr.ErrUnauthorized)
 		return
 	}
-	// 主管校验（红线：鉴权不能只看主角色）——OPS_ADMIN / PLATFORM_ADMIN 任一命中。
+	// 主管校验（红线：鉴权不能只看主角色）——OPS / LEADER 任一命中。
 	if !perm.AnyRoleCan(op.Roles, func(code string) bool {
-		return code == perm.RoleOpsAdmin || code == perm.RolePlatformAdmin
+		return code == perm.RoleOps || code == perm.RoleLeader
 	}) {
 		response.Error(c, customerErrToAppErr(customer.ErrTransferNotAllowed))
 		return
@@ -295,5 +292,3 @@ func (h *CustomerHandler) GenerateQuote(c *gin.Context) {
 	response.Success(c, res)
 }
 
-// 引用避免 unused——实际不动 auth 包（scopeOf 用了 op.DataScope 已是 auth.DataScope）。
-var _ = auth.ScopeSELF

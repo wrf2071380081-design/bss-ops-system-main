@@ -27,14 +27,13 @@ type affectedQuoteRow struct {
 //
 // 口径见 internal/domain/customer/affected.go：
 //   - 只统计含该资源明细、且报价单不是 DRAFT 的行（DRAFT 还没给客户，不构成影响面）。
-//   - 行级过滤沿用客户列表口径（applyCustomerOwnerScope）。
+//   - 不按数据域过滤（与客户列表同口径：看全开）。
 func (r *CustomerRepo) ListCustomersAffectedByResource(ctx context.Context, scope customer.OwnerScope, resourceID int64) (*customer.AffectedCustomerResult, error) {
 	var rows []affectedQuoteRow
 	tx := r.txOf(ctx).Table("customer_quote_item cqi").
 		Joins("JOIN customer_quote cq ON cq.id = cqi.customer_quote_id").
 		Joins("JOIN customer_profile cp ON cp.id = cq.customer_id").
 		Joins("JOIN legal_subject ls ON ls.id = cp.subject_id")
-	tx = applyCustomerOwnerScope(tx, scope)
 	if err := tx.Where("cqi.resource_id = ? AND cq.status <> 'DRAFT'", resourceID).
 		Select(`cp.id AS customer_id, ls.legal_name AS customer_name, cp.level_code AS level_code,
 			cp.owner_sales_operator_id AS owner_sales_operator_id,

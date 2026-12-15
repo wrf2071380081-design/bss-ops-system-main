@@ -45,7 +45,7 @@ func TestSupplierMergePreviewListsRisksWithoutClaimingMergePermission(t *testing
 	if got.Source.ID != "21" || got.Target.ID != "22" || got.Source.Revision != 2 || got.Target.Revision != 3 || got.DuplicateResourceKeys != 1 {
 		t.Fatalf("preview lost party revisions or duplicate resource conflicts: %+v", got)
 	}
-	wantCodes := []string{"REGION_MISMATCH", "DIFFERENT_PROCUREMENT_OWNERS", "DUPLICATE_RESOURCE_KEY", "IN_PROGRESS_SUBMISSIONS", "IN_PROGRESS_ONBOARDING", "FORMAL_CONFIGS_PRESENT", "TEST_CREDENTIALS_PRESENT", "WEBSITE_ACCOUNT_PRESENT", "CONTRACT_CREDIT_HISTORY", "QUALIFICATION_HISTORY", "CUSTOMER_RELATIONS"}
+	wantCodes := []string{"REGION_MISMATCH", "DIFFERENT_BUSINESS_OWNERS", "DUPLICATE_RESOURCE_KEY", "IN_PROGRESS_SUBMISSIONS", "IN_PROGRESS_ONBOARDING", "FORMAL_CONFIGS_PRESENT", "TEST_CREDENTIALS_PRESENT", "WEBSITE_ACCOUNT_PRESENT", "CONTRACT_CREDIT_HISTORY", "QUALIFICATION_HISTORY", "CUSTOMER_RELATIONS"}
 	if len(got.ReviewItems) != len(wantCodes) {
 		t.Fatalf("unexpected unresolved merge risks: %+v", got.ReviewItems)
 	}

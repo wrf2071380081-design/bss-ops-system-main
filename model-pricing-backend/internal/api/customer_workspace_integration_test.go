@@ -9,7 +9,6 @@ import (
 	"time"
 
 	"model_bss/internal/api/middleware"
-	"model_bss/internal/domain/auth"
 	"model_bss/internal/domain/customer"
 	"model_bss/internal/infra/supplypg"
 )
@@ -149,7 +148,7 @@ func TestCustomerWorkspaceOpenedModelCount(t *testing.T) {
 	noLinks := f.createCustomer(t, registry, "no-links")
 
 	rt := NewCustomerWorkspaceRuntime(db)
-	op := &middleware.Operator{DataScope: auth.ScopeALL}
+	op := &middleware.Operator{}
 	rows, total, err := rt.ListCustomers(context.Background(), op, f.prefix, 1, 20)
 	if err != nil {
 		t.Fatalf("list customers: %v", err)

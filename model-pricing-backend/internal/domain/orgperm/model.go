@@ -63,7 +63,6 @@ type RolePermission struct {
 //   - Portal：role 表没有 portal 列，按 role.code 推导（见 service.portalOf）。
 //   - Description：role 表没有 description 列，且**不编造文案**——恒返回空串，
 //     前端展示时自行兜底（见前端 DTO 注释）。
-//   - DataScope：role.data_scope 原值透传（SELF / DEPT / DEPT_SUB / ALL）。
 //   - Permissions / FieldRestrictions：**恒为非 null 数组**（空则 []），
 //     前端直接取 .length，null 会炸。
 type RoleSummary struct {
@@ -72,7 +71,6 @@ type RoleSummary struct {
 	Description       string           `json:"description"`
 	Portal            string           `json:"portal"`
 	MemberCount       int64            `json:"memberCount"`
-	DataScope         string           `json:"dataScope"`
 	Permissions       []RolePermission `json:"permissions"`
 	FieldRestrictions []string         `json:"fieldRestrictions"`
 }
@@ -97,7 +95,6 @@ type RoleRow struct {
 	ID         int64
 	Code       string
 	Name       string
-	DataScope  string
 	HideFields []string
 }
 

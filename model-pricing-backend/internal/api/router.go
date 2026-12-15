@@ -2,7 +2,7 @@
 //
 // 中间件顺序（gin r.Use 即执行顺序）：
 //
-//	Recovery → CORS → RequestID → AccessLog → [受保护组] AuthN → DataScope → AuthZ → handler
+//	Recovery → CORS → RequestID → AccessLog → [受保护组] AuthN → AuthZ → handler
 //
 // AuthZ 依赖 AuthN 注入的会话快照，故必须排在 AuthN 之后。
 package api
@@ -68,8 +68,6 @@ type Deps struct {
 	// SupplierTestConfigGroups 是供应商准入测试**配置组**（000052，原型对齐）。
 	// nil 时 /supplier/test-config-groups 不注册（同一条纪律：没接仓储就不暴露能力）。
 	SupplierTestConfigGroups *SupplierTestConfigGroupService
-	// StaffPositions 是内部人员业务岗位（000070）：只用于展示，不影响权限。
-	StaffPositions *StaffPositionStore
 	// SupplierModels 是供应商门户「模型管理」列表（2026-10-28）。
 	// nil 时 /supplier/models 不注册（同一条纪律：没接仓储就不暴露能力）。
 	SupplierModels *SupplierModelService
@@ -238,10 +236,9 @@ func registerPortal(api *gin.RouterGroup, portal string, deps Deps) {
 		}
 	}
 
-	// ---- 受保护路由：AuthN → DataScope（顺序固定，AuthZ 在路由级追加） ----
+	// ---- 受保护路由：AuthN（AuthZ 在路由级追加） ----
 	protected := g.Group("")
 	protected.Use(middleware.AuthN(deps.SessionReader))
-	protected.Use(middleware.DataScope())
 
 	if portal == "internal" {
 		protected.GET("/auth/session", employeeSessionSnapshot)
@@ -295,7 +292,7 @@ func registerPortal(api *gin.RouterGroup, portal string, deps Deps) {
 		// 审批权由 approval_step.required_role 决定，由服务层校验（设计文档 §3.3：
 		// 审批类操作"额外"校验 required_role 与当前操作员角色匹配）。
 		// 若在此处硬编码 M1:A，会与 required_role 机制冲突——例如退役第 2 步的
-		// required_role=PRICING_OP 而该角色只有 M1:V，合法审批人会被 403 挡死。
+		// required_role=OPS 而该角色只有 M1:V，合法审批人会被 403 挡死。
 		// 本路由只要求已认证（AuthN），越权由服务层返回 403。
 		protected.POST("/approvals/:id/decision",
 			middleware.Idempotency(deps.IdemStore, middleware.DefaultBizKey),
@@ -338,12 +335,12 @@ func registerPortal(api *gin.RouterGroup, portal string, deps Deps) {
 		protected.GET("/cost/baselines/:sku/history", middleware.RequirePerm(perm.M5View), ch.GetCostBaselineHistory)
 	}
 
-	// 业务接口：成本参数读写（06-cost.md §7，内部 M5:V 读 / M5:C 写 + 服务层角色收敛 PRICING_OP）。
+	// 业务接口：成本参数读写（06-cost.md §7，内部 M5:V 读 / M5:C 写 + 服务层角色收敛 OPS）。
 	// PUT 挂幂等中间件（红线 5：影响成本的写操作必须过 Idempotency-Key）。
 	//
 	// ⚠️ 写权限点由 M5:E 改为 M5:C（批次 3a / 裁决 B2=甲）：
 	//   M5:E 被 6 个角色共享，而它同时承载「成本参数配置 / 主供应商锁定 / 汇率锁定」三个不同动作，
-	//   权限点层面无法区分。现按动作拆开：配置类挂 :C（仅 PRICING_OP），主供应商锁定保留 :E（仅 PROCUREMENT），
+	//   权限点层面无法区分。现按动作拆开：配置类挂 :C（仅 OPS），主供应商锁定保留 :E（仅 BUSINESS），
 	//   汇率锁定挂 M10:E（仅 FINANCE，批次 6）。迁移 000030_split_m5_permission 同步改了 role_permission。
 	//   服务层 CanEditCostParam 保留为防御性第二层，不是唯一防线。
 	if portal == "internal" && deps.CostParamSvc != nil {
@@ -356,8 +353,8 @@ func registerPortal(api *gin.RouterGroup, portal string, deps Deps) {
 		)
 	}
 
-	// 业务接口：手动锁定主供应商（06-cost.md §6，内部 M5:E + 服务层角色收敛 PROCUREMENT）。
-	// 批次 3a 后 M5:E 只归 PROCUREMENT（+PLATFORM_ADMIN），语义收窄为「主供应商锁定」。
+	// 业务接口：手动锁定主供应商（06-cost.md §6，内部 M5:E + 服务层角色收敛 BUSINESS）。
+	// 批次 3a 后 M5:E 只归 BUSINESS（+LEADER），语义收窄为「主供应商锁定」。
 	// 幂等必挂（红线 5：产生业务新版本的写操作必须过 Idempotency-Key）。
 	// {sku} 解析复用 ReadService（与 §3 历史同一段代码——绝不能自己再写一份）。
 	if portal == "internal" && deps.CostLockSvc != nil && deps.CostReadSvc != nil {
@@ -464,7 +461,7 @@ func registerPortal(api *gin.RouterGroup, portal string, deps Deps) {
 
 	// 业务接口：客户列表 + 生成客户报价（09-customer-quote.md §1/§2，内部 M8/M9，阶段 9a）。
 	// 行级过滤：客户列表 SELF/DEPT/ALL 按 owner_sales_operator_id（销售归属），
-	// 移交仅主管（OPS_ADMIN/PLATFORM_ADMIN）且双确认；写接口必挂幂等（红线 5）。
+	// 移交仅主管（OPS/LEADER）且双确认；写接口必挂幂等（红线 5）。
 	if portal == "internal" && deps.CustomerSvc != nil {
 		ch := NewCustomerHandler(deps.CustomerSvc)
 		protected.GET("/customers",
@@ -571,7 +568,7 @@ func registerPortal(api *gin.RouterGroup, portal string, deps Deps) {
 	}
 
 	// 业务接口：供应商门户（05-quotes.md §2 可报价 SKU 列表 / §3 提交报价 / §4 历史 / §5 详情）。
-	// SUPPLIER 角色零内部权限点，不挂 RequirePerm；只走 AuthN + DataScope，
+	// SUPPLIER 角色零内部权限点，不挂 RequirePerm；只走 AuthN，
 	// 隔离靠服务层按 supplier_id（登录态解析）硬过滤。
 	if portal == "supplier" && deps.SupplierSvc != nil {
 		// v0.2.3 原型里供应商门户只有「申报 / 模型管理 / 账户设置」三个模块：
@@ -693,7 +690,7 @@ func registerPortal(api *gin.RouterGroup, portal string, deps Deps) {
 
 	// 业务接口：工作台（10-workbench-audit.md §2 待办 + §3 指标卡）。
 	// 裁决 10：不挂模块权限点——已认证即可，按角色自动裁剪。
-	// PLATFORM_ADMIN 看全部，其他角色看自己的（assignee_id=operator_id）。
+	// LEADER 看全部，其他角色看自己的（assignee_id=operator_id）。
 	// 成本/毛利剔除：SQL 层不 SELECT，DTO 物理不含 unit_cost/floor_price/margin。
 	if portal == "internal" && deps.WorkbenchSvc != nil {
 		wh := NewWorkbenchHandler(deps.WorkbenchSvc)
@@ -734,21 +731,15 @@ func registerPortal(api *gin.RouterGroup, portal string, deps Deps) {
 	}
 
 	// 业务接口：组织与权限 M11（批次 5 只读 + 2026-10-13 账号管理写侧）。
-	// 只读两个挂 M11:V；写侧全部挂 M11:E，且服务层再按角色收敛到 PLATFORM_ADMIN
+	// 只读两个挂 M11:V；写侧全部挂 M11:E，且服务层再按角色收敛到 LEADER
 	// （见 StaffHandler.canManage / pkg/perm.CanManageStaff）。
 	// 路径前缀 /org-permissions 由前端写死（src/api/orgPermissions.ts），不要改。
 	if portal == "internal" && deps.OrgPermSvc != nil {
 		oh := NewOrgPermissionHandler(deps.OrgPermSvc)
 		protected.GET("/org-permissions/organizations", middleware.RequirePerm(perm.M11View), oh.ListOrganizations)
 		protected.GET("/org-permissions/roles", middleware.RequirePerm(perm.M11View), oh.ListRoles)
-		// 业务岗位：展示用，维护需 M11:E。
-		if deps.StaffPositions != nil {
-			sph := NewStaffPositionHandler(deps.StaffPositions)
-			protected.GET("/staff-positions", middleware.RequirePerm(perm.M11View), sph.list)
-			protected.PUT("/staff/:id/positions", middleware.RequirePerm(perm.M11Edit), middleware.Idempotency(deps.IdemStore, middleware.DefaultBizKey), sph.save)
-		}
 
-		// 账号管理（M11:E + PLATFORM_ADMIN）。写接口必挂幂等（红线 5）。
+		// 账号管理（M11:E + LEADER）。写接口必挂幂等（红线 5）。
 		if deps.StaffStore != nil {
 			sh := NewStaffHandler(deps.OrgPermSvc)
 			protected.GET("/org-permissions/staff", middleware.RequirePerm(perm.M11Edit), sh.ListStaff)
@@ -767,6 +758,11 @@ func registerPortal(api *gin.RouterGroup, portal string, deps Deps) {
 				middleware.RequirePerm(perm.M11Edit),
 				middleware.Idempotency(deps.IdemStore, middleware.DefaultBizKey),
 				sh.ResetStaffPassword,
+			)
+			protected.POST("/org-permissions/staff/:id/login-id",
+				middleware.RequirePerm(perm.M11Edit),
+				middleware.Idempotency(deps.IdemStore, middleware.DefaultBizKey),
+				sh.ChangeStaffLoginID,
 			)
 			protected.POST("/org-permissions/staff/:id/roles",
 				middleware.RequirePerm(perm.M11Edit),

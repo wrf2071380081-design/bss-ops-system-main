@@ -47,7 +47,7 @@ func (r *LifecycleRepo) ListExpiringQuotes(ctx context.Context, scope supplier.O
 			Table("quote_sheet qs").
 			Joins("JOIN supplier_profile sp ON sp.id = qs.supplier_id").
 			Where("qs.status = 'EFFECTIVE' AND qs.valid_to <= ?", threshold)
-		return applyOwnerScope(tx, scope)
+		return tx
 	}
 
 	var total int64

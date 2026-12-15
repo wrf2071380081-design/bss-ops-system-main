@@ -60,7 +60,7 @@ func maskAndSuccess(c *gin.Context, data interface{}) {
 // ListCostBaselines 成本基线列表（当前版本）。
 //
 // @Summary 成本基线列表（当前版本，M5:V，无归属过滤）
-// @Description 每行 = 某 SKU 的当前成本基线版本。unit_cost 为代表组件完全成本（input 优先，否则组件字母序）；unit_cost_basis 标注该组件；floor_price = unit_cost/(1−min_gross_margin)，读 sys_config 失败时该批为 null（读路径降级）。supplier_count 为当前 EFFECTIVE 报价的去重供应商数，single_point=(count==1)。按 field_mask 剔除敏感键：SALES 剔 unit_cost/unit_cost_basis/supplier_cost/calc_snapshot，SUPPLIER 另剔 floor_price；buyer（PROCUREMENT）可见全字段。
+// @Description 每行 = 某 SKU 的当前成本基线版本。unit_cost 为代表组件完全成本（input 优先，否则组件字母序）；unit_cost_basis 标注该组件；floor_price = unit_cost/(1−min_gross_margin)，读 sys_config 失败时该批为 null（读路径降级）。supplier_count 为当前 EFFECTIVE 报价的去重供应商数，single_point=(count==1)。按 field_mask 剔除敏感键：SALES 剔 unit_cost/unit_cost_basis/supplier_cost/calc_snapshot，SUPPLIER 另剔 floor_price；buyer（BUSINESS）可见全字段。
 // @Tags 成本管理
 // @Produce json
 // @Security BearerAuth

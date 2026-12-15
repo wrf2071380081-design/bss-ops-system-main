@@ -97,7 +97,7 @@ type officialSource struct {
 
 // saleBasis 读某客户在某标准模型上的销售计费依据。
 //
-// 数据域：内部员工 + 该客户在其可见范围内（scopeIsSelf 时按客户归属销售过滤）。
+// 可见性：客户对全部内部角色可见（2026-12-11「看全开」），不再按归属销售过滤。
 func (rt *CustomerWorkspaceRuntime) saleBasis(ctx context.Context, op *middleware.Operator, customerID, modelID int64) (*saleBasisDTO, error) {
 	dto := &saleBasisDTO{StandardModelID: strconv.FormatInt(modelID, 10), BasisKind: "OFFICIAL", Sources: []saleBasisSource{}, Items: []saleBasisItem{}}
 
@@ -115,10 +115,6 @@ func (rt *CustomerWorkspaceRuntime) saleBasis(ctx context.Context, op *middlewar
 	}
 	if err != nil {
 		return nil, err
-	}
-	if scopeIsSelf(op) && op.StaffID != ownerID {
-		// 与客户域其它读接口同口径：不在自己名下的客户按「不存在」处理，不泄露存在性。
-		return nil, errSaleBasisNotFound
 	}
 	dto.ModelName = name
 	dto.CheckedAt = checkedAt

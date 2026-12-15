@@ -68,7 +68,7 @@ type specialPriceBody struct {
 // RequestSpecialPrice 申请特价（M9:E + 幂等）。
 //
 // @Summary 申请特价（M9:E + 幂等必填 Idempotency-Key）
-// @Description 把 DRAFT 客户报价标记为「特价审批中」：change_request[SPECIAL_PRICE] + 2 步 approval_step（PRICING_OP → FINANCE，biz_type=change_type）+ customer_quote.special_price_status='PENDING'。margin_impact={current_price,current_margin,target_price,target_margin,delta_gap_distance} 预演（裁决 2）。重复申请（special_price_status=PENDING）→ 409。
+// @Description 把 DRAFT 客户报价标记为「特价审批中」：change_request[SPECIAL_PRICE] + 2 步 approval_step（OPS → FINANCE，biz_type=change_type）+ customer_quote.special_price_status='PENDING'。margin_impact={current_price,current_margin,target_price,target_margin,delta_gap_distance} 预演（裁决 2）。重复申请（special_price_status=PENDING）→ 409。
 // @Tags 客户报价
 // @Accept json
 // @Produce json

@@ -239,14 +239,14 @@ func (s *Service) prepareResourceQuote(ctx context.Context, in GenerateResourceQ
 	if len(in.Items) == 0 {
 		return nil, fmt.Errorf("%w：items 不能为空", ErrInvalidQuoteType)
 	}
-	found, inScope, err := s.store.CheckCustomerScope(ctx, in.CustomerID, scope)
+	found, allowed, err := s.store.CheckCustomerWritable(ctx, in.CustomerID, scope)
 	if err != nil {
-		return nil, fmt.Errorf("check customer scope: %w", err)
+		return nil, fmt.Errorf("check customer writable: %w", err)
 	}
 	if !found {
 		return nil, ErrCustomerNotFound
 	}
-	if !inScope {
+	if !allowed {
 		return nil, ErrCustomerOutOfScope
 	}
 	levelCode, ownerSalesID, err := s.store.LoadCustomerLevel(ctx, in.CustomerID)

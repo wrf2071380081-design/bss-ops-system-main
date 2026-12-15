@@ -9,7 +9,6 @@ import (
 	"github.com/gin-gonic/gin"
 
 	"model_bss/internal/api/middleware"
-	"model_bss/internal/domain/auth"
 	"model_bss/pkg/apperr"
 	"model_bss/pkg/response"
 )
@@ -96,13 +95,6 @@ type CustomerApprovalRow struct {
 	CreatedAt    string `json:"created_at"`
 }
 
-func scopeIsSelf(op *middleware.Operator) bool {
-	if op == nil {
-		return false
-	}
-	return op.DataScope == auth.ScopeSELF || op.DataScope == auth.ScopeDEPTSUB
-}
-
 func timeText(v sql.NullTime) string {
 	if !v.Valid {
 		return ""
@@ -123,10 +115,6 @@ func (rt *CustomerWorkspaceRuntime) ListCustomers(ctx context.Context, op *middl
 	if keyword = strings.TrimSpace(keyword); keyword != "" {
 		args = append(args, "%"+keyword+"%")
 		where = append(where, "ls.legal_name ILIKE $"+strconv.Itoa(len(args)))
-	}
-	if scopeIsSelf(op) {
-		args = append(args, op.StaffID)
-		where = append(where, "cp.owner_sales_operator_id = $"+strconv.Itoa(len(args)))
 	}
 	cond := strings.Join(where, " AND ")
 
@@ -261,10 +249,6 @@ func (rt *CustomerWorkspaceRuntime) ListQuotes(ctx context.Context, op *middlewa
 		args = append(args, "%"+keyword+"%")
 		where = append(where, "ls.legal_name ILIKE $"+strconv.Itoa(len(args)))
 	}
-	if scopeIsSelf(op) {
-		args = append(args, op.StaffID)
-		where = append(where, "cq.owner_sales_operator_id = $"+strconv.Itoa(len(args)))
-	}
 	cond := strings.Join(where, " AND ")
 	from := ` FROM customer_quote cq
 		  JOIN customer_profile cp ON cp.id = cq.customer_id
@@ -322,10 +306,6 @@ func (rt *CustomerWorkspaceRuntime) ListApprovals(ctx context.Context, op *middl
 	if quoteID > 0 {
 		args = append(args, quoteID)
 		where = append(where, "(cr.payload->>'customer_quote_id')::bigint = $"+strconv.Itoa(len(args)))
-	}
-	if scopeIsSelf(op) {
-		args = append(args, op.StaffID)
-		where = append(where, "cq.owner_sales_operator_id = $"+strconv.Itoa(len(args)))
 	}
 	rows, err := rt.raw.QueryContext(ctx, `
 		SELECT cr.id,

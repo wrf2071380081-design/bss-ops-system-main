@@ -17,7 +17,7 @@ import (
 //
 // 状态字典裁决（红线 4 / 设计 §7.3，唯一权威）：
 //   - change_type ∈ {PRICE_UP, PRICE_DOWN}（提示词的 "PRICE_CHANGE" 不在 000006 DDL 枚举内，
-//     已确认废弃）。审批步数按涨跌动态：降价 1 步（MODEL_OPS）、涨价 2 步（MODEL_OPS→PRICING_OP），
+//     已确认废弃）。审批步数按涨跌动态：降价 1 步（OPS）、涨价 2 步（OPS→OPS），
 //     与设计 §7.2 一致；提示词"恒 2 步"自相矛盾（裁决 7 自己又说降价 1 步），不采用。
 //   - effective_time 只允许 ≤now（>now → 400）；price_version 无 status 列，生命周期由
 //     is_current + effective_from/to 表达；预约生效登记为遗留 7b-①。
@@ -30,9 +30,9 @@ import (
 
 // 状态字典常量（000006 DDL ck_change_type / ck_change_status）。
 const (
-	// ChangePriceUp 涨价：2 步审批（MODEL_OPS → PRICING_OP）。
+	// ChangePriceUp 涨价：2 步审批（OPS → OPS）。
 	ChangePriceUp = "PRICE_UP"
-	// ChangePriceDown 降价：1 步审批（MODEL_OPS）。
+	// ChangePriceDown 降价：1 步审批（OPS）。
 	ChangePriceDown = "PRICE_DOWN"
 )
 

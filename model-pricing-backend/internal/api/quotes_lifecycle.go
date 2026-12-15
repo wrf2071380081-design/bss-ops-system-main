@@ -212,7 +212,7 @@ func (h *QuoteLifecycleHandler) ListQuoteAnomalies(c *gin.Context) {
 
 // RetroEffectiveQuote 特权补录。
 //
-// @Summary 特权补录（RETRO_OP，幂等，免审批）
+// @Summary 特权补录（OPS，幂等，免审批）
 // @Description 集合路径 + supplier_id 入体（5d 裁决 1）。effective_time 必须过去；audit_reason ≥10 字（按 rune）；创建即 APPROVED_PENDING 并立即激活（复用 §10 ActivateDueQuotes，同事务关闭旧 EFFECTIVE）；COST_RECALC payload 带 effective_time（绝不向更早回灌）。激活失败写 alert(QUOTE_ACTIVATE_FAILED) 并返回明确错误。当月补录超 retro_monthly_limit(5) 写 RETRO_LIMIT alert。撞 uk_quote_pending → 409 并带出阻塞单号与版本号。
 // @Tags 报价审批
 // @Accept json

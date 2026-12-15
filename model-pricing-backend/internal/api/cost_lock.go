@@ -1,7 +1,7 @@
 // Package api 的 cost_lock.go：手动锁定主供应商接口（内部门户 M5，06-cost.md §6，6d-3）。
 // 服务层二次鉴权用 perm.AnyRoleCan(op.Roles, perm.CanLockPrimary)——全角色 OR，
-// 绝不只看 Roles[0]（smoke_admin 的真值形状 [PLATFORM_ADMIN, MODEL_OPS, PRICING_OP] 不含
-// PROCUREMENT，必须被拒绝；buyer_a 的 [PROCUREMENT] 必须放行）。
+// 绝不只看 Roles[0]（smoke_admin 的真值形状 [LEADER, OPS, OPS] 不含
+// BUSINESS，必须被拒绝；buyer_a 的 [BUSINESS] 必须放行）。
 package api
 
 import (
@@ -37,7 +37,7 @@ type lockPrimaryBody struct {
 
 // LockPrimary 手动锁定主供应商。
 //
-// @Summary 手动锁定主供应商（M5:E＝主供应商锁定 + 服务层角色收敛：仅 PROCUREMENT）
+// @Summary 手动锁定主供应商（M5:E＝主供应商锁定 + 服务层角色收敛：仅 BUSINESS）
 // @Description 覆盖四因子算法结论，新版本 change_reason=MANUAL_LOCK、locked_manual=true。锁定是单向 sticky：后续任何触发（QUOTE_EFFECTIVE/PARAM_CHANGE/EXPIRE_REMOVE 等）都维持该锁定；若被锁供应商失效（冻结/该 SKU 无 EFFECTIVE 报价），后续重算明确报错、绝不自动降级或自动解锁。重复锁定同一家供应商 = 合法 no-op（不产新版本、不重复写审计）。本批不含解锁接口（见 CLAUDE.md 遗留 6d-3-①）。
 // @Tags 成本管理
 // @Accept json
@@ -48,7 +48,7 @@ type lockPrimaryBody struct {
 // @Success 200 {object} api.APIResponse "code=0；data={sku_id,version,primary_supplier_id,change_reason,locked:true,unchanged}"
 // @Failure 400 {object} api.APIResponse "code=10001 参数非法（reason 空白/supplier_id<=0/sku 段为空）"
 // @Failure 401 {object} api.APIResponse "code=10002 未认证"
-// @Failure 403 {object} api.APIResponse "code=10003 无 M5:E（中间件）或角色不含 PROCUREMENT（服务层）"
+// @Failure 403 {object} api.APIResponse "code=10003 无 M5:E（中间件）或角色不含 BUSINESS（服务层）"
 // @Failure 404 {object} api.APIResponse "code=10004 SKU 或 supplier 不存在"
 // @Failure 409 {object} api.APIResponse "code=10005 该供应商在此 SKU 上无 EFFECTIVE 报价，或供应商处于冻结/失效状态"
 // @Router /api/internal/cost/baselines/{sku}/lock-primary [post]
@@ -59,14 +59,14 @@ func (h *CostLockHandler) LockPrimary(c *gin.Context) {
 		return
 	}
 	// 服务层二次鉴权（防御性冗余）：第一层是中间件 RequirePerm(M5:E)。
-	// 批次 3a 后 M5:E 的授权已收窄为 PROCUREMENT + PLATFORM_ADMIN（迁移 000030），
+	// 批次 3a 后 M5:E 的授权已收窄为 BUSINESS + LEADER（迁移 000030），
 	// 语义也从「成本管理·编辑（3 个动作共用）」收窄为「主供应商锁定」。
-	// 第二层（本分支）再按角色 code 收敛到 PROCUREMENT——权限点不含角色维度，
-	// PLATFORM_ADMIN 即便手持 M5:E 也会被拒（它不持 PROCUREMENT）。
+	// 第二层（本分支）再按角色 code 收敛到 BUSINESS——权限点不含角色维度，
+	// LEADER 即便手持 M5:E 也会被拒（它不持 BUSINESS）。
 	if !perm.AnyRoleCan(op.Roles, perm.CanLockPrimary) {
 		response.Error(c, apperr.New(
 			apperr.ErrForbidden.Code,
-			fmt.Sprintf("角色 %v 不含 PROCUREMENT，不允许锁定主供应商（M5:E 服务层角色收敛）", op.Roles),
+			fmt.Sprintf("角色 %v 不含 BUSINESS，不允许锁定主供应商（M5:E 服务层角色收敛）", op.Roles),
 			apperr.ErrForbidden.Status,
 		))
 		return

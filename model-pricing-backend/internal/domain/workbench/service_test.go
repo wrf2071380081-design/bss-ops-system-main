@@ -111,11 +111,11 @@ func (f *fakeStore) CountUnpaidDeposit(ctx context.Context) (int64, error) {
 
 var testNow = time.Date(2026, 1, 18, 12, 0, 0, 0, time.UTC)
 
-// TestListTodos_PROCUREMENT_onlyOwn: PROCUREMENT sees assignee_id=operatorID (ownerScope=true).
-func TestListTodos_PROCUREMENT_onlyOwn(t *testing.T) {
+// TestListTodos_BUSINESS_onlyOwn: BUSINESS sees assignee_id=operatorID (ownerScope=true).
+func TestListTodos_BUSINESS_onlyOwn(t *testing.T) {
 	fs := &fakeStore{
 		ListTodosFunc: func(ctx context.Context, q TodoQuery, ownerScope bool, operatorID int64) ([]TodoItem, int64, error) {
-			require.True(t, ownerScope, "non-PLATFORM_ADMIN must ownerScope=true")
+			require.True(t, ownerScope, "non-LEADER must ownerScope=true")
 			require.Equal(t, int64(4), operatorID)
 			return []TodoItem{
 				{ID: 20, BizType: "QUOTE_EXPIRE", BizID: 24, Title: "t1", Priority: "MID", Status: "OPEN"},
@@ -123,18 +123,18 @@ func TestListTodos_PROCUREMENT_onlyOwn(t *testing.T) {
 		},
 	}
 	svc := NewService(fs, func() time.Time { return testNow })
-	res, err := svc.ListTodos(context.Background(), []string{"PROCUREMENT"}, 4, TodoQuery{Page: 1, Size: 20})
+	res, err := svc.ListTodos(context.Background(), []string{"BUSINESS"}, 4, TodoQuery{Page: 1, Size: 20})
 	require.NoError(t, err)
 	require.Equal(t, 1, res.Total)
 	require.Len(t, res.List, 1)
 	require.Equal(t, "/supplier/quotes/24", res.List[0].Deeplink)
 }
 
-// TestListTodos_PLATFORM_ADMIN_seeAll: PLATFORM_ADMIN bypasses owner filter.
-func TestListTodos_PLATFORM_ADMIN_seeAll(t *testing.T) {
+// TestListTodos_LEADER_seeAll: LEADER bypasses owner filter.
+func TestListTodos_LEADER_seeAll(t *testing.T) {
 	fs := &fakeStore{
 		ListTodosFunc: func(ctx context.Context, q TodoQuery, ownerScope bool, operatorID int64) ([]TodoItem, int64, error) {
-			require.False(t, ownerScope, "PLATFORM_ADMIN must ownerScope=false")
+			require.False(t, ownerScope, "LEADER must ownerScope=false")
 			return []TodoItem{
 				{ID: 19, BizType: "QUOTE", BizID: 1, Title: "a", Priority: "MID", Status: "DONE"},
 				{ID: 20, BizType: "QUOTE_EXPIRE", BizID: 24, Title: "b", Priority: "MID", Status: "OPEN"},
@@ -142,7 +142,7 @@ func TestListTodos_PLATFORM_ADMIN_seeAll(t *testing.T) {
 		},
 	}
 	svc := NewService(fs, func() time.Time { return testNow })
-	res, err := svc.ListTodos(context.Background(), []string{"PLATFORM_ADMIN", "PROCUREMENT"}, 1, TodoQuery{Page: 1, Size: 20})
+	res, err := svc.ListTodos(context.Background(), []string{"LEADER", "BUSINESS"}, 1, TodoQuery{Page: 1, Size: 20})
 	require.NoError(t, err)
 	require.Equal(t, 2, res.Total)
 	require.Len(t, res.List, 2)
@@ -161,7 +161,7 @@ func TestListTodos_Dedup(t *testing.T) {
 		},
 	}
 	svc := NewService(fs, func() time.Time { return testNow })
-	res, err := svc.ListTodos(context.Background(), []string{"PROCUREMENT"}, 4, TodoQuery{Page: 1, Size: 20})
+	res, err := svc.ListTodos(context.Background(), []string{"BUSINESS"}, 4, TodoQuery{Page: 1, Size: 20})
 	require.NoError(t, err)
 	require.Len(t, res.List, 2, "same (biz_type,biz_id,priority) must be deduped")
 }
@@ -176,7 +176,7 @@ func TestListTodos_PaginationBounds(t *testing.T) {
 		},
 	}
 	svc := NewService(fs, nil)
-	_, err := svc.ListTodos(context.Background(), []string{"PROCUREMENT"}, 4, TodoQuery{Page: 0, Size: 9999})
+	_, err := svc.ListTodos(context.Background(), []string{"BUSINESS"}, 4, TodoQuery{Page: 0, Size: 9999})
 	require.NoError(t, err)
 	require.Equal(t, 1, captured.Page)
 	require.Equal(t, 200, captured.Size, "size>200 must be capped to 200")
@@ -189,8 +189,8 @@ func TestDeeplinkFor(t *testing.T) {
 	require.Equal(t, "/todos/99", deeplinkFor("UNKNOWN_BIZ", 99))
 }
 
-// TestListMetrics_PROCUREMENT_4Cards: PROCUREMENT sees 4 cards (not pricing/sales/finance).
-func TestListMetrics_PROCUREMENT_4Cards(t *testing.T) {
+// TestListMetrics_BUSINESS_4Cards: BUSINESS sees 4 cards (not pricing/sales/finance).
+func TestListMetrics_BUSINESS_4Cards(t *testing.T) {
 	fs := &fakeStore{
 		CountPendingQuotesFunc: func(ctx context.Context, id int64, scope bool) (int64, error) {
 			require.True(t, scope)
@@ -206,7 +206,7 @@ func TestListMetrics_PROCUREMENT_4Cards(t *testing.T) {
 		CountSingleDepsFunc: func(ctx context.Context, id int64, scope bool) (int64, error) { return 1, nil },
 	}
 	svc := NewService(fs, func() time.Time { return testNow })
-	res, err := svc.ListMetrics(context.Background(), []string{"PROCUREMENT"}, 4)
+	res, err := svc.ListMetrics(context.Background(), []string{"BUSINESS"}, 4)
 	require.NoError(t, err)
 	keys := collectKeys(res.Cards)
 	require.Contains(t, keys, "proc_pending_quotes")
@@ -220,8 +220,8 @@ func TestListMetrics_PROCUREMENT_4Cards(t *testing.T) {
 	require.Equal(t, "3", lookupCard(res.Cards, "proc_pending_quotes").Value)
 }
 
-// TestListMetrics_PRICING_OP_3Cards: PRICING_OP sees 3 cards.
-func TestListMetrics_PRICING_OP_3Cards(t *testing.T) {
+// TestListMetrics_OPS_3Cards: OPS sees 3 cards.
+func TestListMetrics_OPS_3Cards(t *testing.T) {
 	fs := &fakeStore{
 		CountPriceBooksPendingFunc:   func(ctx context.Context) (int64, error) { return 2, nil },
 		LoadItemsFunc:                func(ctx context.Context) ([]PriceBookItemForFloor, error) { return nil, nil },
@@ -229,7 +229,7 @@ func TestListMetrics_PRICING_OP_3Cards(t *testing.T) {
 		CountPendingUpconductionFunc: func(ctx context.Context) (int64, error) { return 1, nil },
 	}
 	svc := NewService(fs, func() time.Time { return testNow })
-	res, err := svc.ListMetrics(context.Background(), []string{"PRICING_OP"}, 3)
+	res, err := svc.ListMetrics(context.Background(), []string{"OPS"}, 3)
 	require.NoError(t, err)
 	keys := collectKeys(res.Cards)
 	require.Contains(t, keys, "pricing_pending_books")
@@ -271,7 +271,7 @@ func TestListMetrics_FINANCE_2Cards(t *testing.T) {
 	require.Equal(t, "0", lookupCard(res.Cards, "fin_fx_pending_month").Value)
 }
 
-// TestListMetrics_MultiRole_union: PLATFORM_ADMIN+PROCUREMENT union.
+// TestListMetrics_MultiRole_union: LEADER+BUSINESS union.
 func TestListMetrics_MultiRole_union(t *testing.T) {
 	fs := &fakeStore{
 		CountPendingQuotesFunc:        func(ctx context.Context, id int64, scope bool) (int64, error) { return 7, nil },
@@ -280,7 +280,7 @@ func TestListMetrics_MultiRole_union(t *testing.T) {
 		CountSingleDepsFunc:           func(ctx context.Context, id int64, scope bool) (int64, error) { return 2, nil },
 	}
 	svc := NewService(fs, func() time.Time { return testNow })
-	res, err := svc.ListMetrics(context.Background(), []string{"PLATFORM_ADMIN", "PROCUREMENT"}, 1)
+	res, err := svc.ListMetrics(context.Background(), []string{"LEADER", "BUSINESS"}, 1)
 	require.NoError(t, err)
 	keys := collectKeys(res.Cards)
 	require.Contains(t, keys, "proc_pending_quotes")
@@ -305,7 +305,7 @@ func TestListMetrics_FloorViolation_boundary(t *testing.T) {
 		CountPendingUpconductionFunc: func(ctx context.Context) (int64, error) { return 0, nil },
 	}
 	svc := NewService(fs, func() time.Time { return testNow })
-	res, err := svc.ListMetrics(context.Background(), []string{"PRICING_OP"}, 3)
+	res, err := svc.ListMetrics(context.Background(), []string{"OPS"}, 3)
 	require.NoError(t, err)
 	require.Equal(t, "0", lookupCard(res.Cards, "pricing_floor_violations").Value,
 		"price==floor must NOT count; mutating < to <= must fail this test")
@@ -327,7 +327,7 @@ func TestListMetrics_FloorViolation_belowCount(t *testing.T) {
 		CountPendingUpconductionFunc: func(ctx context.Context) (int64, error) { return 0, nil },
 	}
 	svc := NewService(fs, nil)
-	res, err := svc.ListMetrics(context.Background(), []string{"PRICING_OP"}, 3)
+	res, err := svc.ListMetrics(context.Background(), []string{"OPS"}, 3)
 	require.NoError(t, err)
 	require.Equal(t, "1", lookupCard(res.Cards, "pricing_floor_violations").Value)
 }
@@ -336,7 +336,7 @@ func TestListMetrics_FloorViolation_belowCount(t *testing.T) {
 func TestListMetrics_AllCards_haveMetadata(t *testing.T) {
 	fs := &fakeStore{}
 	svc := NewService(fs, nil)
-	res, err := svc.ListMetrics(context.Background(), []string{"PROCUREMENT", "PRICING_OP", "SALES", "FINANCE"}, 1)
+	res, err := svc.ListMetrics(context.Background(), []string{"BUSINESS", "OPS", "SALES", "FINANCE"}, 1)
 	require.NoError(t, err)
 	for _, c := range res.Cards {
 		require.NotEmpty(t, c.Key)
@@ -363,7 +363,7 @@ func TestListMetrics_DTO_no_cost_fields(t *testing.T) {
 		CountPendingUpconductionFunc: func(ctx context.Context) (int64, error) { return 0, nil },
 	}
 	svc := NewService(fs, nil)
-	res, err := svc.ListMetrics(context.Background(), []string{"PRICING_OP"}, 3)
+	res, err := svc.ListMetrics(context.Background(), []string{"OPS"}, 3)
 	require.NoError(t, err)
 	jsonBytes, err := json.Marshal(res)
 	require.NoError(t, err)
@@ -382,7 +382,7 @@ func TestListTodos_StoreError(t *testing.T) {
 		},
 	}
 	svc := NewService(fs, nil)
-	_, err := svc.ListTodos(context.Background(), []string{"PROCUREMENT"}, 4, TodoQuery{Page: 1, Size: 20})
+	_, err := svc.ListTodos(context.Background(), []string{"BUSINESS"}, 4, TodoQuery{Page: 1, Size: 20})
 	require.Error(t, err)
 }
 
@@ -400,7 +400,7 @@ func TestListMetrics_BaselineLoadError_belowFloor(t *testing.T) {
 		CountPendingUpconductionFunc: func(ctx context.Context) (int64, error) { return 0, nil },
 	}
 	svc := NewService(fs, nil)
-	res, err := svc.ListMetrics(context.Background(), []string{"PRICING_OP"}, 3)
+	res, err := svc.ListMetrics(context.Background(), []string{"OPS"}, 3)
 	require.NoError(t, err)
 	require.Equal(t, "0", lookupCard(res.Cards, "pricing_floor_violations").Value,
 		"baseline-load-error SKU must be skipped")

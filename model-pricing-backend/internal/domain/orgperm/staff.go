@@ -1,7 +1,7 @@
 // Package orgperm 的 staff.go：M11 组织与权限的**账号管理写侧**（2026-10-13 补）。
 //
 // 背景：本包原为全只读（批次 5），导致平台**没有任何账号管理入口**——
-// 连 PLATFORM_ADMIN 都无法在界面上建人、授权、改口令，只能手工插库。
+// 连 LEADER 都无法在界面上建人、授权、改口令，只能手工插库。
 // 本文件补齐写侧，与只读侧共用同一个 Service。
 //
 // 硬口径：
@@ -9,9 +9,9 @@
 //     授权只靠路由级 RequirePerm(M11:E) + 服务层角色兜底（见 Service 方法注释）。
 //  2. **单事务**。建人 = internal_staff + account + role_grant + audit_log 四连写，
 //     事务边界在 repo（红线 8：与业务写同事务）。
-//  3. **role_mutex 必须拦**。库里 SALES↔PRICING_OP、SALES↔PROCUREMENT 互斥，
+//  3. **role_mutex 必须拦**。库里 SALES↔OPS、SALES↔BUSINESS 互斥，
 //     授权前查全量已授角色做两两比对，不允许半途提交。
-//  4. **不许把最后一个 PLATFORM_ADMIN 收掉/停用**。否则平台无人可管理，属不可逆事故。
+//  4. **不许把最后一个 LEADER 收掉/停用**。否则平台无人可管理，属不可逆事故。
 //  5. **外部门户角色（SUPPLIER / CUSTOMER）不允许在这里授**——那两个角色的 owner
 //     是 subject_operator 而不是 internal_staff，必须走供应商/客户自己的入驻流程。
 package orgperm
@@ -72,8 +72,8 @@ const (
 	PortalInternalAccount = "INTERNAL"
 	// OwnerTypeStaff account.owner_type 的员工取值。
 	OwnerTypeStaff = "STAFF"
-	// RolePlatformAdmin 平台管理员角色 code——最后一名保护的对象。
-	RolePlatformAdmin = "PLATFORM_ADMIN"
+	// RoleLeader 领导角色 code——最后一名保护的对象（「超管」已并入领导，2026-12-11）。
+	RoleLeader = "LEADER"
 	// StaffStatusActive / StaffStatusDisabled internal_staff.status 取值。
 	StaffStatusActive   = "ACTIVE"
 	StaffStatusDisabled = "DISABLED"
@@ -99,7 +99,6 @@ type StaffRoleRef struct {
 	ID        string `json:"id"`
 	Code      string `json:"code"`
 	Name      string `json:"name"`
-	DataScope string `json:"dataScope"`
 	Portal    string `json:"portal"` // 由 role.code 推导，见 service.portalOf
 }
 
@@ -165,6 +164,14 @@ type UpdateStaffInput struct {
 // ResetPasswordInput 重置口令。
 type ResetPasswordInput struct {
 	Password string `json:"password"`
+}
+
+// ChangeLoginIDInput 修改登录名（2026-12-11）。
+//
+// 改完必须吊销该账号的全部会话：会话里带着旧 login_id，
+// 不踢掉会出现"登录着但接口 401"的怪状态。
+type ChangeLoginIDInput struct {
+	LoginID string `json:"login_id"`
 }
 
 // GrantRoleInput 授权角色。
@@ -253,7 +260,7 @@ type StaffStore interface {
 	FindOrgUnit(ctx context.Context, id int64) (*OrgUnitRefRow, error)
 	// FindRolesByID 批量取角色（不存在的 id 不出现在结果里）。
 	FindRolesByID(ctx context.Context, ids []int64) ([]RoleRefRow, error)
-	// CountActivePlatformAdmins 未过期授权中持 PLATFORM_ADMIN 的**在职**员工数。
+	// CountActivePlatformAdmins 未过期授权中持 LEADER 的**在职**员工数。
 	CountActivePlatformAdmins(ctx context.Context) (int64, error)
 	// StaffHasRole 员工是否已持某角色（未过期授权）。
 	StaffHasRole(ctx context.Context, staffID, roleID int64) (bool, error)
@@ -263,6 +270,8 @@ type StaffStore interface {
 	UpdateStaffTx(ctx context.Context, p UpdateStaffTxParams) error
 	// ResetPasswordTx 单事务：改 account.password_hash + audit。
 	ResetPasswordTx(ctx context.Context, p ResetPasswordTxParams) error
+	// ChangeLoginIDTx 单事务：改 account.login_id + 吊销会话 + audit。
+	ChangeLoginIDTx(ctx context.Context, p ChangeLoginIDTxParams) error
 	// GrantRolesTx 单事务：逐角色授权 + audit。
 	GrantRolesTx(ctx context.Context, p GrantRolesTxParams) error
 	// RevokeRoleTx 单事务：回收授权 + audit。
@@ -307,14 +316,18 @@ func (s *Service) GetStaff(ctx context.Context, id int64) (*StaffDetail, error) 
 
 // CreateStaff 新建员工（人 + 账号 + 角色 + 审计，单事务）。
 //
-// 服务层二次鉴权由 handler 做（perm.AnyRoleCan 收窄到 PLATFORM_ADMIN），
+// 服务层二次鉴权由 handler 做（perm.AnyRoleCan 收窄到 LEADER），
 // 这里只做业务规则校验。
 func (s *Service) CreateStaff(ctx context.Context, in CreateStaffInput, op Operator) (*StaffDetail, error) {
 	if err := ValidateName(in.Name); err != nil {
 		return nil, err
 	}
-	if err := ValidateMobile(in.Mobile); err != nil {
-		return nil, err
+	// 内部员工手机号是选填的联系方式。
+	mobile := strings.TrimSpace(in.Mobile)
+	if mobile != "" {
+		if err := ValidateMobile(mobile); err != nil {
+			return nil, err
+		}
 	}
 	if err := ValidateLoginID(in.LoginID); err != nil {
 		return nil, err
@@ -344,12 +357,14 @@ func (s *Service) CreateStaff(ctx context.Context, in CreateStaffInput, op Opera
 	if taken {
 		return nil, ErrLoginIDTaken
 	}
-	taken, err = s.staffStore.ExistsMobile(ctx, strings.TrimSpace(in.Mobile))
-	if err != nil {
-		return nil, err
-	}
-	if taken {
-		return nil, ErrMobileTaken
+	if mobile != "" {
+		taken, err = s.staffStore.ExistsMobile(ctx, mobile)
+		if err != nil {
+			return nil, err
+		}
+		if taken {
+			return nil, ErrMobileTaken
+		}
 	}
 
 	roles, err := s.loadInternalRoles(ctx, in.RoleIDs)
@@ -362,7 +377,7 @@ func (s *Service) CreateStaff(ctx context.Context, in CreateStaffInput, op Opera
 
 	row, err := s.staffStore.CreateStaffTx(ctx, CreateStaffTxParams{
 		Name:     strings.TrimSpace(in.Name),
-		Mobile:   strings.TrimSpace(in.Mobile),
+		Mobile:   mobile,
 		OrgID:    in.OrgUnitID,
 		OrgName:  org.Name,
 		LoginID:  strings.TrimSpace(in.LoginID),
@@ -378,13 +393,16 @@ func (s *Service) CreateStaff(ctx context.Context, in CreateStaffInput, op Opera
 
 // UpdateStaff 修改员工基础信息与状态。
 //
-// 停用保护：若该员工是**唯一**的持 PLATFORM_ADMIN 在职员工，不允许置为 DISABLED。
+// 停用保护：若该员工是**唯一**的持 LEADER 在职员工，不允许置为 DISABLED。
 func (s *Service) UpdateStaff(ctx context.Context, id int64, in UpdateStaffInput, op Operator) (*StaffDetail, error) {
 	if err := ValidateName(in.Name); err != nil {
 		return nil, err
 	}
-	if err := ValidateMobile(in.Mobile); err != nil {
-		return nil, err
+	mobile := strings.TrimSpace(in.Mobile)
+	if mobile != "" {
+		if err := ValidateMobile(mobile); err != nil {
+			return nil, err
+		}
 	}
 	if err := ValidateStaffStatus(in.Status); err != nil {
 		return nil, err
@@ -409,8 +427,7 @@ func (s *Service) UpdateStaff(ctx context.Context, id int64, in UpdateStaffInput
 		return nil, ErrOrgUnitNotFound
 	}
 
-	mobile := strings.TrimSpace(in.Mobile)
-	if mobile != cur.Mobile {
+	if mobile != "" && mobile != cur.Mobile {
 		taken, err := s.staffStore.ExistsMobile(ctx, mobile)
 		if err != nil {
 			return nil, err
@@ -466,6 +483,34 @@ func (s *Service) ResetPassword(ctx context.Context, id int64, in ResetPasswordI
 	})
 }
 
+// ChangeLoginID 修改员工登录名。
+//
+// 只允许改 INTERNAL 门户的内部账号；格式复用创建时的 ValidateLoginID，
+// 唯一性由仓储在事务里查（撞了返回 ErrLoginIDTaken）。
+// 成功后仓储会吊销该账号全部会话并写审计 LOGIN_ID_CHANGED。
+func (s *Service) ChangeLoginID(ctx context.Context, id int64, in ChangeLoginIDInput, op Operator) error {
+	loginID := strings.TrimSpace(in.LoginID)
+	if err := ValidateLoginID(loginID); err != nil {
+		return err
+	}
+	cur, err := s.staffStore.FindStaff(ctx, id)
+	if err != nil {
+		return err
+	}
+	if cur == nil || cur.LoginID == "" {
+		return ErrStaffNotFound
+	}
+	if cur.LoginID == loginID {
+		// 改成同一个名字：不是错误，也不需要踢会话。
+		return nil
+	}
+	return s.staffStore.ChangeLoginIDTx(ctx, ChangeLoginIDTxParams{
+		StaffID:  id,
+		LoginID:  loginID,
+		Operator: op,
+	})
+}
+
 // GrantRole 给员工追加角色（可一次多个）。
 func (s *Service) GrantRole(ctx context.Context, id int64, in GrantRoleInput, op Operator) error {
 	if len(in.RoleIDs) == 0 {
@@ -509,7 +554,7 @@ func (s *Service) GrantRole(ctx context.Context, id int64, in GrantRoleInput, op
 
 // RevokeRole 回收员工的一个角色。
 //
-// 保护：不允许收掉最后一个 PLATFORM_ADMIN 授权。
+// 保护：不允许收掉最后一个 LEADER 授权。
 func (s *Service) RevokeRole(ctx context.Context, id, roleID int64, op Operator) error {
 	cur, err := s.staffStore.FindStaff(ctx, id)
 	if err != nil {
@@ -529,7 +574,7 @@ func (s *Service) RevokeRole(ctx context.Context, id, roleID int64, op Operator)
 	if target == nil {
 		return ErrRoleNotGranted
 	}
-	if target.Code == RolePlatformAdmin {
+	if target.Code == RoleLeader {
 		if err := s.ensureNotLastAdmin(ctx, cur); err != nil {
 			return err
 		}
@@ -582,7 +627,7 @@ func (s *Service) loadInternalRoles(ctx context.Context, ids []int64) ([]RoleRef
 
 // checkMutex 校验候选角色与已持角色之间无互斥。
 //
-// 互斥表来自 role_mutex（当前库内互斥对：SALES↔PRICING_OP、SALES↔PROCUREMENT）。
+// 互斥表来自 role_mutex（当前库内互斥对：SALES↔OPS、SALES↔BUSINESS）。
 // 互斥是**无向**的，两边都要比。
 func checkMutex(candidateCodes, heldCodes []string) error {
 	for _, c := range candidateCodes {
@@ -607,8 +652,9 @@ func checkMutex(candidateCodes, heldCodes []string) error {
 // 与 000007_seed 的 role_mutex 种子保持同步；新增互斥对必须同步此处并补单测。
 func isMutexPair(a, b string) bool {
 	pairs := [][2]string{
-		{perm.RoleSales, perm.RolePricingOp},
-		{perm.RoleSales, perm.RoleProcurement},
+		// 内控互斥（与迁移 000107 的 role_mutex 同口径）：销售 ↔ 运营、销售 ↔ 商务。
+		{perm.RoleSales, perm.RoleOps},
+		{perm.RoleSales, perm.RoleBusiness},
 	}
 	for _, p := range pairs {
 		if (a == p[0] && b == p[1]) || (a == p[1] && b == p[0]) {
@@ -618,11 +664,11 @@ func isMutexPair(a, b string) bool {
 	return false
 }
 
-// ensureNotLastAdmin 确认该员工不是最后一个在职持 PLATFORM_ADMIN 的人。
+// ensureNotLastAdmin 确认该员工不是最后一个在职持 LEADER 的人。
 func (s *Service) ensureNotLastAdmin(ctx context.Context, row *StaffRow) error {
 	isAdmin := false
 	for _, r := range row.Roles {
-		if r.Code == RolePlatformAdmin {
+		if r.Code == RoleLeader {
 			isAdmin = true
 			break
 		}
@@ -649,7 +695,6 @@ func toStaffSummary(r *StaffRow) StaffSummary {
 			ID:        strconv.FormatInt(r.Roles[i].ID, 10),
 			Code:      r.Roles[i].Code,
 			Name:      r.Roles[i].Name,
-			DataScope: r.Roles[i].DataScope,
 			Portal:    portalOf(r.Roles[i].Code),
 		})
 	}
@@ -707,18 +752,16 @@ type StaffRow struct {
 
 // StaffRoleRow 员工持有的角色行。
 type StaffRoleRow struct {
-	ID        int64
-	Code      string
-	Name      string
-	DataScope string
+	ID   int64
+	Code string
+	Name string
 }
 
 // RoleRefRow 角色引用行（授权用）。
 type RoleRefRow struct {
-	ID        int64
-	Code      string
-	Name      string
-	DataScope string
+	ID   int64
+	Code string
+	Name string
 }
 
 // OrgUnitRefRow 组织节点引用行。
@@ -754,6 +797,13 @@ type UpdateStaffTxParams struct {
 type ResetPasswordTxParams struct {
 	StaffID  int64
 	Password string
+	Operator Operator
+}
+
+// ChangeLoginIDTxParams 改登录名事务参数。
+type ChangeLoginIDTxParams struct {
+	StaffID  int64
+	LoginID  string
 	Operator Operator
 }
 

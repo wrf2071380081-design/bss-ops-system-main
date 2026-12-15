@@ -207,9 +207,8 @@ VALUES ('customer_profile', $1, 'CREATE', $2,
 
 // GetCustomerProfile 读客户基础档案。
 //
-// 数据域口径与客户列表（api.CustomerWorkspaceRuntime.ListCustomers）一致：
-// SELF / DEPT_SUB 只能看自己归属的客户，其余（ALL）不过滤。
-// 这里把「是否存在」与「是否在域内」分开返回，让上层能区分 404 与 403。
+// 可见性口径：客户对所有内部角色可见（2026-12-11「看全开」），inScope 恒 true。
+// 保留 (found, inScope) 二返回值只为不改上层签名；写权限另有判定。
 func (s *CustomerRegistryStore) GetCustomerProfile(ctx context.Context, customerID int64, scope customer.OwnerScope) (*customer.CustomerProfile, bool, bool, error) {
 	query := fmt.Sprintf(`
 SELECT cp.id, cp.subject_id, ls.legal_name, COALESCE(ls.uscc, ''), ls.subject_type,
@@ -247,7 +246,10 @@ SELECT cp.id, cp.subject_id, ls.legal_name, COALESCE(ls.uscc, ''), ls.subject_ty
 		}
 		return nil, false, false, mapCustomerRegistryError(err)
 	}
-	inScope := scope.AllowsOwner(profile.OwnerSalesOperatorID)
+	// 2026-12-11 起读侧全开：客户对所有内部角色可见，这里只回「存在」。
+	// 能不能改由 domain 的 CanWriteOwner 判，别把这个返回值当写权限用。
+	inScope := true
+	_ = scope
 	// v2 契约名别名：库里叫 settlement_currency，对外同时给 settle_currency。
 	profile.SettleCurrency = profile.SettlementCurrency
 	return &profile, true, inScope, nil

@@ -72,7 +72,6 @@ type roleRow struct {
 	ID           int64 `gorm:"primaryKey"`
 	Code         string
 	Name         string
-	DataScope    string
 	FieldMask    []byte
 	IsFunctional bool
 }
@@ -197,7 +196,7 @@ func (r *AuthRepo) ListRolesByOperator(ctx context.Context, operatorType string,
 	var rows []roleRow
 	err := r.db.WithContext(ctx).
 		Table("role_grant AS g").
-		Select("r.id, r.code, r.name, r.data_scope, r.field_mask, r.is_functional").
+		Select("r.id, r.code, r.name, r.field_mask, r.is_functional").
 		Joins("JOIN role r ON r.id = g.role_id").
 		Where("g.staff_id = ? AND (g.expires_at IS NULL OR g.expires_at > now())", operatorID).
 		Scan(&rows).Error
@@ -211,7 +210,6 @@ func (r *AuthRepo) ListRolesByOperator(ctx context.Context, operatorType string,
 			ID:           row.ID,
 			Code:         row.Code,
 			Name:         row.Name,
-			DataScope:    auth.DataScope(row.DataScope),
 			FieldMask:    parseFieldMask(row.FieldMask),
 			IsFunctional: row.IsFunctional,
 		}})

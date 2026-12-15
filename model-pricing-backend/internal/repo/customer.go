@@ -17,6 +17,7 @@ package repo
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -116,34 +117,10 @@ func (r *CustomerRepo) txOf(ctx context.Context) *gorm.DB {
 }
 
 // ============================================================
-// 行级过滤 Scope（红线 7）
+// 可见 / 可写（红线 7：看全开、改按责任）
 // ============================================================
-
-// applyCustomerOwnerScope 把数据域过滤应用到「JOIN customer_profile cp 之后」的查询上。
-// 与 supplier.applyOwnerScope 同形态；差别在指向 owner_sales_operator_id（销售归属）。
-func applyCustomerOwnerScope(tx *gorm.DB, scope customer.OwnerScope) *gorm.DB {
-	switch scope.DataScope {
-	case "ALL":
-		return tx
-	case "DEPT", "DEPT_SUB":
-		tx = tx.Joins("JOIN internal_staff os_ ON os_.id = cp.owner_sales_operator_id")
-		if scope.DataScope == "DEPT" {
-			return tx.Where("os_.org_unit_id = ?", scope.MyOrgID)
-		}
-		// DEPT_SUB：负责人可见下属整棵子树。
-		if len(scope.ScopePaths) == 0 {
-			return tx.Where("os_.org_unit_id = ?", scope.MyOrgID)
-		}
-		patterns := make([]string, 0, len(scope.ScopePaths))
-		for _, p := range scope.ScopePaths {
-			patterns = append(patterns, p+"%")
-		}
-		return tx.Joins("JOIN org_unit ou_ ON ou_.id = os_.org_unit_id").
-			Where("ou_.path LIKE ANY(?)", patterns)
-	default: // SELF
-		return tx.Where("cp.owner_sales_operator_id = ?", scope.StaffID)
-	}
-}
+// 列表查询不再按数据域过滤——客户对全部内部角色可见（2026-12-11 产品口径）。
+// 能不能改由 CheckCustomerWritable 单独判，别把两者混在一起。
 
 // ============================================================
 // 客户列表
@@ -151,13 +128,12 @@ func applyCustomerOwnerScope(tx *gorm.DB, scope customer.OwnerScope) *gorm.DB {
 
 // ListCustomers 实现 customer.Store.ListCustomers。
 //
-// 行级过滤 + 关键词搜索（legal_name ILIKE）。
+// 关键词搜索（legal_name ILIKE）；不按数据域过滤（看全开）。
 // 分页用固定 2 发查询（count + paged），不 N+1。
 func (r *CustomerRepo) ListCustomers(ctx context.Context, scope customer.OwnerScope, keyword string, page, size int) (*customer.CustomerListResult, error) {
 	base := func() *gorm.DB {
 		tx := r.txOf(ctx).Table("customer_profile cp").
 			Joins("JOIN legal_subject ls ON ls.id = cp.subject_id")
-		tx = applyCustomerOwnerScope(tx, scope)
 		if keyword != "" {
 			tx = tx.Where("ls.legal_name ILIKE ?", "%"+keyword+"%")
 		}
@@ -267,6 +243,10 @@ func (r *CustomerRepo) LoadCustomerByID(ctx context.Context, id int64) (*custome
 }
 
 // CheckCustomerScope 实现 customer.Store.CheckCustomerScope。
+//
+// 2026-12-11 起语义只剩「存在」：客户对所有内部角色可见（产品口径"看全开"），
+// 不再按 data_scope 过滤。**能不能改**由 CheckCustomerWritable 单独判，
+// 别再把这个方法当权限校验用。
 func (r *CustomerRepo) CheckCustomerScope(ctx context.Context, customerID int64, scope customer.OwnerScope) (found bool, inScope bool, err error) {
 	var cnt int64
 	if err := r.txOf(ctx).Table("customer_profile cp").
@@ -277,14 +257,41 @@ func (r *CustomerRepo) CheckCustomerScope(ctx context.Context, customerID int64,
 	if cnt == 0 {
 		return false, false, nil
 	}
-	// 数据域内可见行数。
-	var inScopeCnt int64
-	tx := r.txOf(ctx).Table("customer_profile cp").Where("cp.id = ?", customerID)
-	tx = applyCustomerOwnerScope(tx, scope)
-	if err := tx.Count(&inScopeCnt).Error; err != nil {
-		return true, false, fmt.Errorf("check customer scope: %w", err)
+	return true, true, nil
+}
+
+// CheckCustomerWritable 判「能不能改这个客户」（看全开、改按责任）。
+//
+// 口径见 domain/customer/write_scope.go：
+//  1. 主体责任人（customer_profile.owner_sales_operator_id）
+//  2. 当前办理人（该客户进行中开通流程里启用节点的 assignee）
+//  3. 领导 / 运营（角色例外，可改全部）
+//
+// 与 infra/supplypg.authorizeSubjectOwner 同源：那张表查的是"销售本人或
+// CONTRACT 节点办理人"，这里多一个角色例外，因为客户报价还要覆盖运营代建。
+func (r *CustomerRepo) CheckCustomerWritable(ctx context.Context, customerID int64, scope customer.OwnerScope) (found bool, allowed bool, err error) {
+	var ownerID sql.NullInt64
+	if err := r.txOf(ctx).Raw(`SELECT owner_sales_operator_id FROM customer_profile WHERE id = ?`, customerID).
+		Row().Scan(&ownerID); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return false, false, nil
+		}
+		return false, false, fmt.Errorf("load customer owner: %w", err)
 	}
-	return true, inScopeCnt > 0, nil
+	if scope.CanWriteOwner(ownerID.Int64) {
+		return true, true, nil
+	}
+	// 当前办理人：进行中的客户开通流程，启用节点里指派给本人的。
+	var handler bool
+	if err := r.txOf(ctx).Raw(`SELECT EXISTS(
+		SELECT 1 FROM onboarding_flow f
+		  JOIN onboarding_node nd ON nd.flow_id = f.id
+		 WHERE f.kind = 'CUSTOMER' AND f.owner_id = ? AND f.status = 'PROCESSING'
+		   AND nd.enabled AND nd.assignee_id = ?)`, customerID, scope.StaffID).
+		Row().Scan(&handler); err != nil {
+		return true, false, fmt.Errorf("check customer handler: %w", err)
+	}
+	return true, handler, nil
 }
 
 // ============================================================

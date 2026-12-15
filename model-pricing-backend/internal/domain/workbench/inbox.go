@@ -35,7 +35,7 @@ type InboxItem struct {
 	// 责任人：原型工作台的「责任人」列（姓名 + 关系副标题）。
 	AssigneeID   int64  `json:"assignee_id"`
 	AssigneeName string `json:"assignee_name"`
-	// AssigneeRole 是**责任角色码**（如 PLATFORM_ADMIN），只有审批类待办才有：
+	// AssigneeRole 是**责任角色码**（如 LEADER），只有审批类待办才有：
 	// 产品口径里审批的责任是角色、不是具体人。前端经 labels.ts 译成中文。
 	AssigneeRole string `json:"assignee_role"`
 	// AssigneeIdentity 是「这个人在这一行里是什么身份」的中文副标题
@@ -184,7 +184,7 @@ func (s *InboxService) Inbox(ctx context.Context, q InboxQuery, viewerID int64) 
 		return nil, fmt.Errorf("attach flow owners: %w", err)
 	}
 	for i := range list {
-		// 身份副标题单独一列；角色码由仓储给出（审批类 = PLATFORM_ADMIN），这里不再覆盖。
+		// 身份副标题单独一列；角色码由仓储给出（审批类 = LEADER），这里不再覆盖。
 		list[i].AssigneeIdentity = inboxAssigneeRole(list[i])
 		list[i].Title = inboxTitle(list[i])
 		list[i].Deeplink = inboxItemDeeplink(list[i])
@@ -256,7 +256,7 @@ func (s *InboxService) attachFlowOwners(ctx context.Context, list []InboxItem) e
 
 // inboxAssigneeRole 原型「责任人」列的副标题：这个人在这一行里是什么身份。
 //
-// 注意：它产出的是**中文身份**，不是角色码。角色码（PLATFORM_ADMIN）由仓储投影，
+// 注意：它产出的是**中文身份**，不是角色码。角色码（LEADER）由仓储投影，
 // 两者分别落在 AssigneeIdentity / AssigneeRole，别合并。
 func inboxAssigneeRole(item InboxItem) string {
 	switch item.BizType {

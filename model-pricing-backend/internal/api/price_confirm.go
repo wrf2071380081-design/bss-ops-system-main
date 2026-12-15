@@ -47,7 +47,7 @@ func confirmErrToAppErr(err error) apperr.Error {
 // ConfirmStaging 确认入正式版本（创建 change_request + 审批步）。
 //
 // @Summary 确认入正式版本（M2:E，幂等必填 Idempotency-Key）
-// @Description 校验 staging_ids 非空 / 每条存在且属于该 sync_job 且 processed=false / effective_time≤now（>now→400，预约生效登记为遗留 7b-①）；同 SKU 多条以 max(staging.id) 胜出；自动判涨跌方向（任一组件 new>old→PRICE_UP 2 步审批 MODEL_OPS→PRICING_OP，否则 PRICE_DOWN 1 步 MODEL_OPS）；涨价才生成 margin_preview（floor=price×(1+loss)×(1+channel)/(1−min_gross_margin)）。单事务：change_request + approval_steps + staging.processed=true。生效连锁（price_version 新版本 / 报价静默跟随 / COST_RECALC 入队 / official_price.changed 出站 / cache_version+1）在审批全部通过时由 DecideApproval 回调执行。
+// @Description 校验 staging_ids 非空 / 每条存在且属于该 sync_job 且 processed=false / effective_time≤now（>now→400，预约生效登记为遗留 7b-①）；同 SKU 多条以 max(staging.id) 胜出；自动判涨跌方向（任一组件 new>old→PRICE_UP 2 步审批 OPS→OPS，否则 PRICE_DOWN 1 步 OPS）；涨价才生成 margin_preview（floor=price×(1+loss)×(1+channel)/(1−min_gross_margin)）。单事务：change_request + approval_steps + staging.processed=true。生效连锁（price_version 新版本 / 报价静默跟随 / COST_RECALC 入队 / official_price.changed 出站 / cache_version+1）在审批全部通过时由 DecideApproval 回调执行。
 // @Tags 官方价变更
 // @Accept json
 // @Produce json

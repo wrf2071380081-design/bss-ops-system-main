@@ -22,24 +22,24 @@ const organizations: OrganizationNodeDTO[] = [
 ];
 
 const roles: RoleSummaryDTO[] = [
-  { id: "1", name: "超级管理员", description: "全平台权限，唯一可管理账号的角色。", portal: "internal", memberCount: 1, dataScope: "ALL", permissions: [{ code: "M11:V", module: "组织与权限", action: "查看" }, { code: "M11:E", module: "组织与权限", action: "编辑" }], fieldRestrictions: [] },
-  { id: "2", name: "领导", description: "审批与配置权；不含账号管理。", portal: "internal", memberCount: 2, dataScope: "ALL", permissions: [{ code: "M11:V", module: "组织与权限", action: "查看" }, { code: "M1:A", module: "模型管理", action: "审批" }], fieldRestrictions: [] },
-  { id: "3", name: "员工", description: "查看全量 + 业务编辑，无审批与账号管理。", portal: "internal", memberCount: 3, dataScope: "ALL", permissions: [{ code: "M1:V", module: "模型管理", action: "查看" }, { code: "M1:E", module: "模型管理", action: "编辑" }], fieldRestrictions: [] },
-  { id: "4", name: "模型运营", description: "维护模型主数据并处理官方价格差异。", portal: "internal", memberCount: 6, dataScope: "ALL", permissions: [{ code: "M1:V", module: "模型管理", action: "查看" }, { code: "M1:E", module: "模型管理", action: "编辑" }, { code: "M2:V", module: "官方价格", action: "查看" }, { code: "M2:E", module: "官方价格", action: "处理" }], fieldRestrictions: ["不返回客户授信、押金和成本敏感字段"] },
-  { id: "5", name: "采购", description: "查看供应商档案、审批报价并查询成本。", portal: "internal", memberCount: 7, dataScope: "DEPT_SUB", permissions: [{ code: "M3:V", module: "供应商管理", action: "查看" }, { code: "M4:V", module: "供应商报价", action: "查看" }, { code: "M5:E", module: "成本管理", action: "编辑" }], fieldRestrictions: ["不返回客户财务账户字段"] },
-  { id: "6", name: "定价运营", description: "维护策略、价目表、客户与客户报价。", portal: "internal", memberCount: 8, dataScope: "ALL", permissions: [{ code: "M6:E", module: "定价策略", action: "编辑" }, { code: "M7:E", module: "价目表", action: "编辑" }], fieldRestrictions: ["不返回完整税号和非本域财务流水"] },
-  { id: "7", name: "销售", description: "维护本人归属客户与报价。", portal: "internal", memberCount: 5, dataScope: "SELF", permissions: [{ code: "M8:V", module: "客户管理", action: "查看" }, { code: "M9:E", module: "客户报价", action: "编辑" }], fieldRestrictions: ["成本与毛利字段物理剔除"] },
-  { id: "8", name: "财务", description: "查询财务账户、汇率、授信和押金。", portal: "internal", memberCount: 4, dataScope: "ALL", permissions: [{ code: "M10:V", module: "财务信息", action: "查看" }, { code: "M10:E", module: "财务信息", action: "维护" }], fieldRestrictions: ["联系方式默认脱敏"] },
-  { id: "9", name: "供应商操作员", description: "维护本供应商报价和主体资料。", portal: "supplier", memberCount: 12, dataScope: "SELF", permissions: [], fieldRestrictions: ["仅返回所属供应商数据", "不返回成本、floor 和其他供应商报价"] },
-  { id: "10", name: "客户操作员", description: "查看本客户价目表、报价和合同。", portal: "customer", memberCount: 15, dataScope: "SELF", permissions: [], fieldRestrictions: ["仅返回所属客户数据", "不返回成本与内部审批信息"] },
+  { id: "1", name: "超级管理员", description: "全平台权限，唯一可管理账号的角色。", portal: "internal", memberCount: 1, permissions: [{ code: "M11:V", module: "组织与权限", action: "查看" }, { code: "M11:E", module: "组织与权限", action: "编辑" }], fieldRestrictions: [] },
+  { id: "2", name: "领导", description: "审批与配置权；不含账号管理。", portal: "internal", memberCount: 2, permissions: [{ code: "M11:V", module: "组织与权限", action: "查看" }, { code: "M1:A", module: "模型管理", action: "审批" }], fieldRestrictions: [] },
+  { id: "3", name: "员工", description: "查看全量 + 业务编辑，无审批与账号管理。", portal: "internal", memberCount: 3, permissions: [{ code: "M1:V", module: "模型管理", action: "查看" }, { code: "M1:E", module: "模型管理", action: "编辑" }], fieldRestrictions: [] },
+  { id: "4", name: "模型运营", description: "维护模型主数据并处理官方价格差异。", portal: "internal", memberCount: 6, permissions: [{ code: "M1:V", module: "模型管理", action: "查看" }, { code: "M1:E", module: "模型管理", action: "编辑" }, { code: "M2:V", module: "官方价格", action: "查看" }, { code: "M2:E", module: "官方价格", action: "处理" }], fieldRestrictions: ["不返回客户授信、押金和成本敏感字段"] },
+  { id: "5", name: "采购", description: "查看供应商档案、审批报价并查询成本。", portal: "internal", memberCount: 7, permissions: [{ code: "M3:V", module: "供应商管理", action: "查看" }, { code: "M4:V", module: "供应商报价", action: "查看" }, { code: "M5:E", module: "成本管理", action: "编辑" }], fieldRestrictions: ["不返回客户财务账户字段"] },
+  { id: "6", name: "定价运营", description: "维护策略、价目表、客户与客户报价。", portal: "internal", memberCount: 8, permissions: [{ code: "M6:E", module: "定价策略", action: "编辑" }, { code: "M7:E", module: "价目表", action: "编辑" }], fieldRestrictions: ["不返回完整税号和非本域财务流水"] },
+  { id: "7", name: "销售", description: "维护本人归属客户与报价。", portal: "internal", memberCount: 5, permissions: [{ code: "M8:V", module: "客户管理", action: "查看" }, { code: "M9:E", module: "客户报价", action: "编辑" }], fieldRestrictions: ["成本与毛利字段物理剔除"] },
+  { id: "8", name: "财务", description: "查询财务账户、汇率、授信和押金。", portal: "internal", memberCount: 4, permissions: [{ code: "M10:V", module: "财务信息", action: "查看" }, { code: "M10:E", module: "财务信息", action: "维护" }], fieldRestrictions: ["联系方式默认脱敏"] },
+  { id: "9", name: "供应商操作员", description: "维护本供应商报价和主体资料。", portal: "supplier", memberCount: 12, permissions: [], fieldRestrictions: ["仅返回所属供应商数据", "不返回成本、floor 和其他供应商报价"] },
+  { id: "10", name: "客户操作员", description: "查看本客户价目表、报价和合同。", portal: "customer", memberCount: 15, permissions: [], fieldRestrictions: ["仅返回所属客户数据", "不返回成本与内部审批信息"] },
 ];
 
 const roleById = (id: string) => roles.find((role) => role.id === id);
 const roleRef = (id: string) => {
   const role = roleById(id);
   return role
-    ? { id: role.id, code: role.name === "超级管理员" ? "PLATFORM_ADMIN" : role.name === "领导" ? "LEADER" : role.name === "员工" ? "STAFF" : role.name, name: role.name, dataScope: role.dataScope, portal: role.portal }
-    : { id, code: id, name: `角色 ${id}`, dataScope: "ALL", portal: "internal" as const };
+    ? { id: role.id, code: role.name === "超级管理员" ? "PLATFORM_ADMIN" : role.name === "领导" ? "LEADER" : role.name === "员工" ? "STAFF" : role.name, name: role.name, portal: role.portal }
+    : { id, code: id, name: `角色 ${id}`, portal: "internal" as const };
 };
 const orgNameOf = (id: string) => {
   let found = "";

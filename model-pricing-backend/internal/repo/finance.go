@@ -50,31 +50,6 @@ func (r *FinanceRepo) txOf(ctx context.Context) *gorm.DB {
 // 行级过滤 Scope（红线 7）
 // ============================================================
 
-// applyFinanceOwnerScope 把数据域过滤应用到「JOIN customer_profile cp 之后」的查询上。
-// 与 customer.applyCustomerOwnerScope 同形态，指向 owner_sales_operator_id（销售归属）。
-func applyFinanceOwnerScope(tx *gorm.DB, scope finance.OwnerScope) *gorm.DB {
-	switch scope.DataScope {
-	case "ALL":
-		return tx
-	case "DEPT", "DEPT_SUB":
-		tx = tx.Joins("JOIN internal_staff os_ ON os_.id = cp.owner_sales_operator_id")
-		if scope.DataScope == "DEPT" {
-			return tx.Where("os_.org_unit_id = ?", scope.MyOrgID)
-		}
-		// DEPT_SUB：负责人可见下属整棵子树。
-		if len(scope.ScopePaths) == 0 {
-			return tx.Where("os_.org_unit_id = ?", scope.MyOrgID)
-		}
-		patterns := make([]string, 0, len(scope.ScopePaths))
-		for _, p := range scope.ScopePaths {
-			patterns = append(patterns, p+"%")
-		}
-		return tx.Joins("JOIN org_unit ou_ ON ou_.id = os_.org_unit_id").
-			Where("ou_.path LIKE ANY(?)", patterns)
-	default: // SELF
-		return tx.Where("cp.owner_sales_operator_id = ?", scope.StaffID)
-	}
-}
 
 // accountSelect 是账户行扫描的固定列集（NULL 用 COALESCE 兜底）。
 const accountSelect = `cp.id, ls.legal_name, COALESCE(ls.uscc, '') AS uscc,
@@ -328,7 +303,6 @@ func derefString(s *string) string {
 func (r *FinanceRepo) accountBase(ctx context.Context, scope finance.OwnerScope, keyword, status string) *gorm.DB {
 	tx := r.txOf(ctx).Table("customer_profile cp").
 		Joins("JOIN legal_subject ls ON ls.id = cp.subject_id")
-	tx = applyFinanceOwnerScope(tx, scope)
 	if keyword != "" {
 		tx = tx.Where("(ls.legal_name ILIKE ? OR COALESCE(ls.uscc, '') ILIKE ?)", "%"+keyword+"%", "%"+keyword+"%")
 	}
@@ -375,7 +349,6 @@ func (r *FinanceRepo) GetAccountInScope(ctx context.Context, customerID int64, s
 	tx := r.txOf(ctx).Table("customer_profile cp").
 		Joins("JOIN legal_subject ls ON ls.id = cp.subject_id").
 		Where("cp.id = ?", customerID)
-	tx = applyFinanceOwnerScope(tx, scope)
 	err := tx.Select(accountSelect).Take(&row).Error
 	if err == nil {
 		d := row.toDomain()

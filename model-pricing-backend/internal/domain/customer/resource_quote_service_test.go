@@ -59,7 +59,7 @@ func TestGenerateResourceQuoteWritesResourceItems(t *testing.T) {
 	res, err := svc.GenerateResourceQuote(context.Background(), GenerateResourceQuoteInput{
 		CustomerID: 3,
 		Items:      []ResourceQuoteItemInput{{ResourceID: 16, PriceItemKey: "image_generation", UnitPrice: "0.04000000", Coefficient: "1"}},
-	}, OwnerScope{DataScope: "ALL", StaffID: 51}, 51, "req-1")
+	}, OwnerScope{StaffID: 51}, 51, "req-1")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -93,7 +93,7 @@ func TestGenerateResourceQuoteRejectsBelowFloor(t *testing.T) {
 	_, err := svc.GenerateResourceQuote(context.Background(), GenerateResourceQuoteInput{
 		CustomerID: 3,
 		Items:      []ResourceQuoteItemInput{{ResourceID: 16, PriceItemKey: "image_generation", UnitPrice: "0.03000000", Coefficient: "0.75"}},
-	}, OwnerScope{DataScope: "ALL", StaffID: 51}, 51, "req-2")
+	}, OwnerScope{StaffID: 51}, 51, "req-2")
 	if err == nil {
 		t.Fatal("低于 floor 的报价应当被拒")
 	}
@@ -120,7 +120,7 @@ func TestGenerateResourceQuoteRejectsDuplicateAndUnknown(t *testing.T) {
 			{ResourceID: 16, PriceItemKey: "image_generation", UnitPrice: "0.04"},
 			{ResourceID: 16, PriceItemKey: "image_generation", UnitPrice: "0.05"},
 		},
-	}, OwnerScope{DataScope: "ALL", StaffID: 51}, 51, "req-3")
+	}, OwnerScope{StaffID: 51}, 51, "req-3")
 	if !errors.Is(err, ErrResourceDuplicate) {
 		t.Fatalf("重复价项的错误 = %v, want ErrResourceDuplicate", err)
 	}
@@ -128,7 +128,7 @@ func TestGenerateResourceQuoteRejectsDuplicateAndUnknown(t *testing.T) {
 	_, err = svc.GenerateResourceQuote(context.Background(), GenerateResourceQuoteInput{
 		CustomerID: 3,
 		Items:      []ResourceQuoteItemInput{{ResourceID: 99, PriceItemKey: "text_input", UnitPrice: "0.04"}},
-	}, OwnerScope{DataScope: "ALL", StaffID: 51}, 51, "req-4")
+	}, OwnerScope{StaffID: 51}, 51, "req-4")
 	if !errors.Is(err, ErrResourceNotQuotable) {
 		t.Fatalf("未知资源的错误 = %v, want ErrResourceNotQuotable", err)
 	}
@@ -142,7 +142,7 @@ func TestGenerateResourceQuoteRequiresCoefficient(t *testing.T) {
 	_, err := svc.GenerateResourceQuote(context.Background(), GenerateResourceQuoteInput{
 		CustomerID: 3,
 		Items:      []ResourceQuoteItemInput{{ResourceID: 16, PriceItemKey: "image_generation", UnitPrice: "0.04000000"}},
-	}, OwnerScope{DataScope: "ALL", StaffID: 51}, 51, "req-coef-1")
+	}, OwnerScope{StaffID: 51}, 51, "req-coef-1")
 	if err == nil || !strings.Contains(err.Error(), "报价系数必填") {
 		t.Fatalf("缺系数应被拒，err=%v", err)
 	}
@@ -160,7 +160,7 @@ func TestGenerateResourceQuoteRejectsCoefficientMismatch(t *testing.T) {
 			ResourceID: 16, PriceItemKey: "image_generation",
 			UnitPrice: "0.04000000", Coefficient: "0.5",
 		}},
-	}, OwnerScope{DataScope: "ALL", StaffID: 51}, 51, "req-coef-2")
+	}, OwnerScope{StaffID: 51}, 51, "req-coef-2")
 	if err == nil || !strings.Contains(err.Error(), "不一致") {
 		t.Fatalf("系数与单价不一致应被拒，err=%v", err)
 	}
@@ -176,7 +176,7 @@ func TestGenerateResourceQuoteStoresCoefficient(t *testing.T) {
 			ResourceID: 16, PriceItemKey: "image_generation",
 			UnitPrice: "0.04000000", Coefficient: "1",
 		}},
-	}, OwnerScope{DataScope: "ALL", StaffID: 51}, 51, "req-coef-3"); err != nil {
+	}, OwnerScope{StaffID: 51}, 51, "req-coef-3"); err != nil {
 		t.Fatalf("err=%v", err)
 	}
 	if got := store.lastGenInput.Items[0].QuotationCoefficient; got != "1" {
@@ -196,7 +196,7 @@ func TestGenerateResourceQuoteRejectsRegionMismatch(t *testing.T) {
 			ResourceID: 16, PriceItemKey: "image_generation",
 			UnitPrice: "0.04000000", Coefficient: "1",
 		}},
-	}, OwnerScope{DataScope: "ALL", StaffID: 51}, 51, "req-region-1")
+	}, OwnerScope{StaffID: 51}, 51, "req-region-1")
 	if !errors.Is(err, ErrResourceRegionMismatch) {
 		t.Fatalf("跨区域报价应被拒，err=%v", err)
 	}
@@ -213,7 +213,7 @@ func TestGenerateResourceQuoteSameRegionPasses(t *testing.T) {
 			ResourceID: 16, PriceItemKey: "image_generation",
 			UnitPrice: "0.04000000", Coefficient: "1",
 		}},
-	}, OwnerScope{DataScope: "ALL", StaffID: 51}, 51, "req-region-2"); err != nil {
+	}, OwnerScope{StaffID: 51}, 51, "req-region-2"); err != nil {
 		t.Fatalf("同区域应放行，err=%v", err)
 	}
 }
@@ -222,7 +222,7 @@ func TestPreviewResourceQuoteNeverCreatesDraft(t *testing.T) {
 	store := resourceStoreFixture()
 	svc := NewService(store, nil).WithResourceQuoteStore(store)
 	input := GenerateResourceQuoteInput{CustomerID: 3, Items: []ResourceQuoteItemInput{{ResourceID: 16, PriceItemKey: "image_generation", UnitPrice: "0.03", Coefficient: "0.75"}}}
-	lines, err := svc.PreviewResourceQuote(context.Background(), input, OwnerScope{DataScope: "ALL"})
+	lines, err := svc.PreviewResourceQuote(context.Background(), input, OwnerScope{})
 	if err != nil || len(lines) != 1 || !lines[0].RequiresSpecialPrice || len(store.lastGenInput.Items) != 0 {
 		t.Fatalf("preview=%v err=%v stored=%v", lines, err, store.lastGenInput)
 	}
@@ -232,7 +232,7 @@ func TestCustomerQuoteCandidatesRequiresCustomerScopeAndRegion(t *testing.T) {
 	store := resourceStoreFixture()
 	svc := NewService(store, nil).WithResourceQuoteStore(store)
 	ctx := context.Background()
-	scope := OwnerScope{DataScope: "ALL"}
+	scope := OwnerScope{}
 	store.scopeInScope = false
 	if _, err := svc.CustomerQuoteCandidates(ctx, 3, scope, "", 1, 20); !errors.Is(err, ErrCustomerOutOfScope) {
 		t.Fatalf("scope: %v", err)

@@ -40,10 +40,10 @@ func TestStaffAdminCount_ActiveAndUnexpired(t *testing.T) {
 			Joins("JOIN role r ON r.id = g.role_id").
 			Joins("JOIN internal_staff s ON s.id = g.staff_id").
 			Where("r.code = ? AND s.status = ? AND (g.expires_at IS NULL OR g.expires_at > now())",
-				"PLATFORM_ADMIN", "ACTIVE").
+				"LEADER", "ACTIVE").
 			Count(new(int64))
 	})
-	for _, want := range []string{"role_grant", "internal_staff", "PLATFORM_ADMIN", "status", "expires_at"} {
+	for _, want := range []string{"role_grant", "internal_staff", "LEADER", "status", "expires_at"} {
 		if !strings.Contains(sql, want) {
 			t.Fatalf("缺 %q：%s", want, sql)
 		}

@@ -20,7 +20,7 @@ type AuditEntry struct {
 	// ⚠️ 已知歧义（F 阶段统一治理）：operator_id 在 internal_staff 与 subject_operator
 	// 两个命名空间会撞号（两边都有 id=1），当前靠 OperatorRole 区分命名空间。
 	OperatorID   int64
-	OperatorRole string // PROCUREMENT / PRICING_OP / SUPPLIER / CUSTOMER / SYSTEM ...
+	OperatorRole string // BUSINESS / OPS / SUPPLIER / CUSTOMER / SYSTEM ...
 	Action       string // QUOTE_SUBMIT / QUOTE_APPROVE / ...
 	TargetType   string // QUOTE_SHEET / PRICE_BOOK / ...
 	TargetID     int64
@@ -129,7 +129,10 @@ func (r *AuditRepo) Record(ctx context.Context, e AuditEntry) error {
 // isInternalRole 判断是否内部角色（变异 #1 锚点：改成外部角色 → 测试红）。
 func isInternalRole(role string) bool {
 	switch role {
-	case "STAFF", "PLATFORM_ADMIN", "MODEL_OPS", "PRICING_OP", "PROCUREMENT", "SALES", "FINANCE", "OPS_ADMIN", "RETRO_OP", "AUDIT_READONLY":
+	// 新六角色 + 历史 code 并存：历史审计行里记录的还是旧角色名，
+	// 只认新 code 会把老记录误判成"外部角色"（2026-12-11 收敛时保留兼容）。
+	case "LEADER", "SALES", "OPS", "FINANCE", "TECH", "BUSINESS",
+		"STAFF", "PLATFORM_ADMIN", "MODEL_OPS", "PRICING_OP", "PROCUREMENT", "OPS_ADMIN", "RETRO_OP", "AUDIT_READONLY":
 		return true
 	default:
 		return false

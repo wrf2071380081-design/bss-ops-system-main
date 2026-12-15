@@ -37,7 +37,6 @@ type RoleRow struct {
 	ID           int64
 	Code         string
 	Name         string // 角色显示名（领导 / 员工 / 模型运营…），仅用于前端展示
-	DataScope    DataScope
 	FieldMask    []string // field_mask 的 hide 列表展开后的 jsonb
 	IsFunctional bool
 }
@@ -82,8 +81,6 @@ type Snapshot struct {
 	SupplierRegion          string     `json:"supplier_region,omitempty"`
 	Roles                   []RoleSnap `json:"roles"`
 	Perms                   []string   `json:"perms"`
-	DataScope               DataScope  `json:"data_scope"`
-	ScopePaths              []string   `json:"scope_paths"`
 }
 
 // RoleSnap 是快照内的单个角色信息。
@@ -91,7 +88,6 @@ type RoleSnap struct {
 	Code         string    `json:"code"`
 	Name         string    `json:"name,omitempty"`
 	IsFunctional bool      `json:"is_functional"`
-	DataScope    DataScope `json:"data_scope"`
 	FieldMask    []string  `json:"field_mask,omitempty"`
 }
 

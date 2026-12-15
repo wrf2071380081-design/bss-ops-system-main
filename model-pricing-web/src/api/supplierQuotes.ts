@@ -20,8 +20,12 @@ export const supplierQuotesApi = {
   get: (id: string) => apiRequest<import("./quoteContract.types").QuoteDiffDTO>({ url: `${basePath}/${id}/diff`, method: "GET" }),
   // comment 选填；**本单存在毛利预演不满足的明细时后端强制要求非空**（否则 400），
   // 理由会写入 audit_log.reason 留痕。
-  approve: (id: string, comment?: string) => {
-    const payload = comment?.trim() ? { comment: comment.trim() } : {};
+  approve: (id: string, comment?: string, techAssigneeId?: number, businessAssigneeId?: number) => {
+    const payload: Record<string, unknown> = {};
+    if (comment?.trim()) payload.comment = comment.trim();
+    // 技术办理人必填；商务办理人只在主体还没有合同/授信（首次）时必填，其余留空。
+    if (techAssigneeId) payload.tech_assignee_id = techAssigneeId;
+    if (businessAssigneeId) payload.business_assignee_id = businessAssigneeId;
     return apiRequest<SupplierQuoteApproveResultDTO>({
       url: `${basePath}/${id}/approve`, method: "POST", data: payload,
       idempotency: { scope: `supplier-quote:approve:${id}`, payload },

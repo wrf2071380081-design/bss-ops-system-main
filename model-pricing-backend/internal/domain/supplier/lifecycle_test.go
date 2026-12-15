@@ -236,7 +236,7 @@ func TestConfirmRemove_InGracePeriod_409(t *testing.T) {
 	store := newFakeLifecycleStore()
 	store.confirmErr = ErrQuoteInGracePeriod
 	svc := NewLifecycleService(store, nil)
-	_, err := svc.ConfirmRemove(context.Background(), 10, ConfirmRemoveInput{Confirm: true, Reason: "测试"}, 4, "PROCUREMENT", "req-1")
+	_, err := svc.ConfirmRemove(context.Background(), 10, ConfirmRemoveInput{Confirm: true, Reason: "测试"}, 4, "BUSINESS", "req-1")
 	require.ErrorIs(t, err, ErrQuoteInGracePeriod)
 }
 
@@ -246,7 +246,7 @@ func TestConfirmRemove_Executes(t *testing.T) {
 	store := newFakeLifecycleStore()
 	store.confirmRes = &ConfirmRemoveResult{ID: 10, Status: "EXPIRED", RemoveConfirmed: true, ExecutedAt: time.Now()}
 	svc := NewLifecycleService(store, nil)
-	res, err := svc.ConfirmRemove(context.Background(), 10, ConfirmRemoveInput{Confirm: true, Reason: "备用承接"}, 4, "PROCUREMENT", "req-1")
+	res, err := svc.ConfirmRemove(context.Background(), 10, ConfirmRemoveInput{Confirm: true, Reason: "备用承接"}, 4, "BUSINESS", "req-1")
 	require.NoError(t, err)
 	require.Equal(t, "EXPIRED", res.Status)
 	require.True(t, res.RemoveConfirmed)
@@ -258,7 +258,7 @@ func TestConfirmRemove_UndoBeforeExecution(t *testing.T) {
 	store := newFakeLifecycleStore()
 	store.confirmRes = &ConfirmRemoveResult{ID: 10, Status: "EFFECTIVE", RemoveConfirmed: false, ExecutedAt: time.Now()}
 	svc := NewLifecycleService(store, nil)
-	res, err := svc.ConfirmRemove(context.Background(), 10, ConfirmRemoveInput{Confirm: false, Reason: "撤销"}, 4, "PROCUREMENT", "req-1")
+	res, err := svc.ConfirmRemove(context.Background(), 10, ConfirmRemoveInput{Confirm: false, Reason: "撤销"}, 4, "BUSINESS", "req-1")
 	require.NoError(t, err)
 	require.False(t, res.RemoveConfirmed)
 	require.Equal(t, "EFFECTIVE", res.Status)
@@ -289,7 +289,7 @@ func TestRetroEffective_RequiresPastTime(t *testing.T) {
 		ValidTo:       time.Now().UTC().Add(24 * time.Hour),
 		AuditReason:   "这是一段超过十个字的有效审计理由",
 	}
-	_, err := svc.RetroEffective(context.Background(), in, 4, "RETRO_OP", "req-1")
+	_, err := svc.RetroEffective(context.Background(), in, 4, "OPS", "req-1")
 	require.ErrorIs(t, err, ErrRetroTimeNotPast)
 }
 
@@ -303,7 +303,7 @@ func TestRetroEffective_AuditReasonRuneCount(t *testing.T) {
 		ValidTo:       time.Now().UTC().Add(24 * time.Hour),
 		AuditReason:   "九个字审计理由", // 7 个字
 	}
-	_, err := svc.RetroEffective(context.Background(), in, 4, "RETRO_OP", "req-1")
+	_, err := svc.RetroEffective(context.Background(), in, 4, "OPS", "req-1")
 	require.ErrorIs(t, err, ErrRetroReasonInvalid)
 }
 
@@ -332,7 +332,7 @@ func TestRetroEffective_OverLimitAlert(t *testing.T) {
 			{SKUID: 12, FxTier: strP("6.8"), Components: []SubmitQuoteComponent{{ComponentType: "input", UnitPrice: "2.0"}}},
 		},
 	}
-	res, err := svc.RetroEffective(context.Background(), in, 4, "RETRO_OP", "req-1")
+	res, err := svc.RetroEffective(context.Background(), in, 4, "OPS", "req-1")
 	require.NoError(t, err)
 	require.True(t, res.AlertCreated, "超过限额必须写告警")
 	require.True(t, store.limitAlert)

@@ -25,7 +25,6 @@ export interface RolePermissionDTO {
 /** 角色矩阵一行。后端契约（批次 5 定稿，原 PROVISIONAL 注释已作废）。
  * - description：**后端 role 表没有该列，恒返回空串**（不编造文案），前端需自行兜底展示。
  * - portal：role 表也没有 portal 列，由后端按 role.code 推导（SUPPLIER/CUSTOMER/其余→internal）。
- * - dataScope：role.data_scope 原值透传。
  * - permissions：按 pkg/perm 的 M1..M12 × V/E/A/C/P 语义顺序排序（不是字典序）；
  *   module / action 由 permission_point.name 按「·」拆分。
  * - fieldRestrictions：role.field_mask 的 hide 数组，元素是**字段名**（如 unit_cost），
@@ -37,7 +36,6 @@ export interface RoleSummaryDTO {
   description: string;
   portal: "internal" | "supplier" | "customer";
   memberCount: number;
-  dataScope: "SELF" | "DEPT" | "DEPT_SUB" | "ALL";
   permissions: RolePermissionDTO[];
   fieldRestrictions: string[];
 }
@@ -52,7 +50,6 @@ export interface StaffRoleRefDTO {
   id: string;
   code: string;
   name: string;
-  dataScope: string;
   portal: "internal" | "supplier" | "customer";
 }
 
@@ -117,7 +114,7 @@ export const orgPermissionsApi = {
   getOrganizations: () => apiRequest<OrganizationNodeDTO[]>({ url: `${basePath}/organizations`, method: "GET" }),
   getRoles: () => apiRequest<RoleSummaryDTO[]>({ url: `${basePath}/roles`, method: "GET" }),
 
-  // ---- 账号管理（M11:E + PLATFORM_ADMIN 双层鉴权）。
+  // ---- 账号管理（M11:E + LEADER 双层鉴权）。
 
   listStaff: (query: StaffQuery = {}) =>
     apiRequest<StaffPageDTO>({ url: staffPath, method: "GET", params: query }),
@@ -148,6 +145,15 @@ export const orgPermissionsApi = {
       data: { password },
       // 口令参与指纹：连续两次同值重置若指纹相同会被幂等重放，第二次实际不生效。
       idempotency: { scope: `staff.password:${id}`, payload: { password } },
+    }),
+
+  /** 改登录名（2026-12-11）：成功后该账号所有会话被吊销，需用新名重登。 */
+  changeStaffLoginID: (id: string, loginId: string) =>
+    apiRequest<{ login_id: string; sessions_revoked: boolean }>({
+      url: `${staffPath}/${id}/login-id`,
+      method: "POST",
+      data: { login_id: loginId },
+      idempotency: { scope: `staff.login_id:${id}`, payload: { login_id: loginId } },
     }),
 
   grantStaffRoles: (id: string, roleIds: number[]) =>

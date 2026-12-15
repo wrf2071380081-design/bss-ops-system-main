@@ -13,7 +13,9 @@ package repo
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"strings"
 	"time"
@@ -270,30 +272,16 @@ func (r *StaffRepo) FindRolesByID(ctx context.Context, ids []int64) ([]orgperm.R
 		Scan(&rows).Error; err != nil {
 		return nil, fmt.Errorf("find roles by id: %w", err)
 	}
-	// data_scope 单独取（role 表该列与上面的别名列混在一句里会让 GORM 扫描歧义）
-	scopes := make(map[int64]string, len(rows))
-	var scopeRows []struct {
-		ID   int64  `gorm:"column:id"`
-		Desc string `gorm:"column:data_scope"`
-	}
-	if err := r.txOf(ctx).Table("role").
-		Select("id, data_scope").Where("id IN ?", ids).Scan(&scopeRows).Error; err != nil {
-		return nil, fmt.Errorf("find role data_scope: %w", err)
-	}
-	for _, s := range scopeRows {
-		scopes[s.ID] = s.Desc
-	}
-
 	out := make([]orgperm.RoleRefRow, 0, len(rows))
 	for _, row := range rows {
 		out = append(out, orgperm.RoleRefRow{
-			ID: row.RoleID, Code: row.Code, Name: row.Name, DataScope: scopes[row.RoleID],
+			ID: row.RoleID, Code: row.Code, Name: row.Name,
 		})
 	}
 	return out, nil
 }
 
-// CountActivePlatformAdmins 未过期授权中持 PLATFORM_ADMIN 的在职员工数。
+// CountActivePlatformAdmins 未过期授权中持 LEADER 的在职员工数。
 func (r *StaffRepo) CountActivePlatformAdmins(ctx context.Context) (int64, error) {
 	var n int64
 	if err := r.txOf(ctx).
@@ -301,7 +289,7 @@ func (r *StaffRepo) CountActivePlatformAdmins(ctx context.Context) (int64, error
 		Joins("JOIN role r ON r.id = g.role_id").
 		Joins("JOIN internal_staff s ON s.id = g.staff_id").
 		Where("r.code = ? AND s.status = ? AND (g.expires_at IS NULL OR g.expires_at > now())",
-			orgperm.RolePlatformAdmin, orgperm.StaffStatusActive).
+			orgperm.RoleLeader, orgperm.StaffStatusActive).
 		Count(&n).Error; err != nil {
 		return 0, fmt.Errorf("count active platform admins: %w", err)
 	}
@@ -368,6 +356,12 @@ func (r *StaffRepo) CreateStaffTx(ctx context.Context, p orgperm.CreateStaffTxPa
 			}
 		}
 
+		// 审批能力标记由角色推导：建号时给了 LEADER / LEADER，就要能审批，
+		// 否则会出现"待办看得到、点通过被拒"（2026-12-11 统一口径）。
+		if err := syncApproverFlags(tx, staff.ID); err != nil {
+			return err
+		}
+
 		after := map[string]any{
 			"name":        p.Name,
 			"mobile":      p.Mobile,
@@ -387,7 +381,7 @@ func (r *StaffRepo) CreateStaffTx(ctx context.Context, p orgperm.CreateStaffTxPa
 	roles := make([]orgperm.StaffRoleRow, 0, len(p.Roles))
 	for _, role := range p.Roles {
 		roles = append(roles, orgperm.StaffRoleRow{
-			ID: role.ID, Code: role.Code, Name: role.Name, DataScope: role.DataScope,
+			ID: role.ID, Code: role.Code, Name: role.Name,
 		})
 	}
 	return &orgperm.StaffRow{
@@ -474,6 +468,9 @@ func (r *StaffRepo) GrantRolesTx(ctx context.Context, p orgperm.GrantRolesTxPara
 				return fmt.Errorf("insert role_grant role=%d: %w", role.ID, res.Error)
 			}
 		}
+		if err := syncApproverFlags(tx, p.StaffID); err != nil {
+			return err
+		}
 		after := map[string]any{"granted_roles": roleCodes(p.Roles)}
 		return insertStaffAudit(tx, p.Operator, "STAFF_ROLE_GRANT", "INTERNAL_STAFF", p.StaffID,
 			nil, after, now)
@@ -497,6 +494,10 @@ func (r *StaffRepo) RevokeRoleTx(ctx context.Context, p orgperm.RevokeRoleTxPara
 		}
 		if res.RowsAffected == 0 {
 			return orgperm.ErrRoleNotGranted
+		}
+		// 回收角色后重算：不再是 LEADER / LEADER 就不该继续持有审批能力。
+		if err := syncApproverFlags(tx, p.StaffID); err != nil {
+			return err
 		}
 		before := map[string]any{"revoked_role": p.RoleCode}
 		return insertStaffAudit(tx, p.Operator, "STAFF_ROLE_REVOKE", "INTERNAL_STAFF", p.StaffID,
@@ -553,4 +554,84 @@ func roleCodes(roles []orgperm.RoleRefRow) []string {
 		out = append(out, r.Code)
 	}
 	return out
+}
+
+// approveRoleCodes 是「审批责任岗位」：这两类角色的人天然要审批（2026-12-11 口径）。
+//
+// 与 workbench 收件箱的可见性判据必须一致（那里写的是 LEADER/LEADER），
+// 否则会出现"看得到待办但点通过被拒"或者反过来"有权限却看不到"。
+var approveRoleCodes = []string{"LEADER"}
+
+// syncApproverFlags 把 internal_staff 的两个审批能力标记**按角色重算**。
+//
+// 背景：000066 引入 can_approve_* 时只按当时的角色回填了一次，
+// 后来通过账号管理新建的领导没有这两个标记 → 待办里看不到审批（2026-12-11 反馈）。
+// 现在角色是唯一事实源：授/收角色、建号都调这里同步，两边不会再漂。
+func syncApproverFlags(tx *gorm.DB, staffID int64) error {
+	if tx == nil || staffID <= 0 {
+		return nil
+	}
+	// 同一段 EXISTS 用两次：两个标记目前完全同源，分开写是为了将来能各自演化。
+	const query = `
+UPDATE internal_staff st SET
+  can_approve_supplier = EXISTS (
+    SELECT 1 FROM role_grant g JOIN role r ON r.id = g.role_id
+     WHERE g.staff_id = st.id AND (g.expires_at IS NULL OR g.expires_at > now())
+       AND r.code IN ?),
+  can_approve_customer_quote = EXISTS (
+    SELECT 1 FROM role_grant g JOIN role r ON r.id = g.role_id
+     WHERE g.staff_id = st.id AND (g.expires_at IS NULL OR g.expires_at > now())
+       AND r.code IN ?),
+  updated_at = now()
+WHERE st.id = ?`
+	if err := tx.Exec(query, approveRoleCodes, approveRoleCodes, staffID).Error; err != nil {
+		return fmt.Errorf("sync approver flags: %w", err)
+	}
+	return nil
+}
+
+// ChangeLoginIDTx 单事务改登录名：校验唯一 → 改 account → 吊销会话 → 审计。
+//
+// 为什么必须吊销会话（2026-12-11）：登录态快照里带着旧 login_id，改完之后
+// 会话仍然"有效"，但凡是拿 login_id 做二次校验的地方都会 401 ——
+// 用户看到的是"明明登录着，点哪都掉线"。踢掉让他用新名重登最干净。
+func (r *StaffRepo) ChangeLoginIDTx(ctx context.Context, p orgperm.ChangeLoginIDTxParams) error {
+	now := time.Now().UTC()
+	return r.txOf(ctx).Transaction(func(tx *gorm.DB) error {
+		var accountID int64
+		var current string
+		err := tx.Raw(`SELECT id, login_id FROM account
+		                WHERE portal_type = ? AND owner_type = ? AND owner_id = ?
+		                FOR UPDATE`, orgperm.PortalInternalAccount, orgperm.OwnerTypeStaff, p.StaffID).
+			Row().Scan(&accountID, &current)
+		if err != nil {
+			if errors.Is(err, sql.ErrNoRows) || errors.Is(err, gorm.ErrRecordNotFound) {
+				return orgperm.ErrStaffNotFound
+			}
+			return fmt.Errorf("load internal account: %w", err)
+		}
+
+		var taken bool
+		if err := tx.Raw(`SELECT EXISTS (
+		    SELECT 1 FROM account
+		     WHERE portal_type = ? AND login_id = ? AND id <> ?)`,
+			orgperm.PortalInternalAccount, p.LoginID, accountID).Row().Scan(&taken); err != nil {
+			return fmt.Errorf("check login id: %w", err)
+		}
+		if taken {
+			return orgperm.ErrLoginIDTaken
+		}
+
+		if err := tx.Exec(`UPDATE account SET login_id = ?, updated_at = ? WHERE id = ?`,
+			p.LoginID, now, accountID).Error; err != nil {
+			return fmt.Errorf("update login id: %w", err)
+		}
+		// 吊销全部会话（所有门户类型：同一账号的会话都要重登）。
+		if err := tx.Exec(`DELETE FROM login_session WHERE account_id = ? OR (operator_type = ? AND operator_id = ?)`,
+			accountID, orgperm.OwnerTypeStaff, p.StaffID).Error; err != nil {
+			return fmt.Errorf("revoke sessions: %w", err)
+		}
+		return insertStaffAudit(tx, p.Operator, "LOGIN_ID_CHANGED", "ACCOUNT", p.StaffID,
+			map[string]any{"login_id": current}, map[string]any{"login_id": p.LoginID}, now)
+	})
 }

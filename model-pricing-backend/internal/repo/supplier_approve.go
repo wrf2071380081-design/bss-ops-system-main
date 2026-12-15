@@ -8,12 +8,14 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/shopspring/decimal"
 	"gorm.io/gorm"
 
 	"model_bss/internal/domain/supplier"
+	"model_bss/internal/domain/supply"
 )
 
 // ApproveRepo 是 supplier.ApproveStore 的 GORM 实现。
@@ -34,33 +36,6 @@ var _ supplier.ApproveStore = (*ApproveRepo)(nil)
 
 // ---- 数据域 Scope（设计 §3.2 图 D-3） ----
 
-// applyOwnerScope 把数据域过滤应用到「JOIN supplier_profile sp 之后」的查询上。
-// 调用方必须已 JOIN supplier_profile sp。ScopePaths 元素形如 "/1/3/"（含首尾斜杠），
-// 与 org_unit.path 格式一致，DEPT_SUB 用 u.path LIKE ANY(paths || '%')。
-func applyOwnerScope(tx *gorm.DB, scope supplier.OwnerScope) *gorm.DB {
-	switch scope.DataScope {
-	case "ALL":
-		return tx
-	case "DEPT", "DEPT_SUB":
-		tx = tx.Joins("JOIN internal_staff os_ ON os_.id = sp.owner_procurement_operator_id")
-		if scope.DataScope == "DEPT" {
-			return tx.Where("os_.org_unit_id = ?", scope.MyOrgID)
-		}
-		// DEPT_SUB：负责人可见下属整棵子树
-		if len(scope.ScopePaths) == 0 {
-			// 无下属节点的负责人：退化为仅本部门（与 Synthesize 语义一致）
-			return tx.Where("os_.org_unit_id = ?", scope.MyOrgID)
-		}
-		patterns := make([]string, 0, len(scope.ScopePaths))
-		for _, p := range scope.ScopePaths {
-			patterns = append(patterns, p+"%")
-		}
-		return tx.Joins("JOIN org_unit ou_ ON ou_.id = os_.org_unit_id").
-			Where("ou_.path LIKE ANY(?)", patterns)
-	default: // SELF
-		return tx.Where("sp.owner_procurement_operator_id = ?", scope.StaffID)
-	}
-}
 
 // ---- 行模型（复用 supplier_quote.go 的 quoteSheetRow / quoteItemRow / todoTaskRow） ----
 
@@ -124,7 +99,7 @@ func (r *ApproveRepo) ListPendingQuotes(ctx context.Context, scope supplier.Owne
 		if q.SupplierID != nil {
 			tx = tx.Where("qs.supplier_id = ?", *q.SupplierID)
 		}
-		return applyOwnerScope(tx, scope)
+		return tx
 	}
 
 	var total int64
@@ -187,7 +162,7 @@ func (r *ApproveRepo) CheckQuoteScope(ctx context.Context, quoteID int64, scope 
 	}
 
 	var m int64
-	if err := applyOwnerScope(base(), scope).Count(&m).Error; err != nil {
+	if err := base().Count(&m).Error; err != nil {
 		return true, false, fmt.Errorf("check quote scope filter: %w", err)
 	}
 	return true, m > 0, nil
@@ -203,11 +178,13 @@ func (r *ApproveRepo) ApproveQuote(ctx context.Context, p supplier.ApproveParams
 	res := tx.Table("quote_sheet").
 		Where("id = ? AND status = 'APPROVING'", p.QuoteID).
 		Updates(map[string]interface{}{
-			"status":      "APPROVED_PENDING",
-			"approved_by": p.OperatorID,
-			"approved_at": p.Now,
-			"updated_at":  p.Now,
-			"updated_by":  p.OperatorID,
+			"status":               "APPROVED_PENDING",
+			"approved_by":          p.OperatorID,
+			"approved_at":          p.Now,
+			"tech_assignee_id":     nullableStaffID(p.TechAssigneeID),
+			"business_assignee_id": nullableStaffID(p.BusinessAssigneeID),
+			"updated_at":           p.Now,
+			"updated_by":           p.OperatorID,
 		})
 	if res.Error != nil {
 		if isUniqueViolation(res.Error, "uk_quote_pending") {
@@ -677,4 +654,47 @@ func (r *ApproveRepo) GetSysConfigDecimal(ctx context.Context, key string) (deci
 		return decimal.Zero, fmt.Errorf("parse sys_config %s=%q: %w", key, val, err)
 	}
 	return d, nil
+}
+
+// nullableStaffID 0 → NULL（商务办理人首申报之外允许为空）。
+func nullableStaffID(id int64) any {
+	if id <= 0 {
+		return nil
+	}
+	return id
+}
+
+// EnsureActiveStaff 办理人合法性：必须是存在且 ACTIVE 的内部员工。
+func (r *ApproveRepo) EnsureActiveStaff(ctx context.Context, staffID int64) error {
+	if staffID <= 0 {
+		return supplier.ErrQuoteAssigneeInvalid
+	}
+	var active bool
+	if err := r.txOf(ctx).Raw(
+		`SELECT EXISTS(SELECT 1 FROM internal_staff WHERE id = ? AND status = 'ACTIVE')`, staffID).
+		Row().Scan(&active); err != nil {
+		return fmt.Errorf("check assignee: %w", err)
+	}
+	if !active {
+		return supplier.ErrQuoteAssigneeInvalid
+	}
+	return nil
+}
+
+// SupplierBusinessCovered 该报价所属主体是否已有合同/授信（含正在办理）。
+//
+// 直接复用 domain/supply.SubjectBusinessCoverageSQL —— 与「供应商模型申报审批」
+// 要求指定商务办理人的判据同源，避免两处口径打架（2026-12-09 已统一过一次）。
+func (r *ApproveRepo) SupplierBusinessCovered(ctx context.Context, quoteID int64) (bool, error) {
+	var supplierID int64
+	if err := r.txOf(ctx).Raw(`SELECT supplier_id FROM quote_sheet WHERE id = ?`, quoteID).
+		Row().Scan(&supplierID); err != nil {
+		return false, fmt.Errorf("load quote supplier: %w", err)
+	}
+	var coverage string
+	if err := r.txOf(ctx).Raw(supply.SubjectBusinessCoverageSQL, "SUPPLIER", supplierID, "SUPPLIER").
+		Row().Scan(&coverage); err != nil {
+		return false, fmt.Errorf("check business coverage: %w", err)
+	}
+	return strings.TrimSpace(coverage) != "", nil
 }

@@ -37,11 +37,11 @@ type fakeRefreshStore struct {
 	lastReason     string
 }
 
-func (f *fakeRefreshStore) CheckQuoteOwnerScope(_ context.Context, quoteID int64, _ OwnerScope) (bool, bool, error) {
+func (f *fakeRefreshStore) CheckQuoteWritable(_ context.Context, quoteID int64, _ OwnerScope) (bool, bool, error) {
 	f.scopeCalls++
 	f.scopeLastQuoteID = quoteID
 	if f.scopeOutOfScope {
-		return true, false, nil // 存在但不在数据域内
+		return true, false, nil // 存在但无权修改
 	}
 	return true, true, nil
 }

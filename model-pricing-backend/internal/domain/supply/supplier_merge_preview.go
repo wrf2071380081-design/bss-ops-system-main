@@ -119,7 +119,7 @@ func (r *SupplierMergePreviewReader) Preview(ctx context.Context, sourceID, targ
 		result.ReviewItems = appendMergeReview(result.ReviewItems, "REGION_MISMATCH", "主体区域不同", 1, 1)
 	}
 	if facts.Source.BuyerID != facts.Target.BuyerID {
-		result.ReviewItems = appendMergeReview(result.ReviewItems, "DIFFERENT_PROCUREMENT_OWNERS", "归属采购人不同", 1, 1)
+		result.ReviewItems = appendMergeReview(result.ReviewItems, "DIFFERENT_BUSINESS_OWNERS", "归属采购人不同", 1, 1)
 	}
 	if facts.Source.Established || facts.Target.Established {
 		result.ReviewItems = appendMergeReview(result.ReviewItems, "FIRST_ADMISSION_HISTORY", "存在首次接入历史", boolCount(facts.Source.Established), boolCount(facts.Target.Established))

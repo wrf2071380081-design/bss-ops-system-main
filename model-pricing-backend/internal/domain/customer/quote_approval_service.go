@@ -7,7 +7,7 @@
 //	                          --撤回-----> DRAFT
 //
 // 与「特价审批」（change_request[SPECIAL_PRICE]）区分：
-//   - 特价审批批的是「允许破线」，两步 PRICING_OP → FINANCE，走 approval_step；
+//   - 特价审批批的是「允许破线」，两步 OPS → FINANCE，走 approval_step；
 //   - 这里批的是「这张报价单这批模型可以对外」，一步、超管（M9:A）、逐模型。
 //
 // 为什么不用 approval_step：那套是「一步一个决定」，而这里要「一个模型一个决定 + 驳回原因」，
@@ -191,8 +191,10 @@ type ApprovalDecision struct {
 
 // QuoteApprovalStore 是审批所需的存储能力（实现见 repo/customer_quote_approval.go）。
 type QuoteApprovalStore interface {
-	// CheckQuoteOwnerScope 行级数据域校验（红线 7）：越域 → inScope=false。
+	// CheckQuoteOwnerScope 可见性校验：报价是否存在（看全开）。
 	CheckQuoteOwnerScope(ctx context.Context, quoteID int64, scope OwnerScope) (found, inScope bool, err error)
+	// CheckQuoteWritable 写权限校验（"改按责任"）：主体责任人 / 当前办理人 / 领导 / 运营。
+	CheckQuoteWritable(ctx context.Context, quoteID int64, scope OwnerScope) (found, allowed bool, err error)
 	SubmitQuoteApprovalTx(ctx context.Context, quoteID, previousApprovalID int64, modelIDs []int64, operatorID int64, requestID string) (*QuoteApproval, error)
 	DecideQuoteApprovalTx(ctx context.Context, approvalID int64, in DecideRecord, operatorID int64, requestID string) (*QuoteApproval, error)
 	WithdrawQuoteApprovalTx(ctx context.Context, approvalID int64, reason string, operatorID int64, requestID string) (*QuoteApproval, error)
@@ -249,14 +251,14 @@ func (s *QuoteApprovalService) Submit(ctx context.Context, in SubmitInput, scope
 	if in.QuoteID <= 0 {
 		return nil, ErrQuoteNotFound
 	}
-	found, inScope, err := s.store.CheckQuoteOwnerScope(ctx, in.QuoteID, scope)
+	found, allowed, err := s.store.CheckQuoteWritable(ctx, in.QuoteID, scope)
 	if err != nil {
-		return nil, fmt.Errorf("check quote scope: %w", err)
+		return nil, fmt.Errorf("check quote writable: %w", err)
 	}
 	if !found {
 		return nil, ErrQuoteNotFound
 	}
-	if !inScope {
+	if !allowed {
 		return nil, ErrCustomerOutOfScope
 	}
 	return s.store.SubmitQuoteApprovalTx(ctx, in.QuoteID, in.PreviousApprovalID, in.ModelIDs, operatorID, requestID)

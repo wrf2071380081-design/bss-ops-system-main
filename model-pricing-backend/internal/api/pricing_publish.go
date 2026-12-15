@@ -63,7 +63,7 @@ type rollbackBody struct {
 // Publish 发布价目表。
 //
 // @Summary 发布价目表（M7:E，双人审批，幂等必填 Idempotency-Key）
-// @Description 草稿 DRAFT → APPROVING（原地升格，version_no 不变）；创建 change_request（sku_id=NULL）+ 2 步审批（PRICING_OP → FINANCE）。floor_violation=true → 409；SCHEDULED/GRAY → 400。
+// @Description 草稿 DRAFT → APPROVING（原地升格，version_no 不变）；创建 change_request（sku_id=NULL）+ 2 步审批（OPS → FINANCE）。floor_violation=true → 409；SCHEDULED/GRAY → 400。
 // @Tags 定价与价目表
 // @Accept json
 // @Produce json

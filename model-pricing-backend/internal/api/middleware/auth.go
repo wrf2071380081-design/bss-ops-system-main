@@ -1,8 +1,9 @@
-// Package middleware（internal/api/middleware）提供鉴权三件套：AuthN / AuthZ / DataScope。
+// Package middleware（internal/api/middleware）提供鉴权两件套：AuthN / AuthZ。
+// DataScope 已于 2026-12-14 退役（role.data_scope 列已删）。
 //
 // 注册顺序（gin r.Use 顺序即执行顺序）必须为：
 //
-//	Recovery → RequestID → AccessLog → AuthN → AuthZ → DataScope → handler
+//	Recovery → RequestID → AccessLog → AuthN → AuthZ → handler
 //
 // AuthZ 依赖 AuthN 注入的会话快照，顺序颠倒会拿到 nil。
 //
@@ -36,7 +37,7 @@ type SessionStore = auth.SessionReader
 // SessionWithSnapshot 会话 + 权限包快照的读取结果，直接复用 domain/auth.SessionView。
 type SessionWithSnapshot = auth.SessionView
 
-// Operator 是经过鉴权后注入请求上下文的操作员信息（DataScope 中间件与 repo 层 GORM Scope 使用）。
+// Operator 是经过鉴权后注入请求上下文的操作员信息（角色集合用于写校验的「领导/运营」判定）。
 type Operator struct {
 	PortalType   string
 	OperatorType string // STAFF / SUPPLIER / CUSTOMER
@@ -44,8 +45,6 @@ type Operator struct {
 	AccountID    int64
 	StaffID      int64
 	MyOrgID      int64
-	DataScope    auth.DataScope
-	ScopePaths   []string
 	FieldMask    []string // 响应剔除并集（DTO 序列前 fieldmask.Apply 用）
 	Perms        []string
 	Roles        []string // 角色 code 列表（审批 required_role 匹配用）
@@ -92,8 +91,6 @@ func AuthN(reader auth.SessionReader) gin.HandlerFunc {
 			AccountID:    snap.AccountID,
 			StaffID:      snap.StaffID,
 			MyOrgID:      snap.MyOrgID,
-			DataScope:    snap.DataScope,
-			ScopePaths:   snap.ScopePaths,
 			FieldMask:    snap.FieldMask(),
 			Perms:        snap.Perms,
 			Roles:        roleCodesOf(snap),
@@ -136,16 +133,6 @@ func contains(list []string, target string) bool {
 	return false
 }
 
-// DataScope 把操作员上下文（data_scope / scope_paths / operator_type / operator_id）
-// 放进 gin.Context，供 repo 层 GORM Scope 统一取用。
-// 本阶段不实现具体业务表过滤；取值函数 OperatorFrom 是本阶段预留的统一出口。
-func DataScope() gin.HandlerFunc {
-	return func(c *gin.Context) {
-		// 公开路由（login 等）不经过 AuthN；DataScope 仅对已鉴权请求有意义，
-		// 未鉴权时不做拒绝，保持中间件可复用在公开组之后。
-		c.Next()
-	}
-}
 
 // OperatorFrom 从 gin.Context 取操作员信息；未鉴权时返回 nil。
 // repo 层 GORM Scope 的统一取值入口：op := middleware.OperatorFrom(c)

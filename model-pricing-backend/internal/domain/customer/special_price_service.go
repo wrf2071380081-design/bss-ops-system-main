@@ -1,7 +1,7 @@
 // Package customer 的 special_price_service.go：9b §3 特价审批申请。
 //
 // 业务：把 DRAFT 客户报价标记为「特价审批中」，创建 change_request[SPECIAL_PRICE]
-// + 2 步 approval_step（PRICING_OP → FINANCE），customer_quote.special_price_status := 'PENDING'。
+// + 2 步 approval_step（OPS → FINANCE），customer_quote.special_price_status := 'PENDING'。
 //
 // 关键裁决（与 stage9b 提示词对齐）：
 //   - 审批链固定 2 步，不按破线幅度分档（9b-① 登记为遗留）
@@ -91,10 +91,10 @@ func NewSpecialPriceService(store SpecialPriceStore) *SpecialPriceService {
 
 // SpecialPriceStore 是特价审批所需的最小仓储。
 type SpecialPriceStore interface {
-	// CheckQuoteOwnerScope 行级数据域校验（红线 7）：越域 → inScope=false。
+	// CheckQuoteWritable 写权限校验（红线 7）：非责任人不允许写 → allowed=false。
 	// service 必须在 LoadQuote 之后、RequestSpecialPriceTx 之前调用——特价是写操作，
 	// 漏校验会对他人报价发起审批单。
-	CheckQuoteOwnerScope(ctx context.Context, quoteID int64, scope OwnerScope) (found, inScope bool, err error)
+	CheckQuoteWritable(ctx context.Context, quoteID int64, scope OwnerScope) (found, allowed bool, err error)
 	// LoadQuote 读 customer_quote 主表（含 quote_type / status / special_price_status / customer_id）。
 	LoadQuote(ctx context.Context, quoteID int64) (*QuoteRow, error)
 	// LoadQuoteItems 读 customer_quote_item（skew_id, unit_price, floor_price）。
@@ -220,7 +220,7 @@ func (s *SpecialPriceService) Request(ctx context.Context, scope OwnerScope, in 
 		return nil, ErrQuoteNotFound
 	}
 	// 数据域校验：紧跟 LoadQuote，必须早于 RequestSpecialPriceTx。
-	if err := checkQuoteOwnerScope(ctx, s.store, scope, in.QuoteID, ErrQuoteNotFound); err != nil {
+	if err := checkQuoteWritable(ctx, s.store, scope, in.QuoteID, ErrQuoteNotFound); err != nil {
 		return nil, err
 	}
 	if quote.Status != QuoteStatusDraft {

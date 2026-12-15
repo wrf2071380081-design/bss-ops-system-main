@@ -183,12 +183,19 @@ SELECT DISTINCT
             ELSE COALESCE(a.decided_at, a.submitted_at) END AS occurred_at,
        NULL::bigint AS plan_id,
        -- 审批类：责任是**角色**，不是具体人（产品 §4.4）。落库的 st 只是当前有审批权的人。
-       'PLATFORM_ADMIN'::varchar(32) AS assignee_role
+       'LEADER'::varchar(32) AS assignee_role
   FROM customer_quote_approval a
   JOIN customer_quote q ON q.id = a.customer_quote_id
   JOIN customer_profile cp ON cp.id = q.customer_id
   LEFT JOIN legal_subject ls ON ls.id = cp.subject_id
-  JOIN internal_staff st ON st.status = 'ACTIVE' AND st.can_approve_customer_quote = true
+  -- 审批待办的责任人是「领导」这个岗位，不是某个人（2026-12-11）。
+  -- 判据 = 审批能力标记 OR 持有 LEADER/LEADER 角色：
+  --   只在账号管理里加了角色、没同步能力标记的新领导也要看得到待办；
+  --   标记仍保留（API 的审批权校验用它），两边不再各说各话。
+  JOIN internal_staff st ON st.status = 'ACTIVE' AND (st.can_approve_customer_quote = true OR EXISTS (
+           SELECT 1 FROM role_grant g JOIN role r ON r.id = g.role_id
+            WHERE g.staff_id = st.id AND (g.expires_at IS NULL OR g.expires_at > now())
+              AND r.code = 'LEADER'))
  WHERE (a.status = 'PENDING' AND st.id <> a.submitted_by)
     OR (a.status <> 'PENDING' AND a.decided_by = st.id)
 UNION ALL
@@ -203,16 +210,57 @@ SELECT st.id AS assignee_id,
        'MID'::varchar(8) AS priority,
        COALESCE(qs.submitted_at, qs.created_at) AS occurred_at,
        NULL::bigint AS plan_id,
-       'PLATFORM_ADMIN'::varchar(32) AS assignee_role
+       'LEADER'::varchar(32) AS assignee_role
 FROM quote_sheet qs
 JOIN supplier_profile sp ON sp.id = qs.supplier_id
 JOIN legal_subject ls ON ls.id = sp.subject_id
-JOIN internal_staff st ON st.status = 'ACTIVE' AND st.can_approve_supplier = true
+JOIN internal_staff st ON st.status = 'ACTIVE' AND (st.can_approve_supplier = true OR EXISTS (
+           SELECT 1 FROM role_grant g JOIN role r ON r.id = g.role_id
+            WHERE g.staff_id = st.id AND (g.expires_at IS NULL OR g.expires_at > now())
+              AND r.code = 'LEADER'))
 WHERE qs.status = 'APPROVING'
 UNION ALL
+-- 报价审批通过 → 技术办理人：供应与资源接入（补压测、接口配置）。
+-- 完成判据：该供应商没有「还没办完的 CONFIG 节点」；连接入流程都没有就等于没活干，直接进已办。
+SELECT qs.tech_assignee_id,'TODO'::varchar(8),
+       CASE WHEN EXISTS(SELECT 1 FROM onboarding_node n JOIN onboarding_flow f ON f.id=n.flow_id
+                         WHERE f.kind='SUPPLIER' AND f.owner_id=qs.supplier_id AND n.enabled
+                           AND n.node_key='CONFIG' AND n.status IN ('IN_PROGRESS','WAITING_PREDECESSOR'))
+            THEN 'TODO' ELSE 'DONE' END::varchar(16),
+       'QUOTE_TECH'::varchar(32), qs.id,'供应资源接入'::varchar(256),
+       ls.legal_name||' · V'||qs.version_no::text,
+       NULL::varchar(16),'MID'::varchar(8),COALESCE(qs.approved_at,qs.created_at),
+       NULL::bigint,'TECH'::varchar(32)
+  FROM quote_sheet qs
+  JOIN supplier_profile sp ON sp.id=qs.supplier_id
+  JOIN legal_subject ls ON ls.id=sp.subject_id
+ WHERE qs.tech_assignee_id IS NOT NULL AND qs.status IN ('APPROVED_PENDING','EFFECTIVE')
+UNION ALL
+-- 报价审批通过 → 商务办理人：上传合同与授信（只有首次申报、主体还没合同授信时才会被指派）。
+-- 完成判据与 domain/supply.SubjectBusinessCoverageSQL 同口径：已有资料或正在办理即算覆盖。
+SELECT qs.business_assignee_id,'TODO'::varchar(8),
+       CASE WHEN EXISTS(SELECT 1 FROM contract c WHERE c.subject_type='SUPPLIER' AND c.subject_id=qs.supplier_id
+                          AND c.status IN ('PROCESSING','ARCHIVED') AND coalesce(c.file_id,'')<>'')
+              OR EXISTS(SELECT 1 FROM credit_line l WHERE l.subject_type='SUPPLIER' AND l.subject_id=qs.supplier_id)
+              OR EXISTS(SELECT 1 FROM onboarding_node n JOIN onboarding_flow f ON f.id=n.flow_id
+                         WHERE f.kind='SUPPLIER' AND f.owner_id=qs.supplier_id AND n.enabled
+                           AND n.node_key='CONTRACT' AND n.status IN ('IN_PROGRESS','COMPLETED'))
+            THEN 'DONE' ELSE 'TODO' END::varchar(16),
+       'QUOTE_CONTRACT'::varchar(32), qs.id,'合同与授信办理'::varchar(256),
+       ls.legal_name||' · V'||qs.version_no::text,
+       NULL::varchar(16),'MID'::varchar(8),COALESCE(qs.approved_at,qs.created_at),
+       NULL::bigint,'BUSINESS'::varchar(32)
+  FROM quote_sheet qs
+  JOIN supplier_profile sp ON sp.id=qs.supplier_id
+  JOIN legal_subject ls ON ls.id=sp.subject_id
+ WHERE qs.business_assignee_id IS NOT NULL AND qs.status IN ('APPROVED_PENDING','EFFECTIVE')
+UNION ALL
 SELECT st.id,'TODO'::varchar(8),CASE WHEN s.status='PENDING_APPROVAL' THEN 'TODO' ELSE 'DONE' END::varchar(16),
- 'SUBMISSION_APPROVAL'::varchar(32),s.id,'供应商模型申报审批'::varchar(256),sp.name || ' · ' || s.submission_no,s.region,'MID'::varchar(8),coalesce(s.submitted_at,s.created_at),NULL::bigint,'PLATFORM_ADMIN'::varchar(32)
- FROM submission s JOIN supplier sp ON sp.id=s.supplier_id JOIN internal_staff st ON st.status='ACTIVE' AND st.can_approve_supplier
+ 'SUBMISSION_APPROVAL'::varchar(32),s.id,'供应商模型申报审批'::varchar(256),sp.name || ' · ' || s.submission_no,s.region,'MID'::varchar(8),coalesce(s.submitted_at,s.created_at),NULL::bigint,'LEADER'::varchar(32)
+ FROM submission s JOIN supplier sp ON sp.id=s.supplier_id JOIN internal_staff st ON st.status='ACTIVE' AND (st.can_approve_supplier = true OR EXISTS (
+           SELECT 1 FROM role_grant g JOIN role r ON r.id = g.role_id
+            WHERE g.staff_id = st.id AND (g.expires_at IS NULL OR g.expires_at > now())
+              AND r.code = 'LEADER'))
  LEFT JOIN LATERAL(SELECT operator_id FROM operation_log WHERE entity_type='submission' AND entity_id=s.id AND (action='REJECT' OR (action='APPROVE' AND "after"->>'contract'='supply.handling_approval')) ORDER BY id DESC LIMIT 1) decided ON TRUE
  WHERE (s.status='PENDING_APPROVAL'
         -- 2026-11-21：只有本次申报的**所有模型都通过连通性测试**才进领导待办。

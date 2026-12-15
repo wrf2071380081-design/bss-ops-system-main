@@ -7,8 +7,6 @@ import (
 	"time"
 
 	"github.com/stretchr/testify/require"
-
-	"model_bss/internal/domain/auth"
 )
 
 // ============================================================
@@ -191,7 +189,7 @@ func TestListAccounts_AvailableCreditDecimal(t *testing.T) {
 			PaymentType: "MONTHLY", BillingCycle: 30, UpdatedAt: fixedNow(),
 		}},
 	}}
-	scope := OwnerScope{DataScope: "SELF", StaffID: 9}
+	scope := OwnerScope{StaffID: 9}
 	res, err := newSvc(s).ListAccounts(context.Background(), scope, " 关键词 ", " WARNING ", 0, 0)
 	require.NoError(t, err)
 	require.EqualValues(t, 1, res.Total)
@@ -221,7 +219,7 @@ func TestGetAccount_NotFoundAndOutOfScope(t *testing.T) {
 	require.ErrorIs(t, err, ErrCustomerNotFound)
 
 	s2 := &fakeStore{accountFound: true, accountInScope: false}
-	_, err2 := newSvc(s2).GetAccount(context.Background(), 3, OwnerScope{DataScope: "SELF", StaffID: 9})
+	_, err2 := newSvc(s2).GetAccount(context.Background(), 3, OwnerScope{StaffID: 9})
 	require.ErrorIs(t, err2, ErrCustomerOutOfScope)
 }
 
@@ -242,7 +240,7 @@ func TestGetAccount_DetailFieldsAndTransactions(t *testing.T) {
 			{ID: 1, Source: "DEPOSIT", OccurredAt: depositAt, Direction: "PAY", Amount: "20000.00", Reason: "预付押金"},
 		},
 	}
-	detail, err := newSvc(s).GetAccount(context.Background(), 1, OwnerScope{DataScope: "ALL"})
+	detail, err := newSvc(s).GetAccount(context.Background(), 1, OwnerScope{})
 	require.NoError(t, err)
 	require.Equal(t, "示例科技有限公司", detail.BillingEntity)
 	require.Equal(t, "示例科技有限公司", detail.InvoiceTitle)
@@ -332,5 +330,3 @@ func TestListAccounts_StoreError(t *testing.T) {
 	require.Error(t, err)
 }
 
-// 确保 auth 包被引用（OwnerScope.DataScope 为 auth.DataScope）。
-var _ auth.DataScope = auth.ScopeSELF

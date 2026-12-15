@@ -17,7 +17,8 @@ func (r *SupplierRepo) profileQuery(ctx context.Context, scope supplier.OwnerSco
 	tx := r.txOf(ctx).Table("supplier_profile sp").
 		Joins("JOIN legal_subject ls ON ls.id = sp.subject_id").
 		Joins("JOIN internal_staff owner_staff ON owner_staff.id = sp.owner_procurement_operator_id")
-	return applyOwnerScope(tx, scope)
+	_ = scope
+	return tx
 }
 
 func (r *SupplierRepo) ListProfiles(ctx context.Context, scope supplier.OwnerScope, q supplier.ProfileQuery) (*supplier.ProfileListResult, error) {

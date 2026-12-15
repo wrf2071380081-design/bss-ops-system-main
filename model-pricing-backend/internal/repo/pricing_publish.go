@@ -205,8 +205,8 @@ func (r *PricingPublishRepo) Publish(ctx context.Context, in pricing.PublishTxIn
 			return fmt.Errorf("load change_request id: %w", err)
 		}
 
-		// 5. 2 步 approval_step（PRICING_OP → FINANCE，biz_type=change_type）。
-		for i, role := range []string{"PRICING_OP", "FINANCE"} {
+		// 5. 2 步 approval_step（OPS → FINANCE，biz_type=change_type）。
+		for i, role := range []string{"OPS", "FINANCE"} {
 			step := approvalStepRow{
 				BizType:      in.ChangeType,
 				BizID:        crID,

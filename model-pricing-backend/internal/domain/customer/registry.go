@@ -11,7 +11,6 @@ import (
 
 	"github.com/shopspring/decimal"
 
-	"model_bss/internal/domain/auth"
 )
 
 // 客户创建与基础档案（G4-B1）。
@@ -177,20 +176,10 @@ type CustomerProfile struct {
 	UpdatedAt            time.Time `json:"updated_at"`
 }
 
-// AllowsOwner 判断该数据域能否看到「归属为 ownerSalesOperatorID」的客户。
-//
-// 与客户列表 api.CustomerWorkspaceRuntime.ListCustomers 的过滤口径一一对应：
-// SELF / DEPT_SUB 只能看自己归属的客户，ALL（或未注入，例如系统内部调用）全量可见。
-// 放在领域层而不是各仓储里，是为了避免「列表一套判定、详情另一套」的漂移。
-func (s OwnerScope) AllowsOwner(ownerSalesOperatorID int64) bool {
-	switch s.DataScope {
-	case auth.ScopeSELF, auth.ScopeDEPTSUB:
-		return s.StaffID > 0 && s.StaffID == ownerSalesOperatorID
-	default:
-		return true
-	}
-}
-
+// 2026-12-11：「看全开、改按责任」。
+// 原 AllowsOwner 按 data_scope 判「能不能看」，与客户列表、客户工作台是三处独立实现，
+// 改一处漏两处——345b78f 就漏在这里。现在读侧统一不判（客户对所有内部角色可见），
+// 写侧统一用 OwnerScope.CanWriteOwner / CanWriteAny（见 write_scope.go）。
 // CustomerRegistryStore 是客户创建/档案的持久化端口。
 // GetCustomerProfile 返回 (profile, found, inScope, err)：
 // found=false → 404；found=true 但 inScope=false → 403（与列表的 owner 过滤口径一致）。
@@ -257,11 +246,15 @@ func (s *RegistryService) UpdateProfile(ctx context.Context, customerID int64, i
 	if s == nil || s.store == nil {
 		return nil, ErrCustomerCreateUnavailable
 	}
-	if _, found, inScope, err := s.store.GetCustomerProfile(ctx, customerID, scope); err != nil {
+	profile, found, _, err := s.store.GetCustomerProfile(ctx, customerID, scope)
+	if err != nil {
 		return nil, err
-	} else if !found {
+	}
+	if !found {
 		return nil, ErrCustomerProfileNotFound
-	} else if !inScope {
+	}
+	// 改资料是写操作：主体责任人 / 领导 / 运营。看是另一回事（已全开）。
+	if !scope.CanWriteOwner(profile.OwnerSalesOperatorID) {
 		return nil, ErrCustomerOutOfScope
 	}
 	record, err := normalizeProfileUpdate(customerID, in, operatorID, requestID)
@@ -364,7 +357,7 @@ func (s *RegistryService) Profile(ctx context.Context, customerID int64, scope O
 		return nil, ErrCustomerProfileNotFound
 	}
 	if !inScope {
-		// 与客户列表同一口径：SELF/DEPT_SUB 只能看自己归属的客户。
+		// 理论上不会触发：读侧已全开（见文件头 2026-12-11 说明）。
 		return nil, ErrCustomerOutOfScope
 	}
 	return profile, nil
