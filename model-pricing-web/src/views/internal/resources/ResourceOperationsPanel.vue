@@ -8,6 +8,7 @@ import { canAdmitResource, canBindFormalConfig, type FormalConfigOption } from "
 import { resourceRegionLabels } from "../../../api/resources.contract";
 import type { ResourceRow } from "../../../api/resources.types";
 import type { ResourceWorkflowActions } from "../../../api/resourceWorkflow.contract";
+import { copyText } from "../../../utils/clipboard";
 
 const props = defineProps<{ resource: ResourceRow; variant?: "card" | "plain" }>();
 const emit = defineEmits<{ updated: [] }>();
@@ -115,10 +116,11 @@ async function copyAccessKey() {
   accessKeyCopying.value = true;
   try {
     const key = await resourceOperationsApi.accessKey(props.resource.id);
-    await navigator.clipboard.writeText(key);
+    await copyText(key);
     ElMessage.success("API Key 已复制");
   } catch (value) {
-    ElMessage.warning(value instanceof ApiError ? value.message : "复制失败，请重试。");
+    // 后端拒绝（非技术办理人 / 无 Key）要走原始文案；其余属于浏览器侧失败，提示手动复制
+    ElMessage.warning(value instanceof ApiError ? value.message : "复制失败，请手动选择复制。");
   } finally {
     accessKeyCopying.value = false;
   }
@@ -158,8 +160,8 @@ watch(boundConfig, (config) => {
 
 async function copyField(value: string, label: string) {
   if (!value) { ElMessage.info(`${label}尚未填写`); return; }
-  try { await navigator.clipboard.writeText(value); ElMessage.success(`${label}已复制`); }
-  catch { ElMessage.warning("浏览器未授权剪贴板，请手动选择复制"); }
+  try { await copyText(value); ElMessage.success(`${label}已复制`); }
+  catch { ElMessage.warning("复制失败，请手动选择复制"); }
 }
 function copyKeyHint() { ElMessage.info("API Key 不回显；需要更换请在下方「正式配置」里修改。"); }
 

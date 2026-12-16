@@ -136,11 +136,15 @@ Agent 网关          管杠杆：智能体调用
 ### 成本与定价
 
 ```
-完全成本 unit_cost = unit_price × (1+loss_rate) × (1+channel_rate)
+成本基线 unit_cost = unit_price × (1+loss_rate) × (1+channel_rate)
 底价     floor     = unit_cost / (1 - min_gross_margin)
 四因子   价格 .55 / 稳定 .25 / 配额 .12 / 兼容 .08
 主供应商 Total 最高者；平手按成本升序 → id 升序
 ```
+
+**注意口径边界**：上面是**成本域（M5）**的算法。
+**报价明细（M9）不用它**——报价里的「采购价」= 官方基准价 × 采购系数（`resource.coefficient`），
+两者是两套东西，不要混用。
 
 ### 角色（2026-12-11 收敛后只有 6 个）
 
