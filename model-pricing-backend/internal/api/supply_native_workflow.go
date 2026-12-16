@@ -48,7 +48,7 @@ func (n *nativeWorkflowActions) GetResourceWorkflow(ctx context.Context, actor, 
 	if err != nil && !errors.Is(err, supply.ErrForbidden) && !errors.Is(err, supply.ErrRevisionConflict) {
 		return nil, err
 	}
-	rows, err := tx.QueryContext(ctx, `SELECT sr.id::text,l."after"->>'source_revision' FROM public.submission_row sr JOIN public.submission s ON s.id=sr.submission_id JOIN public.operation_log l ON l.entity_type='submission' AND l.entity_id=s.id AND l.action='APPROVE' AND l."after"->>'contract'='supply.handling_approval' WHERE sr.resource_id=$1 AND s.kind='PRICE_CHANGE' AND s.status='PROCESSING' AND sr.row_status NOT IN ('ADMITTED','COMPLETED') ORDER BY sr.id`, id)
+	rows, err := tx.QueryContext(ctx, `SELECT sr.id::text,l."after"->>'source_revision' FROM public.submission_row_with_config sr JOIN public.submission s ON s.id=sr.submission_id JOIN public.operation_log l ON l.entity_type='submission' AND l.entity_id=s.id AND l.action='APPROVE' AND l."after"->>'contract'='supply.handling_approval' WHERE sr.resource_id=$1 AND s.kind='PRICE_CHANGE' AND s.status='PROCESSING' AND sr.row_status NOT IN ('ADMITTED','COMPLETED') ORDER BY sr.id`, id)
 	if err != nil {
 		return nil, err
 	}

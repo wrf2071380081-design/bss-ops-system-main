@@ -265,7 +265,7 @@ SELECT st.id,'TODO'::varchar(8),CASE WHEN s.status='PENDING_APPROVAL' THEN 'TODO
  WHERE (s.status='PENDING_APPROVAL'
         -- 2026-11-21：只有本次申报的**所有模型都通过连通性测试**才进领导待办。
         -- 提交即自动发测试，没跑完/没通过的单子不进待办，避免领导点进去看到未完成数据。
-        AND NOT EXISTS (SELECT 1 FROM submission_row r
+        AND NOT EXISTS (SELECT 1 FROM submission_row_with_config r
                         WHERE r.submission_id = s.id AND COALESCE(r.connectivity_status,'') <> 'PASS'))
     OR (decided.operator_id=st.id AND s.status IN('REJECTED','PROCESSING','COMPLETED'))
 UNION ALL

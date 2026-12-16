@@ -162,7 +162,7 @@ func TestSubmissionAppliedKinds(t *testing.T) {
 		f.submissions = append(f.submissions, submissionID)
 		var storedResource sql.NullInt64
 		var storedCoefficient string
-		if err := db.QueryRowContext(ctx, `SELECT resource_id, coefficient::text FROM public.submission_row WHERE submission_id=$1`, submissionID).
+		if err := db.QueryRowContext(ctx, `SELECT resource_id, coefficient::text FROM public.submission_row_with_config WHERE submission_id=$1`, submissionID).
 			Scan(&storedResource, &storedCoefficient); err != nil {
 			t.Fatalf("load row: %v", err)
 		}
@@ -204,7 +204,7 @@ func TestSubmissionAppliedKinds(t *testing.T) {
 			t.Fatalf("insert node: %v", err)
 		}
 		var rowID int64
-		if err := tx.QueryRowContext(ctx, `SELECT id FROM public.submission_row WHERE submission_id=$1`, submissionID).Scan(&rowID); err != nil {
+		if err := tx.QueryRowContext(ctx, `SELECT id FROM public.submission_row_with_config WHERE submission_id=$1`, submissionID).Scan(&rowID); err != nil {
 			t.Fatalf("load row id: %v", err)
 		}
 		envelope := fmt.Sprintf(`{"contract":"supply.handling_approval","submission_id":"%d","source_revision":"2","supplier_id":"%d","region":"CN","kind":"OFFLINE","flow_id":"%d","node_id":"%d","assignee_id":"%d","rows":[{"id":"%d","model_id":"%d","model":"qa-applied","coefficient":"0.5000","fingerprint":"","resource_id":"%d","expected_resource_revision":"3"}]}`,

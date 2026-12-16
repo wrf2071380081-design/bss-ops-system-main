@@ -26,11 +26,6 @@ func newSupplierSubmissionService(db *gorm.DB, cfg *config.Config, starter api.T
 	if err != nil {
 		return nil, err
 	}
-	// 000052：申报发单/门槛/失效判定都按「行所属配置组」取凭据。
-	groups, err := supplypg.NewTestConfigGroupStore(raw, "public")
-	if err != nil {
-		return nil, err
-	}
 	// UAT-001 兜底通道：test_platform.simulate（默认关闭，Demo 用）。
 	// 开启后，供应商门户在平台未接入时产出一条 source=SIMULATED 的 PASS 证据，
 	// 写同一张 test_report、过同一套提交门禁；内部直连/运营测试仍走真实平台（规则 11）。
@@ -41,7 +36,7 @@ func newSupplierSubmissionService(db *gorm.DB, cfg *config.Config, starter api.T
 			return nil, err
 		}
 	}
-	return api.NewSupplierSubmissionService(store, groups, starter, manual, simulate, time.Now), nil
+	return api.NewSupplierSubmissionService(store, starter, manual, simulate, time.Now), nil
 }
 
 // newSupplierModelService 装配供应商门户「模型管理」列表（2026-10-28）。
@@ -81,27 +76,6 @@ func newSupplierCredentialService(db *gorm.DB) (*api.SupplierCredentialService, 
 		return nil, err
 	}
 	return api.NewSupplierCredentialService(store), nil
-}
-
-// newSupplierTestConfigGroupService 装配供应商准入测试配置组（000052）。
-//
-// 独立成函数：装配失败只让 /supplier/test-config-groups 不注册（同一条纪律：
-// 没接仓储就不暴露能力），不影响申报与其它门户能力。
-func newSupplierTestConfigGroupService(db *gorm.DB, catalog api.ProtocolCatalogPort) (*api.SupplierTestConfigGroupService, error) {
-	if db == nil {
-		return nil, nil
-	}
-	raw, err := db.DB()
-	if err != nil {
-		return nil, err
-	}
-	store, err := supplypg.NewTestConfigGroupStore(raw, "public")
-	if err != nil {
-		return nil, err
-	}
-	// catalog 用于校验协议 id 是否在平台目录内（000087）。
-	// 为 nil 时服务层退回内置 12 项：配置组仍可读写，只是跟不上平台新增协议。
-	return api.NewSupplierTestConfigGroupService(store, catalog), nil
 }
 
 // newSupplierPlatformService 装配「供应商生产平台服务商」关联（000069）。

@@ -56,7 +56,7 @@ func RecordNativeApproval(ctx context.Context, tx *sql.Tx, state *ResourceStateS
 	// （历史数据、或将来新增的写入方），"没做决定"就会变成"自动通过"，
 	// 与文档「逐资源决定、部分通过只生成获批事项」正好相反。
 	// 现在 approve 会对**每一行**写 APPROVED/REJECTED，所以这里用等值不会漏行。
-	rows, err := tx.QueryContext(ctx, `SELECT id::text,standard_model_id::text,supplier_model_name,coefficient::text,coalesce(test_fingerprint,''),coalesce(resource_id::text,'') FROM `+state.table("submission_row")+` WHERE submission_id=$1 AND decision = 'APPROVED' ORDER BY id FOR UPDATE`, submissionID)
+	rows, err := tx.QueryContext(ctx, `SELECT id::text,standard_model_id::text,supplier_model_name,coefficient::text,coalesce(test_fingerprint,''),coalesce(resource_id::text,'') FROM `+state.table("submission_row_with_config")+` WHERE submission_id=$1 AND decision = 'APPROVED' ORDER BY id FOR UPDATE`, submissionID)
 	if err != nil {
 		return err
 	}
@@ -176,7 +176,7 @@ func RecordNativeApproval(ctx context.Context, tx *sql.Tx, state *ResourceStateS
 				r.ExpectedRevision = 1
 			}
 		}
-		if _, err := tx.ExecContext(ctx, `UPDATE `+state.table("submission_row")+` SET resource_id=$2 WHERE id=$1`, r.ID, r.ResourceID); err != nil {
+		if _, err := tx.ExecContext(ctx, `UPDATE `+state.table("submission_row_with_config")+` SET resource_id=$2 WHERE id=$1`, r.ID, r.ResourceID); err != nil {
 			return err
 		}
 	}
@@ -197,7 +197,7 @@ func (n *NativeHandling) approval(ctx context.Context, tx *sql.Tx, rowID string)
 	var r NativeApprovedRow
 	var raw []byte
 	var decision uint64
-	err := tx.QueryRowContext(ctx, `SELECT l.id,l."after" FROM `+n.State.table("operation_log")+` l JOIN `+n.State.table("submission_row")+` sr ON sr.submission_id=l.entity_id WHERE sr.id=$1 AND l.entity_type='submission' AND l.action='APPROVE' AND l."after"->>'contract'='supply.handling_approval' ORDER BY l.id DESC LIMIT 1`, rowID).Scan(&decision, &raw)
+	err := tx.QueryRowContext(ctx, `SELECT l.id,l."after" FROM `+n.State.table("operation_log")+` l JOIN `+n.State.table("submission_row_with_config")+` sr ON sr.submission_id=l.entity_id WHERE sr.id=$1 AND l.entity_type='submission' AND l.action='APPROVE' AND l."after"->>'contract'='supply.handling_approval' ORDER BY l.id DESC LIMIT 1`, rowID).Scan(&decision, &raw)
 	if errors.Is(err, sql.ErrNoRows) {
 		return a, r, 0, supply.ErrForbidden
 	}
@@ -236,7 +236,7 @@ func (n *NativeHandling) lockAssignment(ctx context.Context, tx *sql.Tx, a Nativ
 	var actor, model, name, amount, fp, resource, status string
 	var revision uint64
 	err := tx.QueryRowContext(ctx, `SELECT nd.assignee_id::text,sr.standard_model_id::text,sr.supplier_model_name,sr.coefficient::text,coalesce(sr.test_fingerprint,''),coalesce(sr.resource_id::text,''),sr.row_status,s.revision
- FROM `+n.State.table("submission_row")+` sr JOIN `+n.State.table("submission")+` s ON s.id=sr.submission_id JOIN `+n.State.table("onboarding_flow")+` f ON f.id=$3 JOIN `+n.State.table("onboarding_node")+` nd ON nd.id=$4 AND nd.flow_id=f.id
+ FROM `+n.State.table("submission_row_with_config")+` sr JOIN `+n.State.table("submission")+` s ON s.id=sr.submission_id JOIN `+n.State.table("onboarding_flow")+` f ON f.id=$3 JOIN `+n.State.table("onboarding_node")+` nd ON nd.id=$4 AND nd.flow_id=f.id
  WHERE sr.id=$1 AND s.id=$2 AND s.supplier_id=$5 AND s.region=$6 AND s.status='PROCESSING' AND f.kind='SUPPLIER' AND f.owner_id=s.supplier_id AND f.status='PROCESSING' AND f.current_node='CONFIG' AND nd.node_key='CONFIG' AND nd.status='IN_PROGRESS' AND nd.enabled FOR UPDATE OF sr,s,f,nd`, row.ID, a.SubmissionID, a.FlowID, a.NodeID, a.SupplierID, a.Region).Scan(&actor, &model, &name, &amount, &fp, &resource, &status, &revision)
 	if errors.Is(err, sql.ErrNoRows) {
 		return "", supply.ErrForbidden
@@ -288,18 +288,18 @@ func (n *NativeHandling) complete(ctx context.Context, tx *sql.Tx, rowID, actor,
 	if assigned != actor {
 		return supply.ErrForbidden
 	}
-	if _, err := tx.ExecContext(ctx, `UPDATE `+n.State.table("submission_row")+` SET row_status=$2 WHERE id=$1`, rowID, status); err != nil {
+	if _, err := tx.ExecContext(ctx, `UPDATE `+n.State.table("submission_row_with_config")+` SET row_status=$2 WHERE id=$1`, rowID, status); err != nil {
 		return err
 	}
 	var remaining int
-	if err := tx.QueryRowContext(ctx, `SELECT count(*) FROM `+n.State.table("submission_row")+` WHERE submission_id=$1 AND row_status NOT IN ('ADMITTED','COMPLETED','CANCELED')`, a.SubmissionID).Scan(&remaining); err != nil {
+	if err := tx.QueryRowContext(ctx, `SELECT count(*) FROM `+n.State.table("submission_row_with_config")+` WHERE submission_id=$1 AND row_status NOT IN ('ADMITTED','COMPLETED','CANCELED')`, a.SubmissionID).Scan(&remaining); err != nil {
 		return err
 	}
 	if remaining > 0 {
 		return nil
 	}
 	var admitted int
-	if err := tx.QueryRowContext(ctx, `SELECT count(*) FROM `+n.State.table("submission_row")+` WHERE submission_id=$1 AND row_status IN ('ADMITTED','COMPLETED')`, a.SubmissionID).Scan(&admitted); err != nil {
+	if err := tx.QueryRowContext(ctx, `SELECT count(*) FROM `+n.State.table("submission_row_with_config")+` WHERE submission_id=$1 AND row_status IN ('ADMITTED','COMPLETED')`, a.SubmissionID).Scan(&admitted); err != nil {
 		return err
 	}
 	if admitted == 0 {

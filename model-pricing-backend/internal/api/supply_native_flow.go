@@ -163,7 +163,7 @@ func (r *SupplyChainRuntime) nativeFlowView(ctx context.Context, id, actor strin
 	// baseline（连通）与 stress（压力）的实测值——两类报告是两个 test_job，不能只取一行。
 	//
 	// 价格变更单另有两处口径差异（见下方 resourceJoin）：
-	//  - 这类单子不发测试，submission_row.resource_id 一直是空的，但它对应的
+	//  - 这类单子不发测试，submission_row_with_config.resource_id 一直是空的，但它对应的
 	//    「同一个模型」早就有资源、有实测数据。审批人要看的正是那份既有数据，
 	//    所以按 (主体, 标准模型, 区域) 回落到既有资源，而不是显示「未测试 / 未接入」；
 	//  - 同时把该资源当前生效的 coefficient 取出来，和本次申报值并排展示。
@@ -194,7 +194,7 @@ func (r *SupplyChainRuntime) nativeFlowView(ctx context.Context, id, actor strin
 		 coalesce(tr.cache_hit_ratio::text,''),coalesce(tr.cache_available,false),
 		 tr.connection_passed,tr.stress_passed,
 		 coalesce(tr.tested_at::text,''),coalesce(tr.report_count,0), sr.test_report_id::text, sr.test_job_id::text, sr.stress_job_id::text, sr.connectivity_status
-FROM public.submission_row sr
+FROM public.submission_row_with_config sr
 JOIN public.standard_model m ON m.id=sr.standard_model_id
 ` + resourceJoin + `
 LEFT JOIN LATERAL (

@@ -97,8 +97,8 @@ WHERE NOT EXISTS (SELECT 1 FROM public.assignment_log WHERE entity_type='supplie
 VALUES($1,'MODEL_NEW',$2,'PROCESSING',$3,'seedchain 演示链路') RETURNING id`, *supplierID, *region, actorID).Scan(&submissionID); err != nil {
 		log.Fatalf("submission: %v", err)
 	}
-	if err := tx.QueryRowContext(ctx, `INSERT INTO public.submission_row(submission_id,standard_model_id,supplier_model_name,coefficient,row_status)
-VALUES($1,$2,$3,$4,'PENDING') RETURNING id`, submissionID, *modelID, *supplierModel, *coefficient).Scan(&rowID); err != nil {
+	if err := tx.QueryRowContext(ctx, `INSERT INTO public.submission_row_with_config(submission_id,standard_model_id,supplier_model_name,coefficient,row_status,supplier_id,client_row_id,name,region)
+VALUES($1,$2,$3::text,$4,'PENDING',$5,gen_random_uuid(),left($3,64),$6) RETURNING id`, submissionID, *modelID, *supplierModel, *coefficient, *supplierID, *region).Scan(&rowID); err != nil {
 		log.Fatalf("submission row: %v", err)
 	}
 	if err := tx.QueryRowContext(ctx, `INSERT INTO public.onboarding_flow(kind,owner_id,status,current_node)
@@ -134,7 +134,7 @@ VALUES($1,'CONFIG','IN_PROGRESS',$2) RETURNING id`, flowID, actorID).Scan(&nodeI
 		LockSource: func(ctx context.Context, tx *sql.Tx, row string, version uint64) (*supply.ResourceCreationContext, error) {
 			var mid, vendor, coefficient string
 			if err := tx.QueryRowContext(ctx, `SELECT standard_model_id::text,supplier_model_name,coefficient::text
-FROM public.submission_row WHERE id=$1 FOR UPDATE`, row).Scan(&mid, &vendor, &coefficient); err != nil {
+FROM public.submission_row_with_config WHERE id=$1 FOR UPDATE`, row).Scan(&mid, &vendor, &coefficient); err != nil {
 				return nil, err
 			}
 			return &supply.ResourceCreationContext{Proof: &supply.SubmissionResourceProof{
@@ -145,7 +145,7 @@ FROM public.submission_row WHERE id=$1 FOR UPDATE`, row).Scan(&mid, &vendor, &co
 			}}, nil
 		},
 		AttachRow: func(ctx context.Context, tx *sql.Tx, e supply.ResourceCreationEffect) error {
-			res, err := tx.ExecContext(ctx, `UPDATE public.submission_row SET resource_id=$1 WHERE id=$2`, e.Resource.ID, e.RowID)
+			res, err := tx.ExecContext(ctx, `UPDATE public.submission_row_with_config SET resource_id=$1 WHERE id=$2`, e.Resource.ID, e.RowID)
 			if err != nil {
 				return err
 			}
@@ -254,7 +254,7 @@ WHERE n.id=$1 AND f.id=$2 FOR UPDATE OF n,f`, nodeIDStr, flowIDStr).Scan(&assign
 		Proof:  proof,
 		Report: readRef,
 		CompleteRow: func(ctx context.Context, tx *sql.Tx, e supply.ResourceAdmissionEffect) error {
-			res, err := tx.ExecContext(ctx, `UPDATE public.submission_row SET row_status='ADMITTED' WHERE id=$1 AND resource_id=$2 AND row_status='PENDING'`, e.After.OriginRowID, e.After.ID)
+			res, err := tx.ExecContext(ctx, `UPDATE public.submission_row_with_config SET row_status='ADMITTED' WHERE id=$1 AND resource_id=$2 AND row_status='PENDING'`, e.After.OriginRowID, e.After.ID)
 			if err != nil {
 				return err
 			}

@@ -38,7 +38,7 @@ func (n *NativeHandling) pair(ctx context.Context, tx *sql.Tx, r *supply.Resourc
 	p = NativePair{Contract: "supply.native_report_pair", ResourceID: r.ID, SourceRevision: r.OriginRowVersion, TargetVersion: r.TargetVersion, Fingerprint: row.Fingerprint}
 	var currentFP, baselineFP, stressFP, bstatus, sstatus string
 	err = tx.QueryRowContext(ctx, `SELECT coalesce(sr.test_fingerprint,''),b.id::text,bp.id::text,st.id::text,sp.id::text,coalesce(b.target_fingerprint,''),coalesce(st.target_fingerprint,''),b.status,st.status
- FROM `+n.State.table("submission_row")+` sr
+ FROM `+n.State.table("submission_row_with_config")+` sr
  JOIN `+n.State.table("test_job")+` b ON b.id=sr.test_job_id AND b.resource_id=$2 AND b.category IN ('baseline','comprehensive','protocolprobe')
  JOIN `+n.State.table("test_job")+` st ON st.id=sr.stress_job_id AND st.resource_id=$2 AND st.category='stress'
  JOIN LATERAL (SELECT id FROM `+n.State.table("test_report")+` WHERE test_job_id=b.id AND resource_id=$2 ORDER BY id DESC LIMIT 1) bp ON TRUE

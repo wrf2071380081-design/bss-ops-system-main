@@ -12,7 +12,7 @@ import (
 
 // AccessConfigReader 读取「供应商申报配置」（只读）。
 //
-// 来源固定一条链路：resource → 最新 submission_row.test_config_group_id → 配置组。
+// 来源固定一条链路：resource → 最近的模型新增申报行。
 // 不做多来源兜底：旧数据缺字段就显示「未记录」，避免把两套口径混在一起。
 type AccessConfigReader struct {
 	db     *sql.DB
@@ -37,23 +37,22 @@ func (r *AccessConfigReader) Supplier(ctx context.Context, actorID, resourceID s
 		return nil, supply.ErrForbidden
 	}
 	const query = `
-SELECT COALESCE(res.supplier_model_name, ''), COALESCE(g.base_url, ''),
-       (g.api_key_enc IS NOT NULL AND BTRIM(g.api_key_enc) <> ''),
-       COALESCE(g.protocols, '[]'::jsonb)
+SELECT COALESCE(res.supplier_model_name, ''), COALESCE(sr.test_base_url, ''),
+       (sr.test_api_key_enc IS NOT NULL AND BTRIM(sr.test_api_key_enc) <> ''),
+       COALESCE(sr.protocols, '[]'::jsonb)
 FROM %s res
 LEFT JOIN LATERAL (
-  SELECT sr.test_config_group_id
-  FROM %s sr
+  SELECT sr.test_base_url,sr.test_api_key_enc,sr.protocols
+  FROM %s sr JOIN %s h ON h.id=sr.submission_id AND h.kind='MODEL_NEW'
   WHERE sr.resource_id = res.id
   ORDER BY sr.id DESC
   LIMIT 1
 ) sr ON TRUE
-LEFT JOIN %s g ON g.id = sr.test_config_group_id
 WHERE res.id = $1`
 	var out supply.SupplierAccessConfig
 	var protocols []byte
 	err := r.db.QueryRowContext(ctx, fmt.Sprintf(query,
-		r.table("resource"), r.table("submission_row"), r.table("supplier_test_config_group")),
+		r.table("resource"), r.table("submission_row_with_config"), r.table("submission")),
 		resourceID).Scan(&out.InterfaceModelID, &out.BaseURL, &out.KeySet, &protocols)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, supply.ErrNotFound
@@ -106,12 +105,12 @@ func (r *AccessConfigReader) AccessKey(ctx context.Context, actorID, resourceID 
 		return "", supply.ErrForbidden
 	}
 	const query = `
-SELECT COALESCE(g.api_key_enc, ''), COALESCE(n.assignee_id, 0)
+SELECT COALESCE(sr.test_api_key_enc, ''), COALESCE(n.assignee_id, 0)
 FROM %s res
 LEFT JOIN LATERAL (
-  SELECT sr.test_config_group_id FROM %s sr WHERE sr.resource_id = res.id ORDER BY sr.id DESC LIMIT 1
+  SELECT sr.test_api_key_enc FROM %s sr JOIN %s h ON h.id=sr.submission_id AND h.kind='MODEL_NEW'
+  WHERE sr.resource_id = res.id ORDER BY sr.id DESC LIMIT 1
 ) sr ON TRUE
-LEFT JOIN %s g ON g.id = sr.test_config_group_id
 LEFT JOIN LATERAL (
   -- 按资源自己的批次取办理人（resource.flow_id，000088 起有锚点）。
   -- 原实现按「该供应商最近一条流程」推断：一个供应商只有一条流程时碰巧成立，
@@ -127,7 +126,7 @@ WHERE res.id = $1`
 	var apiKey string
 	var assignee int64
 	err := r.db.QueryRowContext(ctx, fmt.Sprintf(query,
-		r.table("resource"), r.table("submission_row"), r.table("supplier_test_config_group"),
+		r.table("resource"), r.table("submission_row_with_config"), r.table("submission"),
 		r.table("onboarding_node")), resourceID).Scan(&apiKey, &assignee)
 	if errors.Is(err, sql.ErrNoRows) {
 		return "", supply.ErrNotFound

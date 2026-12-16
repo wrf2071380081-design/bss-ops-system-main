@@ -155,7 +155,7 @@ func (s *SupplierModelStore) List(ctx context.Context, supplierID int64, page, s
 	if size < 1 {
 		size = 20
 	}
-	visible := fmt.Sprintf(visibleResourceClause, s.table("submission"), s.table("submission_row"))
+	visible := fmt.Sprintf(visibleResourceClause, s.table("submission"), s.table("submission_row_with_config"))
 	var total int64
 	if err := s.db.QueryRowContext(ctx,
 		`SELECT count(*) FROM `+s.table("resource")+` r WHERE r.supplier_id = $1 AND `+visible,

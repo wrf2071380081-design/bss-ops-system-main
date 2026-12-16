@@ -3,7 +3,7 @@ import { apiFileRequest, apiRequest } from "./http";
 import type {
   SupplierBatchTestResultDTO, SupplierImportPreviewDTO, SupplierModelOptionDTO,
   SupplierSubmissionDTO, SupplierSubmissionFilterOptionsDTO, SupplierSubmissionListParams,
-  SupplierSubmissionPageDTO, SupplierSubmissionTestDTO, SupplierSubmissionWrite,
+  SupplierSubmissionPageDTO, SupplierSubmissionRowDTO, SupplierSubmissionTestDTO, SupplierSubmissionWrite,
   SupplierTestCategory, SupplierTestJobDTO, SupplierTestProgressDTO,
 } from "./supplierSubmissions.types";
 
@@ -12,6 +12,18 @@ const base = "/supplier/submissions";
 // 沿用全局 15s 会让浏览器先放弃：请求被中断后后端那条任务可能停在「排队中」，
 // 用户再点又会被去重挡掉（2026-11-11 供应商 6 就是这么卡住的）。这里单独放宽。
 const TEST_START_TIMEOUT_MS = 60_000;
+interface SupplierRowConfigWrite {
+  standard_model_id: string;
+  interface_model_id: string;
+  base_url: string;
+  api_key: string;
+  coefficient: string;
+  resource_type: string;
+  region: "CN" | "OVERSEAS";
+  use_protocol_fixture?: boolean;
+  submission_id?: string;
+}
+
 function submissionID(value: string) { standardModelVersion(value); return encodeURIComponent(value); }
 function validatePage(value: SupplierSubmissionPageDTO, params: SupplierSubmissionListParams): SupplierSubmissionPageDTO {
   if (!value || !Array.isArray(value.list) || !Number.isSafeInteger(value.total) || value.total < 0 || value.page !== params.page || value.size !== params.size || value.list.length > value.size) throw new Error("申报列表响应不符合约定，请重新加载。");
@@ -27,6 +39,25 @@ export const supplierSubmissionsApi = {
   },
   async get(id: string, signal?: AbortSignal) {
     return apiRequest<SupplierSubmissionDTO>({ url: `${base}/${submissionID(id)}`, signal });
+  },
+  saveRowConfig(rowKey: string, data: SupplierRowConfigWrite) {
+    return apiRequest<{ id: string; protocols: SupplierSubmissionRowDTO["protocols"] }>({ method: "PUT", url: `${base}/row-configs/${encodeURIComponent(rowKey)}`, data });
+  },
+  getRowConfig(rowKey: string) {
+    return apiRequest<Pick<SupplierSubmissionRowDTO, "interface_model_id" | "protocols" | "test_api_key_configured">>({ url: `${base}/row-configs/${encodeURIComponent(rowKey)}` });
+  },
+  async getRowConfigAPIKey(rowKey: string) {
+    const result = await apiRequest<{ api_key: string }>({ url: `${base}/row-configs/${encodeURIComponent(rowKey)}/api-key` });
+    return result.api_key;
+  },
+  deleteRowConfig(rowKey: string) {
+    return apiRequest({ method: "DELETE", url: `${base}/row-configs/${encodeURIComponent(rowKey)}` });
+  },
+  deleteAttachedRowConfig(id: string, rowID: string, expectedRevision: string) {
+    return apiRequest<{ revision: string }>({
+      method: "DELETE", url: `${base}/${submissionID(id)}/rows/${submissionID(rowID)}`,
+      params: { expected_revision: expectedRevision },
+    });
   },
   async modelOptions(keyword: string, signal?: AbortSignal) {
     const response = await apiRequest<{ list: SupplierModelOptionDTO[] }>({ url: `${base}/model-options`, params: { keyword: keyword.trim(), page: 1, size: 20 }, signal });

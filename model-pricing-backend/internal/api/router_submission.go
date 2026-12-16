@@ -11,6 +11,7 @@ import (
 	"model_bss/internal/api/middleware"
 	"model_bss/internal/domain/supply"
 	tpdomain "model_bss/internal/domain/testplatform"
+	"model_bss/internal/infra/supplypg"
 	"model_bss/pkg/apperr"
 	"model_bss/pkg/perm"
 	"model_bss/pkg/response"
@@ -22,11 +23,11 @@ type TestJobStarter interface {
 }
 
 // ResourceTestTarget is an authorized server-side platform target for retests.
-// SealedAPIKey is a historical field name; its value is the platform Key, not
-// the supplier Key, and is never returned to the browser.
+// SealedAPIKey is a server-side credential and is never returned to the browser.
 type ResourceTestTarget struct {
 	Model, BaseURL, SealedAPIKey, SupplierID, SupplierName string
 	TargetFingerprint                                      string
+	OriginRowID                                            int64
 	// TargetSource 标明目标取自哪一档（ROW_SNAPSHOT / CONFIG_GROUP / OPERATOR_FALLBACK）。
 	// 只有前两档与申报行指纹同源，成对证据才判得成 valid（任务 21 §2.1）。
 	TargetSource string
@@ -40,6 +41,7 @@ type ResourceTestTarget struct {
 // loads the platform target without accepting a client-side identity or Key.
 type ResourceTestTargetLoader interface {
 	TestTarget(ctx context.Context, actorID, resourceID string) (*ResourceTestTarget, error)
+	AttachConnectivity(ctx context.Context, resourceID string, rowID int64, jobID string) error
 }
 
 // TestCallbackReceiver 是测试平台回调接收端口（infra/testplatform.Receiver 实现）。
@@ -105,11 +107,6 @@ func registerSubmissionRoutes(g *gin.RouterGroup, protected *gin.RouterGroup, po
 	// 同路径重复注册会让 gin 启动 panic。
 	if portal == "supplier" && deps.SupplierSubmissions != nil && deps.IdemStore != nil {
 		registerSupplierSubmissionRoutes(protected, deps, middleware.Idempotency(deps.IdemStore, middleware.DefaultBizKey))
-	}
-	// 供应商门户：准入测试**配置组**（000052，原型对齐：一个主体多组 URL/Key）。
-	// 放在申报同一段：配置组是申报测试的前置条件，改组会刷新挂在该组上的未提交行快照。
-	if portal == "supplier" && deps.SupplierTestConfigGroups != nil && deps.IdemStore != nil {
-		registerSupplierTestConfigGroupRoutes(protected, deps, middleware.Idempotency(deps.IdemStore, middleware.DefaultBizKey))
 	}
 	// 接口协议目录（000087，任务 23）：供应商侧要它渲染配置组的勾选项，
 	// 内部侧要它核对「供应商到底能选什么」。同一份数据、同一条降级口径。
@@ -281,6 +278,12 @@ func (h *submissionTestHandler) start(c *gin.Context) {
 	if err != nil {
 		writeTestStartError(c, err)
 		return
+	}
+	if category == tpdomain.CategoryProtocolProbe && target.TargetSource == supplypg.TargetSourceRowSnapshot && target.OriginRowID > 0 {
+		if err := h.targets.AttachConnectivity(c.Request.Context(), resourceID, target.OriginRowID, result.LocalJobID); err != nil {
+			response.Error(c, apperr.New(apperr.ErrSystem.Code, "测试已受理，但未能关联申报行，请到资源报告查看任务。", 500))
+			return
+		}
 	}
 	response.Success(c, gin.H{
 		"job_id":          result.LocalJobID,

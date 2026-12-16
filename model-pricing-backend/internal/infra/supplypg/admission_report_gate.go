@@ -129,9 +129,12 @@ LIMIT 1`, strconv.FormatInt(id, 10), resourceRevisionAction).Scan(&selectedRepor
 SELECT sr.test_fingerprint, j.target_fingerprint
 FROM `+g.table("test_report")+` tr
 JOIN `+g.table("test_job")+` j ON j.id = tr.test_job_id
-LEFT JOIN `+g.table("submission_row")+` sr ON sr.resource_id = tr.resource_id
+LEFT JOIN LATERAL (
+ SELECT sr.test_fingerprint FROM `+g.table("submission_row_with_config")+` sr
+ JOIN `+g.table("submission")+` h ON h.id=sr.submission_id AND h.kind='MODEL_NEW'
+ WHERE sr.resource_id=tr.resource_id ORDER BY sr.id DESC LIMIT 1
+) sr ON TRUE
 WHERE tr.id = $1
-ORDER BY sr.id DESC NULLS LAST
 LIMIT 1`, reportID.Int64).Scan(&rowFingerprint, &jobFingerprint)
 	if err != nil && !errors.Is(err, sql.ErrNoRows) {
 		return err

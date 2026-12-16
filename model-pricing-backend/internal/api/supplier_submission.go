@@ -8,7 +8,6 @@ import (
 	"sort"
 	"strconv"
 	"strings"
-	"sync"
 	"time"
 
 	"github.com/gin-gonic/gin"
@@ -62,10 +61,7 @@ func appliedSubmissionKinds(kind string) bool {
 // 列名仍为 test_api_key_enc（历史命名）。加密层已随 A 侧重构移除，
 // 因此这里不再做封装/解密；安全改进见交接文档的待办项。
 type SupplierSubmissionService struct {
-	store *supplypg.SubmissionStore
-	// groups 是准入测试配置组仓储（000052）：发单取凭据、算指纹、判失效、
-	// 提交门槛按组校验，都从这里取。主体级单条凭据已废弃（见 TestCredentialLegacy）。
-	groups  *supplypg.TestConfigGroupStore
+	store   *supplypg.SubmissionStore
 	starter TestJobStarter
 	clock   func() time.Time
 	// simulate + manual 是 UAT-001 的兜底通道（test_platform.simulate，默认关闭）：
@@ -77,11 +73,11 @@ type SupplierSubmissionService struct {
 }
 
 // NewSupplierSubmissionService 构造服务。
-func NewSupplierSubmissionService(store *supplypg.SubmissionStore, groups *supplypg.TestConfigGroupStore, starter TestJobStarter, manual *supplypg.ManualTestStore, simulate bool, clock func() time.Time) *SupplierSubmissionService {
+func NewSupplierSubmissionService(store *supplypg.SubmissionStore, starter TestJobStarter, manual *supplypg.ManualTestStore, simulate bool, clock func() time.Time) *SupplierSubmissionService {
 	if clock == nil {
 		clock = time.Now
 	}
-	return &SupplierSubmissionService{store: store, groups: groups, starter: starter, manual: manual, simulate: simulate, clock: clock}
+	return &SupplierSubmissionService{store: store, starter: starter, manual: manual, simulate: simulate, clock: clock}
 }
 
 // now 取当前时间（测试可注入）。
@@ -114,13 +110,17 @@ type submissionTestDTO struct {
 }
 
 type submissionRowDTO struct {
-	ID                string `json:"id"`
-	InterfaceModelID  string `json:"interface_model_id"`
-	StandardModelID   string `json:"standard_model_id"`
-	StandardModelName string `json:"standard_model_name"`
-	OfficialID        string `json:"official_id"`
-	Coefficient       string `json:"coefficient"`
-	TestBaseURL       string `json:"test_base_url"`
+	Protocols         []tpdomain.Protocol `json:"protocols,omitempty"`
+	ClientRowID       string              `json:"client_row_id,omitempty"`
+	ResourceType      string              `json:"resource_type,omitempty"`
+	APIKeyConfigured  bool                `json:"test_api_key_configured"`
+	ID                string              `json:"id"`
+	InterfaceModelID  string              `json:"interface_model_id"`
+	StandardModelID   string              `json:"standard_model_id"`
+	StandardModelName string              `json:"standard_model_name"`
+	OfficialID        string              `json:"official_id"`
+	Coefficient       string              `json:"coefficient"`
+	TestBaseURL       string              `json:"test_base_url"`
 	// TestConfigGroupID / Name / Enabled 是「准入配置组」列（000052）。
 	// ID 用字符串（与其它 ID 字段一致，避免 JS 精度问题）；未挂组时为空串。
 	TestConfigGroupID      string `json:"test_config_group_id"`
@@ -142,7 +142,7 @@ type submissionRowDTO struct {
 	// 由平台任务 verdict 与申报行状态共同决定，前端不要再用 job.passed / report_id 自行推断
 	// （2026-11-25：两处推断口径不一致，导致"平台无法判定"却显示通过）。
 	ConnectivityState string `json:"connectivity_state"`
-	// ConnectivityStatus 是**数据库列** submission_row.connectivity_status（PASS/FAIL/空），
+	// ConnectivityStatus 为数据库中的连通性状态（PASS/FAIL/STALE/空），
 	// 前端直接显示它，不再做任何推断（2026-11-25 用户要求）。
 	ConnectivityStatus string             `json:"connectivity_status"`
 	Decision           string             `json:"decision"`
@@ -187,16 +187,20 @@ type submissionDTO struct {
 }
 
 type submissionWriteRow struct {
+	ClientRowID      string `json:"client_row_id"`
+	ResourceType     string `json:"resource_type"`
+	BaseURL          string `json:"base_url"`
+	APIKey           string `json:"api_key"`
 	ID               string `json:"id"`
 	ParticipateTest  bool   `json:"participate_test"`
 	InterfaceModelID string `json:"interface_model_id"`
 	StandardModelID  string `json:"standard_model_id"`
 	Coefficient      string `json:"coefficient"`
-	// TestConfigGroupID 是必填的准入配置组（000052）。URL/Key 由服务端按组回填。
+	// 只有历史组模式的申报仍用组 ID。
 	TestConfigGroupID string `json:"test_config_group_id"`
 	// ResourceID 是改价 / 上下架申请指向的已接入资源（供应商门户只认自己名下的）。
 	ResourceID string `json:"resource_id"`
-	// 旧前端仍会带这两个字段，服务端忽略（保留字段名只为不 400）。
+	// 整单保存沿用申报行的字段名，也兼容单行接口的 base_url / api_key。
 	TestBaseURL string `json:"test_base_url"`
 	TestAPIKey  string `json:"test_api_key"`
 }
@@ -277,16 +281,10 @@ func (h *supplierSubmissionHandler) list(c *gin.Context) {
 		writeSubmissionError(c, err)
 		return
 	}
-	// 列表里所有申报都属于同一主体，配置组凭据只取一次（按 groupID 索引，避免 N+1）。
-	groups, err := h.svc.groups.ListCredentials(c.Request.Context(), supplierID)
-	if err != nil {
-		writeSubmissionError(c, err)
-		return
-	}
+
 	list := make([]submissionDTO, 0, len(headers))
 	for _, header := range headers {
-		h.enrichProbeState(c.Request.Context(), []int64{header.ID}, rows)
-		list = append(list, buildSubmissionDTO(header, applyConfigGroups(rows[header.ID], groups)))
+		list = append(list, buildSubmissionDTO(header, rows[header.ID]))
 	}
 	response.Success(c, gin.H{"list": list, "total": total, "page": page, "size": size})
 }
@@ -323,23 +321,7 @@ func (h *supplierSubmissionHandler) detail(c *gin.Context) {
 		response.Error(c, apperr.ErrInvalidParams)
 		return
 	}
-	header, err := h.svc.store.Get(c.Request.Context(), supplierID, id)
-	if err != nil {
-		writeSubmissionError(c, err)
-		return
-	}
-	rows, err := h.svc.store.Rows(c.Request.Context(), []int64{id})
-	if err != nil {
-		writeSubmissionError(c, err)
-		return
-	}
-	groups, err := h.svc.groups.ListCredentials(c.Request.Context(), supplierID)
-	if err != nil {
-		writeSubmissionError(c, err)
-		return
-	}
-	h.enrichProbeState(c.Request.Context(), []int64{id}, rows)
-	response.Success(c, buildSubmissionDTO(*header, applyConfigGroups(rows[id], groups)))
+	h.respondWithDTO(c, supplierID, id)
 }
 
 func (h *supplierSubmissionHandler) modelOptions(c *gin.Context) {
@@ -413,9 +395,6 @@ func (h *supplierSubmissionHandler) create(c *gin.Context) {
 		}
 		region = builtRegion
 	} else {
-		if rows, ok = h.buildRows(c, supplierID, body.Rows); !ok {
-			return
-		}
 		if region == "" {
 			fallback, err := h.svc.store.SupplierRegion(c.Request.Context(), supplierID)
 			if err != nil {
@@ -427,6 +406,10 @@ func (h *supplierSubmissionHandler) create(c *gin.Context) {
 	}
 	if region != "CN" && region != "OVERSEAS" {
 		response.Error(c, apperr.New(apperr.ErrInvalidParams.Code, "region 只支持 CN / OVERSEAS", 400))
+		return
+	}
+	if kind == submissionKindModelNew {
+		h.saveConfiguredDraft(c, supplierID, 0, 0, region, body)
 		return
 	}
 	id, err := h.svc.store.CreateDraft(c.Request.Context(), supplierID, kind, region, strings.TrimSpace(body.Reason), rows)
@@ -607,7 +590,12 @@ func (h *supplierSubmissionHandler) update(c *gin.Context) {
 	}
 	// 改价 / 上下架是「一次性申请」：被驳回或撤回后重新发起，不在原单上改
 	// （原型 b4Resubmit 对这类单子也是重开表单，不是原地编辑）。
-	if header, err := h.svc.store.Get(c.Request.Context(), supplierID, id); err == nil && appliedSubmissionKinds(header.Kind) {
+	header, err := h.svc.store.Get(c.Request.Context(), supplierID, id)
+	if err != nil {
+		writeSubmissionError(c, err)
+		return
+	}
+	if appliedSubmissionKinds(header.Kind) {
 		response.Error(c, apperr.New(apperr.ErrInvalidParams.Code, "该类型申请不支持修改，请撤回后重新提交", 400))
 		return
 	}
@@ -621,17 +609,11 @@ func (h *supplierSubmissionHandler) update(c *gin.Context) {
 		response.Error(c, apperr.New(apperr.ErrInvalidParams.Code, "expected_revision 必填", 400))
 		return
 	}
-	rows, ok := h.buildRows(c, supplierID, body.Rows)
-	if !ok {
-		return
+	region := strings.ToUpper(strings.TrimSpace(body.Region))
+	if region == "" {
+		region = header.Region
 	}
-	if _, err := h.svc.store.UpdateDraft(c.Request.Context(), supplierID, id, expected, strings.TrimSpace(body.Reason), rows); err != nil {
-		writeSubmissionError(c, err)
-		return
-	}
-	if !h.respondWithDTO(c, supplierID, id) {
-		return
-	}
+	h.saveConfiguredDraft(c, supplierID, id, expected, region, body)
 }
 
 func (h *supplierSubmissionHandler) submit(c *gin.Context) {
@@ -652,30 +634,7 @@ func (h *supplierSubmissionHandler) submit(c *gin.Context) {
 		return
 	}
 	if header.Kind == submissionKindModelNew {
-		// 提交时对每个模型做**真实连通性探测**（用该行配置组的 URL + Key 打 /models）。
-		//
-		// 2026-11-19 口径调整：探测**只作提示，不再阻断提交**。
-		// 原来"任一模型不通过则整单不提交"，导致一个模型配错就卡住整单，
-		// 与"先提交、办理环节再补测"的流程冲突。
-		// 结果暂只记日志，逐行状态要等 submission_row 增加连通性列后再落库（下一步）。
-		// ① 结构校验仍然阻断：没选配置组、URL/Key 缺失这类问题必须当场改，
-		//    否则提交后连"打哪个地址"都不知道。
-		if err := h.simulateSubmitConnectivity(ctx, supplierID, submissionID); err != nil {
-			writeSubmissionError(c, err)
-			return
-		}
-		// ② 本地探测已删除（2026-11-25）：它只看 /models 是否 200，
-		//    地址填成官网（返回 HTML 的 200）也会判"通过"，与平台探针结论冲突。
-		//    连通性一律以测试平台 protocolprobe 的 verdict 为准。
-		// ③ 提交门禁（2026-11-25 业务裁决）：必须所有模型连通性 PASS 才能申报。
-		//    之前是"提交后再自动测"，供应商不知道结果就提交了，领导那边看到一堆未通过。
-		//    现在改为：先在申报页点「连通性测试」，全绿才允许提交。
-		// 门禁算不出来时必须**失败**，不能放行：原写法是
-		// `if blocked, err := ...; err == nil && len(blocked) > 0`，
-		// err 非 nil 时整段 if 为假 → 直接往下走 → 没测通的模型进了审批。
-		// 门禁本身从「一条 SQL」变成「两次查询 + 指纹重算」后出错概率更高，
-		// fail-open 的代价更大，所以这里显式报错（2026-12-01 修）。
-		blocked, err := h.unpassedConnectivityRows(ctx, supplierID, submissionID)
+		blocked, err := h.svc.store.RowsNotPassedConnectivity(ctx, supplierID, submissionID)
 		if err != nil {
 			response.Error(c, apperr.New(apperr.ErrSystem.Code,
 				"无法校验连通性结果，请稍后重试", apperr.ErrSystem.Status))
@@ -687,8 +646,6 @@ func (h *supplierSubmissionHandler) submit(c *gin.Context) {
 					len(blocked), strings.Join(blocked, "、")), 409))
 			return
 		}
-		// ④ 不再在提交时自动发测试：连通性已在申报页由供应商主动发起，
-		//    提交门禁（③）保证全部 PASS 才会走到这里（2026-11-25）。
 	}
 	submitter, _ := h.svc.store.SubmitterName(ctx, supplierID)
 	// 原型：提交即「待审批」。PENDING_TEST 只留给改造前的历史数据。
@@ -746,50 +703,16 @@ const (
 	actionFailed      = "FAILED"
 )
 
-// startRowTest 对单行发起一次测试并回写任务号（T-03）。
-// 返回 action 描述本次动作：发起 / 跳过（已有有效结果或正在跑）/ 重测 / 未勾选。
-// startSubmitRowTests 在提交成功后，为每个模型自动发起一次平台 L1 测试。
-//
-// 为什么在这里发：业务上"提交即要有测试结论"，而平台任务要 3~5 分钟，
-// 所以提交只负责**发起**（返回后页面显示"测试中"），结果由轮询回写。
-// 失败一律吞掉：提交不能被测试平台拖垮，办理环节仍可重测。
-func (h *supplierSubmissionHandler) startSubmitRowTests(ctx context.Context, supplierID, submissionID int64) {
-	if h.svc == nil || h.svc.starter == nil {
-		return
-	}
-	rows, err := h.svc.store.Rows(ctx, []int64{submissionID})
-	if err != nil {
-		return
-	}
-	// 并行发单：3 个模型串行会让提交按钮"卡几秒"（每次都是一个平台往返）。
-	var wg sync.WaitGroup
-	sem := make(chan struct{}, 4)
-	for _, row := range rows[submissionID] {
-		if row.TestConfigGroupID == nil || *row.TestConfigGroupID <= 0 {
-			continue
-		}
-		rowID := row.ID
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			sem <- struct{}{}
-			defer func() { <-sem }()
-			// 幂等键按"申报单+行"固定：重复提交/重试不会重复建任务。
-			key := fmt.Sprintf("submit-%d-%d", submissionID, rowID)
-			// 发单失败必须可见：以前三个返回值全丢，平台上没有任务也没人知道。
-			if _, _, err := h.startRowTest(ctx, supplierID, submissionID, rowID, "protocolprobe", key); err != nil {
-				_ = h.svc.store.MarkRowTestFailed(ctx, rowID, "发起连通性测试失败："+err.Error())
-			}
-		}()
-	}
-	wg.Wait()
-}
-
 func (h *supplierSubmissionHandler) startRowTest(ctx context.Context, supplierID, submissionID, rowID int64,
 	platformCategory, idempotencyKey string) (string, string, error) {
 	row, err := h.svc.store.TestRow(ctx, supplierID, submissionID, rowID)
 	if err != nil {
 		return "", actionFailed, err
+	}
+	switch row.SubmissionStatus {
+	case submissionDraft, submissionRejected, submissionWithdrawn, submissionPendingTest:
+	default:
+		return "", actionFailed, supply.ErrRevisionConflict
 	}
 	// 压力测试只测勾选行（原型「压力测试」列）。
 	if platformCategory == "stress" && !row.ParticipateTest {
@@ -797,9 +720,6 @@ func (h *supplierSubmissionHandler) startRowTest(ctx context.Context, supplierID
 	}
 	// 000052：URL/Key 取**该行所挂配置组**的当前值；行上的两列只是快照。
 	// 组被停用也允许发单（在途申报不能被卡死），只在 UI 上标注。
-	if row.TestConfigGroupID <= 0 {
-		return "", actionFailed, errTestConfigGroupMissing
-	}
 	baseURL, apiKey := supplypg.CredentialForTest(&supplypg.SupplierTestCredential{BaseURL: row.EffectiveBaseURL, APIKey: row.EffectiveAPIKey})
 	if strings.TrimSpace(baseURL) == "" {
 		return "", actionFailed, errCredentialMissing
@@ -812,19 +732,16 @@ func (h *supplierSubmissionHandler) startRowTest(ctx context.Context, supplierID
 	// 协议选择（000087）同样参与：改了勾选或路径 → 指纹变 → 旧证据自动 stale，
 	// 与原型 phase1Bump 的语义一致，不另造失效机制。
 	signature := tpdomain.ProtocolSignature(row.EffectiveProtocols)
+	signature += ":" + row.Region
 	fingerprint := tpdomain.TargetFingerprint(row.StandardModelID, row.SupplierModelName, baseURL, apiKey, signature)
-	if jobID, skip := shouldSkipRetest(row, platformCategory, fingerprint); skip {
-		return jobID, actionSkipped, nil
-	}
-	hadJob := (platformCategory == "stress" && row.StressJobID != nil) || (platformCategory != "stress" && row.TestJobID != nil)
-	// 快照与指纹先归位，再发单：两个指纹出自同一份凭据，后续才判得准「失效」。
-	if err := h.svc.store.RefreshRowSnapshot(ctx, rowID, baseURL, apiKey, fingerprint, platformCategory); err != nil {
-		return "", actionFailed, err
-	}
 	resourceID, err := h.svc.store.EnsureTestResource(ctx, row)
 	if err != nil {
 		return "", actionFailed, err
 	}
+	if jobID, skip := shouldSkipRetest(row, platformCategory, fingerprint); skip {
+		return jobID, actionSkipped, nil
+	}
+	hadJob := (platformCategory == "stress" && row.StressJobID != nil) || (platformCategory != "stress" && row.TestJobID != nil)
 	params := map[string]any(nil)
 	if platformCategory == "protocolprobe" {
 		// 连通性改用平台专属门类（2026-11-21）：逐协议最小请求、按报文体判 PASS/FAIL。
@@ -856,15 +773,14 @@ func (h *supplierSubmissionHandler) startRowTest(ctx context.Context, supplierID
 		return strconv.FormatInt(reportID, 10), actionStarted, nil
 	}
 	result, err := h.svc.starter.Start(ctx, tpdomain.CreateCommand{
+		Source:            "SUPPLIER",
 		ResourceID:        strconv.FormatInt(resourceID, 10),
 		TargetFingerprint: fingerprint,
 		ActorID:           strconv.FormatInt(supplierID, 10),
 		Category:          tpdomain.Category(platformCategory),
 		Owner:             row.SupplierName,
 		Target: tpdomain.Target{
-			// 平台按官方 ID 识别模型；供应商自定义名只用于展示。
-			// 优先用「接口模型 ID」（供应商在该通道实际调用的名字，如 deepseek/deepseek-v3.2）；
-			// official_id 是我们目录里的规范名，很多时候不带厂商前缀，发给平台会 404。
+			// 探测供应商网关时使用申报行上的接口模型 ID，历史行缺省时回落到目录 ID。
 			Model: modelForTest(baseURL, row.SupplierModelName, row.OfficialID),
 			// protocolprobe 要求 target.protocol 留空（平台按探针行自己决定鉴权头），
 			// 之前这里无条件写 "openai"，导致提交时的任务被平台 40001 拒绝、直接 FAILED，
@@ -877,23 +793,15 @@ func (h *supplierSubmissionHandler) startRowTest(ctx context.Context, supplierID
 	if err != nil {
 		return "", actionFailed, err
 	}
-	if result.Deduplicated {
-		// 同一受测目标已经有一单在跑/排队：不重复发单，但**必须把行挂上这个任务**。
-		// 之前直接返回、不写 test_job_id，结果申报行没有任务 → 页面退回"提交时探测"，
-		// 而平台侧其实有一条任务（2026-11-23：GLM 行就卡在这里）。
-		if row.TestJobID == nil {
-			if id, convErr := strconv.ParseInt(result.LocalJobID, 10, 64); convErr == nil {
-				_ = h.svc.store.AttachTestJob(ctx, rowID, id, platformCategory)
-			}
-		}
-		return result.LocalJobID, actionSkipped, nil
-	}
-	localJobID, convErr := strconv.ParseInt(result.LocalJobID, 10, 64)
-	if convErr != nil {
-		return "", actionFailed, convErr
-	}
-	if err := h.svc.store.AttachTestJob(ctx, rowID, localJobID, platformCategory); err != nil {
+	jobID, err := positiveID(result.LocalJobID)
+	if err != nil {
 		return "", actionFailed, err
+	}
+	if err := h.svc.store.AttachConfiguredConnectivity(ctx, row, jobID, fingerprint); err != nil {
+		return "", actionFailed, err
+	}
+	if result.Deduplicated {
+		return result.LocalJobID, actionSkipped, nil
 	}
 	if hadJob {
 		return result.LocalJobID, actionRetried, nil
@@ -957,20 +865,18 @@ func shouldSkipRetest(row *supplypg.TestRow, platformCategory, currentFingerprin
 
 // demoTestModel 是测试平台 demo 模式内置的模型名。
 //
-// 实测结论（2026-10-26）：demo 目标只接受平台内置的 demo 模型名——
-// 传官方 ID（如 deepseek-chat）直接 400；传自定义名（demo/rowA）虽受理但 L1 门控失败。
-// 真实目标仍按约定传官方 ID，因此这里按 base_url 分支，不做全局替换。
+// demo 目标使用测试平台内置的模型名。
 const demoTestModel = "demo/deepseek-v4"
 
-// modelForTest 取发给平台的模型标识。
-func modelForTest(baseURL, officialID, supplierModelName string) string {
+// modelForTest preserves the model ID entered for the supplier gateway, apart from surrounding whitespace.
+func modelForTest(baseURL, interfaceModelID, officialID string) string {
 	if strings.EqualFold(strings.TrimSpace(baseURL), "demo") {
 		return demoTestModel
 	}
-	if strings.TrimSpace(officialID) != "" {
-		return strings.TrimSpace(officialID)
+	if model := strings.TrimSpace(interfaceModelID); model != "" {
+		return model
 	}
-	return strings.TrimSpace(supplierModelName)
+	return strings.TrimSpace(officialID)
 }
 
 // writeRowTestError 统一翻译单行/批量测试的错误。
@@ -1195,6 +1101,10 @@ func (h *supplierSubmissionHandler) batchTests(c *gin.Context) {
 		writeSubmissionError(c, err)
 		return
 	}
+	if header.Kind != submissionKindModelNew {
+		rowConfigInvalid(c, "只有模型新增申报可以进行连通性检测")
+		return
+	}
 	// 待补状态也允许继续测试；只有已接入/已通过的单子不再发起。
 	switch header.Status {
 	case submissionDraft, submissionRejected, submissionWithdrawn, submissionPendingTest:
@@ -1205,6 +1115,10 @@ func (h *supplierSubmissionHandler) batchTests(c *gin.Context) {
 	rows, err := h.svc.store.Rows(ctx, []int64{submissionID})
 	if err != nil {
 		writeSubmissionError(c, err)
+		return
+	}
+	if len(rows[submissionID]) == 0 {
+		rowConfigInvalid(c, "请至少添加一条模型后再检测")
 		return
 	}
 	// 压测是「门禁的一部分」：一个都没勾时连连通性都不该发起。
@@ -1403,23 +1317,6 @@ func probeRowConnectivity(ctx context.Context, row supplypg.SubmissionRowRecord,
 	}
 }
 
-// simulateSubmitConnectivity 是 2026-11 版本要求的「本地模拟连通检查」。
-//
-// 与旧的 evaluateSubmitGate 的区别：不要求先跑真实测试，也不看压测；
-// 只用**每行绑定的配置组**做本地判定（模型/接口 ID 齐全、组存在且启用、URL 与 Key 可用）。
-// 结果不落库、不产生测试报告——说明文档反复强调"模拟结果不能当作生产联通证据"。
-func (h *supplierSubmissionHandler) simulateSubmitConnectivity(ctx context.Context, supplierID, submissionID int64) error {
-	rows, err := h.svc.store.Rows(ctx, []int64{submissionID})
-	if err != nil {
-		return err
-	}
-	groups, err := h.svc.groups.ListCredentials(ctx, supplierID)
-	if err != nil {
-		return err
-	}
-	return checkSimulatedConnectivity(applyConfigGroups(rows[submissionID], groups), groups)
-}
-
 // checkSimulatedConnectivity 是上面那条规则的纯函数版本（不碰数据库，便于单测）。
 func checkSimulatedConnectivity(list []supplypg.SubmissionRowRecord, groups map[int64]supplypg.TestConfigGroupCredential) error {
 	if len(list) == 0 {
@@ -1472,22 +1369,6 @@ func checkSimulatedConnectivity(list []supplypg.SubmissionRowRecord, groups map[
 		message += fmt.Sprintf("（共 %d 个模型失败）", len(failures))
 	}
 	return apperr.New(apperr.ErrInvalidParams.Code, message, 400)
-}
-
-func (h *supplierSubmissionHandler) evaluateSubmitGate(ctx context.Context, supplierID, submissionID int64) error {
-	rows, err := h.svc.store.Rows(ctx, []int64{submissionID})
-	if err != nil {
-		return err
-	}
-	groups, err := h.svc.groups.ListCredentials(ctx, supplierID)
-	if err != nil {
-		return err
-	}
-	list := applyConfigGroups(rows[submissionID], groups)
-	if len(list) == 0 {
-		return errGateNoRows
-	}
-	return checkSubmissionCoverage(list, groups)
 }
 
 // checkSubmissionCoverage 是门禁的纯规则部分（不碰数据库，便于单测）。
@@ -1577,40 +1458,6 @@ func checkSubmissionCoverage(list []supplypg.SubmissionRowRecord, groups map[int
 	return nil
 }
 
-// unpassedConnectivityRows 返回「连通性不能算通过」的模型名，用于提交门禁（③）。
-//
-// 为什么不再用 store.RowsNotPassedConnectivity（只查 connectivity_status='PASS'）：
-// 那一列是**发单当时**的结论，改了配置组（协议 / URL / Key / 换组）之后它不会自己变。
-// 结果就是「改了协议，页面已经显示已失效，却仍然能提交」—— 任务 23 V4 实测复现。
-// 这里按与页面同一套口径重算：行快照 + 组当前值算指纹，与发单时记的指纹不等即为失效。
-// **同一份判定**既决定页面上的「已失效」，也决定能不能提交，不允许两处各判一套。
-func (h *supplierSubmissionHandler) unpassedConnectivityRows(ctx context.Context, supplierID, submissionID int64) ([]string, error) {
-	rows, err := h.svc.store.Rows(ctx, []int64{submissionID})
-	if err != nil {
-		return nil, err
-	}
-	groups, err := h.svc.groups.ListCredentials(ctx, supplierID)
-	if err != nil {
-		return nil, err
-	}
-	list := applyConfigGroups(rows[submissionID], groups)
-	blocked := make([]string, 0, len(list))
-	for _, row := range list {
-		// 与原来的 SQL 同口径：已取消的行不参与门禁。
-		if strings.EqualFold(strings.TrimSpace(row.RowStatus), "CANCELED") {
-			continue
-		}
-		if row.ConnectivityStale {
-			blocked = append(blocked, row.SupplierModelName)
-			continue
-		}
-		if row.ConnectivityStatus == nil || !isTerminalStatus(*row.ConnectivityStatus) || !verdictOK(row.ConnectivityVerdict) {
-			blocked = append(blocked, row.SupplierModelName)
-		}
-	}
-	return blocked, nil
-}
-
 // untestedRowCount 统计「还没有连通结果」的行数，提交放行时一并回给前端提示。
 //
 // 为什么放行还报：门禁只保证「每组有一个能通」，剩下的模型可能一个都没测；
@@ -1655,64 +1502,6 @@ func resolveTestCategory(raw string) (string, string, bool) {
 	return category, platformCategory, ok && category != ""
 }
 
-// buildRows 校验行并把**该行所挂配置组**的 URL/Key 写进行快照；失败时已写好响应。
-//
-// 000052 起 rows[] 必须带 test_config_group_id：
-//   - 组必须属于本主体（越权防护，供应商门户不挂 RequirePerm）；
-//   - 组不存在 / 不属于本主体 → 400 可读文案，不静默存 NULL；
-//   - 组已停用**不拦**：在途申报里的行可能仍挂在停用组上，
-//     允许继续保存与测试（提交门槛会提示「该组已停用」，供应商自己决定要不要改挂）。
-//
-// 行快照里的 URL/Key 一律取该组当前值，前端传的 test_base_url / test_api_key 忽略。
-func (h *supplierSubmissionHandler) buildRows(c *gin.Context, supplierID int64, input []submissionWriteRow) ([]supplypg.SubmissionRowInput, bool) {
-	if len(input) == 0 {
-		response.Error(c, apperr.New(apperr.ErrInvalidParams.Code, "至少需要一行模型", 400))
-		return nil, false
-	}
-	groups, err := h.svc.groups.ListCredentials(c.Request.Context(), supplierID)
-	if err != nil {
-		writeSubmissionError(c, err)
-		return nil, false
-	}
-	rows := make([]supplypg.SubmissionRowInput, 0, len(input))
-	for _, row := range input {
-		modelID, err := positiveID(strings.TrimSpace(row.StandardModelID))
-		if err != nil {
-			response.Error(c, apperr.New(apperr.ErrInvalidParams.Code, "standard_model_id 非法", 400))
-			return nil, false
-		}
-		if strings.TrimSpace(row.InterfaceModelID) == "" {
-			response.Error(c, apperr.New(apperr.ErrInvalidParams.Code, "interface_model_id 必填", 400))
-			return nil, false
-		}
-		groupID, err := positiveID(strings.TrimSpace(row.TestConfigGroupID))
-		if err != nil {
-			response.Error(c, apperr.New(apperr.ErrInvalidParams.Code,
-				fmt.Sprintf("模型「%s」还没有选择准入配置组", strings.TrimSpace(row.InterfaceModelID)), 400))
-			return nil, false
-		}
-		group, ok := groups[groupID]
-		if !ok {
-			response.Error(c, apperr.New(apperr.ErrInvalidParams.Code,
-				"选择的准入配置组不存在或不属于当前供应商，请刷新后重试", 400))
-			return nil, false
-		}
-		// 路线 A：按原样保存（与 A 侧正式配置口径一致），Key 取自组当前值。
-		storedKey := strings.TrimSpace(group.APIKey)
-		if len(storedKey) > 512 {
-			response.Error(c, apperr.New(apperr.ErrInvalidParams.Code, "测试 Key 超出长度上限", 400))
-			return nil, false
-		}
-		rowID, _ := strconv.ParseInt(strings.TrimSpace(row.ID), 10, 64)
-		rows = append(rows, supplypg.SubmissionRowInput{
-			ID: rowID, StandardModelID: modelID, SupplierModelName: strings.TrimSpace(row.InterfaceModelID),
-			Coefficient: strings.TrimSpace(row.Coefficient), TestBaseURL: strings.TrimSpace(group.BaseURL),
-			SealedAPIKey: storedKey, TestConfigGroupID: groupID, ParticipateTest: row.ParticipateTest,
-		})
-	}
-	return rows, true
-}
-
 // respondWithDTO 读出完整申报并回包（创建/保存草稿后前端需要 rows 才能继续渲染）。
 func (h *supplierSubmissionHandler) respondWithDTO(c *gin.Context, supplierID, id int64) bool {
 	ctx := c.Request.Context()
@@ -1726,13 +1515,7 @@ func (h *supplierSubmissionHandler) respondWithDTO(c *gin.Context, supplierID, i
 		writeSubmissionError(c, err)
 		return false
 	}
-	groups, err := h.svc.groups.ListCredentials(ctx, supplierID)
-	if err != nil {
-		writeSubmissionError(c, err)
-		return false
-	}
-	h.enrichProbeState(c.Request.Context(), []int64{id}, rows)
-	response.Success(c, buildSubmissionDTO(*header, applyConfigGroups(rows[id], groups)))
+	response.Success(c, buildSubmissionDTO(*header, rows[id]))
 	return true
 }
 
@@ -1806,34 +1589,6 @@ func formatOptionalTime(t *time.Time) string {
 	return t.UTC().Format(time.RFC3339)
 }
 
-// enrichProbeState 把「提交时探测结果 + 审批决定」补进行记录。
-//
-// 单独一次宽容查询（000071 未迁移时返回空），不塞进主查询：
-// 主查询是多表 join，加列会让"查看申报"在未迁移的库上直接打不开。
-func (h *supplierSubmissionHandler) enrichProbeState(ctx context.Context, ids []int64, rows map[int64][]supplypg.SubmissionRowRecord) {
-	if h == nil || h.svc == nil || h.svc.store == nil || len(ids) == 0 {
-		return
-	}
-	states := h.svc.store.RowProbeAndDecisions(ctx, ids)
-	if len(states) == 0 {
-		return
-	}
-	for id, list := range rows {
-		for i := range list {
-			st, ok := states[list[i].ID]
-			if !ok {
-				continue
-			}
-			list[i].ProbeStatus = st.ProbeStatus
-			list[i].ProbeNote = st.ProbeNote
-			list[i].Decision = st.Decision
-			list[i].DecidedAt = st.DecidedAt
-			list[i].DecidedByName = st.DecidedByName
-		}
-		rows[id] = list
-	}
-}
-
 // buildSubmissionDTO 组装前端契约；顺带推导测试状态与权限。
 func buildSubmissionDTO(header supplypg.SubmissionHeader, rows []supplypg.SubmissionRowRecord) submissionDTO {
 	submitted := header.Status == submissionPendingTest || header.Status == submissionPending || header.Status == submissionApproved
@@ -1851,7 +1606,9 @@ func buildSubmissionDTO(header supplypg.SubmissionHeader, rows []supplypg.Submis
 	dto.UntestedModelCount = untestedRowCount(rows)
 	for _, row := range rows {
 		item := submissionRowDTO{
-			ID: strconv.FormatInt(row.ID, 10), InterfaceModelID: row.SupplierModelName,
+			Protocols: row.Protocols,
+			ID:        strconv.FormatInt(row.ID, 10), InterfaceModelID: row.SupplierModelName,
+			ClientRowID: row.ClientRowID, ResourceType: row.ResourceType, APIKeyConfigured: row.APIKeyConfigured,
 			StandardModelID: strconv.FormatInt(row.StandardModelID, 10), StandardModelName: row.StandardModelName,
 			OfficialID: row.OfficialID, Coefficient: row.Coefficient, TestBaseURL: row.TestBaseURL,
 			ParticipateTest: row.ParticipateTest,
@@ -1898,6 +1655,8 @@ func buildSubmissionDTO(header supplypg.SubmissionHeader, rows []supplypg.Submis
 		}
 		connVerdict := strings.ToLower(deref(row.ConnectivityVerdict))
 		switch {
+		case row.RowConnectivityStatus == rowStale:
+			item.ConnectivityState = rowStale
 		case row.ConnectivityStatus == nil:
 			item.ConnectivityState = "NOT_TESTED"
 		case *row.ConnectivityStatus == "QUEUED" || *row.ConnectivityStatus == "RUNNING":
@@ -1935,7 +1694,7 @@ const (
 
 func deriveRowStatus(row supplypg.SubmissionRowRecord, submitted bool) string {
 	switch {
-	case row.ConnectivityStale:
+	case row.ConnectivityStale || row.RowConnectivityStatus == rowStale:
 		return rowStale
 	case row.ConnectivityStatus == nil:
 		if submitted {
@@ -2002,7 +1761,11 @@ func positiveID(raw string) (int64, error) {
 // writeSubmissionError 把领域错误翻译成 HTTP 状态。
 func writeSubmissionError(c *gin.Context, err error) {
 	var appErr apperr.Error
+	var inactiveModels *supplypg.InactiveSubmissionModelsError
 	switch {
+	case errors.As(err, &inactiveModels):
+		response.ErrorData(c, apperr.New(apperr.ErrIdempotency.Code, inactiveModels.Error(), 409),
+			gin.H{"inactive_standard_models": inactiveModels.Names})
 	case errors.Is(err, supply.ErrNotFound):
 		response.Error(c, apperr.ErrNotFound)
 	case errors.Is(err, supply.ErrRevisionConflict), errors.Is(err, supply.ErrInactive):
@@ -2040,8 +1803,14 @@ func registerSupplierSubmissionRoutes(protected *gin.RouterGroup, deps Deps, ide
 	group.GET("/filter-options", handler.filterOptions)
 	group.GET("/import/template", handler.importTemplate)
 	group.POST("/import/parse", handler.importParse)
+	// Stable row IDs make these writes repeatable without a separate idempotency record.
+	group.GET("/row-configs/:rowKey", handler.getRowConfig)
+	group.GET("/row-configs/:rowKey/api-key", handler.getRowConfigAPIKey)
+	group.PUT("/row-configs/:rowKey", handler.saveRowConfig)
+	group.DELETE("/row-configs/:rowKey", handler.deleteRowConfig)
 	group.GET("/:id", handler.detail)
 	group.GET("/:id/rows/:rowId/test", handler.rowTest)
+	group.DELETE("/:id/rows/:rowId", handler.deleteAttachedRowConfig)
 	// 批量查进度：页面等结果时每几秒看一眼，只读。
 	group.GET("/:id/test-progress", handler.testProgress)
 	group.POST("/:id/rows/:rowId/test", perClick, handler.rowTest)

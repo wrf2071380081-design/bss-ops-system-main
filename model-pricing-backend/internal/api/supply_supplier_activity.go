@@ -59,7 +59,7 @@ func registerSupplierActivityRoutes(group *gin.RouterGroup, runtime *SupplyChain
 			return
 		}
 		rows, err := runtime.raw.QueryContext(c.Request.Context(), `SELECT DISTINCT ON(sr.resource_id,n.node_key) sr.resource_id::text,s.id::text,n.id::text,n.node_key,n.status,coalesce(n.assignee_id::text,''),coalesce(st.name,''),sr.row_status
-  FROM submission s JOIN submission_row sr ON sr.submission_id=s.id
+  FROM submission s JOIN submission_row_with_config sr ON sr.submission_id=s.id
   JOIN operation_log l ON l.entity_type='submission' AND l.entity_id=s.id AND l.action='APPROVE' AND l."after"->>'contract'='supply.handling_approval' AND l."after"->>'supplier_id'=s.supplier_id::text
   JOIN onboarding_flow f ON f.id::text=l."after"->>'flow_id' AND f.kind='SUPPLIER' AND f.owner_id=s.supplier_id
   JOIN onboarding_node n ON n.flow_id=f.id AND n.enabled LEFT JOIN internal_staff st ON st.id=n.assignee_id

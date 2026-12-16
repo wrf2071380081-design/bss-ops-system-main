@@ -18,10 +18,7 @@ import (
 // `test_platform.internal_*` 属于第三阶段**运营测试**（生产配置完成后用我方账号），
 // 只能作为兜底，且用它算出的指纹与申报行不同源，成对证据会被判 invalid。
 //
-// 目标来源按三档取（第一档就够用）：
-//  1. 申报行快照 `test_base_url` / `test_api_key_enc`（供应商申报时提供的值，与行指纹同源）
-//  2. 行的配置组 `supplier_test_config_group` 当前值（行快照为空时用；会同步回行，保证指纹一致）
-//  3. 由调用方回退到 `test_platform.internal_*`（运营测试口径，见 cmd/server/test_platform_runtime.go）
+// 目标优先取申报行快照，缺少有效凭据时由调用方回退到 `test_platform.internal_*`。
 //
 // 授权口径不变：申报来的资源必须是该单 CONFIG 节点办理人；手工登记资源允许登记人自测。
 func (s *TestPlatformStore) InternalRetestResource(ctx context.Context, actorID, resourceID string) (*ResourceTestTarget, error) {
@@ -32,17 +29,12 @@ func (s *TestPlatformStore) InternalRetestResource(ctx context.Context, actorID,
 		return nil, supply.ErrNotFound
 	}
 	tx, err := GORMModelTxFromContext(ctx)
-	localTx := err != nil // 自己开的事务：函数结束前要提交，否则「回退配置组时同步行快照」的那次写会消失
-	if localTx {
+	if err != nil {
 		tx, err = s.db.BeginTx(ctx, nil)
 		if err != nil {
 			return nil, err
 		}
-		defer func() {
-			if localTx {
-				_ = tx.Commit() // 只读 + 一次快照同步；没有副作用需要回滚
-			}
-		}()
+		defer tx.Rollback()
 	}
 	// 这里刻意用**窄查询**读资源，不走 A 线 ResourceStateStore.Current：
 	// 那套契约要求「申报单来源 + facts 对齐」，运营手工登记的资源（无申报行）会被判
@@ -57,17 +49,17 @@ func (s *TestPlatformStore) InternalRetestResource(ctx context.Context, actorID,
 		return nil, err
 	}
 	// 资源对应的申报行（手工登记的资源没有申报行，保持 NULL 即可）
-	if err := tx.QueryRowContext(ctx, `SELECT id FROM `+s.table("submission_row")+` WHERE resource_id=$1 ORDER BY id DESC LIMIT 1`, resourceID).Scan(&originRow); err != nil && !errors.Is(err, sql.ErrNoRows) {
+	if err := tx.QueryRowContext(ctx, `SELECT r.id FROM `+s.table("submission_row_with_config")+` r JOIN `+s.table("submission")+` h ON h.id=r.submission_id AND h.kind='MODEL_NEW' WHERE r.resource_id=$1 ORDER BY r.id DESC LIMIT 1`, resourceID).Scan(&originRow); err != nil && !errors.Is(err, sql.ErrNoRows) {
 		return nil, err
 	}
 	rows, err := tx.QueryContext(ctx, `SELECT n.assignee_id::text
- FROM `+s.table("submission_row")+` sr
+ FROM `+s.table("submission_row_with_config")+` sr
  JOIN `+s.table("submission")+` sub ON sub.id=sr.submission_id
  JOIN `+s.table("onboarding_flow")+` f ON f.owner_id=sub.supplier_id AND f.kind='SUPPLIER' AND f.status='PROCESSING'
  JOIN `+s.table("onboarding_node")+` n ON n.flow_id=f.id AND n.node_key='CONFIG' AND n.status='IN_PROGRESS' AND n.enabled
  WHERE sr.id=$1 AND sr.resource_id=$2 AND sr.standard_model_id=$3
  AND sub.supplier_id=$4 AND sub.region=$5 AND sub.status='PROCESSING' AND sr.row_status<>'CANCELED'
- FOR SHARE OF sr,sub,f,n`, originRow.Int64, resourceID, standardModelID, supplierID, region)
+ FOR SHARE OF sub,f,n`, originRow.Int64, resourceID, standardModelID, supplierID, region)
 	if err != nil {
 		return nil, err
 	}
@@ -115,7 +107,7 @@ func (s *TestPlatformStore) InternalRetestResource(ctx context.Context, actorID,
 			return nil, supply.ErrForbidden
 		}
 	}
-	result := &ResourceTestTarget{StandardModelID: standardModelID, SupplierID: supplierID, OriginRowID: originRow.Int64}
+	result := &ResourceTestTarget{StandardModelID: standardModelID, SupplierID: supplierID, OriginRowID: originRow.Int64, Region: region}
 	// 优先用**该资源的接口模型 ID**（供应商通道里的真实调用名，如 deepseek/deepseek-v4.1-flash）。
 	// official_id 是目录规范名，常常没有厂商前缀，直接发给平台会 404 或跑错模型。
 	// 2026-11-19 实测：资源 49（v4.1）发起内部压测，平台却跑了 deepseek-v3.2
@@ -131,47 +123,106 @@ WHERE r.id=$1`, resourceID).Scan(&result.Model, &result.SupplierName)
 	if err != nil {
 		return nil, err
 	}
-	// 目标凭据：优先申报行快照（与行指纹同源），其次配置组当前值。
-	var rowBase, rowKey, groupBase, groupKey string
-	var groupID int64
-	var groupProtocols []byte
-	err = tx.QueryRowContext(ctx, `SELECT COALESCE(sr.test_base_url,''), COALESCE(sr.test_api_key_enc,''),
-       COALESCE(sr.test_config_group_id,0), COALESCE(g.base_url,''), COALESCE(g.api_key_enc,''),
-       COALESCE(g.protocols,'[]'::jsonb)
-FROM `+s.table("submission_row")+` sr
-LEFT JOIN `+s.table("supplier_test_config_group")+` g ON g.id = sr.test_config_group_id
-WHERE sr.resource_id=$1 ORDER BY sr.id DESC LIMIT 1`, resourceID).
-		Scan(&rowBase, &rowKey, &groupID, &groupBase, &groupKey, &groupProtocols)
+	var rowBase, rowKey string
+	var protocols []byte
+	err = tx.QueryRowContext(ctx, `SELECT COALESCE(sr.test_base_url,''), COALESCE(sr.test_api_key_enc,''), sr.protocols, COALESCE(sr.test_fingerprint,'')
+FROM `+s.table("submission_row_with_config")+` sr
+JOIN `+s.table("submission")+` h ON h.id=sr.submission_id AND h.kind='MODEL_NEW'
+WHERE sr.id=$1 AND sr.resource_id=$2`, originRow.Int64, resourceID).Scan(&rowBase, &rowKey, &protocols, &result.RowFingerprint)
 	if err != nil && !errors.Is(err, sql.ErrNoRows) {
 		return nil, err
 	}
-	// 协议选择（000087）必须与供应商侧同源，否则内部补测发出的 probes 与行指纹对不上，
-	// 成对证据又会被判 invalid（任务 21 踩过一次"目标不同源"）。三档口径见文件头。
-	if result.Protocols, err = decodeTestConfigProtocols(groupProtocols); err != nil {
+	if result.Protocols, err = decodeTestConfigProtocols(protocols); err != nil {
 		return nil, err
 	}
 	result.BaseURL, result.SealedAPIKey = CredentialForTest(&SupplierTestCredential{BaseURL: rowBase, APIKey: rowKey})
 	result.TargetSource = TargetSourceRowSnapshot
 	if strings.TrimSpace(result.BaseURL) == "" || strings.TrimSpace(result.SealedAPIKey) == "" {
-		// 行快照缺失（历史行 / 手工登记）：退回配置组当前值，并把结果同步回行，
-		// 否则这次跑的指纹与行上的不一致，成对证据又会判 invalid（任务 21 §2.2）。
-		base, key := CredentialForTest(&SupplierTestCredential{BaseURL: groupBase, APIKey: groupKey})
-		if strings.TrimSpace(base) != "" && strings.TrimSpace(key) != "" {
-			result.BaseURL, result.SealedAPIKey = base, key
-			result.TargetSource = TargetSourceConfigGroup
-			if groupID > 0 {
-				fp := tpdomain.TargetFingerprint(atoi64(standardModelID), result.Model, base, key,
-					tpdomain.ProtocolSignature(result.Protocols))
-				if err := s.syncRowTargetSnapshot(ctx, tx, originRow.Int64, base, key, fp); err != nil {
-					return nil, err
-				}
-			}
-		} else {
-			result.TargetSource = TargetSourceOperatorFallback
-		}
+		result.TargetSource = TargetSourceOperatorFallback
 	}
 	if result.Model == "" {
 		return nil, supply.ErrDependencyUnavailable
 	}
 	return result, nil
+}
+
+// AttachInternalConnectivity links same-target resource retests to the original submission row.
+func (s *TestPlatformStore) AttachInternalConnectivity(ctx context.Context, resourceID string, rowID int64, jobID string) error {
+	resource, err := parseID(resourceID)
+	if err != nil {
+		return err
+	}
+	job, err := parseID(jobID)
+	if err != nil {
+		return err
+	}
+	tx, err := GORMModelTxFromContext(ctx)
+	if err == nil {
+		return s.attachInternalConnectivity(ctx, tx, resource, rowID, job)
+	}
+	tx, err = s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if err := s.attachInternalConnectivity(ctx, tx, resource, rowID, job); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+func (s *TestPlatformStore) attachInternalConnectivity(ctx context.Context, tx *sql.Tx, resourceID, rowID, jobID int64) error {
+	// Same lock order as completion: a callback that already finished is applied below.
+	var fingerprint string
+	err := tx.QueryRowContext(ctx, `
+SELECT COALESCE(target_fingerprint,'') FROM `+s.table("test_job")+`
+WHERE id=$1 AND resource_id=$2 AND category='protocolprobe' FOR UPDATE`, jobID, resourceID).Scan(&fingerprint)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	var modelID int64
+	var model, baseURL, key, region, savedFingerprint string
+	var protocolJSON []byte
+	table := s.table("submission_row_with_config")
+	err = tx.QueryRowContext(ctx, `
+SELECT r.standard_model_id,r.supplier_model_name,COALESCE(r.test_base_url,''),COALESCE(r.test_api_key_enc,''),
+       r.region,r.protocols,COALESCE(r.test_fingerprint,'')
+FROM `+table+` r
+JOIN `+s.table("submission")+` h ON h.id=r.submission_id AND h.kind='MODEL_NEW'
+WHERE r.id=$1 AND r.resource_id=$2 AND r.row_status NOT IN ('CANCELED','REJECTED')
+  AND r.decision<>'REJECTED' AND (r.test_job_id IS NULL OR r.test_job_id <= $3)
+FOR NO KEY UPDATE OF r`, rowID, resourceID, jobID).
+		Scan(&modelID, &model, &baseURL, &key, &region, &protocolJSON, &savedFingerprint)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	baseURL, key = CredentialForTest(&SupplierTestCredential{BaseURL: baseURL, APIKey: key})
+	if fingerprint == "" || baseURL == "" || key == "" {
+		return nil
+	}
+	protocols, err := decodeTestConfigProtocols(protocolJSON)
+	if err != nil {
+		return err
+	}
+	signature := tpdomain.ProtocolSignature(protocols)
+	if want := tpdomain.TargetFingerprint(modelID, model, baseURL, key, signature+":"+region); fingerprint != want {
+		// Some migrated rows still use the fingerprint format without a deployment region.
+		if fingerprint != savedFingerprint || fingerprint != tpdomain.TargetFingerprint(modelID, model, baseURL, key, signature) {
+			return nil
+		}
+	}
+	if _, err := tx.ExecContext(ctx, `
+UPDATE `+table+`
+SET test_job_id=$1,test_fingerprint=$2,connectivity_fingerprint=$2,
+    connectivity_status=NULL,connectivity_note=NULL,test_report_id=NULL
+WHERE id=$3 AND test_job_id IS DISTINCT FROM $1`, jobID, fingerprint, rowID); err != nil {
+		return err
+	}
+	return writeConfiguredConnectivity(ctx, tx, table, s.table("test_job"), s.table("test_report"), jobID)
 }

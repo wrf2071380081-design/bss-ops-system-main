@@ -42,6 +42,10 @@ type SubmissionHeader struct {
 
 // SubmissionRowRecord 是申报行及其测试产物（只读投影）。
 type SubmissionRowRecord struct {
+	Protocols         []tpdomain.Protocol
+	ClientRowID       string
+	ResourceType      string
+	APIKeyConfigured  bool
 	ID                int64
 	StandardModelID   int64
 	StandardModelName string
@@ -190,6 +194,10 @@ type SubmissionFilter struct {
 	Submitter []string
 }
 
+func (s *SubmissionStore) modelFilterRows() string {
+	return s.table("submission_row_with_config")
+}
+
 // Page 按供应商分页列出申报单（新的在前）。
 func (s *SubmissionStore) Page(ctx context.Context, supplierID int64, f SubmissionFilter, page, size int) ([]SubmissionHeader, int64, error) {
 	where := []string{"supplier_id = $1"}
@@ -222,7 +230,7 @@ func (s *SubmissionStore) Page(ctx context.Context, supplierID int64, f Submissi
 			args = append(args, value)
 			placeholders = append(placeholders, "$"+itoa(len(args)))
 		}
-		where = append(where, `EXISTS (SELECT 1 FROM `+s.table("submission_row")+` r JOIN `+s.table("standard_model")+` m ON m.id = r.standard_model_id WHERE r.submission_id = `+s.table("submission")+`.id AND m.`+modelColumn+` IN (`+strings.Join(placeholders, ",")+`))`)
+		where = append(where, `EXISTS (SELECT 1 FROM `+s.modelFilterRows()+` r JOIN `+s.table("standard_model")+` m ON m.id = r.standard_model_id WHERE r.submission_id = `+s.table("submission")+`.id AND m.`+modelColumn+` IN (`+strings.Join(placeholders, ",")+`))`)
 	}
 	addInRow("company", f.Company)
 	addInRow("model_type", f.ModelType)
@@ -283,23 +291,22 @@ func (s *SubmissionStore) Rows(ctx context.Context, submissionIDs []int64) (map[
 	if len(submissionIDs) == 0 {
 		return result, nil
 	}
-	placeholders := make([]string, 0, len(submissionIDs))
-	args := make([]any, 0, len(submissionIDs))
-	for i, id := range submissionIDs {
-		args = append(args, id)
-		placeholders = append(placeholders, "$"+itoa(i+1))
-	}
+	source := s.table("submission_row_with_config") + ` r JOIN ` + s.table("submission") + ` sub ON sub.id=r.submission_id AND sub.supplier_id=r.supplier_id`
+	configColumns := `NULL::bigint, '', false, r.client_row_id::text, COALESCE(r.resource_type,''), COALESCE(r.test_api_key_enc,'') <> '', r.protocols`
+	orderBy := `r.sort_order,r.id`
+	connectivityVerdict := `COALESCE(crep.verdict, cj.verdict)`
 	rows, err := s.db.QueryContext(ctx, `
 SELECT r.submission_id, r.id, r.standard_model_id, m.name, COALESCE(m.official_id,''), r.supplier_model_name,
        r.coefficient::text, COALESCE(r.test_base_url,''), r.row_status, r.participate_test,
        COALESCE(m.company,''), COALESCE(m.model_type,''),
-       r.test_fingerprint, cj.status, crep.id, crep.verdict, crep.connection_ms::text, cj.target_fingerprint, COALESCE(cj.failure_reason,''),
+       r.test_fingerprint, cj.status, crep.id, `+connectivityVerdict+`, crep.connection_ms::text, cj.target_fingerprint, COALESCE(cj.failure_reason,''),
        sj.status, srep.id, srep.verdict, srep.rps::text, srep.tps::text, sj.target_fingerprint, COALESCE(sj.failure_reason,''),
-       r.test_config_group_id, COALESCE(g.name,''), COALESCE(g.enabled, false),
+       `+configColumns+`,
        COALESCE(r.connectivity_fingerprint,''), COALESCE(r.stress_fingerprint,''),
        COALESCE(r.connectivity_status,''), COALESCE(r.connectivity_note,''),
-       COALESCE(r.resource_id,0)
-FROM `+s.table("submission_row")+` r
+       COALESCE(r.resource_id,0), r.decision, r.decided_at, COALESCE(st.name,'')
+FROM `+source+`
+LEFT JOIN `+s.table("internal_staff")+` st ON st.id=r.decided_by
 JOIN `+s.table("standard_model")+` m ON m.id = r.standard_model_id
 LEFT JOIN `+s.table("test_job")+` cj ON cj.id = r.test_job_id
 LEFT JOIN LATERAL (
@@ -311,9 +318,8 @@ LEFT JOIN LATERAL (
   SELECT id, verdict, rps, tps FROM `+s.table("test_report")+`
   WHERE test_job_id = sj.id ORDER BY id DESC LIMIT 1
 ) srep ON TRUE
-LEFT JOIN `+s.table("supplier_test_config_group")+` g ON g.id = r.test_config_group_id
-WHERE r.submission_id IN (`+strings.Join(placeholders, ",")+`)
-ORDER BY r.submission_id, r.id`, args...)
+WHERE r.submission_id = ANY($1::bigint[])
+ORDER BY r.submission_id, `+orderBy, submissionIDs)
 	if err != nil {
 		return nil, err
 	}
@@ -325,16 +331,21 @@ ORDER BY r.submission_id, r.id`, args...)
 		var rowFP, connFP, stressFP sql.NullString
 		var connRepoID, stressReportID sql.NullInt64
 		var groupID sql.NullInt64
+		var protocols []byte
 		if err := rows.Scan(&submissionID, &item.ID, &item.StandardModelID, &item.StandardModelName, &item.OfficialID,
 			&item.SupplierModelName, &item.Coefficient, &item.TestBaseURL, &item.RowStatus,
 			&item.ParticipateTest, &item.Company, &item.ModelType,
 			&rowFP, &connStatus, &connRepoID, &connVerdict, &conn, &connFP, &item.ConnectivityFailure,
 			&stressStatus, &stressReportID, &stressVerdict, &rps, &tps, &stressFP, &item.StressFailure,
-			&groupID, &item.TestConfigGroupName, &item.TestConfigGroupEnabled,
+			&groupID, &item.TestConfigGroupName, &item.TestConfigGroupEnabled, &item.ClientRowID, &item.ResourceType, &item.APIKeyConfigured, &protocols,
 			&item.ConnectivityFingerprint, &item.StressFingerprint,
-			&item.RowConnectivityStatus, &item.RowConnectivityNote, &item.ResourceID); err != nil {
+			&item.RowConnectivityStatus, &item.RowConnectivityNote, &item.ResourceID, &item.Decision, &item.DecidedAt, &item.DecidedByName); err != nil {
 			return nil, err
 		}
+		if item.Protocols, err = decodeTestConfigProtocols(protocols); err != nil {
+			return nil, err
+		}
+		item.ProbeStatus, item.ProbeNote = item.RowConnectivityStatus, item.RowConnectivityNote
 		if groupID.Valid {
 			value := groupID.Int64
 			item.TestConfigGroupID = &value
@@ -436,6 +447,20 @@ func (s *SubmissionStore) CreateDraft(ctx context.Context, supplierID int64, kin
 		return 0, err
 	}
 	defer func() { _ = tx.Rollback() }()
+	id, err := s.insertDraftHeader(ctx, tx, supplierID, kind, region, reason)
+	if err != nil {
+		return 0, err
+	}
+	if err := s.insertAppliedRows(ctx, tx, id, supplierID, region, rows); err != nil {
+		return 0, err
+	}
+	if err := tx.Commit(); err != nil {
+		return 0, err
+	}
+	return id, nil
+}
+
+func (s *SubmissionStore) insertDraftHeader(ctx context.Context, tx *sql.Tx, supplierID int64, kind, region, reason string) (int64, error) {
 	var id int64
 	if err := tx.QueryRowContext(ctx, `INSERT INTO `+s.table("submission")+`
 (supplier_id, kind, region, status, reason, revision, created_at, updated_at)
@@ -447,12 +472,6 @@ VALUES ($1,$2,$3,'DRAFT',$4,1,now(),now()) RETURNING id`, supplierID, kind, regi
 	if err := writeSubmissionSnapshot(ctx, tx, s.table("submission"), s.table("supplier"), id, supplierID, region); err != nil {
 		return 0, err
 	}
-	if err := insertRows(ctx, tx, s.table("submission_row"), s.table("supplier_test_config_group"), id, rows); err != nil {
-		return 0, err
-	}
-	if err := tx.Commit(); err != nil {
-		return 0, err
-	}
 	return id, nil
 }
 
@@ -460,41 +479,11 @@ VALUES ($1,$2,$3,'DRAFT',$4,1,now(),now()) RETURNING id`, supplierID, kind, regi
 // 含 REJECTED / WITHDRAWN / PENDING_TEST：原型「修改重提」就是原地编辑再提交，不另开接口。
 var editableStatuses = []string{"DRAFT", "REJECTED", "WITHDRAWN", "PENDING_TEST"}
 
-// UpdateDraft 保存草稿（乐观锁）。返回新 revision；冲突返回 supply.ErrRevisionConflict。
-func (s *SubmissionStore) UpdateDraft(ctx context.Context, supplierID, id, expectedRevision int64, reason string, rows []SubmissionRowInput) (int64, error) {
-	tx, err := s.db.BeginTx(ctx, nil)
-	if err != nil {
-		return 0, err
-	}
-	defer func() { _ = tx.Rollback() }()
-	var revision int64
-	err = tx.QueryRowContext(ctx, `UPDATE `+s.table("submission")+`
-SET reason=$1, revision=revision+1, updated_at=now()
-WHERE id=$2 AND supplier_id=$3 AND status = ANY($5) AND revision=$4 RETURNING revision`,
-		reason, id, supplierID, expectedRevision, editableStatuses).Scan(&revision)
-	if errors.Is(err, sql.ErrNoRows) {
-		return 0, supply.ErrRevisionConflict
-	}
-	if err != nil {
-		return 0, err
-	}
-	if err := s.ensureTargetsStableWhileTesting(ctx, tx, s.table("submission_row"), id, rows); err != nil {
-		return 0, err
-	}
-	if err := syncRows(ctx, tx, s.table("submission_row"), s.table("supplier_test_config_group"), id, rows); err != nil {
-		return 0, err
-	}
-	if err := tx.Commit(); err != nil {
-		return 0, err
-	}
-	return revision, nil
-}
-
 // runningTestRows 数「本单还有多少行挂着排队/运行中的测试任务」。
-func (s *SubmissionStore) runningTestRows(ctx context.Context, q rowQuerier, submissionID int64) (int, error) {
+func (s *SubmissionStore) runningTestRows(ctx context.Context, q rowQuerier, table string, submissionID int64) (int, error) {
 	var running int
 	err := q.QueryRowContext(ctx, `
-SELECT count(*) FROM `+s.table("submission_row")+` r
+SELECT count(*) FROM `+table+` r
 JOIN `+s.table("test_job")+` j ON j.id = r.test_job_id OR j.id = r.stress_job_id
 WHERE r.submission_id = $1 AND j.status IN ('QUEUED','RUNNING')`, submissionID).Scan(&running)
 	return running, err
@@ -503,7 +492,7 @@ WHERE r.submission_id = $1 AND j.status IN ('QUEUED','RUNNING')`, submissionID).
 // ensureNoRunningTests 是测试期写锁（T-21）：
 // 还有任务排队/运行时，不允许改测试目标或撤回，否则结果落库后立刻失效、白跑一轮。
 func (s *SubmissionStore) ensureNoRunningTests(ctx context.Context, q rowQuerier, submissionID int64) error {
-	running, err := s.runningTestRows(ctx, q, submissionID)
+	running, err := s.runningTestRows(ctx, q, s.table("submission_row_with_config"), submissionID)
 	if err != nil {
 		return err
 	}
@@ -513,63 +502,12 @@ func (s *SubmissionStore) ensureNoRunningTests(ctx context.Context, q rowQuerier
 	return nil
 }
 
-// storedTarget 是行上「谁在被测」的那两列，用于和本次提交做比对。
-type storedTarget struct {
-	standardModelID   int64
-	supplierModelName string
+type InactiveSubmissionModelsError struct {
+	Names []string
 }
 
-// ensureTargetsStableWhileTesting 是测试期写锁的精确版。
-//
-// 原来 UpdateDraft 直接调 ensureNoRunningTests：只要还有测试在跑，整张草稿一行都不许存。
-// 后果是供应商刚点完「发起测试」的那几分钟里，连「压力测试」的勾选都保存不了
-// → 服务端读到的还是 participate_test=false → 压测永远补不上（2026-10-28 实测）。
-//
-// 运行中的测试只对「谁在被测」敏感：换了标准模型或接口模型 ID，结果就会落在
-// 一条已经变过的行上；增删行同理。只改勾选、系数、说明则放行。
-//
-// 为什么不比 base_url / api_key：000046 之后这两列来自**主体凭据**，供应商改凭据
-// 走的是 /supplier/test-credential（不经过这里）；而且 demo 目标会在行上落一个
-// 占位 Key（demo-key），和凭据里的原值天然不相等——按列比会误判成"改了目标"，
-// 实测就是这么把勾选卡住的。凭据真变了，由 ApplyCredential 把旧结果判失效兜底。
-func (s *SubmissionStore) ensureTargetsStableWhileTesting(ctx context.Context, tx *sql.Tx, table string, submissionID int64, rows []SubmissionRowInput) error {
-	running, err := s.runningTestRows(ctx, tx, submissionID)
-	if err != nil || running == 0 {
-		return err
-	}
-	result, err := tx.QueryContext(ctx, `
-SELECT id, standard_model_id, supplier_model_name
-FROM `+table+` WHERE submission_id=$1`, submissionID)
-	if err != nil {
-		return err
-	}
-	defer func() { _ = result.Close() }()
-	stored := make(map[int64]storedTarget, len(rows))
-	for result.Next() {
-		var id int64
-		var item storedTarget
-		if err := result.Scan(&id, &item.standardModelID, &item.supplierModelName); err != nil {
-			return err
-		}
-		stored[id] = item
-	}
-	if err := result.Err(); err != nil {
-		return err
-	}
-	for _, row := range rows {
-		old, ok := stored[row.ID]
-		if !ok {
-			return supply.ErrTestInProgress // 新增行，或这行不属于本单
-		}
-		if old.standardModelID != row.StandardModelID || old.supplierModelName != row.SupplierModelName {
-			return supply.ErrTestInProgress
-		}
-		delete(stored, row.ID)
-	}
-	if len(stored) > 0 {
-		return supply.ErrTestInProgress // 删行
-	}
-	return nil
+func (e *InactiveSubmissionModelsError) Error() string {
+	return fmt.Sprintf("标准模型「%s」已停用，请重新选择启用的标准模型后再提交。", strings.Join(e.Names, "」「"))
 }
 
 // Transition 做状态流转（乐观锁）。fromStatuses 为空表示不限来源状态。
@@ -591,7 +529,21 @@ func (s *SubmissionStore) Transition(ctx context.Context, supplierID, id, expect
 		clause += " AND status IN (" + strings.Join(placeholders, ",") + ")"
 	}
 	if markSubmitted {
-		clause += " AND EXISTS (SELECT 1 FROM " + s.table("submission_row") + " r WHERE r.submission_id = " + s.table("submission") + ".id)"
+		rows := s.table("submission_row_with_config")
+		header := s.table("submission")
+		clause += ` AND EXISTS (SELECT 1 FROM ` + rows + ` r WHERE r.submission_id=` + header + `.id AND r.row_status<>'CANCELED')`
+		clause += ` AND (kind<>'MODEL_NEW' OR NOT EXISTS (
+ SELECT 1 FROM ` + rows + ` r
+ LEFT JOIN ` + s.table("test_job") + ` j ON j.id=r.test_job_id
+ LEFT JOIN ` + s.table("resource") + ` res ON res.id=r.resource_id
+ WHERE r.submission_id=` + header + `.id AND r.row_status<>'CANCELED'
+ AND (r.connectivity_status IS DISTINCT FROM 'PASS' OR j.status IS DISTINCT FROM 'SUCCEEDED'
+      OR (res.supplier_id,res.standard_model_id,res.supplier_model_name,res.region)
+         IS DISTINCT FROM (r.supplier_id,r.standard_model_id,r.supplier_model_name,r.region)
+      OR COALESCE(j.verdict,'') NOT IN ('pass','pass_with_warnings')
+      OR COALESCE(r.connectivity_fingerprint,'')=''
+      OR r.connectivity_fingerprint IS DISTINCT FROM j.target_fingerprint
+      OR NOT EXISTS(SELECT 1 FROM ` + s.table("test_report") + ` tr WHERE tr.test_job_id=j.id AND tr.resource_id=r.resource_id))))`
 	}
 	var revision int64
 	query := `UPDATE ` + s.table("submission") + ` SET status=$1, revision=revision+1, updated_at=now()`
@@ -600,14 +552,66 @@ func (s *SubmissionStore) Transition(ctx context.Context, supplierID, id, expect
 		args = append(args, strings.TrimSpace(submitterName), submitterAccountID)
 	}
 	query += ` WHERE ` + clause + ` RETURNING revision`
-	err := s.db.QueryRowContext(ctx, query, args...).Scan(&revision)
+	var q rowQuerier = s.db
+	if markSubmitted {
+		tx, err := s.db.BeginTx(ctx, nil)
+		if err != nil {
+			return 0, err
+		}
+		defer tx.Rollback()
+		if err := s.checkActiveSubmissionModels(ctx, tx, supplierID, id, expectedRevision); err != nil {
+			return 0, err
+		}
+		q = tx
+	}
+	err := q.QueryRowContext(ctx, query, args...).Scan(&revision)
 	if errors.Is(err, sql.ErrNoRows) {
 		return 0, supply.ErrRevisionConflict
 	}
 	if err != nil {
 		return 0, err
 	}
+	if tx, ok := q.(*sql.Tx); ok {
+		if err := tx.Commit(); err != nil {
+			return 0, err
+		}
+	}
 	return revision, nil
+}
+
+func (s *SubmissionStore) checkActiveSubmissionModels(ctx context.Context, tx *sql.Tx, supplierID, id, revision int64) error {
+	rows, err := tx.QueryContext(ctx, `
+SELECT m.name, m.status IS NOT DISTINCT FROM 'ACTIVE'
+FROM `+s.table("standard_model")+` m
+WHERE EXISTS (
+ SELECT 1 FROM `+s.table("submission_row_with_config")+` r
+ JOIN `+s.table("submission")+` h ON h.id=r.submission_id
+ WHERE h.id=$1 AND h.supplier_id=$2 AND h.revision=$3 AND h.kind='MODEL_NEW'
+ AND r.supplier_id=$2 AND r.row_status<>'CANCELED' AND r.standard_model_id=m.id
+)
+ORDER BY m.id FOR SHARE OF m`, id, supplierID, revision)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	var inactive []string
+	for rows.Next() {
+		var name string
+		var active bool
+		if err := rows.Scan(&name, &active); err != nil {
+			return err
+		}
+		if !active {
+			inactive = append(inactive, name)
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	if len(inactive) > 0 {
+		return &InactiveSubmissionModelsError{Names: inactive}
+	}
+	return nil
 }
 
 // CompleteStateRow 把一条「上下架申请」的行置为已完成，并在整单办完时收口流程。
@@ -625,7 +629,7 @@ func (s *SubmissionStore) CompleteStateRow(ctx context.Context, submissionID, ro
 	defer func() { _ = tx.Rollback() }()
 
 	// 只认本单的行；已驳回的行不参与办理。
-	res, err := tx.ExecContext(ctx, `UPDATE `+s.table("submission_row")+`
+	res, err := tx.ExecContext(ctx, `UPDATE `+s.table("submission_row_with_config")+`
    SET row_status='COMPLETED'
  WHERE id=$1 AND submission_id=$2 AND row_status NOT IN ('COMPLETED','CANCELED') AND decision <> 'REJECTED'`, rowID, submissionID)
 	if err != nil {
@@ -635,7 +639,7 @@ func (s *SubmissionStore) CompleteStateRow(ctx context.Context, submissionID, ro
 		return 0, supply.ErrRevisionConflict
 	}
 	var remaining int
-	if err := tx.QueryRowContext(ctx, `SELECT count(*) FROM `+s.table("submission_row")+`
+	if err := tx.QueryRowContext(ctx, `SELECT count(*) FROM `+s.table("submission_row_with_config")+`
  WHERE submission_id=$1 AND row_status NOT IN ('COMPLETED','CANCELED') AND decision <> 'REJECTED'`, submissionID).Scan(&remaining); err != nil {
 		return 0, err
 	}
@@ -803,104 +807,15 @@ func (s *SubmissionStore) ModelOptions(ctx context.Context, keyword string, page
 	return list, total, rows.Err()
 }
 
-// syncRows 按行 id 做增量同步：带 id 的更新、不带的新增、未出现的删除。
-//
-// 为什么不能"删了重插"：test_job_id / resource_id 挂在行 id 上，
-// 删掉重插会让已完成的测试结果全部丢失（前端流程是"先测再提交"，中途还会保存草稿）。
-// 另外 test_api_key 传空表示"沿用原值"——接口从不回传密钥，前端拿不到旧值。
-func syncRows(ctx context.Context, tx *sql.Tx, table, groupTable string, submissionID int64, rows []SubmissionRowInput) error {
-	kept := make([]int64, 0, len(rows))
-	for _, row := range rows {
-		if row.ID > 0 {
-			var existingKey string
-			if err := tx.QueryRowContext(ctx, `SELECT COALESCE(test_api_key_enc,'') FROM `+table+`
-WHERE id=$1 AND submission_id=$2`, row.ID, submissionID).Scan(&existingKey); err != nil {
-				return err
-			}
-			effectiveKey := row.SealedAPIKey
-			if strings.TrimSpace(effectiveKey) == "" {
-				effectiveKey = existingKey // 前端不回传密钥：留空表示沿用
-			}
-			signature, err := groupProtocolSignature(ctx, tx, groupTable, row.TestConfigGroupID)
-			if err != nil {
-				return err
-			}
-			// URL/Key 以配置组当前值为准（前端不回传时同源），并回写行字段。
-			groupBase, groupKey, err := groupTestTarget(ctx, tx, groupTable, row.TestConfigGroupID)
-			if err != nil {
-				return err
-			}
-			effectiveBase := strings.TrimSpace(row.TestBaseURL)
-			if effectiveBase == "" {
-				effectiveBase = groupBase
-			}
-			if strings.TrimSpace(effectiveKey) == "" {
-				effectiveKey = groupKey
-			}
-			fingerprint := tpdomain.TargetFingerprint(row.StandardModelID, row.SupplierModelName, effectiveBase, effectiveKey, signature)
-			result, err := tx.ExecContext(ctx, `UPDATE `+table+`
-SET standard_model_id=$3, supplier_model_name=$4, coefficient=$5::numeric,
-    test_base_url=NULLIF($6,''), test_api_key_enc=COALESCE(NULLIF($7,''), test_api_key_enc),
-    test_fingerprint=NULLIF($8,''), participate_test=$9, test_config_group_id=$10
-WHERE id=$1 AND submission_id=$2`,
-				row.ID, submissionID, row.StandardModelID, row.SupplierModelName,
-				row.Coefficient, effectiveBase, effectiveKey, fingerprint, row.ParticipateTest,
-				nullableTestConfigGroupID(row.TestConfigGroupID))
-			if err != nil {
-				return err
-			}
-			if affected, err := result.RowsAffected(); err != nil {
-				return err
-			} else if affected == 0 {
-				return supply.ErrRevisionConflict
-			}
-			kept = append(kept, row.ID)
-			continue
-		}
-		var newID int64
-		// 新增行同样按组取值：前端不回传 URL/Key 时，行字段为空会算出与读侧不同的指纹。
-		newBase, newKey, err := groupTestTarget(ctx, tx, groupTable, row.TestConfigGroupID)
-		if err != nil {
-			return err
-		}
-		if v := strings.TrimSpace(row.TestBaseURL); v != "" {
-			newBase = v
-		}
-		if v := strings.TrimSpace(row.SealedAPIKey); v != "" {
-			newKey = v
-		}
-		if err := tx.QueryRowContext(ctx, `INSERT INTO `+table+`
-(submission_id, standard_model_id, supplier_model_name, coefficient, test_base_url, test_api_key_enc, participate_test, row_status, test_fingerprint, test_config_group_id)
-VALUES ($1,$2,$3,$4::numeric,NULLIF($5,''),NULLIF($6,''),$8,'PENDING',$7,$9) RETURNING id`,
-			submissionID, row.StandardModelID, row.SupplierModelName, row.Coefficient, newBase, newKey,
-			tpdomain.TargetFingerprint(row.StandardModelID, row.SupplierModelName, newBase, newKey,
-				groupProtocolSignatureOrEmpty(ctx, tx, groupTable, row.TestConfigGroupID)),
-			row.ParticipateTest, nullableTestConfigGroupID(row.TestConfigGroupID)).Scan(&newID); err != nil {
-			return err
-		}
-		kept = append(kept, newID)
-	}
-	if len(kept) == 0 {
-		_, err := tx.ExecContext(ctx, `DELETE FROM `+table+` WHERE submission_id=$1`, submissionID)
-		return err
-	}
-	placeholders := make([]string, 0, len(kept)+1)
-	args := []any{submissionID}
-	for i, rowID := range kept {
-		args = append(args, rowID)
-		placeholders = append(placeholders, "$"+itoa(i+2))
-	}
-	_, err := tx.ExecContext(ctx, `DELETE FROM `+table+` WHERE submission_id=$1 AND id NOT IN (`+strings.Join(placeholders, ",")+`)`, args...)
-	return err
-}
-
-func insertRows(ctx context.Context, tx *sql.Tx, table, groupTable string, submissionID int64, rows []SubmissionRowInput) error {
-	for _, row := range rows {
-		if _, err := tx.ExecContext(ctx, `INSERT INTO `+table+`
-(submission_id, standard_model_id, supplier_model_name, coefficient, test_base_url, test_api_key_enc, participate_test, row_status, test_config_group_id, resource_id)
-VALUES ($1,$2,$3,$4::numeric,NULLIF($5,''),NULLIF($6,''),$7,'PENDING',$8,NULLIF($9::bigint,0))`,
-			submissionID, row.StandardModelID, row.SupplierModelName, row.Coefficient, row.TestBaseURL, row.SealedAPIKey,
-			row.ParticipateTest, nullableTestConfigGroupID(row.TestConfigGroupID), row.ResourceID); err != nil {
+func (s *SubmissionStore) insertAppliedRows(ctx context.Context, tx *sql.Tx, submissionID, supplierID int64, region string, rows []SubmissionRowInput) error {
+	for index, row := range rows {
+		if _, err := tx.ExecContext(ctx, `INSERT INTO `+s.table("submission_row_with_config")+`
+(submission_id,supplier_id,client_row_id,standard_model_id,supplier_model_name,name,region,coefficient,
+ test_base_url,test_api_key_enc,participate_test,sort_order,resource_id)
+VALUES ($1,$2,gen_random_uuid(),$3,$4::text,left($4,64),$5,$6::numeric,
+ NULLIF($7,''),NULLIF($8,''),$9,$10,NULLIF($11::bigint,0))`,
+			submissionID, supplierID, row.StandardModelID, row.SupplierModelName, region, row.Coefficient,
+			row.TestBaseURL, row.SealedAPIKey, row.ParticipateTest, index, row.ResourceID); err != nil {
 			return err
 		}
 	}
@@ -968,7 +883,7 @@ func (s *SubmissionStore) OpenAppliedResourceIDs(ctx context.Context, supplierID
 	args = append(args, resourceIDs)
 	query := `SELECT DISTINCT r.resource_id
   FROM ` + s.table("submission") + ` s
-  JOIN ` + s.table("submission_row") + ` r ON r.submission_id = s.id
+  JOIN ` + s.table("submission_row_with_config") + ` r ON r.submission_id = s.id
  WHERE s.supplier_id = $1 AND s.kind IN (` + strings.Join(kindPlaceholders, ",") + `)
    AND s.status IN ('PENDING_APPROVAL','PROCESSING')
    AND r.resource_id = ANY($` + itoa(len(args)) + `::bigint[])`
@@ -991,54 +906,6 @@ func (s *SubmissionStore) OpenAppliedResourceIDs(ctx context.Context, supplierID
 //
 // groupID 为空或组已不存在时返回 "default"（= 没选协议，走平台默认），
 // 而不是空串——空串会让「组查不到」和「签名算出来是空」在哈希里撞在一起。
-// groupTestTarget 取配置组当前的测试地址与凭据。
-//
-// 与读侧（applyTestStaleness）同一取数口径：读侧一直用组当前值算指纹，
-// 而保存申报时用的是前端传来的行字段。任务 23 起前端不再传 URL/Key（服务端按组回填），
-// 行字段为空，于是「发单指纹」按空 URL 算、「当前指纹」按组 URL 算，两者永不相等，
-// 结果就是测试跑成功也一直显示「已失效」（2026-12-03 反馈）。
-// 现在保存一侧也先取组值兜底，并回写行字段，保证两边同源。
-func groupTestTarget(ctx context.Context, tx *sql.Tx, groupTable string, groupID int64) (baseURL, apiKey string, err error) {
-	if groupID <= 0 {
-		return "", "", nil
-	}
-	var base, key sql.NullString
-	err = tx.QueryRowContext(ctx, `SELECT COALESCE(base_url,''), COALESCE(api_key_enc,'') FROM `+groupTable+` WHERE id = $1`, groupID).Scan(&base, &key)
-	if errors.Is(err, sql.ErrNoRows) {
-		return "", "", nil
-	}
-	if err != nil {
-		return "", "", err
-	}
-	return strings.TrimSpace(base.String), strings.TrimSpace(key.String), nil
-}
-
-func groupProtocolSignature(ctx context.Context, tx *sql.Tx, groupTable string, groupID int64) (string, error) {
-	if groupID <= 0 {
-		return tpdomain.ProtocolSignatureEmpty, nil
-	}
-	var raw []byte
-	err := tx.QueryRowContext(ctx, `SELECT protocols FROM `+groupTable+` WHERE id = $1`, groupID).Scan(&raw)
-	if errors.Is(err, sql.ErrNoRows) {
-		return tpdomain.ProtocolSignatureEmpty, nil
-	}
-	if err != nil {
-		return "", err
-	}
-	items, _ := decodeTestConfigProtocols(raw)
-	return tpdomain.ProtocolSignature(items), nil
-}
-
-// groupProtocolSignatureOrEmpty 是 groupProtocolSignature 的「吞错」版本，
-// 只给既有的 insertRows 用（那里本来就不返回错误给行级指纹，保持签名不变）。
-func groupProtocolSignatureOrEmpty(ctx context.Context, tx *sql.Tx, groupTable string, groupID int64) string {
-	signature, err := groupProtocolSignature(ctx, tx, groupTable, groupID)
-	if err != nil {
-		return tpdomain.ProtocolSignatureEmpty
-	}
-	return signature
-}
-
 func nullableString(value sql.NullString) *string {
 	if !value.Valid {
 		return nil
@@ -1062,6 +929,7 @@ func itoa(n int) string {
 
 // TestRow 是发起测试所需的一行信息（含供应商主体名，平台要求 owner）。
 type TestRow struct {
+	Configured        bool
 	RowID             int64
 	SubmissionID      int64
 	StandardModelID   int64
@@ -1108,6 +976,9 @@ func (s *SubmissionStore) TestRow(ctx context.Context, supplierID, submissionID,
 	var item TestRow
 	var resourceID, jobID, stressJobID sql.NullInt64
 	var protocols []byte
+	item.Configured = true
+	source := s.table("submission_row_with_config") + ` r`
+	config := `COALESCE(r.test_base_url,''), COALESCE(r.test_api_key_enc,''), 0, '', false, r.protocols`
 	err := s.db.QueryRowContext(ctx, `
 SELECT r.id, r.submission_id, r.standard_model_id, COALESCE(m.official_id,''), r.supplier_model_name, r.participate_test, COALESCE(r.test_base_url,''),
        COALESCE(r.test_api_key_enc,''), r.coefficient::text, sub.region, sub.supplier_id, sp.name,
@@ -1116,18 +987,16 @@ SELECT r.id, r.submission_id, r.standard_model_id, COALESCE(m.official_id,''), r
        COALESCE((SELECT tr.verdict FROM `+s.table("test_report")+` tr WHERE tr.test_job_id = cj.id ORDER BY tr.id DESC LIMIT 1),''),
 		COALESCE(sj.status,''), COALESCE(sj.target_fingerprint,''),
 		COALESCE((SELECT tr.verdict FROM `+s.table("test_report")+` tr WHERE tr.test_job_id = sj.id ORDER BY tr.id DESC LIMIT 1),''),
-		COALESCE(g.base_url,''), COALESCE(g.api_key_enc,''),
-		COALESCE(g.id,0), COALESCE(g.name,''), COALESCE(g.enabled,false), COALESCE(g.protocols,'[]'::jsonb),
+		`+config+`,
 		EXISTS(SELECT 1 FROM `+s.table("test_report")+` tr WHERE tr.test_job_id = cj.id),
 		EXISTS(SELECT 1 FROM `+s.table("test_report")+` tr WHERE tr.test_job_id = sj.id)
-FROM `+s.table("submission_row")+` r
+FROM `+source+`
 JOIN `+s.table("standard_model")+` m ON m.id = r.standard_model_id
 JOIN `+s.table("submission")+` sub ON sub.id = r.submission_id
 JOIN `+s.table("supplier")+` sp ON sp.id = sub.supplier_id
-LEFT JOIN `+s.table("supplier_test_config_group")+` g ON g.id = r.test_config_group_id
 LEFT JOIN `+s.table("test_job")+` cj ON cj.id = r.test_job_id
 LEFT JOIN `+s.table("test_job")+` sj ON sj.id = r.stress_job_id
-WHERE r.id=$1 AND r.submission_id=$2 AND sub.supplier_id=$3`, rowID, submissionID, supplierID).
+WHERE r.id=$1 AND r.submission_id=$2 AND sub.supplier_id=$3 AND r.supplier_id=$3`, rowID, submissionID, supplierID).
 		Scan(&item.RowID, &item.SubmissionID, &item.StandardModelID, &item.OfficialID, &item.SupplierModelName, &item.ParticipateTest, &item.TestBaseURL,
 			&item.SealedAPIKey, &item.Coefficient, &item.Region, &item.SupplierID, &item.SupplierName,
 			&item.TestFingerprint, &resourceID, &jobID, &stressJobID, &item.SubmissionStatus,
@@ -1205,11 +1074,12 @@ type RowTestProgress struct {
 // 页面在等结果时要每隔几秒看一眼，逐行调 TestSnapshot 会变成 N 个请求；
 // 这里一次把两类都带回来，前端按 row_id 合并即可。
 func (s *SubmissionStore) TestProgress(ctx context.Context, supplierID, submissionID int64) ([]RowTestProgress, error) {
+	table := s.table("submission_row_with_config")
 	result, err := s.db.QueryContext(ctx, `
 SELECT r.id, COALESCE(r.test_fingerprint,''),
-       cj.id, cj.status, cj.target_fingerprint, crep.verdict, crep.connection_ms::text, cj.created_at,
+       cj.id, cj.status, cj.target_fingerprint, COALESCE(crep.verdict, cj.verdict), crep.connection_ms::text, cj.created_at,
        sj.id, sj.status, sj.target_fingerprint, srep.verdict, srep.rps::text, srep.tps::text, sj.created_at
-FROM `+s.table("submission_row")+` r
+FROM `+table+` r
 JOIN `+s.table("submission")+` sub ON sub.id = r.submission_id
 LEFT JOIN `+s.table("test_job")+` cj ON cj.id = r.test_job_id
 LEFT JOIN LATERAL (
@@ -1251,6 +1121,7 @@ ORDER BY r.id`, submissionID, supplierID)
 
 // TestSnapshot 读某一行的测试结果快照，不触发任何写操作。
 func (s *SubmissionStore) TestSnapshot(ctx context.Context, supplierID, submissionID, rowID int64, platformCategory string) (*RowTestSnapshot, error) {
+	table := s.table("submission_row_with_config")
 	var rowFingerprint string
 	var connJobID, stressJobID sql.NullInt64
 	var connStatus, connFP, connVerdict, connMS sql.NullString
@@ -1258,9 +1129,9 @@ func (s *SubmissionStore) TestSnapshot(ctx context.Context, supplierID, submissi
 	var connAt, stressAt sql.NullTime
 	err := s.db.QueryRowContext(ctx, `
 SELECT COALESCE(r.test_fingerprint,''),
-       cj.id, cj.status, cj.target_fingerprint, crep.verdict, crep.connection_ms::text, cj.created_at,
+       cj.id, cj.status, cj.target_fingerprint, COALESCE(crep.verdict, cj.verdict), crep.connection_ms::text, cj.created_at,
        sj.id, sj.status, sj.target_fingerprint, srep.verdict, srep.rps::text, srep.tps::text, sj.created_at
-FROM `+s.table("submission_row")+` r
+FROM `+table+` r
 JOIN `+s.table("submission")+` sub ON sub.id = r.submission_id
 LEFT JOIN `+s.table("test_job")+` cj ON cj.id = r.test_job_id
 LEFT JOIN LATERAL (
@@ -1272,7 +1143,7 @@ LEFT JOIN LATERAL (
   SELECT verdict, rps, tps FROM `+s.table("test_report")+`
   WHERE test_job_id = sj.id ORDER BY id DESC LIMIT 1
 ) srep ON TRUE
-WHERE r.id=$1 AND r.submission_id=$2 AND sub.supplier_id=$3`, rowID, submissionID, supplierID).
+WHERE r.id=$1 AND r.submission_id=$2 AND sub.supplier_id=$3 AND r.supplier_id=$3`, rowID, submissionID, supplierID).
 		Scan(&rowFingerprint,
 			&connJobID, &connStatus, &connFP, &connVerdict, &connMS, &connAt,
 			&stressJobID, &stressStatus, &stressFP, &stressVerdict, &rps, &tps, &stressAt)
@@ -1329,20 +1200,16 @@ func (s *SubmissionStore) RefreshRowSnapshot(ctx context.Context, rowID int64, b
 	} else {
 		column = "connectivity_fingerprint"
 	}
-	_, err := s.db.ExecContext(ctx, `UPDATE `+s.table("submission_row")+`
+	_, err := s.db.ExecContext(ctx, `UPDATE `+s.table("submission_row_with_config")+`
 SET test_base_url = NULLIF($2,''), test_api_key_enc = NULLIF($3,''), `+column+` = NULLIF($4,''), test_fingerprint = NULLIF($4,'')
 WHERE id = $1`, rowID, strings.TrimSpace(baseURL), apiKey, fingerprint)
 	return err
 }
 
-// EnsureTestResource 保证该行有一个可挂靠的资源（Q13：测试前先建 PENDING_TEST 资源）。
-// 已有 resource_id 直接复用；否则建一条并回写。
+// EnsureTestResource creates or synchronizes the row's temporary resource before testing.
 func (s *SubmissionStore) EnsureTestResource(ctx context.Context, row *TestRow) (int64, error) {
 	if row == nil {
 		return 0, supply.ErrNotFound
-	}
-	if row.ResourceID != nil {
-		return *row.ResourceID, nil
 	}
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
@@ -1363,11 +1230,27 @@ func (s *SubmissionStore) EnsureTestResource(ctx context.Context, row *TestRow) 
 	// Base URL、API Key、资源类型及采购价格完全相同，也允许合法新增」冲突，
 	// 唯一索引已由 000088 降级为普通索引，这里改为**按申报行**判重。
 	var existingResource int64
-	if err := tx.QueryRowContext(ctx, `SELECT COALESCE(resource_id,0) FROM `+s.table("submission_row")+` WHERE id=$1`, row.RowID).Scan(&existingResource); err != nil {
+	table := s.table("submission_row_with_config")
+	if err := tx.QueryRowContext(ctx, `
+SELECT COALESCE(r.resource_id,0)
+FROM `+s.table("submission")+` h
+JOIN `+table+` r ON r.submission_id=h.id
+WHERE h.id=$1 AND h.supplier_id=$2 AND h.kind='MODEL_NEW' AND h.status=ANY($3)
+  AND r.id=$4 AND r.supplier_id=$2 AND r.row_status<>'CANCELED'
+  AND r.standard_model_id=$5 AND r.supplier_model_name=$6 AND r.region=$7 AND h.region=$7
+  AND r.coefficient=$8::numeric
+FOR NO KEY UPDATE OF h,r`, row.SubmissionID, row.SupplierID, editableStatuses, row.RowID,
+		row.StandardModelID, row.SupplierModelName, row.Region, row.Coefficient).Scan(&existingResource); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return 0, supply.ErrRevisionConflict
+		}
 		return 0, err
 	}
 	if existingResource > 0 {
-		return existingResource, nil
+		if err := s.syncTestResource(ctx, tx, existingResource, row, modelName); err != nil {
+			return 0, err
+		}
+		return existingResource, tx.Commit()
 	}
 	if err := tx.QueryRowContext(ctx, `INSERT INTO `+s.table("resource")+`
 (standard_model_id, supplier_id, supplier_model_name, standard_model_name_snapshot, region, coefficient, state, buyer_id)
@@ -1380,13 +1263,46 @@ RETURNING id`,
 		return 0, err
 	}
 	resourceID := existingResource
-	if _, err := tx.ExecContext(ctx, `UPDATE `+s.table("submission_row")+` SET resource_id=$2 WHERE id=$1`, row.RowID, resourceID); err != nil {
+	if _, err := tx.ExecContext(ctx, `
+WITH scope AS (
+ INSERT INTO `+s.table("supplier_production_scope")+` (supplier_id,name,resource_id)
+ SELECT $3,$4,$2 FROM `+table+` WHERE id=$1 AND production_scope_id IS NULL RETURNING id
+)
+UPDATE `+table+` SET resource_id=$2,production_scope_id=COALESCE(production_scope_id,(SELECT id FROM scope)) WHERE id=$1`,
+		row.RowID, resourceID, row.SupplierID, row.SupplierModelName); err != nil {
 		return 0, err
 	}
 	if err := tx.Commit(); err != nil {
 		return 0, err
 	}
 	return resourceID, nil
+}
+
+func (s *SubmissionStore) syncTestResource(ctx context.Context, tx *sql.Tx, id int64, row *TestRow, modelName string) error {
+	var matches, temporary bool
+	err := tx.QueryRowContext(ctx, `
+SELECT (r.standard_model_id,r.supplier_model_name,r.region,r.coefficient)
+         IS NOT DISTINCT FROM ($3::bigint,$4::text,$5::text,$6::numeric),
+       NOT r.ever_admitted AND r.state='PENDING_TEST' AND r.flow_id IS NULL
+         AND NOT EXISTS (SELECT 1 FROM `+s.table("operation_log")+` l
+                         WHERE l.entity_type='resource' AND l.entity_id=r.id AND l.action='RESOURCE_REVISION')
+FROM `+s.table("resource")+` r WHERE r.id=$1 AND r.supplier_id=$2 FOR NO KEY UPDATE OF r`,
+		id, row.SupplierID, row.StandardModelID, row.SupplierModelName, row.Region, row.Coefficient).Scan(&matches, &temporary)
+	if errors.Is(err, sql.ErrNoRows) {
+		return supply.ErrRevisionConflict
+	}
+	if err != nil || matches {
+		return err
+	}
+	if !temporary {
+		return supply.ErrRevisionConflict
+	}
+	_, err = tx.ExecContext(ctx, `
+UPDATE `+s.table("resource")+`
+SET standard_model_id=$2,supplier_model_name=$3,region=$4,coefficient=$5::numeric,
+    standard_model_name_snapshot=$6,updated_at=now()
+WHERE id=$1`, id, row.StandardModelID, row.SupplierModelName, row.Region, row.Coefficient, modelName)
+	return err
 }
 
 // AttachTestJob 把测试任务回写到申报行（打通的关键一步）。
@@ -1399,7 +1315,7 @@ func (s *SubmissionStore) AttachTestJob(ctx context.Context, rowID, jobID int64,
 		column = "stress_job_id"
 	}
 	flag := column == "stress_job_id"
-	_, err := s.db.ExecContext(ctx, `UPDATE `+s.table("submission_row")+`
+	_, err := s.db.ExecContext(ctx, `UPDATE `+s.table("submission_row_with_config")+`
 SET `+column+`=$2, participate_test=CASE WHEN $3 THEN true ELSE participate_test END WHERE id=$1`, rowID, jobID, flag)
 	return err
 }
@@ -1487,7 +1403,7 @@ func (s *SubmissionStore) FilterOptions(ctx context.Context, supplierID int64) (
 		return rows.Err()
 	}
 	base := `SELECT DISTINCT %s FROM ` + s.table("submission") + ` sub
-JOIN ` + s.table("submission_row") + ` r ON r.submission_id = sub.id
+JOIN ` + s.modelFilterRows() + ` r ON r.submission_id = sub.id
 JOIN ` + s.table("standard_model") + ` m ON m.id = r.standard_model_id
 WHERE sub.supplier_id = $1 AND %s <> '' ORDER BY 1`
 	if err := collect(fmt.Sprintf(base, "m.company", "m.company"), []any{supplierID}, &option.Companies); err != nil {
@@ -1522,7 +1438,7 @@ func (s *SubmissionStore) SetRowConnectivity(ctx context.Context, results map[in
 	}
 	defer func() { _ = tx.Rollback() }()
 	for id, r := range results {
-		if _, err := tx.ExecContext(ctx, `UPDATE `+s.table("submission_row")+`
+		if _, err := tx.ExecContext(ctx, `UPDATE `+s.table("submission_row_with_config")+`
 SET connectivity_status=$2, connectivity_note=NULLIF($3,'') WHERE id=$1`, id, r.Status, r.Note); err != nil {
 			return err
 		}
@@ -1536,95 +1452,62 @@ type RowConnectivity struct {
 	Note   string // 失败原因，PASS 时为空
 }
 
-// RowProbeState 是一行的「探测结果 + 审批决定」，供供应商查看申报展示。
-type RowProbeState struct {
-	ProbeStatus   string
-	ProbeNote     string
-	Decision      string
-	DecidedAt     *time.Time
-	DecidedByName string
-}
-
-// RowProbeAndDecisions 批量取探测结果与审批决定。
-//
-// 容错：000071 迁移未执行时 connectivity_* 列不存在，这里返回空 map 且不报错——
-// "查看申报"不能因为一个可选列没迁移就打不开。
-func (s *SubmissionStore) RowProbeAndDecisions(ctx context.Context, submissionIDs []int64) map[int64]RowProbeState {
-	out := map[int64]RowProbeState{}
-	if len(submissionIDs) == 0 {
-		return out
-	}
-	placeholders := make([]string, 0, len(submissionIDs))
-	args := make([]any, 0, len(submissionIDs))
-	for i, id := range submissionIDs {
-		args = append(args, id)
-		placeholders = append(placeholders, "$"+itoa(i+1))
-	}
-	rows, err := s.db.QueryContext(ctx, `
-SELECT r.id::text, COALESCE(r.connectivity_status,''), COALESCE(r.connectivity_note,''),
-       r.decision, r.decided_at, COALESCE(st.name,'')
-FROM `+s.table("submission_row")+` r
-LEFT JOIN `+s.table("internal_staff")+` st ON st.id = r.decided_by
-WHERE r.submission_id IN (`+strings.Join(placeholders, ",")+`)`, args...)
-	if err != nil {
-		return out
-	}
-	defer func() { _ = rows.Close() }()
-	for rows.Next() {
-		var rawID, status, note, decision, name string
-		var decidedAt sql.NullTime
-		if err := rows.Scan(&rawID, &status, &note, &decision, &decidedAt, &name); err != nil {
-			return map[int64]RowProbeState{}
-		}
-		id, convErr := strconv.ParseInt(rawID, 10, 64)
-		if convErr != nil {
-			continue
-		}
-		item := RowProbeState{ProbeStatus: status, ProbeNote: note, Decision: decision, DecidedByName: name}
-		if decidedAt.Valid {
-			t := decidedAt.Time.UTC()
-			item.DecidedAt = &t
-		}
-		out[id] = item
-	}
-	return out
-}
-
 // MarkRowTestFailed 记录"发起测试失败"这一事实，供供应商页面显示原因。
 // 之前调用方把错误吞掉，界面上只会看到"未测试"，排查只能靠翻日志。
 func (s *SubmissionStore) MarkRowTestFailed(ctx context.Context, rowID int64, note string) error {
 	if rowID <= 0 {
 		return supply.ErrNotFound
 	}
-	_, err := s.db.ExecContext(ctx, `UPDATE `+s.table("submission_row")+`
+	_, err := s.db.ExecContext(ctx, `UPDATE `+s.table("submission_row_with_config")+`
 SET connectivity_status = 'FAIL', connectivity_note = NULLIF($2,'')
 WHERE id = $1 AND COALESCE(connectivity_status,'') <> 'PASS'`, rowID, strings.TrimSpace(note))
 	return err
 }
 
-// RowsNotPassedConnectivity 返回本次申报中连通性尚未通过的模型名。
-//
-// ⚠️ 它只看 connectivity_status 列，**不知道测试目标是否已变更**（改协议/URL/Key/换组）。
-// 因此**不要再用它做提交门禁**：任务 23 V4 实测过，改协议后页面已显示「已失效」，
-// 这一列仍是 PASS，提交照样放行。提交门禁现在走 api 层的 unpassedConnectivityRows
-// （同一套指纹口径，页面判失效与门禁判能不能提交是同一个结论）。
-// 提交门禁用它：只有全部 PASS 才允许申报（2026-11-25 业务裁决）。
-func (s *SubmissionStore) RowsNotPassedConnectivity(ctx context.Context, submissionID int64) ([]string, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT supplier_model_name FROM `+s.table("submission_row")+`
-WHERE submission_id = $1 AND COALESCE(row_status,'') <> 'CANCELED'
-  AND COALESCE(connectivity_status,'') <> 'PASS'
-ORDER BY id`, submissionID)
+// RowsNotPassedConnectivity compares the reported result with the row's current target.
+func (s *SubmissionStore) RowsNotPassedConnectivity(ctx context.Context, supplierID, submissionID int64) ([]string, error) {
+	rows, err := s.db.QueryContext(ctx, `
+SELECT r.standard_model_id,r.supplier_model_name,COALESCE(r.test_base_url,''),COALESCE(r.test_api_key_enc,''),
+ r.protocols,r.region,COALESCE(r.connectivity_status,''),COALESCE(r.connectivity_fingerprint,''),
+ COALESCE(j.target_fingerprint,''),COALESCE(j.status,''),COALESCE(j.verdict,''),
+ EXISTS(SELECT 1 FROM `+s.table("test_report")+` tr WHERE tr.test_job_id=j.id AND tr.resource_id=r.resource_id),
+ (res.supplier_id,res.standard_model_id,res.supplier_model_name,res.region)
+   IS NOT DISTINCT FROM (r.supplier_id,r.standard_model_id,r.supplier_model_name,r.region)
+FROM `+s.table("submission_row_with_config")+` r
+LEFT JOIN `+s.table("test_job")+` j ON j.id=r.test_job_id
+LEFT JOIN `+s.table("resource")+` res ON res.id=r.resource_id
+WHERE r.supplier_id=$1 AND r.submission_id=$2 AND r.row_status<>'CANCELED'
+ORDER BY r.sort_order,r.id`, supplierID, submissionID)
 	if err != nil {
 		return nil, err
 	}
-	defer func() { _ = rows.Close() }()
-	var out []string
+	defer rows.Close()
+	var blocked []string
 	for rows.Next() {
-		var name string
-		if err := rows.Scan(&name); err != nil {
+		var modelID int64
+		var model, base, key, region, status, rowFingerprint, jobFingerprint, jobStatus, verdict string
+		var protocolJSON []byte
+		var hasReport, resourceMatches bool
+		if err := rows.Scan(&modelID, &model, &base, &key, &protocolJSON, &region, &status, &rowFingerprint,
+			&jobFingerprint, &jobStatus, &verdict, &hasReport, &resourceMatches); err != nil {
 			return nil, err
 		}
-		out = append(out, name)
+		if status != "PASS" || jobStatus != "SUCCEEDED" || (verdict != "pass" && verdict != "pass_with_warnings") ||
+			!hasReport || !resourceMatches || rowFingerprint == "" || rowFingerprint != jobFingerprint {
+			blocked = append(blocked, model)
+			continue
+		}
+		protocols, err := decodeTestConfigProtocols(protocolJSON)
+		if err != nil {
+			return nil, err
+		}
+		base, key = CredentialForTest(&SupplierTestCredential{BaseURL: base, APIKey: key})
+		signature := tpdomain.ProtocolSignature(protocols)
+		// Before row config, otherwise identical targets were fingerprinted without the region.
+		if tpdomain.TargetFingerprint(modelID, model, base, key, signature+":"+region) != jobFingerprint &&
+			tpdomain.TargetFingerprint(modelID, model, base, key, signature) != jobFingerprint {
+			blocked = append(blocked, model)
+		}
 	}
-	return out, rows.Err()
+	return blocked, rows.Err()
 }

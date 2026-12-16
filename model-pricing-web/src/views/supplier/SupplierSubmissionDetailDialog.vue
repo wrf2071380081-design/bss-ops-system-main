@@ -41,16 +41,17 @@ function formatTime(value?: string | null) {
 const decidedRows = computed(() => (detail.value?.rows || []).filter(row => row.decision && row.decision !== "PENDING"));
 
 /** 本次申报「配置组 → 模型」的关系（原型下方的表格）。 */
+const inlineConfig = computed(() => detail.value?.rows.some(row => row.client_row_id));
 const configGroups = computed(() => {
   const map = new Map<string, { name: string; url: string; hasKey: boolean; enabled: boolean; models: string[] }>();
   for (const row of detail.value?.rows || []) {
-    const id = row.test_config_group_id || "";
+    const id = row.client_row_id || row.test_config_group_id || "";
     if (!map.has(id)) {
       map.set(id, {
-        name: row.test_config_group_name || "未分组",
+        name: row.client_row_id ? row.interface_model_id : row.test_config_group_name || "未分组",
         url: row.test_base_url || "",
         hasKey: Boolean(row.test_api_key_configured),
-        enabled: row.test_config_group_enabled !== false,
+        enabled: !!row.client_row_id || row.test_config_group_enabled !== false,
         models: [],
       });
     }
@@ -145,6 +146,7 @@ function connectivityTag(row: SupplierSubmissionRowDTO) {
   // 唯一权威结论来自后端；缺失时才回退到任务字段（兼容旧数据）。
   const state = row.connectivity_state;
   const job = row.connectivity_job;
+  if (dbStatus === "STALE" || state === "STALE") return { text: "已失效，需重新检测", type: "warning" as const, note: "" };
   if (state === "PASS") return { text: "通过", type: "success" as const, note: job ? connectivityMetrics(job) : "" };
   if (state === "FAIL") {
     const note = job ? [connectivityMetrics(job), job.failure ? `平台中止：${job.failure}` : "", job.verdict ? `平台判定：${job.verdict}` : ""].filter(Boolean).join(" · ") : "";
@@ -295,7 +297,7 @@ watch(() => [props.modelValue, props.submissionId], ([open]) => {
           <!-- 本次申报配置与模型关系（原型同款） -->
           <h4 class="section-title">本次申报配置与模型关系</h4>
           <el-table :data="configGroups" size="small" class="decision-table">
-            <el-table-column label="配置组" min-width="160">
+            <el-table-column :label="inlineConfig ? '接口模型 ID' : '配置组'" min-width="160">
               <template #default="{ row }">{{ row.name }}<span v-if="!row.enabled" class="muted">（已停用）</span></template>
             </el-table-column>
             <el-table-column label="准入 URL" min-width="220">

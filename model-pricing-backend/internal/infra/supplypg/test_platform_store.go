@@ -262,23 +262,22 @@ SET status=$2, verdict=NULLIF($3,''), response_summary=$4::jsonb, finished_at=$5
 		jobID, done.FinalStatus, done.Verdict, summary, done.FinishedAt.UTC(), failureReason); err != nil {
 		return "", err
 	}
-	// 内部补测是「资源」维度的，申报行不知道它跑过。这里把任务回写到对应的申报行，
-	// 否则供应商「查看申报」的压力测试列永远是"未选择"（2026-11-20 反馈）。
-	// 只认该资源最新一条申报行；字段按门类分别落，互不覆盖。
+	// Internal stress evidence updates the stress slot only. Supplier connectivity
+	// has already been attached to its exact row and checked by fingerprint.
 	if _, err := tx.ExecContext(ctx, `
-UPDATE `+s.table("submission_row")+` r
-SET test_job_id = CASE WHEN j.category = 'stress' THEN r.test_job_id ELSE $1 END,
-    stress_job_id = CASE WHEN j.category = 'stress' THEN $1 ELSE r.stress_job_id END,
-    connectivity_fingerprint = CASE WHEN j.category = 'stress' THEN r.connectivity_fingerprint
-                                    ELSE COALESCE(j.target_fingerprint,'') END,
-    stress_fingerprint = CASE WHEN j.category = 'stress' THEN COALESCE(j.target_fingerprint,'')
-                              ELSE r.stress_fingerprint END
+UPDATE `+s.table("submission_row_with_config")+` r
+SET stress_job_id=j.id,stress_fingerprint=j.target_fingerprint
 FROM `+s.table("test_job")+` j
-WHERE j.id = $1 AND r.id = (SELECT id FROM `+s.table("submission_row")+`
-                            WHERE resource_id = $2 ORDER BY id DESC LIMIT 1)`, jobID, resourceID); err != nil {
+WHERE j.id=$1 AND j.category='stress' AND (r.stress_job_id IS NULL OR r.stress_job_id<=j.id)
+ AND r.id=(SELECT sr.id FROM `+s.table("submission_row_with_config")+` sr
+ JOIN `+s.table("submission")+` h ON h.id=sr.submission_id AND h.kind='MODEL_NEW'
+ WHERE sr.resource_id=$2 AND sr.row_status<>'CANCELED' ORDER BY sr.id DESC LIMIT 1)`, jobID, resourceID); err != nil {
 		return "", err
 	}
 	if done.FinalStatus != "SUCCEEDED" || len(done.ReportJSON) == 0 {
+		if err := writeConfiguredConnectivity(ctx, tx, s.table("submission_row_with_config"), s.table("test_job"), s.table("test_report"), jobID); err != nil {
+			return "", err
+		}
 		if err := tx.Commit(); err != nil {
 			return "", err
 		}
@@ -353,26 +352,7 @@ WHERE id=$1`, reportID, done.Outcome.ConnectivityPassed); err != nil {
 	if _, err := tx.ExecContext(ctx, `UPDATE `+s.table("test_report")+` SET report_file=$2 WHERE id=$1`, reportID, fileName); err != nil {
 		return "", err
 	}
-	// 回写申报行：供应商门户看的是申报行，不是资源。
-	// 不回写的话，测试明明通过了，供应商那边仍显示「连通性测试未完成」（2026-11-18 反馈）。
-	if _, err := tx.ExecContext(ctx, `
-UPDATE `+s.table("submission_row")+` sr
-SET test_job_id = CASE WHEN lower(j.category) = 'stress' THEN sr.test_job_id ELSE $1 END,
-    stress_job_id = CASE WHEN lower(j.category) = 'stress' THEN $1 ELSE sr.stress_job_id END,
-    test_fingerprint = COALESCE(NULLIF(sr.test_fingerprint, ''), j.target_fingerprint),
-    -- 连通性结论一律以平台 verdict 为准（本地探测已删除，2026-11-25）。
-    connectivity_status = CASE
-        WHEN lower(j.category) = 'stress' THEN sr.connectivity_status
-        WHEN lower(coalesce(j.verdict,'')) = 'pass' THEN 'PASS'
-        WHEN coalesce(j.verdict,'') <> '' THEN 'FAIL'
-        ELSE sr.connectivity_status END,
-    connectivity_note = CASE
-        WHEN lower(j.category) = 'stress' THEN sr.connectivity_note
-        WHEN lower(coalesce(j.verdict,'')) = 'pass' THEN NULL
-        WHEN coalesce(j.verdict,'') <> '' THEN '平台判定：' || j.verdict
-        ELSE sr.connectivity_note END
-FROM `+s.table("test_job")+` j
-WHERE j.id = $1 AND sr.resource_id = $2 AND sr.row_status <> 'CANCELED'`, jobID, resourceID); err != nil {
+	if err := writeConfiguredConnectivity(ctx, tx, s.table("submission_row_with_config"), s.table("test_job"), s.table("test_report"), jobID); err != nil {
 		return "", err
 	}
 	// 千万不要在这里写 resource.latest_test_report_id：
@@ -515,6 +495,8 @@ func parseID(raw string) (int64, error) {
 // ResourceTestTarget 是资源自身的测试目标配置（内部复测用，T-10）。
 type ResourceTestTarget struct {
 	StandardModelID string
+	Region          string
+	RowFingerprint  string
 	Model           string
 	BaseURL         string
 	SealedAPIKey    string
@@ -564,25 +546,6 @@ WHERE r.id = $1`, id).
 	return &target, nil
 }
 
-// syncRowTargetSnapshot 把「配置组当前值」写回申报行快照与连通性指纹。
-//
-// 只在行快照缺失时调用（任务 21 §2.2）：否则这次发单用的凭据与行上的指纹不同源，
-// pair() 的三方相等永远不成立，成对证据会被判 invalid。
-// 只写 connectivity_fingerprint / test_fingerprint（连通性同源口径），不动 stress 槽位。
-func (s *TestPlatformStore) syncRowTargetSnapshot(ctx context.Context, tx *sql.Tx, rowID int64, baseURL, apiKey, fingerprint string) error {
-	if rowID <= 0 || tx == nil {
-		return nil
-	}
-	// 必须走**调用方同一个事务**：独立连接会在读路径已持有 FOR SHARE 行锁时自我阻塞
-	// （2026-12-01 集成测试实测 30s 超时）。调用方负责在本地事务上提交（见 InternalRetestResource）。
-	_, err := tx.ExecContext(ctx, `UPDATE `+s.table("submission_row")+`
-SET test_base_url = NULLIF($2,''), test_api_key_enc = NULLIF($3,''),
-    connectivity_fingerprint = NULLIF($4,''), test_fingerprint = NULLIF($4,'')
-WHERE id = $1`, rowID, strings.TrimSpace(baseURL), apiKey, fingerprint)
-	return err
-}
-
-// atoi64 解析数字 id；解析失败返回 0（调用方按「没有 id」处理，不抛错）。
 func atoi64(raw string) int64 {
 	value, err := strconv.ParseInt(strings.TrimSpace(raw), 10, 64)
 	if err != nil {
