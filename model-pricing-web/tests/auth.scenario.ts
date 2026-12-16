@@ -21,9 +21,17 @@ const synthetic: LoginResult = { token: "synthetic-auth-test-only", snapshot: {
   account_id: 41, operator_id: 7, portal_type: "INTERNAL", roles: [{ code: "MODEL_OPS" }], perms: ["M1:V"],
 } };
 
-test("real-auth mode logs in all portals, injects only server permissions, keeps credentials in memory and accepts logout 204", async () => {
-  const pinia = createPinia(); setActivePinia(pinia);
+const sessionKey = "model-pricing-session-v1";
+
+// Simulate a same-tab refresh with fresh stores and the existing sessionStorage.
+function reloadSession() {
+  setActivePinia(createPinia());
   const session = useSessionStore();
+  session.restoreSession();
+  return session;
+}
+
+test("all portals restore the session and server permissions on refresh and clear them after logout 204", async () => {
   const server = setupServer(
     http.post("http://localhost/api/:portal/auth/login", async ({ request, params }) => {
       assert.equal(request.headers.get("Authorization"), null);
@@ -38,23 +46,45 @@ test("real-auth mode logs in all portals, injects only server permissions, keeps
   );
   server.listen({ onUnhandledRequest: "error" });
   try {
-    session.restoreSession(); assert.equal(session.isAuthenticated, false);
-    assert.equal(session.startDevSession("MODEL_OPS"), false);
     for (const portal of ["internal", "supplier", "customer"] as const) {
+      const session = reloadSession();
+      assert.equal(session.isAuthenticated, false);
+      assert.equal(session.startDevSession("MODEL_OPS"), false);
       session.startSession(await login(portal, "test-user", "synthetic-password"), portal, "test-user");
       assert.equal(session.portal, portal);
       assert.equal(session.isDevSession, false);
       assert.equal(usePermissionStore().canAction("M1:V"), true);
       assert.equal(usePermissionStore().canAction("M1:E"), false);
-      assert.equal(entries.size, 0);
-      await logout(portal); session.clear();
-      assert.equal(session.token, null);
+      const stored = entries.get(sessionKey);
+      assert.ok(stored);
+      const saved = JSON.parse(stored);
+      assert.equal(saved.token, synthetic.token);
+      assert.equal(saved.portal, portal);
+      assert.equal(saved.user.id, String(synthetic.snapshot.account_id));
+      assert.equal(saved.user.name, "test-user");
+      assert.deepEqual(saved.user.roleCodes, ["MODEL_OPS"]);
+      assert.deepEqual(saved.permissionCodes, synthetic.snapshot.perms);
+      assert.equal(stored.includes("synthetic-password"), false);
+
+      const restored = reloadSession();
+      assert.equal(restored.isAuthenticated, true);
+      assert.equal(restored.isDevSession, false);
+      assert.equal(restored.portal, portal);
+      assert.equal(restored.token, synthetic.token);
+      assert.deepEqual(restored.user, saved.user);
+      assert.equal(usePermissionStore().canAction("M1:V"), true);
+      assert.equal(usePermissionStore().canAction("M1:E"), false);
+
+      await logout(portal);
+      restored.clear();
+      assert.equal(restored.token, null);
+      assert.equal(restored.isAuthenticated, false);
+      assert.equal(entries.has(sessionKey), false);
+      assert.equal(usePermissionStore().canAction("M1:V"), false);
+      assert.equal(reloadSession().isAuthenticated, false);
       assert.equal(usePermissionStore().canAction("M1:V"), false);
     }
-    setActivePinia(createPinia());
-    useSessionStore().restoreSession();
-    assert.equal(useSessionStore().isAuthenticated, false);
-  } finally { server.close(); session.clear(); }
+  } finally { server.close(); useSessionStore().clear(); }
 });
 
 test("login rejection preserves current session, protected 401 redirects, and portals remain isolated", async () => {
@@ -85,6 +115,8 @@ test("login rejection preserves current session, protected 401 redirects, and po
     await assert.rejects(apiRequest({ url: "/internal/models" }));
     await nextTick(); await new Promise(resolve => setTimeout(resolve, 0));
     assert.equal(session.token, null);
+    assert.equal(entries.has(sessionKey), false);
+    assert.equal(usePermissionStore().canAction("M1:V"), false);
     assert.equal(router.currentRoute.value.path, "/internal/login");
     assert.equal(router.currentRoute.value.query.redirect, "/internal/models");
     assert.throws(() => session.startSession({ ...synthetic, snapshot: { ...synthetic.snapshot, account_id: 9007199254740992 } }, "internal", "test-user"));
