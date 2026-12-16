@@ -5,7 +5,10 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"slices"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/gin-gonic/gin"
@@ -13,7 +16,8 @@ import (
 )
 
 const captureCandidateSelect = `SELECT c.id::text,c.batch_id::text,c.vendor,c.native_id,c.model_name,b.source,
-	c.status,c.sync_status,c.sync_message,c.version,b.created_at,c.reviewer,c.reviewed_at,c.profile
+	c.status,c.sync_status,c.sync_message,c.version,b.created_at,c.reviewer,c.reviewed_at,c.profile,
+	coalesce(b.scope->>'kind'='prices',false)
 	FROM model_catalog.capture_candidates c JOIN model_catalog.capture_batches b ON b.id=c.batch_id`
 
 func captureReadCandidate(scanner interface{ Scan(...any) error }) (captureCandidateRow, error) {
@@ -21,14 +25,22 @@ func captureReadCandidate(scanner interface{ Scan(...any) error }) (captureCandi
 	var raw []byte
 	err := scanner.Scan(&candidate.ID, &candidate.BatchID, &candidate.Vendor, &candidate.NativeID, &candidate.Name, &candidate.Source,
 		&candidate.Status, &candidate.SyncStatus, &candidate.SyncMessage, &candidate.Version, &candidate.CreatedAt,
-		&candidate.Reviewer, &candidate.ReviewedAt, &raw)
+		&candidate.Reviewer, &candidate.ReviewedAt, &raw, &candidate.PriceOnly)
 	if errors.Is(err, sql.ErrNoRows) {
 		return candidate, errCaptureNotFound
 	}
 	if err != nil {
 		return candidate, err
 	}
-	return candidate, json.Unmarshal(raw, &candidate.Profile)
+	if err = json.Unmarshal(raw, &candidate.Profile); err != nil {
+		return candidate, err
+	}
+	if capturePending(candidate.Status) {
+		for i := range candidate.Profile.Fields {
+			captureAddConfirmation(&candidate.Profile.Fields[i])
+		}
+	}
+	return candidate, nil
 }
 
 func (s captureStore) candidate(ctx context.Context, db captureSQL, id string, lock bool) (captureCandidateRow, error) {
@@ -85,11 +97,51 @@ func (s captureStore) present(row captureCandidateRow, detail bool) gin.H {
 		"vendor": row.Vendor, "createdAt": row.CreatedAt, "source": row.Source, "batchId": row.BatchID,
 		"summary": summary, "pending": capturePending(row.Status), "status": row.Status, "syncStatus": row.SyncStatus,
 		"syncMessage": row.SyncMessage, "reviewer": row.Reviewer, "reviewedAt": row.ReviewedAt,
-		"fields": fields, "baseline": baseline, "syncReady": captureSyncReady(row)}
+		"fields": fields, "baseline": baseline, "syncReady": captureSyncReady(row), "priceOnly": row.PriceOnly}
 	if detail {
 		public["contextFields"] = publicCaptureFields(row.Profile.ContextFields, detail)
 	}
 	return public
+}
+
+// A scoped capture can retain a BssID even when the requested model differed.
+// Recheck the explicit alias or unique vendor/official-ID match before disclosure.
+func (s captureStore) reviewInternalInfo(ctx context.Context, row captureCandidateRow, checkedAt string, canViewBasis bool) gin.H {
+	if strings.TrimSpace(row.NativeID) == "" {
+		return nil
+	}
+	var matched bool
+	err := s.db.QueryRowContext(ctx, `SELECT coalesce(i.standard_model_id=$3, (
+			SELECT count(*)=1 AND min(m.id)=$3 FROM public.standard_model m
+			WHERE m.official_id=$2 AND EXISTS (
+				SELECT 1 FROM unnest(v.companies || ARRAY[v.id,v.label]) company
+				WHERE lower(company)=lower(m.company)
+			)
+		),false)
+		FROM model_catalog.capture_batches b
+		JOIN model_catalog.capture_vendors v ON v.id=$1
+		LEFT JOIN model_catalog.capture_identities i ON i.vendor=v.id AND i.native_id=$2
+		WHERE b.id=$4 AND (b.scope->>'kind'<>'model' OR b.scope->>'modelId'=$3::bigint::text)`,
+		row.Vendor, row.NativeID, row.Profile.BssID, row.BatchID).Scan(&matched)
+	if err != nil || !matched {
+		return nil
+	}
+	info := gin.H{"standardModelId": row.Profile.BssID}
+	if checkedAt != "" {
+		info["checkedAt"] = checkedAt
+	}
+	if canViewBasis {
+		// Only return metadata. Basis sources can include private contract numbers.
+		var version, items int
+		var currency string
+		err = s.db.QueryRowContext(ctx, `SELECT version_no,currency,jsonb_array_length(items)
+			FROM public.model_commercial_basis WHERE standard_model_id=$1 AND superseded_at IS NULL`,
+			row.Profile.BssID).Scan(&version, &currency, &items)
+		if err == nil && items > 0 {
+			info["pricingBasis"] = fmt.Sprintf("第 %d 版 · %s · %d 项", version, currency, items)
+		}
+	}
+	return info
 }
 
 func capturePending(status string) bool { return status == "pending" || status == "partial" }
@@ -124,16 +176,30 @@ func captureSyncReady(row captureCandidateRow) bool {
 		return err == nil
 	}
 	for _, field := range row.Profile.Fields {
-		if field.Status == "approved" && field.CanAdopt {
+		if field.Status == "approved" && captureFieldCanPublish(field) {
 			return true
 		}
 	}
 	return false
 }
 
+func captureIdentitySyncReady(row captureCandidateRow) bool {
+	if row.Profile.BssID != "" {
+		return false
+	}
+	row.Profile.Fields = captureRegistrationFields(row.Profile.Fields)
+	return captureSyncReady(row)
+}
+
 func (s captureStore) queue(ctx context.Context, page, size int, status, source, batch, vendor string, canStart, canSync bool) (gin.H, error) {
-	scope := ` WHERE c.status<>'observed' AND ($1='' OR b.source=$1) AND (nullif($2,'')::uuid IS NULL OR c.batch_id=nullif($2,'')::uuid
-		OR (c.profile->'legacyBatchIDs') ? $2) AND ($3='' OR c.vendor=$3)`
+	scope := ` WHERE c.status<>'observed' AND ($3='' OR c.vendor=$3) AND (
+		(($1='' OR b.source=$1) AND (nullif($2,'')::uuid IS NULL OR c.batch_id=nullif($2,'')::uuid OR (c.profile->'legacyBatchIDs') ? $2))
+		OR (($1<>'' OR $2<>'') AND c.id IN (
+			SELECT (linked.profile->>'reviewOf')::uuid FROM model_catalog.capture_candidates linked
+			JOIN model_catalog.capture_batches lb ON lb.id=linked.batch_id
+			WHERE linked.status='observed' AND linked.profile ? 'reviewOf' AND ($1='' OR lb.source=$1)
+			AND (nullif($2,'')::uuid IS NULL OR linked.batch_id=nullif($2,'')::uuid)
+		)))`
 	filter := scope + " AND (NOT $4 OR c.status IN ('pending','partial'))"
 	args := []any{source, batch, vendor, status == "pending"}
 	rows, err := s.db.QueryContext(ctx, captureCandidateSelect+filter+" ORDER BY b.created_at DESC,c.vendor,c.model_name,c.id LIMIT $5 OFFSET $6",
@@ -168,10 +234,22 @@ func (s captureStore) queue(ctx context.Context, page, size int, status, source,
 		CASE WHEN bool_or(j.status IN ('QUEUED','RUNNING')) THEN 'running'
 			WHEN bool_and(j.status='FAILED') THEN 'failed'
 			WHEN bool_or(j.status IN ('FAILED','PARTIAL')) THEN 'partial' ELSE 'completed' END,
-		string_agg(j.vendor||' · '||coalesce(nullif(j.summary,''),case when j.status='QUEUED' then '排队中' else '抓取中' end),'；' ORDER BY j.vendor),
-		jsonb_agg(jsonb_build_object('vendor',j.vendor,'status',j.status,'summary',j.summary) ORDER BY j.vendor)
+		string_agg(coalesce(v.label,j.vendor)||' · '||coalesce(nullif(j.summary,''),case when j.status='QUEUED' then '排队中' else '抓取中' end),'；' ORDER BY j.vendor),
+		jsonb_agg(jsonb_build_object('vendor',j.vendor,'status',j.status,'summary',j.summary,'label',coalesce(v.label,j.vendor),
+			'autoRetried',j.snapshot->'_firstFailure' IS NOT NULL,
+			'progress',j.snapshot->'progress','enriching',j.status='RUNNING' AND j.summary LIKE '补采中 · %',
+			'canEnable',$1::boolean AND (v.enabled IS FALSE) AND b.scope->>'kind'='trial' AND j.status IN ('SUCCEEDED','PARTIAL')
+				AND coalesce(j.snapshot#>'{sourceProfile,sources}' @> '[{"identityEvidence":true}]'::jsonb,false))
+				|| CASE WHEN b.scope->>'kind'='trial' AND j.snapshot ? 'sourceProfile'
+					THEN jsonb_build_object('sourceProfile',CASE WHEN v.enabled AND v.onboarding ? 'sources'
+						THEN jsonb_build_object('confirmed',true,'sources',v.onboarding->'sources','priceRegion',v.onboarding->'priceRegion')
+						ELSE j.snapshot->'sourceProfile' END) ELSE '{}'::jsonb END
+				|| CASE WHEN b.scope ? '_inventoryPreview' THEN jsonb_build_object('coverage',j.snapshot->'_coverage')
+					ELSE '{}'::jsonb END ORDER BY j.vendor),
+		b.scope->'_inventoryPreview'
 		FROM model_catalog.capture_batches b JOIN model_catalog.capture_jobs j ON j.batch_id=b.id
-		GROUP BY b.id ORDER BY b.created_at DESC LIMIT 50`)
+		LEFT JOIN model_catalog.capture_vendors v ON v.id=j.vendor
+		GROUP BY b.id ORDER BY b.created_at DESC LIMIT 50`, canStart)
 	if err != nil {
 		return nil, err
 	}
@@ -181,11 +259,27 @@ func (s captureStore) queue(ctx context.Context, page, size int, status, source,
 		var createdAt time.Time
 		var completedAt *time.Time
 		var vendorRuns json.RawMessage
-		if err = rows.Scan(&id, &source, &createdAt, &completedAt, &state, &summary, &vendorRuns); err != nil {
+		var preview []byte
+		if err = rows.Scan(&id, &source, &createdAt, &completedAt, &state, &summary, &vendorRuns, &preview); err != nil {
 			rows.Close()
 			return nil, err
 		}
 		batch := gin.H{"id": id, "source": source, "createdAt": createdAt, "status": state, "summary": summary, "vendorRuns": vendorRuns}
+		if len(preview) > 0 {
+			var runs []struct{ Coverage captureCoverage }
+			if err = json.Unmarshal(vendorRuns, &runs); err != nil {
+				rows.Close()
+				return nil, err
+			}
+			var total captureCoverage
+			for _, run := range runs {
+				total.Target += run.Coverage.Target
+				total.Succeeded += run.Coverage.Succeeded
+				total.Unmatched += run.Coverage.Unmatched
+				total.Failed += run.Coverage.Failed
+			}
+			batch["inventoryPreview"], batch["coverage"] = json.RawMessage(preview), total
+		}
 		if completedAt != nil {
 			batch["completedAt"] = completedAt
 		}
@@ -208,8 +302,17 @@ func (s captureStore) queue(ctx context.Context, page, size int, status, source,
 	if err != nil {
 		return nil, err
 	}
-	return gin.H{"protocol": captureProtocol, "rows": list, "total": total, "page": page, "pendingCount": pendingCount,
-		"running": running, "batches": batches, "vendors": vendors, "canStart": canStart && len(vendors) > 0, "canSync": canSync}, nil
+	out := gin.H{"protocol": captureProtocol, "rows": list, "total": total, "page": page, "pendingCount": pendingCount,
+		"running": running, "batches": batches, "vendors": vendors, "canStart": canStart, "canSync": canSync}
+	if canStart {
+		// Optional live preview must not block access to historical reviews.
+		hints, cancel := context.WithTimeout(ctx, 2*time.Second)
+		defer cancel()
+		if plan, err := captureInventory(hints, s.db); err == nil {
+			out["inventoryPreview"] = plan.preview
+		}
+	}
+	return out, nil
 }
 
 func capturePrior(ctx context.Context, db captureSQL, id string, actor int64, key, operation string) (*captureResult, error) {
@@ -239,7 +342,7 @@ func captureSaveReceipt(ctx context.Context, db captureSQL, id string, actor int
 	return err
 }
 
-func (s captureStore) decideOne(ctx context.Context, item catalogQueueItem, decision, reason, key string, actor int64, reviewer string) (captureResult, error) {
+func (s captureStore) decideOne(ctx context.Context, item captureDecisionItem, decision, reason, key string, actor int64, reviewer string) (captureResult, error) {
 	fail := captureResult{ID: item.ID}
 	return captureTransaction(ctx, s.db, func(tx *sql.Tx) (captureResult, error) {
 		row, err := s.candidate(ctx, tx, item.ID, true)
@@ -267,8 +370,10 @@ func (s captureStore) decideOne(ctx context.Context, item catalogQueueItem, deci
 			if f == nil {
 				return fail, errCaptureStale
 			}
-			if decision == "approve" && !f.CanAdopt {
-				return captureResult{ID: item.ID, Message: "存在证据待补或无法采纳的字段"}, nil
+			if decision == "approve" {
+				if message := captureApprovalMessage(*f, slices.Contains(item.AcknowledgedFieldIDs, id)); message != "" {
+					return captureResult{ID: item.ID, Message: message}, nil
+				}
 			}
 		}
 		for _, edit := range item.Edits {
@@ -298,6 +403,7 @@ func (s captureStore) decideOne(ctx context.Context, item catalogQueueItem, deci
 			field := picks[id]
 			if decision == "approve" {
 				field.Status = "approved"
+				field.WarningConfirmed = field.RequiresConfirmation
 			} else {
 				field.Status = "rejected"
 			}
@@ -319,6 +425,9 @@ func (s captureStore) decideOne(ctx context.Context, item catalogQueueItem, deci
 		if captureSyncReady(row) {
 			outcome.SyncVersion = strconv.FormatInt(row.Version+1, 10)
 		}
+		if captureIdentitySyncReady(row) {
+			outcome.IdentitySyncVersion = strconv.FormatInt(row.Version+1, 10)
+		}
 		switch {
 		case status == "rejected":
 			outcome.Message = "已拒绝"
@@ -328,10 +437,12 @@ func (s captureStore) decideOne(ctx context.Context, item catalogQueueItem, deci
 			outcome.Message = "已通过字段可先入库，其余字段继续待审核"
 		case status == "approved" && outcome.SyncVersion != "":
 			outcome.Message = "已通过 · 待同步"
+		case outcome.IdentitySyncVersion != "":
+			outcome.Message = "建档信息已通过，可先建档，其余资料可后续处理"
 		case syncStatus == "blocked":
 			outcome.Message = syncMessage
 		case syncStatus == "pending" && row.Profile.BssID == "":
-			outcome.Message = "已保存审核结果，首次入库需确认原厂、官方 ID、名称和类型"
+			outcome.Message = "已保存审核结果，首次入库需确认原厂、官方 ID 和名称"
 		default:
 			outcome.Message = "已处理所选字段，其余仍待审核"
 		}

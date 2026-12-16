@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, ref } from "vue";
-import { catalogUpdates, modelCaptureEnabled, type CatalogEvent, type CrawlSource, type ReviewQueue } from "../../../api/agentCatalog";
+import { catalogUpdates, type CatalogEvent, type CrawlSource, type ReviewQueue } from "../../../api/agentCatalog";
 import { formatDateTime } from "../../../domain/date";
 import CatalogBatchProgress from "./CatalogBatchProgress.vue";
 import CatalogConflictReview from "./CatalogConflictReview.vue";
@@ -9,7 +9,8 @@ const emit = defineEmits<{ synced: [] }>();
 const data = ref<ReviewQueue>();
 const error = ref(""), loading = ref(false);
 const status = ref<"all" | "pending">("pending");
-const source = ref<CrawlSource>(), batchId = ref<string>();
+const props = defineProps<{ initialBatch?: string }>();
+const source = ref<CrawlSource>(), batchId = ref<string | undefined>(props.initialBatch);
 const vendor = ref<string>();
 const page = ref(1), pageSize = 20;
 const selection = ref<CatalogEvent[]>([]);
@@ -63,6 +64,12 @@ async function load(next = 1, quiet = false) {
     data.value = undefined;
   } finally { if (!signal.aborted) loading.value = false; }
 }
+function continued(id: string, selectedVendor: string) {
+  source.value = "manual";
+  batchId.value = id;
+  vendor.value = selectedVendor;
+  void load();
+}
 function review(row?: CatalogEvent) {
   if (loading.value) return;
   dialog.value = { rows: row ? [row] : [...selection.value], batch: !row };
@@ -85,7 +92,7 @@ onBeforeUnmount(() => { clearTimeout(timer); request?.abort(); });
       <el-select v-model="source" aria-label="抓取来源" placeholder="全部来源" clearable style="width:145px" @change="batchId = undefined; load()">
         <el-option v-for="(value, key) in sourceLabels" :key="key" :label="value" :value="key" />
       </el-select>
-      <el-select v-if="modelCaptureEnabled && data?.vendors?.length" v-model="vendor" aria-label="厂商筛选" placeholder="全部厂商"
+      <el-select v-if="data?.vendors?.length" v-model="vendor" aria-label="厂商筛选" placeholder="全部厂商"
         clearable filterable style="width:145px" @change="load()">
         <el-option v-for="item in data.vendors" :key="item.id" :label="item.label" :value="item.id" />
       </el-select>
@@ -97,14 +104,17 @@ onBeforeUnmount(() => { clearTimeout(timer); request?.abort(); });
     </header>
     <el-alert v-if="error" :title="error" type="warning" show-icon :closable="false" />
     <template v-else>
-      <CatalogBatchProgress :key="batch?.id" :batch="batch" :selected="!!batchId" :running="!!data?.running" :vendors="data?.vendors" />
+      <CatalogBatchProgress :key="batch?.id" :batch="batch" :selected="!!batchId" :running="!!data?.running" :vendors="data?.vendors"
+        :can-start="data?.canStart && !selection.length && !dialog" @continued="continued" @enabled="load(page)" />
       <el-table v-loading="loading" :data="data?.rows || []" row-key="id" :row-class-name="({ row }: { row: CatalogEvent }) => row.pending ? 'changed' : ''"
         :empty-text="loading ? '正在加载…' : status === 'pending' ? '暂无待审核模型' : '该范围内没有采集变更'" @selection-change="(rows: CatalogEvent[]) => selection = rows">
         <el-table-column type="selection" :selectable="selectable" width="44" />
         <el-table-column label="模型 / 官方 ID" min-width="170">
           <template #default="{ row }">
             <strong>{{ row.modelName }}</strong>
-            <small>{{ [data?.vendors?.find(item => item.id === row.vendor)?.label || row.vendor, row.officialId].filter(Boolean).join(" · ") }}</small>
+            <small>{{ [data?.vendors?.find(item => item.id === row.vendor)?.label ||
+              batches.find(item => item.id === row.batchId)?.vendorRuns?.find(run => run.vendor === row.vendor)?.label ||
+              row.vendor, row.officialId].filter(Boolean).join(" · ") }}</small>
           </template>
         </el-table-column>
         <el-table-column label="变更摘要" min-width="205">

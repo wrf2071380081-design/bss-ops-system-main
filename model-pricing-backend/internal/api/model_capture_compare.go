@@ -118,6 +118,9 @@ func captureReadFact(raw json.RawMessage, path string) (captureFact, bool) {
 		if json.Unmarshal(raw, &value) != nil || strings.TrimSpace(value) == "" {
 			return captureFact{}, false
 		}
+		if value == "FILE" && (group == "model_type" || group == "output_modalities") {
+			return captureFact{}, false
+		}
 		key := group
 		if group == "input_modalities" || group == "output_modalities" {
 			key += "." + value
@@ -245,6 +248,10 @@ func captureIdentityField(path string) bool {
 	return false
 }
 
+func captureProtectedField(path string, data supply.ModelData) bool {
+	return captureIdentityField(path) && (path != "model_type" || data.ModelType != "")
+}
+
 func compareModelCapture(observed captureObservedModel, current *supply.StandardModel, identityReason string) (fields, context []captureField) {
 	fields, context = []captureField{}, []captureField{}
 	old := map[string][]captureField{}
@@ -261,6 +268,7 @@ func compareModelCapture(observed captureObservedModel, current *supply.Standard
 	for _, field := range observed.Fields {
 		fact, valid := captureReadFact(field.Raw, field.Path)
 		field.Status, field.Current, field.Correction, field.Editor = "pending", nil, "", nil
+		field.RequiresConfirmation, field.WarningConfirmed = false, false
 		if field.Label == "" {
 			field.Label = field.Path
 		}
@@ -291,7 +299,7 @@ func compareModelCapture(observed captureObservedModel, current *supply.Standard
 			field.Kind, field.Reason, field.CanAdopt = "conflict", "同一字段有多个匹配值，请核对来源或计费条件", false
 		case equal && (field.CanAdopt || field.Kind == "unchanged"):
 			field.Kind, field.Reason, field.CanAdopt = "unchanged", "", false
-		case current != nil && captureIdentityField(field.Path):
+		case current != nil && captureProtectedField(field.Path, current.Data):
 			field.Kind, field.Reason, field.CanAdopt = "incompatible", "官网资料供对照，正式模型身份和展示名由标准模型库维护", false
 		case !field.CanAdopt:
 			if field.Kind == "" || field.Kind == "added" || field.Kind == "changed" {
@@ -301,6 +309,9 @@ func compareModelCapture(observed captureObservedModel, current *supply.Standard
 			field.Kind = "changed"
 		default:
 			field.Kind = "added"
+		}
+		if !(field.Kind == "evidence" && field.Current != nil && (equal || field.Candidate.Value == field.Current.Value)) {
+			captureAddConfirmation(&field)
 		}
 		field.Editor = modelCaptureEditor(field)
 		if field.Kind == "unchanged" || field.Kind == "missing" || field.Kind == "incompatible" ||

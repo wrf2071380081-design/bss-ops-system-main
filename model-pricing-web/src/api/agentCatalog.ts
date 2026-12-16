@@ -1,63 +1,10 @@
 import { apiRequest } from "./http";
 import { isOfficialURL } from "./standardModels.contract";
 
-export const catalogVendors = {
-  deepseek: "DeepSeek", openai: "OpenAI", google: "Google",
-  aliyun: "阿里云", zhipu: "智谱", anthropic: "Anthropic",
-} as const;
-export type Vendor = keyof typeof catalogVendors;
-export type Run = { runId: string; status: string; run?: { startedAt?: string; finishedAt?: string }; pendingModelIds: string[] };
-export type Task = { status: string; result: Run | { runs: { vendor: Vendor; crawl: Run | null }[] } | null };
-export type Source = { vendor: Vendor; runId: string };
-export type ModelCrawlStatus = {state:'COMPLETE'|'PARTIAL'|'UNAVAILABLE'|'NOT_OBSERVED'|'RUNNING'|'UNKNOWN'; attemptedAt?:string; lastCompleteAt?:string};
-export type Plan = { revision?:number;
-  id: string; active: boolean; localTime: string; recurrence: string; validFrom: string | null; validUntil: string | null;
-  history: { vendor: Vendor; at: string; run: string }[];
-};
-export type ReviewRow = { id: string; name: string; pending: boolean; change?: string };
-export type Difference = { field: string; old: unknown; new: unknown; kind?: string };
-export type ReviewDetail = {
-  pendingModelIds: string[]; canReview?: boolean;
-  latestAttempt?: { id: string; result?: { models: {
-    id: string; name: string; coverage?:string; bss: Record<string, unknown>; draft?: { overrides?: Record<string, unknown> };
-    specEvidence?: Record<string, { state?: string; sourceUrl?: string; quote?: string }>;
-    fieldEvidence?: Record<string, { state?: string; sourceUrl?: string; quote?: string }>;
-    reviewDiff?: { baseline?: { kind: string; startedAt: string }; previous_batch?: { status: string; fields?: Difference[] } };
-  }[] } };
-  liveBss?: {
-    id?: string; revision?: string; status: string; fields: Difference[]; checkedAt?: string;
-    current?: Record<string, unknown>; official?: Record<string, unknown>;
-  };
-};
-const url = "/internal/agent-catalog";
-export const agentCatalog = {
-  modelStatus: (ids:string[], signal?:AbortSignal) => apiRequest<Record<string,ModelCrawlStatus>>({url:url+'/model-status',params:{ids:ids.join(',')},signal}),
-  start: (requestId: string, vendors: Vendor[], signal?: AbortSignal) =>
-    apiRequest<{ sessionId: string }>({ url: url + "/tasks", method: "POST", data: { kind: "start", action: "deepseek-crawl", requestId, vendors }, signal }),
-  task: (session: string, signal?: AbortSignal) =>
-    apiRequest<{ task: Task | null }>({ url: url + "/tasks", params: { session }, signal }),
-  plans: (signal?: AbortSignal) =>
-    apiRequest<{ canManage: boolean; plans: Plan[] }>({ url: url + "/schedules", signal }),
-  savePlan: (data: Record<string, string>) =>
-    apiRequest({ url: url + "/schedules", method: "POST", data: new URLSearchParams(data), headers: { "Content-Type": "application/x-www-form-urlencoded" } }),
-  index: (source: Source, page: number, signal: AbortSignal) =>
-    apiRequest<{ rows: ReviewRow[]; pagination?: { total: number; pageSize: number } }>({
-      url: url + "/review", params: { ...source, view: "index", page }, signal,
-    }),
-  detail: (source: Source, modelId: string, signal: AbortSignal) =>
-    apiRequest<ReviewDetail>({ url: url + "/review", params: { ...source, view: "model", modelId }, signal }),
-  review: (source: Source, modelId: string, action: "approve" | "draft", values: Record<string, unknown>, expected?: { id: string | null; revision: string | null }) =>
-    apiRequest<{ bssSync?: { model_id: string; status: string }[] }>({
-      url: url + "/review", method: "POST",
-      data: { ...source, modelId, action, overrides: values, ...(expected ? { partial: true, expected } : {}) },
-    }),
-};
-
-// 一次发布只连接一套审核接口。失败后由原接口重试，避免重复启动抓取或入库。
-export const modelCaptureEnabled = import.meta.env.VITE_BSS_MODEL_CAPTURE_ENABLED === "true";
-const captureUrl = modelCaptureEnabled ? "/internal/model-capture" : url;
+const captureUrl = "/internal/model-capture";
 const updateProtocol = "catalog-update-v1";
-export type UpdateScope = { kind: "all" } | { kind: "model"; modelId: string } | { kind: "vendors"; vendors: string[] };
+export type UpdateScope = { kind: "all" } | { kind: "model"; modelId: string } | { kind: "vendors"; vendors: string[] }
+  | { kind: "trial"; vendorName: string; officialUrl: string; catalogUrl?: string; pricingUrl?: string };
 export type CatalogVendor = { id: string; label: string };
 export type ReviewDecision = "approve" | "reject" | "recollect";
 export type CrawlSource = "manual" | "scheduled";
@@ -81,6 +28,7 @@ export interface ReviewField {
   current?: Evidence;
   candidate: Evidence;
   canAdopt: boolean;
+  requiresConfirmation?: boolean;
   reason?: string;
   status: "pending" | "approved" | "synced" | "rejected" | "reference";
   reviewer?: string;
@@ -88,6 +36,8 @@ export interface ReviewField {
   reviewedAt?: string;
 }
 export interface CatalogEvent {
+  priceOnly?: boolean;
+  internalInfo?: { standardModelId: string; checkedAt?: string; pricingBasis?: string };
   baseline?: "new" | "live" | "snapshot" | "changed";
   id: string;
   version: string;
@@ -116,6 +66,35 @@ export interface ReviewAssistance {
   questions: string[];
   references: { id: "current" | "candidate"; quote: string; sourceUrl: string }[];
 }
+export interface CatalogProgress {
+  changed?: number; reused?: number;
+  models: number; specs: number; prices: number; references: number; pending: number; pages: number;
+  access: number; parse: number; analysis: number; unpublished: number; unverified: number; newIds: number; unmatched: number;
+}
+export interface InventoryPreview {
+  total: number;
+  locatable: number;
+  skipped: number;
+  reasons: { code: string; reason: string; count: number }[];
+}
+export interface InventoryCoverage {
+  target: number;
+  succeeded: number;
+  unmatched: number;
+  failed: number;
+}
+export type CatalogPriceRegion = "CN_MAINLAND" | "INTERNATIONAL";
+export interface CatalogSourceProfile {
+  confirmed?: boolean;
+  priceRegion?: CatalogPriceRegion | "UNKNOWN";
+  sources: {
+    url: string;
+    kind: "catalog" | "pricing" | "release" | "api" | "detail" | "docs" | "mcp";
+    verified: boolean;
+    identityEvidence?: boolean;
+    tools?: string[];
+  }[];
+}
 export interface ReviewBatch {
   id: string;
   source: CrawlSource;
@@ -123,7 +102,11 @@ export interface ReviewBatch {
   completedAt?: string;
   status: string;
   summary: string;
-  vendorRuns?: { vendor: string; status: string; summary: string }[];
+  inventoryPreview?: InventoryPreview;
+  coverage?: InventoryCoverage;
+  vendorRuns?: { vendor: string; label?: string; status: string; summary: string; canEnable?: boolean;
+    sourceProfile?: CatalogSourceProfile;
+    enriching?: boolean; autoRetried?: boolean; progress?: CatalogProgress | null; coverage?: InventoryCoverage }[];
 }
 export interface ReviewQueue {
   protocol: string;
@@ -135,10 +118,15 @@ export interface ReviewQueue {
   canStart: boolean;
   canSync: boolean;
   vendors?: CatalogVendor[];
+  inventoryPreview?: InventoryPreview;
   batches: ReviewBatch[];
 }
 export type QueueQuery = { page: number; size: number; status: "pending" | "all"; source?: CrawlSource; batchId?: string; vendor?: string };
-export type DecisionItem = Pick<CatalogEvent, "id" | "version"> & { fieldIds: string[]; edits?: { fieldId: string; value: string }[] };
+export type DecisionItem = Pick<CatalogEvent, "id" | "version"> & {
+  fieldIds: string[];
+  acknowledgedFieldIds?: string[];
+  edits?: { fieldId: string; value: string }[];
+};
 export type Receipt = { id: string; ok: boolean; message: string; syncVersion?: string };
 
 function present(value: unknown): value is string {
@@ -182,6 +170,12 @@ export const catalogUpdates = {
     }
     return result.taskId;
   },
+  async enableVendor(vendorId: string, urls: string[], priceRegion: CatalogPriceRegion) {
+    const result = await apiRequest<{ vendorId: string }>({
+      url: captureUrl + "/vendors/enable", method: "POST", data: { vendorId, urls, priceRegion }, keepServerMessage: true,
+    });
+    if (result?.vendorId !== vendorId) throw Error("未取得厂商启用回执，请刷新后核对。");
+  },
   async detail(id: string, signal: AbortSignal) {
     const result = await apiRequest<{ protocol: string; event: CatalogEvent }>({
       url: captureUrl + "/queue", params: { id }, signal,
@@ -215,7 +209,7 @@ export const catalogUpdates = {
   async sync({ id, version }: Pick<CatalogEvent, "id" | "version">, requestId: string) {
     const result = await apiRequest<Receipt>({
       url: captureUrl + "/sync", method: "POST", data: { requestId, id, version },
-      ...(modelCaptureEnabled ? { headers: { "Idempotency-Key": requestId } } : {}),
+      headers: { "Idempotency-Key": requestId },
     });
     return receipt(id, result ? [result] : []);
   },

@@ -1,38 +1,56 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, ref, watch } from "vue";
 import { ElMessage } from "element-plus";
-import { catalogUpdates, type CatalogVendor, type UpdateScope } from "../../../api/agentCatalog";
+import { catalogUpdates, type CatalogVendor, type InventoryPreview, type UpdateScope } from "../../../api/agentCatalog";
 import { standardModelsApi } from "../../../api/standardModels";
 import { ApiError } from "../../../domain/common";
+import CatalogInventoryPreview from "./CatalogInventoryPreview.vue";
 
 const props = defineProps<{ initialModelId?: string }>();
 const emit = defineEmits<{ close: []; started: [] }>();
-type ScopeMode = "all-vendors" | "selected-vendors" | "all" | "model";
+type ScopeMode = "all-vendors" | "selected-vendors" | "all" | "model" | "trial";
 const mode = ref<ScopeMode>(props.initialModelId ? "model" : "all-vendors");
 const selectedModel = ref(props.initialModelId ?? "");
 const selectedVendors = ref<string[]>([]);
-const vendors = ref<CatalogVendor[]>([]);
+const trial = ref({ vendorName: "", officialUrl: "", catalogUrl: "", pricingUrl: "" });
+const vendors = ref<CatalogVendor[]>();
+const inventory = ref<InventoryPreview>();
 const models = ref<{ id: string; label: string }[]>();
 const loading = ref(false), sending = ref(false), error = ref(""), unavailable = ref("");
 const loadingModels = ref(false), modelsError = ref("");
+function isHTTPS(value: string) {
+  try {
+    const parsed = new URL(value);
+    return parsed.protocol === "https:" && !parsed.username && !parsed.password && !parsed.port && !parsed.search && !parsed.hash;
+  } catch { return false; }
+}
+const trialError = computed(() => [trial.value.officialUrl, trial.value.catalogUrl, trial.value.pricingUrl]
+  .some(value => value.trim() && !isHTTPS(value.trim())) ? "请填写公开的 HTTPS 网页地址。" : "");
 const scope = computed<UpdateScope | undefined>(() => {
   switch (mode.value) {
-    case "all": return { kind: "all" };
+    case "all": return inventory.value?.locatable === 0 ? undefined : { kind: "all" };
     case "model":
       return models.value?.some(model => model.id === selectedModel.value)
         ? { kind: "model", modelId: selectedModel.value } : undefined;
     case "all-vendors":
-      return vendors.value.length ? { kind: "vendors", vendors: vendors.value.map(item => item.id) } : undefined;
+      return vendors.value?.length ? { kind: "vendors", vendors: vendors.value.map(item => item.id) } : undefined;
     case "selected-vendors":
-      return selectedVendors.value.length && selectedVendors.value.every(id => vendors.value.some(item => item.id === id))
+      return selectedVendors.value.length && selectedVendors.value.every(id => vendors.value?.some(item => item.id === id))
         ? { kind: "vendors", vendors: [...selectedVendors.value].sort() } : undefined;
+    case "trial": {
+      const vendorName = trial.value.vendorName.trim(), officialUrl = trial.value.officialUrl.trim();
+      const catalogUrl = trial.value.catalogUrl.trim(), pricingUrl = trial.value.pricingUrl.trim();
+      return vendorName && officialUrl && !trialError.value ? { kind: "trial", vendorName, officialUrl,
+        ...(catalogUrl ? { catalogUrl } : {}), ...(pricingUrl ? { pricingUrl } : {}) } : undefined;
+    }
   }
 });
 const notes: Record<ScopeMode, string> = {
-  "all-vendors": "从所有已接入厂商的官方来源发现新模型，并核对已有模型。",
-  "selected-vendors": "从所选厂商的官方来源发现新模型，并核对已有模型。",
-  all: "更新标准模型库中的全部现有模型。",
+  "all-vendors": "从厂商官网发现新模型并核对在库模型。",
+  "selected-vendors": "从所选厂商官网发现新模型并核对在库模型。",
+  all: "仅核对在库模型。",
   model: "仅更新所选模型。",
+  trial: "试抓结果会进入共享审核。核实官方来源和识别结果后，可在批次进度中启用该厂商。",
 };
 let request: AbortController | undefined;
 let intent: { key: string; requestId: string } | undefined;
@@ -42,7 +60,7 @@ async function loadModels(signal: AbortSignal) {
   const items = new Map<string, string>();
   let total: number | undefined;
   for (let page = 1; ; page++) {
-    const result = await standardModelsApi.list({ page, size: 100, sort_by: "updated_at", order: "desc" }, signal);
+    const result = await standardModelsApi.list({ page, size: 100, sort_by: "updated_at", order: "desc", include_untyped: true }, signal);
     if (signal.aborted) return;
     if (result.page !== page || result.size !== 100 || (total !== undefined && total !== result.total))
       throw Error("模型目录已变化，请重新加载。");
@@ -83,7 +101,8 @@ async function load() {
   error.value = unavailable.value = modelsError.value = "";
   loadingModels.value = false;
   models.value = undefined;
-  vendors.value = [];
+  vendors.value = undefined;
+  inventory.value = undefined;
   try {
     const service = await catalogUpdates.queue({ page: 1, size: 1, status: "all" }, signal);
     if (signal.aborted) return;
@@ -91,9 +110,9 @@ async function load() {
       unavailable.value = "当前暂不能发起手动更新。";
       return;
     }
-    vendors.value = service.vendors ?? [];
-    selectedVendors.value = selectedVendors.value.filter(id => vendors.value.some(item => item.id === id));
-    if (!vendors.value.length && (mode.value === "all-vendors" || mode.value === "selected-vendors")) mode.value = "all";
+    vendors.value = service.vendors;
+    inventory.value = service.inventoryPreview;
+    selectedVendors.value = selectedVendors.value.filter(id => vendors.value?.some(item => item.id === id));
     if (mode.value === "model") await ensureModels();
   } catch (cause) {
     if (signal.aborted) return;
@@ -117,7 +136,9 @@ async function start() {
     await catalogUpdates.start(requested, intent.requestId, signal);
     if (signal.aborted) return;
     emit("started");
-    ElMessage.success("更新任务已受理，请在「模型抓取审核」查看进度和待审核资料。");
+    ElMessage.success(requested.kind === "trial"
+      ? "试抓任务已受理，请在「模型抓取审核」查看结果。"
+      : "更新任务已受理，请在「模型抓取审核」查看进度和待审核资料。");
     emit("close");
   } catch (cause) {
     if (signal.aborted) return;
@@ -138,10 +159,11 @@ onBeforeUnmount(() => request?.abort());
     <el-form label-position="top" @submit.prevent="start">
       <el-form-item label="更新范围">
         <el-radio-group v-model="mode" aria-label="更新范围" :disabled="loading || sending || !!unavailable">
-          <el-radio v-if="vendors.length" value="all-vendors">全部厂商</el-radio>
-          <el-radio v-if="vendors.length" value="selected-vendors">指定厂商</el-radio>
-          <el-radio value="all">全部在库模型</el-radio>
+          <el-radio value="all-vendors" :disabled="!vendors?.length">全部厂商<template v-if="vendors">（{{ vendors.length }} 家）</template></el-radio>
+          <el-radio value="selected-vendors" :disabled="!vendors?.length">指定厂商</el-radio>
+          <el-radio value="all">全部在库模型<template v-if="inventory">（{{ inventory.total }} 个）</template></el-radio>
           <el-radio value="model">指定模型</el-radio>
+          <el-radio value="trial">试抓新厂商</el-radio>
         </el-radio-group>
       </el-form-item>
       <el-form-item v-if="mode === 'selected-vendors'" label="厂商">
@@ -157,8 +179,26 @@ onBeforeUnmount(() => request?.abort());
           <el-option v-for="item in models" :key="item.id" :label="item.label" :value="item.id" />
         </el-select>
       </el-form-item>
+      <template v-if="mode === 'trial'">
+        <el-form-item label="厂商名称" required>
+          <el-input v-model="trial.vendorName" aria-label="厂商名称" maxlength="128" :disabled="sending" />
+        </el-form-item>
+        <el-form-item label="厂商官网" required :error="trialError">
+          <el-input v-model="trial.officialUrl" aria-label="厂商官网" maxlength="2048" :disabled="sending" placeholder="https://" />
+        </el-form-item>
+        <el-form-item label="官方模型目录（选填）">
+          <el-input v-model="trial.catalogUrl" aria-label="官方模型目录" maxlength="2048" :disabled="sending" placeholder="https://" />
+        </el-form-item>
+        <el-form-item label="公开计费页（选填）">
+          <el-input v-model="trial.pricingUrl" aria-label="公开计费页" maxlength="2048" :disabled="sending" placeholder="https://" />
+        </el-form-item>
+      </template>
     </el-form>
-    <p class="scope-note">{{ notes[mode] }}抓取结果进入共享审核，审核通过后需另行同步。</p>
+    <CatalogInventoryPreview v-if="mode === 'all' && inventory" class="scope-preview" :preview="inventory" />
+    <p v-else-if="mode === 'all' && !loading && !unavailable" class="scope-note">在库范围统计暂不可用。</p>
+    <p class="scope-note">{{ notes[mode] }}{{ mode === "trial" ? "" : "抓取结果经共享审核后需另行同步。" }}</p>
+    <el-alert v-if="!loading && !unavailable && !vendors?.length && mode !== 'trial'" type="warning" show-icon
+      :closable="false" title="厂商列表暂未就绪，当前无法发起新模型发现。" />
     <el-alert v-if="mode === 'model' && modelsError" :title="modelsError" type="warning" show-icon :closable="false">
       <el-button v-if="!models" link type="primary" @click="ensureModels">重新加载模型</el-button>
     </el-alert>
@@ -167,12 +207,14 @@ onBeforeUnmount(() => request?.abort());
     </el-alert>
     <template #footer>
       <el-button :disabled="sending" @click="emit('close')">取消</el-button>
-      <el-button type="primary" :loading="sending" :disabled="loading || !scope || !!unavailable" @click="start">开始更新</el-button>
+      <el-button type="primary" :loading="sending" :disabled="loading || !scope || !!unavailable" @click="start">{{ mode === "trial" ? "开始试抓" : "开始更新" }}</el-button>
     </template>
   </el-dialog>
 </template>
 <style scoped>
-.scope-note{font-size:13px;line-height:1.6;color:var(--el-text-color-secondary);margin:-6px 0 14px}
-.el-radio-group{gap:8px 16px}
+.scope-preview{font-size:13px;margin:-6px 0 10px}
+.scope-note{font-size:13px;line-height:1.6;color:var(--el-text-color-regular);margin:0 0 14px}
+.el-radio-group{display:grid;grid-template-columns:max-content auto;gap:4px 32px;width:100%;font-variant-numeric:tabular-nums}
 .el-radio{margin-right:0}
+@media(max-width:400px){.el-radio-group{grid-template-columns:1fr;gap:0}}
 </style>

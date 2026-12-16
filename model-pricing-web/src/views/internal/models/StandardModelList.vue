@@ -1,9 +1,10 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, reactive, ref } from "vue";
 import { ElMessage } from "element-plus";
+import { useRoute, useRouter } from "vue-router";
 import { formatDateTime } from "../../../domain/date";
 import { standardModelsApi } from "../../../api/standardModels";
-import { modelTypeLabels } from "../../../api/standardModels.contract";
+import { inputModalityLabels, modelTypeLabels } from "../../../api/standardModels.contract";
 import type { ModelFilterOptions, StandardModelDTO, StandardModelQuery } from "../../../api/standardModels.types";
 import { supplierEntitiesApi } from "../../../api/supplierEntities";
 import StandardModelMaintainDialog from "./StandardModelMaintainDialog.vue";
@@ -14,6 +15,8 @@ import { useSessionStore } from "../../../stores/session";
 import CatalogUpdateDialog from "./CatalogUpdateDialog.vue";
 import CatalogReviewCard from "./CatalogReviewCard.vue";
 const reviewRefresh = ref(0);
+const route = useRoute(), router = useRouter();
+const prefillTask = ref<string>();
 
 const updateOpen = ref(false);
 const activeTab = ref("models");
@@ -49,7 +52,7 @@ async function load(reset = false) {
   try {
     const list: StandardModelDTO[] = [], ids = new Set<string>(); let total: number | undefined;
     for (let page = 1; ; page++) {
-      const result = await standardModelsApi.list({ ...params, page }, currentRequest.signal);
+      const result = await standardModelsApi.list({ ...params, page, include_untyped: true }, currentRequest.signal);
       if (!active || currentRequest.signal.aborted) return;
       if (result.page !== page || result.size !== params.size || result.list.length > params.size || (total !== undefined && total !== result.total)) throw new Error("模型资料已变化，请重新加载。");
       total = result.total;
@@ -70,6 +73,7 @@ function open(model?: StandardModelDTO, panel: 'profile' | 'history' | 'records'
   if (model?.load_error) {
     ElMessage.warning(`${model.load_error}（本次为降级编辑，保存后会覆盖这条异常资料）`);
   }
+  prefillTask.value = undefined;
   editID.value = model?.id; editorPanel.value = panel; editorOpen.value = true;
 }
 function openMore(model: StandardModelDTO, panel: unknown) {
@@ -117,7 +121,17 @@ async function submitManualResource() {
 const factText = modelFactText;
 const session = useSessionStore();
 const canCrawl = computed(() => session.permissionCodes.includes("M1:E"));
-onMounted(() => { void load(); void loadOptions(); });
+onMounted(() => {
+  void load(); void loadOptions();
+  const { prefillTask: task, ...query } = route?.query ?? {};
+  if (typeof task !== "string" || !/^[\da-f]{8}-(?:[\da-f]{4}-){3}[\da-f]{12}$/i.test(task)) return;
+  void router.replace({ query, hash: route.hash });
+  if (!canCrawl.value) {
+    ElMessage.warning("当前没有模型维护权限。"); return;
+  }
+  open();
+  prefillTask.value = task;
+});
 onBeforeUnmount(() => { active = false; clearTimeout(keywordTimer); request?.abort(); optionsRequest?.abort(); });
 </script>
 
@@ -158,7 +172,7 @@ onBeforeUnmount(() => { active = false; clearTimeout(keywordTimer); request?.abo
           <tr v-for="model in data?.list || []" :key="model.id">
             <td><strong>{{ model.name || model.official_id || '待补充名称' }}</strong><el-tag v-if="model.load_error" class="load-error-tag" size="small" type="danger" effect="plain" :title="model.load_error">资料异常</el-tag><p class="spec-line model-id">{{ model.official_id || '官方 ID 待补齐' }}</p></td>
             <td>{{ model.company || '待补齐' }}</td>
-            <td><span class="model-type">{{ modelTypeLabels[model.model_type] || '类型待补齐' }}</span><p class="spec-line">输入：{{ model.input_modalities.map(value => modelTypeLabels[value]).join('、') || '待补齐' }}</p><p class="spec-line">输出：{{ model.output_modalities.map(value => modelTypeLabels[value]).join('、') || '待补齐' }}</p></td>
+            <td><span class="model-type">{{ modelTypeLabels[model.model_type] || '类型待补齐' }}</span><p class="spec-line">输入：{{ model.input_modalities.map(value => inputModalityLabels[value]).join('、') || '待补齐' }}</p><p class="spec-line">输出：{{ model.output_modalities.map(value => modelTypeLabels[value]).join('、') || '待补齐' }}</p></td>
             <td><p v-for="fact in model.capacity" :key="fact.key" class="spec-line" :class="{ unknown: fact.disclosure !== 'DISCLOSED' }">{{ fact.label || modelParameterLabel(fact.key) }}：{{ factText(fact) }}</p><span v-if="!model.capacity.length" class="unknown">待补齐</span></td>
             <td><p v-for="ability in model.abilities" :key="ability.key" class="spec-line" :class="{ unknown: !['SUPPORTED', 'UNSUPPORTED'].includes(ability.state) }">{{ modelParameterLabel(ability.key) }}：{{ ability.state === 'SUPPORTED' ? '支持' : ability.state === 'UNSUPPORTED' ? '不支持' : ability.state === 'UNDISCLOSED' ? '未披露' : '未核实' }}<span v-if="ability.description">（{{ ability.description }}）</span></p><span v-if="!model.abilities.length" class="unknown">待补齐</span></td>
             <td class="price-cell" :title="model.load_error || '点击编辑官方价格与计费项'" @click="open(model)"><div v-for="group in modelPriceGroups(model.price_items)" :key="group.key" class="price-group"><!-- 原型是一档位一行：「&lt;200k：输入 $1.25 / 输出 $10」。
@@ -169,7 +183,7 @@ onBeforeUnmount(() => { active = false; clearTimeout(keywordTimer); request?.abo
             <!-- 官方来源：统一按「官方来源 1/2/3」编号展示，不出现「模型卡」这类内部叫法。
                  链接来源是 xlsx 的模型卡链接，运营可在详情「补充资料线索」里继续补。 -->
             <td><a v-for="(source, index) in model.sources" :key="source.url" class="source-link" :href="source.url" target="_blank" rel="noopener noreferrer">官方来源{{ index + 1 }}</a><span v-if="!model.sources.length" class="unknown">待补齐</span></td>
-            <td><span class="mono">{{ formatDateTime(model.checked_at, '未记录', false) }}</span></td>
+            <td><span class="mono">{{ formatDateTime(model.updated_at, '未记录') }}</span></td>
             <td><el-button size="small" :title="model.load_error || '查看并维护模型资料'" @click="open(model)">详情</el-button></td>
           </tr>
           <tr v-if="!loading && !error && !data?.list.length"><td colspan="11" class="empty-row">当前筛选暂无模型</td></tr>
@@ -178,7 +192,7 @@ onBeforeUnmount(() => { active = false; clearTimeout(keywordTimer); request?.abo
 
       </section>
     </template>
-    <StandardModelMaintainDialog v-if="editorOpen" :id="editID" :initial-panel="editorPanel" @close="editorOpen = false" @saved="load()" @started="reviewRefresh++" />
+    <StandardModelMaintainDialog v-if="editorOpen" :id="editID" :prefill-task="prefillTask" :initial-panel="editorPanel" @close="editorOpen = false" @saved="load()" @started="reviewRefresh++" />
   </section>
 
   <CatalogUpdateDialog v-if="updateOpen && canCrawl" @close="updateOpen = false" @started="reviewRefresh++" />

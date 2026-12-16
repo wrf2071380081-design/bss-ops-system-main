@@ -54,7 +54,14 @@ type captureAssistant struct {
 }
 
 func configuredCaptureAssistant(origin, token string) *captureAssistant {
-	if !captureFlag("MODEL_BSS_MODEL_CAPTURE_ASSIST_ENABLED") || len(token) < 32 {
+	if !captureFlag("MODEL_BSS_MODEL_CAPTURE_ASSIST_ENABLED") {
+		return nil
+	}
+	return configuredCaptureAgent(origin, token, "/internal/bss/model-capture/assist")
+}
+
+func configuredCaptureAgent(origin, token, path string) *captureAssistant {
+	if len(token) < 32 {
 		return nil
 	}
 	target, err := url.Parse(origin)
@@ -63,7 +70,7 @@ func configuredCaptureAssistant(origin, token string) *captureAssistant {
 		target.RawQuery != "" || target.Fragment != "" {
 		return nil
 	}
-	target.Path = "/internal/bss/model-capture/assist"
+	target.Path = path
 	return &captureAssistant{endpoint: target.String(), token: token, client: &http.Client{
 		Timeout: 24 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
 	}}
@@ -95,7 +102,7 @@ func captureAssistanceInput(field captureField) (captureAssistInput, map[string]
 	allowed := identity || price || group == "abilities" || group == "capacity" || group == "lifecycle"
 	dimensions := field.Candidate.Dimensions
 	complexPrice := price && (field.Kind == "added" || field.Kind == "changed") &&
-		(len(dimensions) > 1 || dimensions["period"] != "" || dimensions["context_tier"] != "" || dimensions["cache_type"] != "")
+		(len(dimensions) > 1 || dimensions["region"] != "" || dimensions["period"] != "" || dimensions["context_tier"] != "" || dimensions["cache_type"] != "")
 	uncertain := field.Kind == "conflict" || ((identity || price) &&
 		(field.Kind == "evidence" || field.Kind == "incompatible")) || complexPrice
 	if !allowed || !uncertain || (field.Status != "pending" && field.Status != "reference") {

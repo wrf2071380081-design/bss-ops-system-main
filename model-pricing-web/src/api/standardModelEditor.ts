@@ -1,13 +1,15 @@
 import Decimal from "decimal.js";
-import { abilityLabels, copyStandardModel, factLabels, modelTypeLabels, unitLabels } from "./standardModels.contract.ts";
+import { abilityLabels, copyStandardModel, factLabels, inputModalityLabels, modelTypeLabels, unitLabels } from "./standardModels.contract.ts";
 import { modelParameterLabel } from "./standardModelPresentation.ts";
-import type { StandardAbility, StandardFact, StandardModelData } from "./standardModels.types.ts";
+import { modelColumn, orderedFacts } from "./standardModelFieldSchema.ts";
+import type { StandardAbility, StandardFact, StandardModelData, StandardPrice } from "./standardModels.types.ts";
 
 export interface ModelNotes { modalities: string; capacity: string; abilities: string; api: string; lifecycle: string }
-const keys = ["context_window", "max_input_tokens", "max_output_tokens", "resolution", "duration_seconds", "frame_rate", "thinking", "tool_call", "structured_outputs", "streaming", "cache", "vision", "protocol", "endpoint", "rpm", "tpm", "rpd", "rate_limit", "access_conditions", "release_date", "version", "snapshot", "lifecycle", "status", "deprecation"];
+const keys = ["structured_outputs", "cache", "vision", "protocol", "rpm", "tpm", "rpd", "version", "snapshot", "lifecycle", "deprecation"];
+const parameterName = (key: string) => modelColumn(key)?.label ?? modelParameterLabel(key);
 function label(key: string, rows: { key: string }[]) {
-  const name = modelParameterLabel(key);
-  return rows.filter(row => modelParameterLabel(row.key) === name).length > 1 ? `${name} [${key}]` : name;
+  const name = parameterName(key);
+  return rows.filter(row => parameterName(row.key) === name).length > 1 ? `${name} [${key}]` : name;
 }
 const multiline = (value: string) => value.replaceAll("\n", "\n  ");
 function factLine(row: StandardFact, rows: StandardFact[]) {
@@ -20,11 +22,11 @@ function abilityLine(row: StandardAbility, rows: StandardAbility[]) {
 }
 export function modelNotes(model: StandardModelData): ModelNotes {
   return {
-    modalities: [model.input_modalities.length ? `输入：${model.input_modalities.map(value => modelTypeLabels[value]).join("、")}` : "", model.output_modalities.length ? `输出：${model.output_modalities.map(value => modelTypeLabels[value]).join("、")}` : ""].filter(Boolean).join("\n"),
-    capacity: model.capacity.map(row => factLine(row, model.capacity)).join("\n"),
-    abilities: model.abilities.map(row => abilityLine(row, model.abilities)).join("\n"),
-    api: model.api_access.map(row => factLine(row, model.api_access)).join("\n"),
-    lifecycle: model.lifecycle.map(row => factLine(row, model.lifecycle)).join("\n"),
+    modalities: [model.input_modalities.length ? `输入：${model.input_modalities.map(value => inputModalityLabels[value]).join("、")}` : "", model.output_modalities.length ? `输出：${model.output_modalities.map(value => modelTypeLabels[value]).join("、")}` : ""].filter(Boolean).join("\n"),
+    capacity: orderedFacts(model.capacity,"capacity",model.model_type).map(row => factLine(row, model.capacity)).join("\n"),
+    abilities: orderedFacts(model.abilities,"abilities",model.model_type).map(row => abilityLine(row, model.abilities)).join("\n"),
+    api: orderedFacts(model.api_access,"api_access",model.model_type).map(row => factLine(row, model.api_access)).join("\n"),
+    lifecycle: orderedFacts(model.lifecycle,"lifecycle",model.model_type).map(row => factLine(row, model.lifecycle)).join("\n"),
   };
 }
 function lines(text: string) {
@@ -38,7 +40,7 @@ function lines(text: string) {
 function findKey(name: string, existing: { key: string }[]) {
   const normalized = name.trim();
   const match = existing.find(row => label(row.key, existing) === normalized || row.key === normalized || modelParameterLabel(row.key) === normalized);
-  return match?.key || keys.find(key => key === normalized || modelParameterLabel(key) === normalized);
+  return match?.key || modelColumn(normalized)?.path || keys.find(key => key === normalized || modelParameterLabel(key) === normalized);
 }
 function newKey(used: Set<string>, existing: { key: string }[], prefix: string) {
   let index = 1; while (used.has(`${prefix}_${index}`) || existing.some(row => row.key === `${prefix}_${index}`)) index++;
@@ -81,9 +83,10 @@ export function applyModelNotes(model: StandardModelData, notes: ModelNotes): St
       const match = /^\s*(输入|输出)\s*[：:]\s*(.*?)\s*$/.exec(line);
       if (!match || directions.has(match[1]!)) throw new Error("输入／输出模态请分别写为“输入：文本、图片”和“输出：文本”，每类一行。");
       directions.add(match[1]!);
+      const labels = match[1] === "输入" ? inputModalityLabels : modelTypeLabels;
       const modalities = match[2]!.split(/[、，,/／;；]/).map(value => value.trim()).filter(Boolean).map(name => {
-        const key = Object.keys(modelTypeLabels).find(key => key === name || modelTypeLabels[key] === name);
-        if (!key) throw new Error(`当前不支持“${name}”模态，请使用文本、图片、视频或音频。`);
+        const key = Object.keys(labels).find(key => key === name || labels[key] === name);
+        if (!key) throw new Error(`当前不支持“${name}”模态，请使用文本、图片、视频或音频，文件仅支持输入。`);
         return key;
       });
       result[match[1] === "输入" ? "input_modalities" : "output_modalities"] = [...new Set(modalities)];
@@ -94,6 +97,17 @@ export function applyModelNotes(model: StandardModelData, notes: ModelNotes): St
   if (notes.lifecycle !== before.lifecycle) result.lifecycle = parseFacts(notes.lifecycle, model.lifecycle);
   if (notes.abilities !== before.abilities) result.abilities = parseAbilities(notes.abilities, model.abilities);
   return result;
+}
+/** Keep every populated dimension editable even after changing the pricing task. */
+export function primaryPriceDimension(price: StandardPrice, key: string) {
+  if (price.dimensions[key]) return true;
+  switch (key) {
+    case "context_tier": return /^(TEXT|CACHE)_/.test(price.task_type) && price.unit_code.startsWith("TOKEN");
+    case "resolution": case "quality": return /^(IMAGE|VIDEO)_/.test(price.task_type);
+    case "duration_seconds": return price.task_type.startsWith("VIDEO_");
+    case "cache_type": return price.task_type.startsWith("CACHE_");
+    default: return false;
+  }
 }
 const unitNames: Record<string, string> = { TOKEN: "tokens", TOKEN_HOUR: "tokens·小时", IMAGE: "张", SECOND: "秒", MINUTE: "分钟", REQUEST: "次", CHARACTER: "字符" };
 export function priceUnitText(price: { unit_code: string; unit_quantity: string }) {

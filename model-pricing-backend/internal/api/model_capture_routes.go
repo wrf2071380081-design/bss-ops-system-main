@@ -29,15 +29,6 @@ func captureFlag(name string) bool {
 	return value == "1" || strings.EqualFold(value, "true")
 }
 
-func captureLegacyRead(operation string) bool {
-	switch operation {
-	case "status", "request", "baseline", "draft-list", "evidence-read", "plans-list":
-		return true
-	default:
-		return false
-	}
-}
-
 func captureDecode(c *gin.Context, dst any, maximum int64) error {
 	request := http.MaxBytesReader(c.Writer, c.Request.Body, maximum)
 	parser := json.NewDecoder(request)
@@ -104,11 +95,11 @@ func captureStartActor(c *gin.Context, sessions auth.SessionReader) (int64, erro
 	return data.StaffID, nil
 }
 
-func registerCaptureWorker(router *gin.Engine, old *CatalogBusinessStore, deps *SupplyDeps, sessions auth.SessionReader, secret string) {
-	if old == nil || old.db == nil || !captureFlag("MODEL_BSS_MODEL_CAPTURE_ENABLED") {
+func registerCaptureWorker(router *gin.Engine, catalog *CatalogBusinessStore, deps *SupplyDeps, sessions auth.SessionReader, secret string) {
+	if catalog == nil || catalog.db == nil {
 		return
 	}
-	s := captureStore{db: old.db, deps: deps}
+	s := captureStore{db: catalog.db, deps: deps}
 	group := router.Group("/api/agent/model-capture")
 	group.Use(captureServiceAuth(secret))
 	group.POST("/start", func(c *gin.Context) {
@@ -130,17 +121,18 @@ func registerCaptureWorker(router *gin.Engine, old *CatalogBusinessStore, deps *
 			captureError(c, err, true)
 			return
 		}
-		c.JSON(http.StatusOK, gin.H{"protocol": captureProtocol, "requestId": input.RequestID, "taskId": out})
+		c.JSON(http.StatusOK, captureStartResponse(input, out))
 	})
 	group.POST("/claim", func(c *gin.Context) {
 		var input struct {
-			Vendors []captureVendor `json:"vendors"`
+			Vendors               []captureVendor `json:"vendors"`
+			SupportsVendorSources bool            `json:"supportsVendorSources,omitempty"`
 		}
 		if err := captureDecode(c, &input, 128<<10); err != nil {
 			captureError(c, err, true)
 			return
 		}
-		job, err := s.claim(c.Request.Context(), input.Vendors)
+		job, err := s.claimWithVendorSources(c.Request.Context(), input.Vendors, input.SupportsVendorSources)
 		if err != nil {
 			captureError(c, err, true)
 			return
@@ -165,26 +157,31 @@ func registerCaptureWorker(router *gin.Engine, old *CatalogBusinessStore, deps *
 	})
 }
 
-func registerCaptureEmployee(group *gin.RouterGroup, old *CatalogBusinessStore, deps *SupplyDeps) {
+func registerCaptureEmployee(group *gin.RouterGroup, catalog *CatalogBusinessStore, deps *SupplyDeps) {
 	g := group.Group("/model-capture")
 	g.Use(requireSupplyInternalStaff, func(c *gin.Context) {
 		c.Header("Cache-Control", "no-store")
-		if old == nil || old.db == nil || !captureFlag("MODEL_BSS_MODEL_CAPTURE_ENABLED") {
+		if catalog == nil || catalog.db == nil {
 			captureError(c, errCaptureUnavailable, false)
 			c.Abort()
 			return
 		}
 		c.Next()
 	})
-	if old == nil { // Handlers stay wired for the disabled-state response.
+	if catalog == nil { // Keep the queue error response available if the database is absent.
 		g.GET("/queue", func(c *gin.Context) { captureError(c, errCaptureUnavailable, false) })
 		return
 	}
-	s := captureStore{db: old.db, deps: deps}
+	s := captureStore{db: catalog.db, deps: deps}
 	assistant := configuredCaptureAssistant(os.Getenv("MODEL_BSS_AGENT_WEB_ORIGIN"), os.Getenv("MODEL_BSS_AGENT_CATALOG_TOKEN"))
+	prefill := configuredCaptureAgent(os.Getenv("MODEL_BSS_AGENT_WEB_ORIGIN"), os.Getenv("MODEL_BSS_AGENT_CATALOG_TOKEN"), "/internal/bss/model-capture/prefill")
 	g.GET("/queue", func(c *gin.Context) { s.httpQueue(c, assistant != nil) })
 	g.POST("/assist", s.httpAssist(assistant))
+	g.POST("/prefill", middleware.RequirePerm(perm.M1Edit), s.httpPrefill(prefill))
+	g.GET("/prefill/:taskId", middleware.RequirePerm(perm.M1Edit), s.httpPrefill(prefill))
+	g.GET("/prices/:batchId", middleware.RequirePerm(perm.M1Edit), s.httpPrices)
 	g.POST("/tasks", middleware.RequirePerm(perm.M1Edit), s.httpStart)
+	g.POST("/vendors/enable", middleware.RequirePerm(perm.M1Edit), s.httpEnableVendor)
 	g.POST("/decisions", s.httpDecide)
 	g.POST("/sync", middleware.RequirePerm(perm.M1Edit), func(c *gin.Context) {
 		if s.deps == nil || s.deps.IdemStore == nil || s.deps.Writer == nil || !captureFlag("MODEL_BSS_MODEL_CAPTURE_WRITE_ENABLED") {
@@ -192,7 +189,7 @@ func registerCaptureEmployee(group *gin.RouterGroup, old *CatalogBusinessStore, 
 			c.Abort()
 			return
 		}
-		var input catalogQueueSync
+		var input captureSyncInput
 		original, err := io.ReadAll(http.MaxBytesReader(c.Writer, c.Request.Body, 128<<10))
 		if err != nil || json.Unmarshal(original, &input) != nil || !captureUUID(input.RequestID) ||
 			input.RequestID != c.GetHeader("Idempotency-Key") || !captureUUID(input.ID) {
@@ -221,7 +218,7 @@ func (s captureStore) httpStart(c *gin.Context) {
 		captureError(c, err, false)
 		return
 	}
-	response.Success(c, gin.H{"protocol": captureProtocol, "requestId": input.RequestID, "taskId": out})
+	response.Success(c, captureStartResponse(input, out))
 }
 
 func (s captureStore) httpQueue(c *gin.Context, assistantEnabled bool) {
@@ -231,7 +228,8 @@ func (s captureStore) httpQueue(c *gin.Context, assistantEnabled bool) {
 		return
 	}
 	op := middleware.OperatorFrom(c)
-	canRead := hasCatalogPerm(op.Perms, "M1:V") || hasCatalogPerm(op.Perms, "M1:E")
+	canViewBasis := hasCatalogPerm(op.Perms, perm.M1View)
+	canRead := canViewBasis || hasCatalogPerm(op.Perms, perm.M1Edit)
 	if id := values.Get("id"); id != "" {
 		if !captureUUID(id) || len(values) != 1 {
 			captureError(c, errCaptureInvalid, false)
@@ -252,6 +250,9 @@ func (s captureStore) httpQueue(c *gin.Context, assistantEnabled bool) {
 				event["baseline"] = "changed"
 			case err == nil && current != nil:
 				event["baseline"] = "live"
+				if info := s.reviewInternalInfo(c.Request.Context(), row, current.Data.CheckedAt, canViewBasis); info != nil {
+					event["internalInfo"] = info
+				}
 			}
 		}
 		if assistantEnabled && event["baseline"] != "changed" {
@@ -289,7 +290,7 @@ func (s captureStore) httpQueue(c *gin.Context, assistantEnabled bool) {
 }
 
 func (s captureStore) httpDecide(c *gin.Context) {
-	var input catalogQueueDecision
+	var input captureDecisionInput
 	if err := captureDecode(c, &input, 128<<10); err != nil || !input.valid() {
 		captureError(c, errCaptureInvalid, false)
 		return
@@ -322,7 +323,7 @@ func (s captureStore) httpDecide(c *gin.Context) {
 }
 
 func (s captureStore) httpSync(c *gin.Context) {
-	input := c.MustGet("model_capture_sync").(catalogQueueSync)
+	input := c.MustGet("model_capture_sync").(captureSyncInput)
 	ctx := c.Request.Context()
 	op := middleware.OperatorFrom(c)
 	tx, err := supplypg.GORMModelTxFromContext(ctx)
@@ -343,7 +344,13 @@ func (s captureStore) httpSync(c *gin.Context) {
 		response.Success(c, *prior)
 		return
 	}
-	if strconv.FormatInt(row.Version, 10) != input.Version || !captureSyncReady(row) {
+	ready := captureSyncReady(row)
+	fields := row.Profile.Fields
+	if input.IdentityOnly {
+		ready = captureIdentitySyncReady(row)
+		fields = captureRegistrationFields(fields)
+	}
+	if strconv.FormatInt(row.Version, 10) != input.Version || !ready {
 		captureError(c, errCaptureStale, false)
 		return
 	}
@@ -351,13 +358,14 @@ func (s captureStore) httpSync(c *gin.Context) {
 		captureError(c, err, false)
 		return
 	}
-	model, writeErr := publishModelCapture(c, s.deps, row.Profile.BssID, row.Profile.Revision, row.Profile.Fields)
+	model, writeErr := publishModelCapture(c, s.deps, row.Profile.BssID, row.Profile.Revision, fields)
 	result := captureResult{ID: row.ID}
 	status, syncState := row.Status, "failed"
 	switch {
 	case writeErr == nil && model != nil:
+		result.AwaitingType = row.Profile.BssID == "" && model.Data.ModelType == "" && model.Status == "INACTIVE"
 		for i := range row.Profile.Fields {
-			if row.Profile.Fields[i].Status == "approved" {
+			if row.Profile.Fields[i].Status == "approved" && (!input.IdentityOnly || captureRegistrationField(row.Profile.Fields[i])) {
 				row.Profile.Fields[i].Status = "synced"
 			}
 		}
@@ -367,6 +375,9 @@ func (s captureStore) httpSync(c *gin.Context) {
 		result.Message = "已入库"
 		if status == "partial" {
 			result.Message = "已通过字段已入库，其余字段继续待审核"
+		}
+		if result.AwaitingType {
+			result.Message = "已建档 · 类型待补齐，补齐前暂不进入供应商选型"
 		}
 		result.ModelID = model.ID
 		result.Revision = strconv.FormatUint(model.Revision, 10)

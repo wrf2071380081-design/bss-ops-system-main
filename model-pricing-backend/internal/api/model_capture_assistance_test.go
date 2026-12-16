@@ -38,6 +38,19 @@ func TestModelCaptureAssistanceUsesOnlyPersistedFieldEvidence(t *testing.T) {
 	}
 }
 
+func TestModelCaptureAssistanceOffersRegionalPriceReview(t *testing.T) {
+	field := captureField{Path: "price_items.audio", Kind: "added", Status: "pending", Candidate: captureEvidence{
+		SourceURL: "https://example.org/pricing", Quote: "华北2（北京）音频计费", Dimensions: map[string]string{"region": "华北2（北京）"},
+	}}
+	if _, _, ok := captureAssistanceInput(field); !ok {
+		t.Fatal("a regional price with an official excerpt should offer assistance")
+	}
+	field.Candidate.Dimensions = nil
+	if _, _, ok := captureAssistanceInput(field); ok {
+		t.Fatal("an ordinary added price without special conditions should remain a normal comparison")
+	}
+}
+
 func TestModelCaptureAssistancePostgres(t *testing.T) {
 	const fixture = "model_bss_a_capture_assist"
 	if os.Getenv("MODEL_CAPTURE_ASSIST_TEST_DB") != fixture || os.Getenv("PGDATABASE") != fixture {
@@ -77,7 +90,7 @@ func TestModelCaptureAssistancePostgres(t *testing.T) {
 			References: []captureAssistReference{{ID: "candidate", Quote: "Peak rates"}}})
 	}))
 	defer server.Close()
-	t.Setenv("MODEL_BSS_MODEL_CAPTURE_ENABLED", "true")
+
 	t.Setenv("MODEL_BSS_MODEL_CAPTURE_ASSIST_ENABLED", "true")
 	t.Setenv("MODEL_BSS_AGENT_WEB_ORIGIN", server.URL)
 	t.Setenv("MODEL_BSS_AGENT_CATALOG_TOKEN", "local fixture service token only")

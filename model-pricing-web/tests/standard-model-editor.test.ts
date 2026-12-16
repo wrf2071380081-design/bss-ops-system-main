@@ -3,6 +3,17 @@ import { test } from "node:test";
 import { emptyStandardModel } from "../src/api/standardModels.contract.ts";
 import { applyModelNotes, modelNotes, parsePriceUnit, priceUnitText } from "../src/api/standardModelEditor.ts";
 
+test("shared field names and order in manual completion preserve original keys and unaffected data", () => {
+  const model = emptyStandardModel();
+  model.capacity = [{key:"max_output", disclosure:"DISCLOSED", value:"0"}, {key:"context_length", disclosure:"DISCLOSED", value:"1K"}];
+  const notes = modelNotes(model);
+  assert.equal(notes.capacity,"上下文长度：1K\n最大输出：0");
+  assert.deepEqual(applyModelNotes(model,notes),model);
+  const saved = applyModelNotes(model,{...notes,api:"API 接口：/chat",lifecycle:"退役日期：未披露"});
+  assert.equal(saved.api_access[0]?.key,"endpoint");
+  assert.equal(saved.lifecycle[0]?.key,"retirement_date");
+});
+
 test("维护文本回填与无修改保存不改变字段键、披露状态及多行内容", () => {
   const model = emptyStandardModel();
   model.input_modalities = ["TEXT", "IMAGE"]; model.output_modalities = ["TEXT"];

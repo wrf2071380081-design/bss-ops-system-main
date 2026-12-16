@@ -21,6 +21,11 @@ var (
 	errCaptureNoFields = errors.New("没有已通过且可入库的字段")
 )
 
+type untypedCaptureWriter interface {
+	CreateUntypedCapture(context.Context, supply.WriteMeta, supply.ModelData) (*supply.StandardModel, error)
+	CompleteUntypedCapture(context.Context, supply.WriteMeta, string, uint64, supply.ModelData) (*supply.StandardModel, error)
+}
+
 func captureMergeItem[T any](items []T, next T, key func(T) string, keep func(T, T) T) ([]T, error) {
 	result := slices.Clone(items)
 	target := key(next)
@@ -56,7 +61,7 @@ func captureMergeField(data *supply.ModelData, field captureField, updating bool
 		return errors.New("该字段无法写入现有标准模型")
 	}
 	if captureIdentityField(field.Path) {
-		if updating {
+		if updating && captureProtectedField(field.Path, *data) {
 			return errCaptureIdentity
 		}
 		switch field.Path {
@@ -85,6 +90,11 @@ func captureMergeField(data *supply.ModelData, field captureField, updating bool
 		var next supply.OfficialFact
 		if err = json.Unmarshal(raw, &next); err != nil {
 			return err
+		}
+		if field.RequiresConfirmation && field.WarningConfirmed && next.Disclosure == "UNVERIFIED" {
+			// The decision receipt retains the warning acknowledgement. The
+			// reviewed value can be displayed without fabricating a source quote.
+			next.Disclosure = "DISCLOSED"
 		}
 		switch group {
 		case "capacity":
@@ -144,7 +154,7 @@ func capturePublicationData(before *supply.StandardModel, fields []captureField)
 		if field.Status != "approved" {
 			continue
 		}
-		if !field.CanAdopt {
+		if !captureFieldCanPublish(field) {
 			return supply.ModelData{}, errors.New("已通过字段存在未核实资料")
 		}
 		if err := captureMergeField(&data, field, before != nil); err != nil {
@@ -155,10 +165,20 @@ func capturePublicationData(before *supply.StandardModel, fields []captureField)
 	if applied == 0 {
 		return supply.ModelData{}, errCaptureNoFields
 	}
-	if before == nil && (data.Company == "" || data.OfficialID == "" || data.Name == "" || data.ModelType == "") {
-		return supply.ModelData{}, errors.New("新增模型需确认原厂、官方 ID、名称和类型")
+	if before == nil && (data.Company == "" || data.OfficialID == "" || data.Name == "") {
+		return supply.ModelData{}, errors.New("新增模型需确认原厂、官方 ID 和名称")
 	}
 	return data, nil
+}
+
+func captureRegistrationField(field captureField) bool {
+	return field.Path == "company" || field.Path == "official_id" || field.Path == "name"
+}
+
+func captureRegistrationFields(fields []captureField) []captureField {
+	return slices.DeleteFunc(slices.Clone(fields), func(field captureField) bool {
+		return !captureRegistrationField(field)
+	})
 }
 
 // The supplier workbook resolves an active model by official ID or display name,
@@ -204,6 +224,13 @@ func publishModelCapture(c *gin.Context, deps *SupplyDeps, savedModelID string, 
 		if err := captureCheckImportIdentity(ctx, tx, values); err != nil {
 			return nil, err
 		}
+		if values.ModelType == "" {
+			writer, ok := deps.Writer.(untypedCaptureWriter)
+			if !ok {
+				return nil, supply.ErrDependencyUnavailable
+			}
+			return writer.CreateUntypedCapture(ctx, meta, values)
+		}
 		return deps.Writer.Create(ctx, meta, values)
 	}
 	work, err := supplypg.NewModelUnitOfWork("public", supplypg.GORMModelTxFromContext, supplypg.AppendModelOperationLog)
@@ -225,6 +252,24 @@ func publishModelCapture(c *gin.Context, deps *SupplyDeps, savedModelID string, 
 		values, err := capturePublicationData(before, fields)
 		if err != nil {
 			return err
+		}
+		if before.Status == "INACTIVE" && before.Data.ModelType == "" && values.ModelType != "" {
+			var pendingCapture bool
+			if err = tx.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM model_catalog.capture_receipts
+				WHERE result->>'modelId'=$1 AND result->>'awaitingType'='true')`, before.ID).Scan(&pendingCapture); err != nil {
+				return err
+			}
+			if pendingCapture {
+				if err := captureCheckImportIdentity(ctx, tx, values); err != nil {
+					return err
+				}
+				writer, ok := deps.Writer.(untypedCaptureWriter)
+				if !ok {
+					return supply.ErrDependencyUnavailable
+				}
+				result, err = writer.CompleteUntypedCapture(ctx, meta, before.ID, savedRevision, values)
+				return err
+			}
 		}
 		result, err = deps.Writer.Update(ctx, meta, before.ID, savedRevision, values)
 		return err

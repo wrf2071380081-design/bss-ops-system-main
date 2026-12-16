@@ -14,17 +14,17 @@ Object.defineProperty(globalThis, "sessionStorage", { configurable: true, value:
   removeItem: (key: string) => idempotencyStorage.delete(key),
 } });
 
-test("standard model operation history uses the authenticated workbench operation contract", async () => {
+test("standard model operation history uses the model ID without losing precision", async () => {
   setActivePinia(createPinia());
   let query: URLSearchParams | undefined;
-  const server = setupServer(http.get("http://localhost/api/internal/workbench/operations", ({ request }) => {
+  const server = setupServer(http.get("http://localhost/api/internal/standard-models/9007199254740993/operations", ({ request }) => {
     query = new URL(request.url).searchParams;
     return HttpResponse.json({
       code: 0,
       message: "ok",
       requestId: "standard-model-operation-history",
       data: {
-        list: [{ id: 1, action: "VERIFY", entity_type: "standard_model", entity_id: 42, operator_name: "操作员甲", reason: "人工核验", created_at: "2026-10-20T01:00:00Z" }],
+        list: [{ id: 1, action: "VERIFY", entity_type: "standard_model", entity_id: "9007199254740993", operator_name: "操作员甲", reason: "人工核验", created_at: "2026-10-20T01:00:00Z" }],
         total: 1,
         page: 1,
         size: 100,
@@ -35,8 +35,6 @@ test("standard model operation history uses the authenticated workbench operatio
   try {
     const result = await standardModelsApi.records("9007199254740993");
     assert.deepEqual(Object.fromEntries(query ?? []), {
-      entity_type: "standard_model",
-      entity_id: "9007199254740993",
       page: "1",
       size: "100",
     });
@@ -58,6 +56,7 @@ test("manual completion uses one versioned save endpoint for create and update",
   session.portal = "internal";
   const requests: { method: string; path: string; body: Record<string, unknown>; key: string | undefined }[] = [];
   const draft = { ...emptyStandardModel(), name: "待补齐模型" };
+  draft.input_modalities = ["TEXT", "FILE"];
   const response = {
     ...draft,
     id: "17", maintainer_id: "7", revision: "2", version_no: "2", status: "ACTIVE", verify_status: "INCOMPLETE", checked_by: "",
@@ -80,6 +79,7 @@ test("manual completion uses one versioned save endpoint for create and update",
       ["PUT", "/api/internal/standard-models/17/manual-completion"],
     ]);
     assert.equal(requests[0]!.body.reason, "补充资料");
+    for (const request of requests) assert.deepEqual(request.body.input_modalities, ["TEXT", "FILE"]);
     assert.equal("expected_revision" in requests[0]!.body, false);
     assert.equal(requests[1]!.body.expected_revision, "1");
     assert.ok(requests.every(item => item.key));

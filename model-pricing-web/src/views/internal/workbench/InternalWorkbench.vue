@@ -453,7 +453,8 @@ onBeforeUnmount(() => { ++inboxGeneration; ++operationsGeneration; });
     <el-tabs v-model="activeTab">
       <el-tab-pane label="待办事项" name="todo">
         <div class="wb-toolbar">
-          <CatalogReviewCard v-if="activeTab === 'todo'" :initially-open="route.query.catalogReview === '1'" />
+          <CatalogReviewCard v-if="activeTab === 'todo'" :initially-open="route.query.catalogReview === '1'"
+            :initial-batch="typeof route.query.captureBatch === 'string' && /^[0-9a-f-]{36}$/i.test(route.query.captureBatch) ? route.query.captureBatch : undefined" />
           <div class="wb-state-options" role="group" aria-label="事项状态筛选">
             <label v-for="tab in stateTabs" :key="tab.value">
               <input type="checkbox" :checked="selectedStates.includes(tab.value)" @change="toggleStateFromEvent(tab.value, $event)">

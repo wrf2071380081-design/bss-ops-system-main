@@ -4,14 +4,14 @@ import { catalogUpdates, type ReviewQueue } from "../../../api/agentCatalog";
 import { formatDateTime } from "../../../domain/date";
 
 const Queue = defineAsyncComponent(() => import("./CatalogReviewQueue.vue"));
-const props = defineProps<{ refreshKey?: number; initiallyOpen?: boolean }>();
+const props = defineProps<{ refreshKey?: number; initiallyOpen?: boolean; initialBatch?: string }>();
 const emit = defineEmits<{ synced: [] }>();
 const open = ref(!!props.initiallyOpen);
 const latest = ref<ReviewQueue["batches"][number]>();
 const pending = ref<number>();
 const unavailable = ref(false);
 const statuses: Record<string, string> = {
-  running: "抓取中", queued: "排队中", completed: "已完成", succeeded: "已完成", partial: "部分完成", failed: "失败",
+  running: "抓取中", queued: "排队中", completed: "已完成", succeeded: "已完成", partial: "部分失败", failed: "抓取失败",
 };
 let request: AbortController | undefined;
 let timer: ReturnType<typeof setTimeout> | undefined;
@@ -47,7 +47,7 @@ onBeforeUnmount(() => { stop(); document.removeEventListener("visibilitychange",
   </button>
   <el-dialog v-if="open" v-model="open" title="模型抓取审核" width="min(1150px, 96vw)" align-center append-to-body
     :close-on-click-modal="false" class="catalog-review-modal">
-    <Queue @synced="emit('synced')" />
+    <Queue :initial-batch="props.initialBatch" @synced="emit('synced')" />
   </el-dialog>
 </template>
 

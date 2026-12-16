@@ -242,7 +242,6 @@ func registerPortal(api *gin.RouterGroup, portal string, deps Deps) {
 
 	if portal == "internal" {
 		protected.GET("/auth/session", employeeSessionSnapshot)
-		registerAgentCatalog(protected, os.Getenv("MODEL_BSS_AGENT_WEB_ORIGIN"))
 		registerCatalogModelStatus(protected, deps.CatalogBusiness)
 		registerCaptureEmployee(protected, deps.CatalogBusiness, deps.SupplyRoutes)
 	}

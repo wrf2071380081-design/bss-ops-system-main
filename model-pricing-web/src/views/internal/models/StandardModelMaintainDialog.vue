@@ -1,11 +1,13 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, ref, watch } from "vue";
+import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref, watch } from "vue";
+import { identityLabels, internalLabels, modelGroups } from "../../../api/standardModelFieldSchema";
+import { useModelPrefill } from "./useModelPrefill";
 import { onBeforeRouteLeave } from "vue-router";
 import { ElMessage, ElMessageBox } from "element-plus";
 import { ApiError } from "../../../domain/common";
 import { standardModelsApi } from "../../../api/standardModels";
 import { commercialBasisApi, type CommercialBasisDTO, type CommercialBasisItem } from "../../../api/commercialBasis";
-import { abilityLabels, copyStandardModel, emptyStandardModel, formatStandardPrice, factLabels, modelTypeLabels, shanghaiToday, sourceLabels, standardFieldLabel, validateStandardModel } from "../../../api/standardModels.contract";
+import { abilityLabels, copyStandardModel, emptyStandardModel, formatStandardPrice, factLabels, inputModalityLabels, modelTypeLabels, shanghaiToday, sourceLabels, standardFieldLabel, validateStandardModel } from "../../../api/standardModels.contract";
 import type { StandardModelDTO, StandardModelPage } from "../../../api/standardModels.types";
 import { applyModelNotes, modelNotes } from "../../../api/standardModelEditor";
 import StandardPriceEditor from "./StandardPriceEditor.vue";
@@ -16,7 +18,7 @@ import CatalogUpdateDialog from "./CatalogUpdateDialog.vue";
 import { useSessionStore } from "../../../stores/session";
 
 const session = useSessionStore();
-const props = defineProps<{ id?: string; initialPanel?: 'profile' | 'history' | 'records' | 'advanced' }>();
+const props = defineProps<{ id?: string; prefillTask?: string; initialPanel?: 'profile' | 'history' | 'records' | 'advanced' }>();
 const emit = defineEmits<{ close: []; saved: []; started: [] }>();
 const current = ref<StandardModelDTO>();
 
@@ -47,11 +49,13 @@ watch(() => draft.value.model_type, value => {
   if (current.value || props.id) return;
   const type = value || "TEXT";
   for (const price of draft.value.price_items) {
-    if (!(SEED_PRICE_KEYS as readonly string[]).includes(price.item_key)) continue;
+    if (price.amount || !(SEED_PRICE_KEYS as readonly string[]).includes(price.item_key)) continue;
     price.task_type = /输出/.test(price.label) ? `${type}_OUTPUT` : `${type}_INPUT`;
   }
-});
+}, { flush: "sync" });
 const notes = ref(modelNotes(draft.value));
+const noteGroups = (["modalities", "capacity", "abilities", "api_access", "lifecycle"] as const)
+  .map(group => ({ group, key: group === "api_access" ? "api" as const : group }));
 const initialNotes = ref(JSON.stringify(notes.value));
 const sourceURL = ref("");
 const priceEditor = ref<InstanceType<typeof StandardPriceEditor>>();
@@ -66,7 +70,28 @@ const readonly = computed(() => current.value ? !current.value.permissions.can_e
  * 详情和人工编辑独立于采集流程。
  * 原型详情页底部只有 关闭 / 手动更新 / 补充资料线索，没有直接的编辑控件。
  */
-const detailMode = ref(true);
+const detailMode = ref(!!props.id);
+const canPrefill = computed(() => session.permissionCodes.includes("M1:E") && !readonly.value);
+const prefill = reactive(useModelPrefill(draft, notes, sourceURL, current, () => priceEditor.value?.dirty ? priceEditor.value.getRows() : undefined, openExisting));
+const showDetails = ref(false);
+watch(() => prefill.running, () => { showDetails.value = false; });
+function openExisting(model: StandardModelDTO) {
+  apply(model);
+  detailMode.value = !model.permissions.can_edit;
+  void loadBasis(model.id);
+}
+async function switchToExisting() {
+  const id = prefill.existing;
+  if (!id || !await canLeave() || !active) return;
+  loading.value = true;
+  detailRequest?.abort();
+  const request = detailRequest = new AbortController();
+  try {
+    const model = await standardModelsApi.get(id, request.signal);
+    if (active && !request.signal.aborted) openExisting(model);
+  } catch (value) { if (active && !request.signal.aborted) error.value = message(value); }
+  finally { if (active && !request.signal.aborted) loading.value = false; }
+}
 
 // 只读详情的文本拼装：与列表页同一套口径（事实写成「参数：值 · 语义」）。
 const factText = (facts?: StandardModelDTO["capacity"]) =>
@@ -194,7 +219,7 @@ function formData() {
   return result;
 }
 const issues = computed(() => { try { return validateStandardModel(formData()); } catch (value) { return [{ path: "", message: value instanceof Error ? value.message : "请核对资料内容。" }]; } });
-const companies = computed(() => [...new Set([draft.value.company, "OpenAI", "Google", "DeepSeek", "阿里云", "Anthropic", "MiniMax", "智谱"].filter(Boolean))]);
+const companies = computed(() => [...new Set([draft.value.company, "OpenAI", "Google", "DeepSeek", "阿里云", "Anthropic", "MiniMax", "智谱", "豆包", "腾讯混元", "快手可灵", "Kimi", "阶跃星辰", "Vidu", "Wan"].filter(Boolean))]);
 const operationLabels: Record<string, string> = { CREATE: "创建", UPDATE: "更新", UPDATE_NOOP: "保存（无变化）", VERIFY: "人工核验", VERIFY_NOOP: "核验（无变化）", MANUAL_SAVE: "保存并留痕", MANUAL_SAVE_NOOP: "保存并留痕（无变化）" };
 const verificationLabels: Record<string, string> = { INCOMPLETE: "资料待补齐", UNVERIFIED: "待人工核验", VERIFIED: "已人工核验" };
 const blocked = computed(() => saving.value || loading.value || readonly.value || conflict.value);
@@ -208,6 +233,7 @@ function addSource() {
   draft.value.sources.push({ label: "", url: "", source_kind: "OFFICIAL_DOCS" });
 }
 function apply(model: StandardModelDTO) {
+  prefill.reset();
   current.value = model; draft.value = copyStandardModel(model); notes.value = modelNotes(draft.value); initialNotes.value = JSON.stringify(notes.value);
   sourceURL.value = draft.value.sources[0]?.url || ""; baseline.value = JSON.stringify(draft.value); reason.value = ""; intent = crypto.randomUUID();
 }
@@ -288,9 +314,26 @@ function failed(value: unknown) {
   // 10008 = apperr.ErrConflict（数据已存在）；10005 = 版本/幂等冲突。
   if (value instanceof ApiError && value.httpStatus === 409 && Number(value.code) !== 10008) conflict.value = true;
 }
+const saveAttempted = ref(false);
+const form = ref<{ $el: HTMLElement }>();
+const missingRequired = computed(() => ({
+  company: draft.value.company.trim() ? "" : "请选择厂商",
+  name: draft.value.name.trim() ? "" : "请填写官方标准名称",
+  official_id: draft.value.official_id.trim() ? "" : "请填写官方 Model ID／版本",
+  model_type: draft.value.model_type ? "" : "请选择模型类型",
+}));
+const showRequired = computed(() => !current.value && saveAttempted.value);
 async function save() {
   if (blocked.value) return;
+  saveAttempted.value = true;
+  if (showRequired.value && Object.values(missingRequired.value).some(Boolean)) {
+    error.value = "";
+    await nextTick();
+    form.value?.$el.querySelector(".is-error")?.scrollIntoView({ block: "nearest" });
+    return;
+  }
   if (issues.value.length) { error.value = `${issues.value[0]!.path ? standardFieldLabel(issues.value[0]!.path) + "：" : ""}${issues.value[0]!.message}`; return; }
+  prefill.cancel();
   saving.value = true; error.value = "";
   try {
     const saved = await standardModelsApi.manualSave(formData(), reason.value.trim() || (current.value ? '手动补全官方资料' : '新增标准模型资料'), intent, current.value);
@@ -317,7 +360,14 @@ async function logs() {
 function changedTab() { if (tab.value === "history") void history(); if (tab.value === "records") void logs(); }
 function beforeUnload(event: BeforeUnloadEvent) { if (dirty.value || saving.value) { event.preventDefault(); event.returnValue = ""; } }
 onBeforeRouteLeave(canLeave);
-onMounted(() => { void load().then(changedTab); window.addEventListener("beforeunload", beforeUnload); });
+onMounted(async () => {
+  window.addEventListener("beforeunload", beforeUnload);
+  if (props.prefillTask && canPrefill.value) {
+    loading.value = true;
+    try { await prefill.run(props.prefillTask); }
+    finally { loading.value = false; }
+  } else { await load(); changedTab(); }
+});
 onBeforeUnmount(() => { active = false; detailRequest?.abort(); historyRequest?.abort(); recordsRequest?.abort(); window.removeEventListener("beforeunload", beforeUnload); });
 </script>
 
@@ -327,8 +377,7 @@ onBeforeUnmount(() => { active = false; detailRequest?.abort(); historyRequest?.
       <el-alert v-if="error" :title="error" type="error" :closable="false" show-icon />
       <el-alert v-if="conflict" title="记录已更新。你的输入已保留，请核对最新资料后重新编辑。" type="warning" :closable="false"><el-button text @click="reload">重新读取当前资料</el-button></el-alert>
       <el-alert v-if="readonly && !loading" title="当前为只读查看；仅绑定维护人可以补全资料并保存核验记录。" type="info" :closable="false" />
-      <div class="maintenance-note">资料完整后直接保存，所有修改留痕。官方未披露参数明确填写“未披露”。价格及计费条件必须可核验；自动获取失败时手动补全。</div>
-      <el-alert v-if="current?.missing_fields.length" class="missing-fields" type="warning" :closable="false" title="资料不完整时可先保存；补齐并由维护人核对后才能报价。"><p>{{ current.missing_fields.map(standardFieldLabel).join('、') }}</p></el-alert>
+      <el-alert v-if="detailMode && current?.missing_fields.length" class="missing-fields" type="warning" :closable="false" title="待补齐资料"><p>{{ current.missing_fields.map(standardFieldLabel).join('、') }}</p></el-alert>
       <!-- 只读详情（对齐原型「标准模型详情」）：有值就给值，没有就写「尚未采集」 -->
       <div v-if="detailMode" class="model-detail">
         <h4 class="detail-title">基本信息</h4>
@@ -338,7 +387,7 @@ onBeforeUnmount(() => { active = false; detailRequest?.abort(); historyRequest?.
           <el-descriptions-item label="官方 Model ID">{{ current?.official_id || '尚未采集' }}</el-descriptions-item>
           <el-descriptions-item label="类型">{{ modelTypeLabels[current?.model_type || ''] || '尚未采集' }}</el-descriptions-item>
           <el-descriptions-item label="系列">{{ current?.series || '尚未采集' }}</el-descriptions-item>
-          <el-descriptions-item label="输入模态">{{ (current?.input_modalities ?? []).map(v => modelTypeLabels[v]).join('、') || '尚未采集' }}</el-descriptions-item>
+          <el-descriptions-item label="输入模态">{{ (current?.input_modalities ?? []).map(v => inputModalityLabels[v]).join('、') || '尚未采集' }}</el-descriptions-item>
           <el-descriptions-item label="输出模态">{{ (current?.output_modalities ?? []).map(v => modelTypeLabels[v]).join('、') || '尚未采集' }}</el-descriptions-item>
           <el-descriptions-item label="上下文">{{ contextText }}</el-descriptions-item>
           <el-descriptions-item label="技术规格">{{ technicalSpecText }}</el-descriptions-item>
@@ -400,38 +449,85 @@ onBeforeUnmount(() => { active = false; detailRequest?.abort(); historyRequest?.
         <p v-else><a v-for="(source, index) in current.sources" :key="source.url" class="source-link" :href="source.url" target="_blank" rel="noopener noreferrer">官方来源{{ index + 1 }} ↗</a></p>
       </div>
 
-      <el-form v-else label-position="top" :disabled="blocked" class="model-form">
-        <el-form-item label="厂商"><el-select v-model="draft.company" filterable allow-create default-first-option aria-label="厂商"><el-option v-for="company in companies" :key="company" :label="company" :value="company" /></el-select></el-form-item>
-        <el-form-item label="模型类型"><el-select v-model="draft.model_type" clearable aria-label="模型类型"><el-option v-for="(text, key) in modelTypeLabels" :key="key" :label="text" :value="key" /></el-select></el-form-item>
-        <el-form-item label="官方标准名称"><el-input v-model="draft.name" /></el-form-item><el-form-item label="官方 Model ID／版本"><el-input v-model="draft.official_id" /></el-form-item>
-        <el-form-item label="输入／输出模态" class="full"><el-input v-model="notes.modalities" type="textarea" :rows="3" placeholder="输入：文本、图片&#10;输出：文本" /></el-form-item>
-        <el-form-item label="容量与规格" class="full"><el-input v-model="notes.capacity" type="textarea" :rows="3" placeholder="上下文：128000 tokens&#10;最大输出：未披露" /></el-form-item>
-        <el-form-item label="核心能力" class="full"><el-input v-model="notes.abilities" type="textarea" :rows="3" placeholder="Thinking ×&#10;Function Calling ✓&#10;Streaming：未核实" /></el-form-item>
-        <el-form-item label="API、限流与访问条件" class="full"><el-input v-model="notes.api" type="textarea" :rows="3" /></el-form-item>
-        <el-form-item label="发布日期、版本与生命周期" class="full"><el-input v-model="notes.lifecycle" type="textarea" :rows="3" /></el-form-item>
-        <el-form-item label="官方价格与计费条件" class="full"><StandardPriceEditor ref="priceEditor" v-model="draft.price_items" :disabled="blocked" :model-type="draft.model_type" :show-extras="false" /></el-form-item>
-        <!-- 有效商业计价依据：产品 01 §17/§52/§54 明确要求「独立商业基准」，
-             与官方计费分开（官方资料更新不直接生效商业价）。当前尚未建基准表，
-             先按原型形态占位，显示「暂无」，不编造数据。 -->
-        <el-form-item label="有效商业计价依据" class="full">
-          <div class="commercial-basis">
-            <p v-if="basisCurrent"><strong>基准 v{{ basisCurrent.version_no }}</strong> · {{ basisCurrent.currency }} · {{ basisCurrent.confirmed_by }} · {{ formatDateTime(basisCurrent.confirmed_at) }}</p>
-            <p v-else class="unknown">暂无商业计价依据</p>
-            <p class="muted">商业基准在「详情」里核对与换版；这里只读，保存模型资料不会改动基准。</p>
-          </div>
+      <el-form v-else ref="form" label-position="top" :disabled="blocked" class="model-form">
+        <el-form-item :class="{ autofilled: prefill.stats.groups.has('company') }" :label="identityLabels.company"
+          :required="!current" :error="showRequired ? missingRequired.company : ''">
+          <el-select v-model="draft.company" filterable allow-create default-first-option aria-label="厂商">
+            <el-option v-for="company in companies" :key="company" :label="company" :value="company" />
+          </el-select>
         </el-form-item>
-        <el-form-item label="原厂官方资料 URL" class="full"><el-input v-model="sourceURL" placeholder="https:// 原厂官网或原厂模型卡" /></el-form-item>
-        <el-form-item label="核验日期"><input v-model="draft.checked_at" class="verification-date" type="date" :max="shanghaiToday()" :disabled="blocked" aria-label="核验日期" /></el-form-item>
+        <el-form-item :class="{ autofilled: prefill.stats.groups.has('model_type') }" :label="identityLabels.model_type"
+          :required="!current" :error="showRequired ? missingRequired.model_type : ''">
+          <el-select v-model="draft.model_type" clearable value-on-clear="" aria-label="模型类型">
+            <el-option v-for="(text, key) in modelTypeLabels" :key="key" :label="text" :value="key" />
+          </el-select>
+        </el-form-item>
+        <el-form-item :class="{ autofilled: prefill.stats.groups.has('name') }" :label="identityLabels.name"
+          :required="!current" :error="showRequired ? missingRequired.name : ''">
+          <el-input v-model="draft.name" />
+        </el-form-item>
+        <el-form-item :class="{ autofilled: prefill.stats.groups.has('official_id') }" :label="identityLabels.official_id"
+          :required="!current" :error="showRequired ? missingRequired.official_id : ''">
+          <el-input v-model="draft.official_id" />
+        </el-form-item>
+        <section v-if="canPrefill && !prefill.running && (prefill.completed || prefill.message || prefill.canUndo)"
+          class="full prefill" :class="{ warning: prefill.message }" role="status">
+          <div class="prefill-row">
+            <span v-if="prefill.completed" class="prefill-stats">已补全 {{ prefill.stats.filledGroups }} 类资料 · {{ prefill.stats.filledPrices }} 条价格</span>
+            <span v-else>{{ prefill.message || "已保留手动修改" }}</span>
+            <el-button v-if="prefill.completed" link type="primary" :aria-expanded="showDetails" @click="showDetails = !showDetails">{{ showDetails ? "收起详情" : "查看详情" }}</el-button>
+            <el-button v-if="prefill.message && !prefill.choices.length" link type="primary" @click="prefill.retry">重试</el-button>
+            <el-button v-if="prefill.canUndo" link type="primary" @click="prefill.undo">撤销</el-button>
+          </div>
+          <div v-if="prefill.choices.length" class="prefill-row">
+            <el-button v-for="choice in prefill.choices" :key="choice.company + choice.officialId" link type="primary"
+              @click="prefill.choose(choice)">{{ [choice.company, choice.name, choice.officialId].filter(Boolean).join(" · ") }}</el-button>
+          </div>
+          <div v-if="prefill.existing" class="prefill-row">
+            <span>标准模型库已有该型号。</span>
+            <el-button link type="primary" @click="switchToExisting">打开已有记录</el-button>
+          </div>
+          <div v-if="showDetails && prefill.completed" class="prefill-details">
+            <div v-if="prefill.links.length">官方来源</div>
+            <a v-for="link in prefill.links" :key="link" class="prefill-link" :href="link" target="_blank" rel="noopener noreferrer">{{ link }} ↗</a>
+            <div v-if="prefill.unavailable.length">本次未取得：{{ prefill.unavailable.join("、") }}</div>
+            <div v-if="prefill.stats.undisclosed.length">官网明确未披露：{{ prefill.stats.undisclosed.join("、") }}</div>
+            <div v-for="issue in prefill.issues" :key="issue" class="prefill-issue">{{ issue }}</div>
+          </div>
+          <div v-for="item in prefill.suggestions" :key="item.key" class="prefill-row">
+            <span>{{ item.label }} · {{ item.value }}</span>
+            <a v-if="item.url" :href="item.url" target="_blank" rel="noopener noreferrer">查看来源 ↗</a>
+            <el-button link type="primary" @click="prefill.adopt(item)">采用官网值</el-button>
+          </div>
+        </section>
+        <el-form-item :class="{ autofilled: prefill.stats.groups.has('sources') }" :label="modelGroups.sources" class="full"><el-input v-model="sourceURL" placeholder="https://" /></el-form-item>
+        <el-form-item v-for="item in noteGroups" :key="item.key" class="full" :label="modelGroups[item.group]"
+          :class="{ autofilled: item.group === 'modalities' ? prefill.stats.groups.has('input_modalities') || prefill.stats.groups.has('output_modalities') : prefill.stats.groups.has(item.group) }">
+          <el-input v-model="notes[item.key]" type="textarea" :rows="3" />
+        </el-form-item>
+        <el-form-item :class="{ autofilled: prefill.stats.groups.has('price_items') }" :label="modelGroups.price_items" class="full"><StandardPriceEditor ref="priceEditor" v-model="draft.price_items" :disabled="blocked" :model-type="draft.model_type" /></el-form-item>
+        <el-form-item :label="internalLabels.pricingBasis" class="full">
+          <span v-if="basisCurrent">基准 v{{ basisCurrent.version_no }} · {{ basisCurrent.currency }} · {{ basisCurrent.confirmed_by }} · {{ formatDateTime(basisCurrent.confirmed_at) }}</span>
+          <span v-else class="unknown">暂无商业计价依据</span>
+        </el-form-item>
+        <el-form-item :label="internalLabels.checkedAt"><input v-model="draft.checked_at" class="verification-date" type="date" :max="shanghaiToday()" :disabled="blocked" aria-label="核验日期" /></el-form-item>
       </el-form>
       <p v-if="issues.length && !readonly" class="validation-hint">{{ issues.length }} 处已填写内容需修正：{{ issues[0]!.path ? standardFieldLabel(issues[0]!.path) + '，' : '' }}{{ issues[0]!.message }}</p>
     </div>
     <template #footer><div class="dialog-actions">
-      <el-button :disabled="saving" @click="detailMode ? close() : (detailMode = true)">{{ detailMode ? '关闭' : '取消' }}</el-button>
+      <el-button :disabled="saving" @click="detailMode || !current ? close() : (prefill.cancel(), detailMode = true)">{{ detailMode ? '关闭' : '取消' }}</el-button>
       <el-button v-if="detailMode && current && session.permissionCodes.includes('M1:E')" @click="updateScopeOpen = true">手动更新</el-button>
       <!-- 编辑资料：原型详情页没有这个按钮，但异常/缺失资料必须有人工补齐的入口，
            否则「异常了不能改」的死锁会重现。仅对有维护权限的人显示。 -->
       <el-button v-if="detailMode && !readonly" type="primary" plain @click="detailMode = false">编辑资料</el-button>
       <el-button v-if="detailMode" type="primary" @click="openClue">补充资料线索</el-button>
+      <el-tooltip v-if="!detailMode && canPrefill" :disabled="prefill.ready || prefill.running"
+        content="请选择厂商，并填写官方标准名称或官方 Model ID／版本" placement="top">
+        <span class="prefill-trigger">
+          <el-button type="primary" plain :disabled="blocked || !prefill.ready" :loading="prefill.running"
+            @click="prefill.run()">{{ prefill.running ? '补全中…' : '智能补全' }}</el-button>
+        </span>
+      </el-tooltip>
       <el-button v-if="!detailMode" type="primary" :disabled="blocked" :loading="saving" @click="save">保存并留痕</el-button>
     </div></template>
   </el-dialog>
@@ -531,7 +627,7 @@ onBeforeUnmount(() => { active = false; detailRequest?.abort(); historyRequest?.
           <el-alert v-if="historyError" :title="historyError" type="error" :closable="false"><el-button text @click="history()">重试</el-button></el-alert>
           <el-table v-loading="historyLoading" :data="versions?.list || []" empty-text="暂无历史版本"><el-table-column prop="version_no" label="版本" /><el-table-column label="记录时间"><template #default="{ row }">{{ formatDateTime(row.updated_at) }}</template></el-table-column><el-table-column label="核验状态"><template #default="{ row }">{{ verificationLabels[row.verify_status] || row.verify_status }}</template></el-table-column><el-table-column label="详情"><template #default="{ row }"><el-button text @click="selectedHistory = row">查看</el-button></template></el-table-column></el-table>
           <el-pagination v-if="versions" :current-page="versions.page" :page-size="versions.size" :total="versions.total" layout="prev, pager, next" @current-change="history" />
-          <section v-if="selectedHistory" class="history-snapshot"><h3>版本 {{ selectedHistory.version_no }} · 只读快照</h3><p>历史资料仅用于追溯，不能作为新报价依据。</p><dl><dt>名称 / ID / 公司</dt><dd>{{ selectedHistory.name }} / {{ selectedHistory.official_id }} / {{ selectedHistory.company }}</dd><dt>模型类型 / 输入输出</dt><dd>{{ modelTypeLabels[selectedHistory.model_type] }} / {{ selectedHistory.input_modalities.map(value => modelTypeLabels[value]).join('、') }} → {{ selectedHistory.output_modalities.map(value => modelTypeLabels[value]).join('、') }}</dd><dt>容量规格</dt><dd v-for="fact in selectedHistory.capacity" :key="fact.key">{{ fact.key }}：{{ fact.value || factLabels[fact.disclosure] }}</dd><dt>核心能力</dt><dd v-for="ability in selectedHistory.abilities" :key="ability.key">{{ ability.key }}：{{ abilityLabels[ability.state] }} {{ ability.description }}</dd><dt>官方价格</dt><dd v-for="price in selectedHistory.price_items" :key="price.item_key">{{ formatStandardPrice(price) }} · {{ price.condition }}</dd><dt>API / 访问条件</dt><dd v-for="fact in selectedHistory.api_access" :key="fact.key">{{ fact.key }}：{{ fact.value || factLabels[fact.disclosure] }}</dd><dt>发布 / 生命周期</dt><dd v-for="fact in selectedHistory.lifecycle" :key="fact.key">{{ fact.key }}：{{ fact.value || factLabels[fact.disclosure] }}</dd><dt>来源 / 核对日期</dt><dd v-for="source in selectedHistory.sources" :key="source.url">{{ source.label }}：{{ source.url }}</dd><dd>{{ selectedHistory.checked_at || '未核对' }}</dd></dl></section>
+          <section v-if="selectedHistory" class="history-snapshot"><h3>版本 {{ selectedHistory.version_no }} · 只读快照</h3><p>历史资料仅用于追溯，不能作为新报价依据。</p><dl><dt>名称 / ID / 公司</dt><dd>{{ selectedHistory.name }} / {{ selectedHistory.official_id }} / {{ selectedHistory.company }}</dd><dt>模型类型 / 输入输出</dt><dd>{{ modelTypeLabels[selectedHistory.model_type] }} / {{ selectedHistory.input_modalities.map(value => inputModalityLabels[value]).join('、') }} → {{ selectedHistory.output_modalities.map(value => modelTypeLabels[value]).join('、') }}</dd><dt>容量规格</dt><dd v-for="fact in selectedHistory.capacity" :key="fact.key">{{ fact.key }}：{{ fact.value || factLabels[fact.disclosure] }}</dd><dt>核心能力</dt><dd v-for="ability in selectedHistory.abilities" :key="ability.key">{{ ability.key }}：{{ abilityLabels[ability.state] }} {{ ability.description }}</dd><dt>官方价格</dt><dd v-for="price in selectedHistory.price_items" :key="price.item_key">{{ formatStandardPrice(price) }} · {{ price.condition }}</dd><dt>API / 访问条件</dt><dd v-for="fact in selectedHistory.api_access" :key="fact.key">{{ fact.key }}：{{ fact.value || factLabels[fact.disclosure] }}</dd><dt>发布 / 生命周期</dt><dd v-for="fact in selectedHistory.lifecycle" :key="fact.key">{{ fact.key }}：{{ fact.value || factLabels[fact.disclosure] }}</dd><dt>来源 / 核对日期</dt><dd v-for="source in selectedHistory.sources" :key="source.url">{{ source.label }}：{{ source.url }}</dd><dd>{{ selectedHistory.checked_at || '未核对' }}</dd></dl></section>
         </el-tab-pane>
         <el-tab-pane label="操作记录" name="records" :disabled="!current"><el-alert v-if="recordsError" :title="recordsError" type="error" :closable="false"><el-button text @click="logs">重试</el-button></el-alert><el-table v-loading="recordsLoading" :data="records" empty-text="暂无操作记录"><el-table-column label="操作"><template #default="{ row }">{{ operationLabel(row.action) }}</template></el-table-column><el-table-column prop="operator_name" label="操作人" /><el-table-column prop="reason" label="说明" /><el-table-column label="时间"><template #default="{ row }">{{ formatDateTime(row.created_at) }}</template></el-table-column></el-table><p class="hint">显示最近100条记录。</p></el-tab-pane>
 
@@ -539,6 +635,18 @@ onBeforeUnmount(() => { active = false; detailRequest?.abort(); historyRequest?.
   </el-dialog>
 </template>
 <style scoped>
+.prefill{padding:8px 12px;background:#f0f9f4;border:1px solid #d6ebdf;border-radius:6px;color:#24644b;font-size:12px;line-height:1.6;overflow-wrap:anywhere}
+.prefill.warning{background:#fff9ed;color:#96520a;border-color:#f6e1b5}
+.prefill-row{display:flex;align-items:center;flex-wrap:wrap;gap:4px 12px}
+.prefill-row span{flex:1;min-width:120px;white-space:pre-wrap}
+.prefill a{color:#385bc4}
+.prefill-trigger{display:inline-flex}
+.prefill-trigger .el-button:disabled{pointer-events:none}
+.prefill-row .el-button{font-size:12px;margin:0;white-space:normal;height:auto}
+.prefill-issue{color:#96520a}
+.prefill-link{display:block}
+.prefill-details{margin-top:4px;max-height:160px;overflow:auto}
+.model-form .autofilled :deep(.el-form-item__label)::after{content:'自动获取';color:#157150;background:#e8f7ee;font-size:11px;padding:2px 6px;border-radius:4px;margin-left:8px}
 :global(.standard-model-dialog){--el-color-primary:#315ee8;--el-color-primary-dark-2:#284fc4;padding:0;border-radius:10px;overflow:hidden}:global(.standard-model-dialog .el-dialog__header){padding:20px 22px;border-bottom:1px solid #e3e6eb;margin:0}:global(.standard-model-dialog .el-dialog__title){font-size:15px;font-weight:600;color:#30343b}:global(.standard-model-dialog .el-dialog__headerbtn){top:10px;right:12px}:global(.standard-model-dialog .el-dialog__body){max-height:calc(90vh - 142px);overflow-y:auto;padding:20px}:global(.standard-model-dialog .el-dialog__footer){padding:12px 20px;border-top:1px solid #e3e6eb;background:#fafbfc}
 .model-maintenance{min-height:250px;color:#30343b}.maintenance-note{background:#f8f9fb;border:1px solid #e8ebef;color:#6e747e;padding:12px;border-radius:6px;font-size:12px;line-height:1.6;margin-bottom:0}.missing-fields{margin-bottom:16px}.model-form{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:14px 16px}.model-form>.full{grid-column:1/-1}.model-form:deep(.el-form-item){margin-bottom:0;min-width:0}.model-form:deep(.el-form-item__label){padding:0;margin-bottom:6px;line-height:18px;height:auto;font-size:12px;color:#69707c}.model-form:deep(.el-select),.model-form:deep(.el-date-editor){width:100%}.model-form:deep(.el-textarea__inner){font-family:inherit;font-size:12px;line-height:19px;min-height:75px;padding:8px 10px;resize:vertical}.model-form:deep(.el-input__inner){font-size:12px}.trace-links{display:flex;align-items:center;gap:10px;flex-wrap:wrap;margin-top:14px;font-size:12px;color:#8b9098}.trace-links .el-button{margin:0}.source-extra{font-size:12px;color:#8b9098}.source-extra summary{cursor:pointer}.source-row{display:grid;grid-template-columns:1fr 110px 2fr auto;gap:8px;margin:10px 0}.validation-hint{font-size:12px;color:#b45309}.dialog-actions{display:flex;justify-content:flex-end;gap:8px}.dialog-actions .el-button{margin:0}.history-snapshot{padding:18px;background:#f8f9fb;margin-top:18px;font-size:13px}.history-snapshot dt{font-weight:600;margin-top:14px}.history-snapshot dd{margin:7px 0;overflow-wrap:anywhere}.hint{font-size:12px;color:#8b9098}@media(max-width:600px){.model-form{grid-template-columns:minmax(0,1fr)}.model-form>div:empty{display:none}.source-row{grid-template-columns:1fr}.model-form>.full{grid-column:auto}:global(.standard-model-dialog .el-dialog__body){padding:14px}}
 :global(.standard-model-dialog .el-dialog__header){padding:20px;border-color:#e2e6ed}:global(.standard-model-dialog .el-dialog__title){font-size:16px}:global(.standard-model-dialog .el-dialog__headerbtn){top:14px;right:20px;width:36px;height:34px;border:1px solid #e2e6ed;border-radius:6px}:global(.standard-model-dialog .el-dialog__headerbtn .el-dialog__close){font-size:12px}:global(.standard-model-dialog .el-dialog__body){padding:20px;max-height:calc(90vh - 128px)}:global(.standard-model-dialog .el-dialog__footer){padding:12px 20px;background:#fafbfc}.maintenance-note{margin-bottom:20px}.model-form{gap:20px 16px}.model-form:deep(.el-form-item__label){font-size:12px;margin-bottom:8px;color:#778391}.model-form:deep(.el-input__wrapper),.model-form:deep(.el-select__wrapper){min-height:34px}.model-form:deep(.el-textarea__inner){min-height:76px}.verification-date{box-sizing:border-box;display:block;width:100%;min-width:0;height:34px;padding:0 10px;border:1px solid #dfe4ed;border-radius:5px;background:#fff;color:#263b57;font:inherit;font-size:12px;color-scheme:light}.verification-date:focus{outline:2px solid #315ee8;outline-offset:-1px}.verification-date:disabled{background:#f5f7fa;color:#a8abb2}.supplementary-sources{width:100%}.dialog-actions .el-button{height:30px;padding:0 12px;font-size:12px;border-radius:5px}.dialog-actions .el-button--primary{font-weight:600}@media(max-width:600px){:global(.standard-model-dialog .el-dialog__header){padding:18px 16px}:global(.standard-model-dialog .el-dialog__body){padding:16px}:global(.standard-model-dialog .el-dialog__footer){padding:12px 16px}}

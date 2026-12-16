@@ -63,6 +63,25 @@ func TestModelCaptureComparesWithoutReplacingVendorIdentityOrOtherPrices(t *test
 	}
 }
 
+func TestModelCaptureFileInputOnly(t *testing.T) {
+	before := &supply.StandardModel{Data: supply.ModelData{InputModalities: []string{"TEXT"}}}
+	observation := captureObservedModel{Fields: []captureField{
+		captureTestField("input_modalities.FILE", "FILE"),
+		captureTestField("output_modalities.FILE", "FILE"),
+		captureTestField("model_type", "FILE"),
+	}}
+	fields, refs := compareModelCapture(observation, before, "")
+	if len(fields) != 1 || fields[0].Path != "input_modalities.FILE" || !fields[0].CanAdopt ||
+		slices.ContainsFunc(refs, func(f captureField) bool { return f.CanAdopt }) {
+		t.Fatalf("unexpected file candidates: %+v %+v", fields, refs)
+	}
+	fields[0].Status = "approved"
+	data, err := capturePublicationData(before, fields)
+	if err != nil || !slices.Equal(data.InputModalities, []string{"TEXT", "FILE"}) {
+		t.Fatal(data, err)
+	}
+}
+
 func TestModelCapturePreservesAmbiguousIdentityAndUnsupportedPrice(t *testing.T) {
 	price := captureTestField("agent.price.credit", map[string]any{"display": "5 credits"})
 	price.CanAdopt, price.Kind = false, "incompatible"
@@ -110,10 +129,33 @@ func TestModelCaptureCanPartiallyPublishAfterNewIdentityIsApproved(t *testing.T)
 		t.Fatal("new model must not publish before its official ID is approved")
 	}
 	for i := range row.Profile.Fields {
-		row.Profile.Fields[i].Status = "approved"
+		if row.Profile.Fields[i].Path != "model_type" {
+			row.Profile.Fields[i].Status = "approved"
+		} else {
+			row.Profile.Fields[i].Status = "pending"
+		}
 	}
 	row.Profile.Fields = append(row.Profile.Fields, captureField{Path: "capacity.context_length", Status: "pending"})
 	if !captureSyncReady(row) {
-		t.Fatal("a pending specification must not block a new model with complete approved identity")
+		t.Fatal("a pending type or specification must not block a new model with complete approved identity")
+	}
+	data, err := capturePublicationData(nil, row.Profile.Fields)
+	if err != nil || data.ModelType != "" {
+		t.Fatalf("expected a new model with a pending type: %+v %v", data, err)
+	}
+	model := &supply.StandardModel{Data: data}
+	observed := captureObservedModel{Fields: []captureField{captureTestField("model_type", "IMAGE")}}
+	fields, _ := compareModelCapture(observed, model, "")
+	if len(fields) != 1 || !fields[0].CanAdopt {
+		t.Fatalf("the missing type should be reviewable: %+v", fields)
+	}
+	fields[0].Status = "approved"
+	filled, err := capturePublicationData(model, fields)
+	if err != nil || filled.ModelType != "IMAGE" || filled.OfficialID != data.OfficialID {
+		t.Fatalf("the later publication must fill the type of the same model: %+v %v", filled, err)
+	}
+	model.Data.ModelType = "VIDEO"
+	if _, err = capturePublicationData(model, fields); err == nil {
+		t.Fatal("capture must not overwrite an assigned model type")
 	}
 }

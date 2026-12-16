@@ -24,8 +24,8 @@ func TestModelCapturePublishKeepsOfficialIdentityAndOtherPrices(t *testing.T) {
 	if os.Getenv("SUPPLY_SCHEMA_TEST_DB") != database || os.Getenv("PGDATABASE") != database {
 		t.Skip("isolated model capture publication database required")
 	}
-	t.Setenv("MODEL_BSS_MODEL_CAPTURE_ENABLED", "true")
-	t.Setenv("MODEL_BSS_MODEL_CAPTURE_WRITE_ENABLED", "true")
+
+	t.Setenv("MODEL_BSS_MODEL_CAPTURE_WRITE_ENABLED", "false")
 	ctx := context.Background()
 	options := newCompositionOptions(t)
 	db := options.DB
@@ -83,7 +83,7 @@ func TestModelCapturePublishKeepsOfficialIdentityAndOtherPrices(t *testing.T) {
 			}
 		}
 	}
-	t.Setenv("MODEL_BSS_MODEL_CAPTURE_ENABLED", "false")
+
 	native := "provider/Model:stable-" + tag
 	modelData := supply.ModelData{Company: tag, OfficialID: native, Name: "Platform " + tag, ModelType: "TEXT",
 		PriceItems: []supply.PriceItem{{ItemKey: "existing_usd", TaskType: "TEXT_OUTPUT", Label: "Output", Currency: "USD",
@@ -96,7 +96,7 @@ func TestModelCapturePublishKeepsOfficialIdentityAndOtherPrices(t *testing.T) {
 		Reason string `json:"reason"`
 	}{modelData, "验收人工新增"}
 	call(http.MethodPost, "standard-models", uuid.NewString(), "", body, http.StatusOK, &manual)
-	call(http.MethodGet, "model-capture/queue", "", "", nil, http.StatusServiceUnavailable, nil)
+	call(http.MethodGet, "model-capture/queue", "", "", nil, http.StatusOK, nil)
 	if manual.ID == "" {
 		t.Fatal("manual create did not return a model")
 	}
@@ -113,12 +113,25 @@ func TestModelCapturePublishKeepsOfficialIdentityAndOtherPrices(t *testing.T) {
 		return items
 	}
 	initialOptions := supplierModels()
-	t.Setenv("MODEL_BSS_MODEL_CAPTURE_ENABLED", "true")
+
 	call(http.MethodGet, "model-capture/queue", "", "supplier", nil, http.StatusForbidden, nil)
 
 	store := captureStore{db: db, deps: &module.Deps}
 	registry := []captureVendor{{ID: "example", Label: "Example", Companies: []string{tag}}}
 	if _, err := store.claim(ctx, registry); err != nil {
+		t.Fatal(err)
+	}
+	targeted := captureStart{Kind: "start", Protocol: captureProtocol, Action: "standard-model-update",
+		RequestID: uuid.NewString(), Scope: captureScope{Kind: "model", ModelID: manual.ID}}
+	call(http.MethodPost, "model-capture/tasks", "", "", targeted, http.StatusOK, nil)
+	direct, err := store.claim(ctx, registry)
+	if err != nil || direct == nil || direct.TargetModel == nil || direct.TargetModel.Name != modelData.Name ||
+		direct.TargetModel.OfficialID != native || !slices.Equal(direct.ModelIDs, []string{native}) {
+		t.Fatalf("manually created model not addressable by capture: %+v %v", direct, err)
+	}
+	if err := store.deliver(ctx, captureDelivery{BatchID: direct.BatchID, Vendor: direct.Vendor, Attempt: direct.Attempt,
+		Status: "PARTIAL", Models: []captureObservedModel{{NativeID: native, ModelName: modelData.Name,
+			Fields: []captureField{captureTestField("name", modelData.Name)}}}}); err != nil {
 		t.Fatal(err)
 	}
 	batch := uuid.NewString()
@@ -129,6 +142,19 @@ func TestModelCapturePublishKeepsOfficialIdentityAndOtherPrices(t *testing.T) {
 	if err != nil || job == nil || job.BatchID != batch {
 		t.Fatalf("unexpected claim: %+v %v", job, err)
 	}
+	if !job.SupportsProgress || !slices.ContainsFunc(job.GapHints, func(h captureGapHint) bool {
+		return h.OfficialID == native && slices.Contains(h.MissingFields, "capacity.context_length") && !slices.Contains(h.MissingFields, "price_items")
+	}) {
+		t.Fatalf("unexpected optional gap hints: %+v", job.GapHints)
+	}
+	progress := captureDelivery{BatchID: batch, Vendor: job.Vendor, Attempt: job.Attempt, Status: "ENRICHING", Summary: "取得 2 个型号"}
+	if err := store.deliver(ctx, progress); err != nil {
+		t.Fatal(err)
+	}
+	q, err := store.queue(ctx, 1, 20, "all", "", batch, "", true, true)
+	if err != nil || q["running"] != true {
+		t.Fatalf("enrichment must keep the task running: %v %v", q, err)
+	}
 	newPrice := modelData.PriceItems[0]
 	newPrice.ItemKey, newPrice.Currency, newPrice.Amount = "official_cny", "CNY", "10"
 	field := captureTestField("price_items.official_cny", newPrice)
@@ -138,26 +164,44 @@ func TestModelCapturePublishKeepsOfficialIdentityAndOtherPrices(t *testing.T) {
 	usdField := captureTestField("price_items.existing_usd", updatedUSD)
 	usdField.Candidate.SourceURL, usdField.Candidate.Quote = updatedUSD.SourceURL, "Output USD 2.50 per million tokens"
 	label := captureTestField("name", "Vendor Official Label")
+	newNative := "provider/Model:new-" + tag
+	newIdentity := []captureField{captureTestField("company", tag), captureTestField("official_id", newNative), captureTestField("name", "New model "+tag)}
+	newDetails := append(slices.Clone(newIdentity), field, usdField)
+	warnedPrice := field
+	warnedPrice.Kind, warnedPrice.Reason, warnedPrice.CanAdopt = "evidence", "暂未找到该计费项对应的官方原文", false
+	warnedPrice.Candidate.Quote = ""
 	delivery := captureDelivery{BatchID: batch, Vendor: job.Vendor, Attempt: job.Attempt, Status: "SUCCEEDED",
-		Models: []captureObservedModel{{NativeID: native, ModelName: "Vendor Official Label", Fields: []captureField{field, usdField, label}}}}
+		Models: []captureObservedModel{
+			{NativeID: native, ModelName: "Vendor Official Label", Fields: []captureField{warnedPrice, usdField, label}},
+			{NativeID: newNative, ModelName: "New model " + tag, Fields: newDetails},
+		}}
 	if err := store.deliver(ctx, delivery); err != nil {
 		t.Fatal(err)
 	}
 	var candidateID string
-	if err := db.QueryRowContext(ctx, "SELECT id::text FROM model_catalog.capture_candidates WHERE batch_id=$1", batch).Scan(&candidateID); err != nil {
+	if err := db.QueryRowContext(ctx, "SELECT id::text FROM model_catalog.capture_candidates WHERE batch_id=$1 AND native_id=$2", batch, native).Scan(&candidateID); err != nil {
 		t.Fatal(err)
 	}
-	review := catalogQueueDecision{RequestID: uuid.NewString(), Decision: "approve",
-		Items: []catalogQueueItem{{ID: candidateID, Version: "1", FieldIDs: []string{field.ID}}}}
+	review := captureDecisionInput{RequestID: uuid.NewString(), Decision: "approve",
+		Items: []captureDecisionItem{{catalogQueueItem: catalogQueueItem{ID: candidateID, Version: "1", FieldIDs: []string{field.ID}}}}}
 	var reviewed struct {
 		Results []captureResult `json:"results"`
 	}
 	call(http.MethodPost, "model-capture/decisions", "", "employee", review, http.StatusOK, &reviewed)
+	if len(reviewed.Results) != 1 || reviewed.Results[0].OK || reviewed.Results[0].SyncVersion != "" {
+		t.Fatalf("approval without warning confirmation must fail: %+v", reviewed.Results)
+	}
+	confirmed := captureDecisionInput{RequestID: uuid.NewString(), Decision: "approve", Items: []captureDecisionItem{{
+		catalogQueueItem: review.Items[0].catalogQueueItem, AcknowledgedFieldIDs: []string{field.ID},
+	}}}
+	call(http.MethodPost, "model-capture/decisions", "", "employee", confirmed, http.StatusOK, &reviewed)
 	if len(reviewed.Results) != 1 || !reviewed.Results[0].OK || reviewed.Results[0].SyncVersion == "" {
 		t.Fatalf("employee decision: %+v", reviewed.Results)
 	}
 	sync := catalogQueueSync{RequestID: uuid.NewString(), ID: candidateID, Version: reviewed.Results[0].SyncVersion}
 	call(http.MethodPost, "model-capture/sync", sync.RequestID, "employee", sync, http.StatusForbidden, nil)
+	call(http.MethodPost, "model-capture/sync", sync.RequestID, "", sync, http.StatusServiceUnavailable, nil)
+	t.Setenv("MODEL_BSS_MODEL_CAPTURE_WRITE_ENABLED", "true")
 	var written captureResult
 	for range 2 {
 		call(http.MethodPost, "model-capture/sync", sync.RequestID, "", sync, http.StatusOK, &written)
@@ -212,7 +256,73 @@ func TestModelCapturePublishKeepsOfficialIdentityAndOtherPrices(t *testing.T) {
 	if err != nil || row.Status != "synced" || row.SyncStatus != "synced" || row.Profile.Revision != model.Revision {
 		t.Fatalf("candidate should be fully synced after the second publication: %+v %v", row, err)
 	}
+	var newCandidateID string
+	if err := db.QueryRowContext(ctx, "SELECT id::text FROM model_catalog.capture_candidates WHERE batch_id=$1 AND native_id=$2", batch, newNative).Scan(&newCandidateID); err != nil {
+		t.Fatal(err)
+	}
+	review.RequestID = uuid.NewString()
+	review.Items = []captureDecisionItem{{catalogQueueItem: catalogQueueItem{ID: newCandidateID, Version: "1", FieldIDs: []string{field.ID}}}}
+	call(http.MethodPost, "model-capture/decisions", "", "employee", review, http.StatusOK, &reviewed)
+	if len(reviewed.Results) != 1 || !reviewed.Results[0].OK || reviewed.Results[0].IdentitySyncVersion != "" {
+		t.Fatalf("price approval alone cannot establish a model: %+v", reviewed.Results)
+	}
+	review.RequestID = uuid.NewString()
+	review.Items = []captureDecisionItem{{catalogQueueItem: catalogQueueItem{ID: newCandidateID, Version: "2", FieldIDs: []string{newIdentity[0].ID, newIdentity[1].ID, newIdentity[2].ID}}}}
+	call(http.MethodPost, "model-capture/decisions", "", "employee", review, http.StatusOK, &reviewed)
+	if len(reviewed.Results) != 1 || reviewed.Results[0].IdentitySyncVersion == "" {
+		t.Fatalf("a discovered model must be eligible before its type is collected: %+v", reviewed.Results)
+	}
+	sync = catalogQueueSync{RequestID: uuid.NewString(), ID: newCandidateID, Version: reviewed.Results[0].IdentitySyncVersion}
+	registration := captureSyncInput{catalogQueueSync: sync, IdentityOnly: true}
+	call(http.MethodPost, "model-capture/sync", sync.RequestID, "", registration, http.StatusOK, &written)
+	if !written.OK || written.ModelID == "" || written.ModelID == manual.ID {
+		t.Fatalf("expected a new formal row: %+v", written)
+	}
+	row, err = store.candidate(ctx, db, newCandidateID, false)
+	if err != nil || !slices.ContainsFunc(row.Profile.Fields, func(f captureField) bool { return f.ID == field.ID && f.Status == "approved" }) ||
+		!slices.ContainsFunc(row.Profile.Fields, func(f captureField) bool { return f.ID == usdField.ID && f.Status == "pending" }) {
+		t.Fatalf("registration must preserve prior approval and pending price review: %+v %v", row, err)
+	}
+	var page supplyModelPageDTO
+	call(http.MethodGet, "standard-models?include_untyped=true&keyword="+tag, "", "", nil, http.StatusOK, &page)
+	if !slices.ContainsFunc(page.List, func(model supplyModelDTO) bool {
+		return model.ID == written.ModelID && model.ModelType == "" && model.VerifyStatus == "INCOMPLETE" && model.Status == "INACTIVE" && len(model.PriceItems) == 0
+	}) {
+		t.Fatalf("the maintenance list did not return the new incomplete model: %+v", page.List)
+	}
+	call(http.MethodGet, "standard-models?keyword="+tag, "", "", nil, http.StatusOK, &page)
+	if slices.ContainsFunc(page.List, func(model supplyModelDTO) bool { return model.ID == written.ModelID }) {
+		t.Fatal("an untyped model leaked into the default list scope")
+	}
 	if !slices.Equal(initialOptions, supplierModels()) {
 		t.Fatal("publication changed the selectable model for supplier submissions")
+	}
+	newModelID := written.ModelID
+	command.RequestID = uuid.NewString()
+	call(http.MethodPost, "model-capture/tasks", "", "", command, http.StatusOK, nil)
+	job, err = store.claim(ctx, registry)
+	if err != nil || job == nil || job.BatchID != command.RequestID {
+		t.Fatalf("unexpected claim for model type follow-up: %+v %v", job, err)
+	}
+	newType := captureTestField("model_type", "IMAGE")
+	delivery = captureDelivery{BatchID: job.BatchID, Vendor: job.Vendor, Attempt: job.Attempt, Status: "SUCCEEDED",
+		Models: []captureObservedModel{{NativeID: newNative, ModelName: "New model " + tag, Fields: []captureField{newType}}}}
+	if err := store.deliver(ctx, delivery); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.QueryRowContext(ctx, "SELECT id::text FROM model_catalog.capture_candidates WHERE batch_id=$1 AND native_id=$2", job.BatchID, newNative).Scan(&newCandidateID); err != nil {
+		t.Fatal(err)
+	}
+	review.RequestID = uuid.NewString()
+	review.Items = []captureDecisionItem{{catalogQueueItem: catalogQueueItem{ID: newCandidateID, Version: "1", FieldIDs: []string{newType.ID}}}}
+	call(http.MethodPost, "model-capture/decisions", "", "employee", review, http.StatusOK, &reviewed)
+	if len(reviewed.Results) != 1 || reviewed.Results[0].SyncVersion == "" {
+		t.Fatalf("the later type must be eligible on the same formal model: %+v", reviewed.Results)
+	}
+	sync = catalogQueueSync{RequestID: uuid.NewString(), ID: newCandidateID, Version: reviewed.Results[0].SyncVersion}
+	call(http.MethodPost, "model-capture/sync", sync.RequestID, "", sync, http.StatusOK, &written)
+	completed, err := module.Deps.Reader.Get(ctx, newModelID)
+	if err != nil || !written.OK || written.ModelID != newModelID || completed.Data.ModelType != "IMAGE" || completed.Status != "ACTIVE" {
+		t.Fatalf("the type must be filled and enabled on the existing formal model: %+v %+v %v", written, completed, err)
 	}
 }
