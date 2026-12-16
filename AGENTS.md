@@ -58,6 +58,13 @@
 
 ## 四、Windows 环境注意
 
+**Go 构建**：默认 GOCACHE 在 `AppData` 下会被拒绝访问，必须指定可写目录：
+
+```bash
+export GOCACHE=/c/tmp/gocache && mkdir -p $GOCACHE
+CGO_ENABLED=0 GOTOOLCHAIN=auto go build -buildvcs=false ./...
+```
+
 中文输出乱码是终端编码问题，不是文件问题：
 
 ```powershell

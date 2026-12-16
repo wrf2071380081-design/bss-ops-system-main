@@ -147,6 +147,7 @@ psql -c "select column_name from information_schema.columns where table_name='xx
 |---|---|
 | **`ErrReadContract` 文案误导** | 全仓 550 处 return 它，报这个不一定是你的改动坏了 |
 | **沙箱内 `go test` 崩 0xc0000409** | 必须在沙箱外跑 |
+| **`go build` 报缓存目录访问被拒** | 指定 `export GOCACHE=/c/tmp/gocache`（默认 AppData 不可写） |
 | **标准模型 jsonb 类型** | `api_access` 等必须是 array，写成 object 会让整行"资料异常" |
 | **压测模板参数启动时缓存** | 改平台模板后必须重启服务 |
 | **迁移 owner 问题** | 老表 owner 是 postgres，`model_bss` 用户改不了，要用 `sudo -u postgres` |
