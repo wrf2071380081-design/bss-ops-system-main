@@ -78,6 +78,8 @@ type SupplySupplierWriter interface {
 	Update(context.Context, supply.WriteMeta, string, uint64, supply.SupplierData) (*supply.Supplier, error)
 	// ChangeBuyer 变更归属采购人：只追加 assignment_log 流水，不覆盖历史。
 	ChangeBuyer(context.Context, supply.WriteMeta, string, string) (*supply.Supplier, error)
+	// UpdateTaxRate 只维护税率（需求 10 §4.3）：留空=未登记、0=明确零税率，带乐观锁与留痕。
+	UpdateTaxRate(context.Context, supply.WriteMeta, string, uint64, *string) (*supply.SupplierTaxRateResult, error)
 }
 type SupplyDeps struct {
 	PlanWriter       SupplyPlanWriter
@@ -242,6 +244,8 @@ func RegisterSupplyRoutes(internal *gin.RouterGroup, deps SupplyDeps) {
 	supplierEntities.PUT("/:id", idem, seh.update)
 	// 归属采购人变更（v2 任务 06）：写接口，必须有幂等键；权限在 handler 里收敛到 LEADER。
 	supplierEntities.POST("/:id/buyer", idem, seh.changeBuyer)
+	// 税率独立维护（需求 10 §4.3，与客户侧对称）：留空/0 分别保存，带留痕。
+	supplierEntities.PUT("/:id/tax-rate", idem, seh.updateTaxRate)
 	contracts := internal.Group("/contracts")
 	contracts.Use(requireSupplyInternalStaff)
 	f12h := &supplyF12ReadHandler{reader: deps.F12Reader}

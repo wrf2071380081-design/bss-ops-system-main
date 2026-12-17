@@ -199,6 +199,17 @@ func (db *supplierMemory) AppendSupplierOperation(_ context.Context, op Supplier
 	db.operations = append(db.operations, op)
 	return nil
 }
+
+// LastOperationActor 与 store 同口径：读最近一条指定动作的留痕（内存桩里就是刚追加的那条）。
+func (db *supplierMemory) LastOperationActor(_ context.Context, supplierID, action string) (string, time.Time, error) {
+	for index := len(db.operations) - 1; index >= 0; index-- {
+		op := db.operations[index]
+		if op.EntityID == supplierID && op.Action == action {
+			return "测试维护人", op.OccurredAt, nil
+		}
+	}
+	return "", time.Time{}, nil
+}
 func supplierService(db *supplierMemory) *SupplierService {
 	return NewSupplierService(db, func() time.Time { return modelNow.Add(time.Hour) })
 }
@@ -362,5 +373,46 @@ func TestSupplierWriteFailuresLeaveNoPartialState(t *testing.T) {
 				t.Fatal("failed update partly committed")
 			}
 		})
+	}
+}
+
+// TestSupplierUpdateTaxRateKeepsNullAndZeroApart 覆盖需求 10 供应商侧税率维护：
+// 留空落 NULL（未登记）、明确 0 落 0.0000、说明/修订号/授权都要过闸。
+func TestSupplierUpdateTaxRateKeepsNullAndZeroApart(t *testing.T) {
+	db := newSupplierMemory()
+	svc := supplierService(db)
+	current := existingSupplier(t, db)
+	meta := WriteMeta{ActorID: current.BuyerID, Reason: "确认零税率", RequestID: "tax-1"}
+
+	zero := "0"
+	result, err := svc.UpdateTaxRate(context.Background(), meta, current.ID, current.Revision, &zero)
+	if err != nil {
+		t.Fatalf("UpdateTaxRate() error = %v", err)
+	}
+	if result.TaxRate == nil || *result.TaxRate != "0.0000" {
+		t.Fatalf("明确 0 应存 0.0000，got %v", result.TaxRate)
+	}
+	if result.Meta.By == "" || result.Meta.At.IsZero() {
+		t.Fatalf("必须带维护留痕，got %+v", result.Meta)
+	}
+
+	// 留空（nil）= 清空为未登记，与 0 严格区分。
+	cleared, err := svc.UpdateTaxRate(context.Background(), WriteMeta{ActorID: current.BuyerID, Reason: "未确认", RequestID: "tax-2"}, current.ID, current.Revision+1, nil)
+	if err != nil {
+		t.Fatalf("清空税率应允许：%v", err)
+	}
+	if cleared.TaxRate != nil {
+		t.Fatalf("nil 入参必须落 NULL，got %v", *cleared.TaxRate)
+	}
+
+	// 乐观锁过期 → 409 语义（ErrRevisionConflict）。
+	one := "0.0600"
+	if _, err := svc.UpdateTaxRate(context.Background(), WriteMeta{ActorID: current.BuyerID, Reason: "过期", RequestID: "tax-3"}, current.ID, current.Revision, &one); err != ErrRevisionConflict {
+		t.Fatalf("修订号过期应被拒，got %v", err)
+	}
+	// 越界税率 → 字段错误，不进库。
+	over := "1.5"
+	if _, err := svc.UpdateTaxRate(context.Background(), WriteMeta{ActorID: current.BuyerID, Reason: "越界", RequestID: "tax-4"}, current.ID, current.Revision+2, &over); err == nil {
+		t.Fatal("税率越界应被拒")
 	}
 }

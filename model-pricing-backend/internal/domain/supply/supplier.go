@@ -142,6 +142,21 @@ type Supplier struct {
 	AuditStatus string `json:"audit_status,omitempty"`
 }
 
+// SupplierTaxRateResult 是「维护税率」的结果：只含税率与留痕，不回整份档案。
+//
+// 为什么不直接回 Supplier：税率维护是单字段动作，回整份档案会让调用方以为
+// 其它字段也可能被改过；留痕（谁/何时）才是这类单字段维护真正需要展示的东西。
+type SupplierTaxRateResult struct {
+	TaxRate *string
+	Meta    SupplierTaxRateMeta
+}
+
+// SupplierTaxRateMeta 是税率维护留痕（与客户侧同一形状，需求 10 §4.3）。
+type SupplierTaxRateMeta struct {
+	By string    `json:"by"`
+	At time.Time `json:"at"`
+}
+
 func (s *Supplier) Clone() *Supplier {
 	if s == nil {
 		return nil
@@ -355,4 +370,7 @@ type SupplierTransaction interface {
 	CurrencyEnabled(context.Context, string) (bool, error)
 	StaffActive(context.Context, string) (bool, error)
 	AppendSupplierOperation(context.Context, SupplierOperation) error
+	// LastOperationActor 读某主体最近一条指定动作的审计留痕（维护人姓名快照 + 时间）。
+	// 只用于把「谁在什么时候改的」回给前端，不参与任何业务判定。
+	LastOperationActor(context.Context, string, string) (string, time.Time, error)
 }

@@ -4,7 +4,10 @@ import (
 	"context"
 	"math"
 	"reflect"
+	"strings"
 	"time"
+
+	"github.com/shopspring/decimal"
 )
 
 type SupplierService struct {
@@ -97,6 +100,122 @@ func (s *SupplierService) Create(ctx context.Context, meta WriteMeta, data Suppl
 		return nil, err
 	}
 	return result, nil
+}
+
+// UpdateTaxRate 只维护税率（需求 10 §4.3，与客户侧对称）。
+//
+// 为什么不复用 Update：Update 收整份 SupplierData，调用方少传一个字段就等于清空它，
+// 「只改税率」这件事在整表单语义下表达不出来；税率还需要「留空=未登记」与
+// 「明确 0%」两种可区分的入参，string 表达不了「传了 null」。
+//
+// 校验/授权/审计仍走同一条链：canonicalSupplierData 是唯一校验实现，
+// 归属/维护授权判据与 Update 一致，审计用同一套 AppendSupplierOperation（before/after 双快照）。
+func (s *SupplierService) UpdateTaxRate(ctx context.Context, meta WriteMeta, id string, expected uint64, rawRate *string) (*SupplierTaxRateResult, error) {
+	if err := s.checkWrite(meta); err != nil {
+		return nil, err
+	}
+	if !validID(id) {
+		return nil, invalid("id", "expected positive bigint string")
+	}
+	rate, err := normalizeSupplierTaxRate(rawRate)
+	if err != nil {
+		return nil, err
+	}
+	var result *SupplierTaxRateResult
+	err = s.work.Within(ctx, func(tx SupplierTransaction) error {
+		if tx == nil {
+			return ErrDependencyUnavailable
+		}
+		current, err := tx.SupplierForUpdate(ctx, id)
+		if err != nil {
+			return err
+		}
+		if current == nil {
+			return ErrNotFound
+		}
+		if current.ID != id || current.Revision > math.MaxInt64 || (current.Status != "ACTIVE" && current.Status != "FROZEN") {
+			return ErrReadContract
+		}
+		// 授权口径与 Update 完全一致：归属采购人本人，或上层判定具备 M3:E 维护授权。
+		if current.Revision == 0 || !validID(current.BuyerID) {
+			if !meta.CanMaintain {
+				return ErrReadContract
+			}
+		}
+		if current.BuyerID != meta.ActorID && !meta.CanMaintain {
+			return ErrForbidden
+		}
+		baseline := current.Revision == 0 || !validID(current.BuyerID)
+		if baseline {
+			if expected != 0 {
+				return ErrRevisionConflict
+			}
+		} else if expected == 0 || expected != current.Revision {
+			return ErrRevisionConflict
+		}
+		next := current.Clone()
+		next.Data.TaxRate = rate
+		canonical, err := canonicalSupplierData(next.Data)
+		if err != nil {
+			return err
+		}
+		now := s.now().UTC().Truncate(time.Microsecond)
+		action := "UPDATE_NOOP"
+		if !reflect.DeepEqual(current.Data, canonical) {
+			if current.Revision == math.MaxInt64 {
+				return ErrRevisionConflict
+			}
+			next.Data = canonical
+			if baseline {
+				next.Revision = 1
+				action = "BASELINE"
+			} else {
+				next.Revision++
+				action = "UPDATE"
+			}
+			next.UpdatedAt = now
+			if err := tx.UpdateSupplier(ctx, next.Clone(), expected); err != nil {
+				return err
+			}
+		} else if baseline {
+			// 断链且税率没变：无事可做，不写 rev=0 的非法快照。
+			result = &SupplierTaxRateResult{TaxRate: next.Data.TaxRate}
+			return nil
+		}
+		if err := appendSupplierOperation(ctx, tx, current, next, meta, action, now); err != nil {
+			return err
+		}
+		// 留痕取刚写下的那条审计（同一事务内可见），不回 updated_at——
+		// 那次更新可能来自别处的资料修改，会张冠李戴。
+		by, at, err := tx.LastOperationActor(ctx, id, action)
+		if err != nil {
+			return err
+		}
+		result = &SupplierTaxRateResult{TaxRate: next.Data.TaxRate, Meta: SupplierTaxRateMeta{By: by, At: at.UTC()}}
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	return result, nil
+}
+
+// normalizeSupplierTaxRate 归一化税率入参：nil = 清空（未登记）；否则 (0,1] 区间、
+// 最多 4 位小数，统一按 string 回写（库里是 numeric(6,4)，禁 float）。
+func normalizeSupplierTaxRate(raw *string) (*string, error) {
+	if raw == nil {
+		return nil, nil
+	}
+	value := strings.TrimSpace(*raw)
+	if value == "" {
+		return nil, invalid("tax_rate", "expected a ratio between 0 and 1 with at most 4 decimals")
+	}
+	parsed, err := decimal.NewFromString(value)
+	if err != nil || parsed.IsNegative() || parsed.GreaterThan(decimal.NewFromInt(1)) || parsed.Exponent() < -4 {
+		return nil, invalid("tax_rate", "expected a ratio between 0 and 1 with at most 4 decimals")
+	}
+	fixed := parsed.StringFixed(4)
+	return &fixed, nil
 }
 
 // ChangeBuyer 变更归属采购人（v2 任务 06）。
