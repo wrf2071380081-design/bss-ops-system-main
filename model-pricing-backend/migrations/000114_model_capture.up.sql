@@ -1,12 +1,12 @@
 -- Shared collection owns its own data and never changes the supplier schema.
-CREATE TABLE model_catalog.capture_vendors (
+CREATE TABLE IF NOT EXISTS model_catalog.capture_vendors (
     id text PRIMARY KEY,
     label text NOT NULL,
     companies text[] NOT NULL DEFAULT '{}',
     namespaces text[] NOT NULL DEFAULT '{}'
 );
 
-CREATE TABLE model_catalog.capture_batches (
+CREATE TABLE IF NOT EXISTS model_catalog.capture_batches (
     id uuid PRIMARY KEY,
     actor bigint NOT NULL,
     source text NOT NULL,
@@ -16,7 +16,7 @@ CREATE TABLE model_catalog.capture_batches (
     created_at timestamptz NOT NULL DEFAULT clock_timestamp()
 );
 
-CREATE TABLE model_catalog.capture_jobs (
+CREATE TABLE IF NOT EXISTS model_catalog.capture_jobs (
     batch_id uuid NOT NULL REFERENCES model_catalog.capture_batches(id),
     vendor text NOT NULL,
     model_ids text[] NOT NULL DEFAULT '{}',
@@ -29,9 +29,9 @@ CREATE TABLE model_catalog.capture_jobs (
     finished_at timestamptz,
     PRIMARY KEY (batch_id, vendor)
 );
-CREATE INDEX capture_jobs_queued ON model_catalog.capture_jobs (status, lease_until);
+CREATE INDEX IF NOT EXISTS capture_jobs_queued ON model_catalog.capture_jobs (status, lease_until);
 
-CREATE TABLE model_catalog.capture_candidates (
+CREATE TABLE IF NOT EXISTS model_catalog.capture_candidates (
     id uuid PRIMARY KEY,
     batch_id uuid NOT NULL,
     vendor text NOT NULL,
@@ -46,11 +46,11 @@ CREATE TABLE model_catalog.capture_candidates (
     sync_message text NOT NULL DEFAULT '',
     FOREIGN KEY (batch_id, vendor) REFERENCES model_catalog.capture_jobs (batch_id, vendor)
 );
-CREATE INDEX capture_candidates_by_batch ON model_catalog.capture_candidates (batch_id, vendor, id);
-CREATE INDEX capture_pending_candidates ON model_catalog.capture_candidates (vendor, batch_id)
+CREATE INDEX IF NOT EXISTS capture_candidates_by_batch ON model_catalog.capture_candidates (batch_id, vendor, id);
+CREATE INDEX IF NOT EXISTS capture_pending_candidates ON model_catalog.capture_candidates (vendor, batch_id)
 WHERE status IN ('pending','partial');
 
-CREATE TABLE model_catalog.capture_receipts (
+CREATE TABLE IF NOT EXISTS model_catalog.capture_receipts (
     candidate_id uuid NOT NULL REFERENCES model_catalog.capture_candidates(id),
     actor bigint NOT NULL,
     request_id uuid NOT NULL,
@@ -60,7 +60,7 @@ CREATE TABLE model_catalog.capture_receipts (
     PRIMARY KEY (candidate_id, actor, request_id)
 );
 
-CREATE TABLE model_catalog.capture_identities (
+CREATE TABLE IF NOT EXISTS model_catalog.capture_identities (
     vendor text NOT NULL,
     native_id text NOT NULL,
     standard_model_id bigint NOT NULL,

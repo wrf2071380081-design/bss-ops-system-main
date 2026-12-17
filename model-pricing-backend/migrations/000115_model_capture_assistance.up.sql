@@ -1,4 +1,4 @@
-CREATE TABLE model_catalog.capture_assistance (
+CREATE TABLE IF NOT EXISTS model_catalog.capture_assistance (
     candidate_id uuid NOT NULL REFERENCES model_catalog.capture_candidates(id),
     candidate_version bigint NOT NULL,
     baseline_revision bigint NOT NULL,

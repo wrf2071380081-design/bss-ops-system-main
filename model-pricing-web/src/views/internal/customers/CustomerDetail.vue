@@ -354,9 +354,12 @@ const sortByRisk = (row: CustomerModelServiceRow) => (row.risk_flags?.length ? 1
 // 系数按有效位展示（0.7200 → 0.72），与模型广场一致。
 const coefficientText = (raw: string) => raw && raw.includes(".") ? raw.replace(/0+$/, "").replace(/\.$/, "") : raw;
 
-/** 客户报价：审批快照里的价目区间，币种随客户结算币种（我们按单价报价，不是系数）。 */
+/** 客户所在区域的派生币种（需求 10：不再读主体的历史 settlement_currency）。 */
+const derivedCurrency = computed(() => (profile.value?.region === "OVERSEAS" ? "USD" : "CNY"));
+
+/** 客户报价：审批快照里的价目区间，币种随客户区域（我们按单价报价，不是系数）。 */
 const quotePriceText = (row: CustomerModelServiceRow) => {
-  const symbol = profile.value?.settlement_currency === "USD" ? "$" : "¥";
+  const symbol = derivedCurrency.value === "USD" ? "$" : "¥";
   const min = coefficientText(row.quote_price_min || "");
   const max = coefficientText(row.quote_price_max || "");
   if (!min) return "—";
@@ -987,12 +990,12 @@ const nodeKeyText = (key: string) => ({ CONTRACT: "合同与授信", CONFIG: "�
 
 // 原型「档案与办理 → 主体资料」的维护表单。
 const profileFormOpen = ref(false), profileSaving = ref(false), profileFormError = ref("");
-const profileForm = reactive({ contact: "", taxRate: "", gateway: "", remark: "", subjectAttribute: "" as "" | "DOMESTIC" | "OVERSEAS", reason: "" });
+// 需求 10：主体分类由注册地区派生，不再作为可编辑字段（后端会 400 拒绝属性写入）。
+const profileForm = reactive({ contact: "", taxRate: "", gateway: "", remark: "", reason: "" });
 function openProfileForm() {
   profileFormOpen.value = true;
   profileFormError.value = "";
   profileForm.contact = profile.value?.contact_name || "";
-  profileForm.subjectAttribute = profile.value?.subject_attribute || "";
   profileForm.taxRate = profile.value?.tax_rate ? String(Number(profile.value.tax_rate) * 100) : "";
   profileForm.gateway = profile.value?.gateway_username || "";
   profileForm.remark = profile.value?.remark || "";
@@ -1008,8 +1011,7 @@ async function saveProfile() {
       tax_rate: profileForm.taxRate.trim(),
       gateway_username: profileForm.gateway.trim(),
       remark: profileForm.remark.trim(),
-      // 空串 = 本次不改属性（后端 COALESCE 保持原值）。
-      subject_attribute: profileForm.subjectAttribute || undefined,
+      // 需求 10：不再上送 subject_attribute（属性改由注册地区派生，传了会被 400 拒绝）。
       reason: profileForm.reason.trim(),
     }, crypto.randomUUID());
     profileFormOpen.value = false;
@@ -1319,7 +1321,7 @@ function backToList() {
         </div>
         <div class="head-sub" v-if="profile">
           销售 {{ profile.owner_sales_name }} · {{ profile.region === "OVERSEAS" ? "海外" : "国内" }} ·
-          {{ profile.settlement_currency }} · 税率 {{ formatSupplierTaxRate(profile.tax_rate) }} · 合同 {{ profile.contract_status }}
+          税率 {{ formatSupplierTaxRate(profile.tax_rate) }} · 合同 {{ profile.contract_status }}
         </div>
         <div class="head-sub" v-else-if="profileLoading">加载中…</div>
       </div>
@@ -1585,7 +1587,10 @@ function backToList() {
             <el-tag v-if="profile.subject_attribute" size="small" :type="profile.subject_attribute === 'OVERSEAS' ? 'warning' : 'success'">{{ profile.subject_attribute === 'OVERSEAS' ? '海外主体' : '国内主体' }}</el-tag>
             <el-tag v-else size="small" type="info" effect="plain">待核对</el-tag>
           </el-descriptions-item>
-          <el-descriptions-item label="结算币种">{{ profile.settlement_currency }}</el-descriptions-item>
+          <!-- 需求 10：主体统一结算币种已退出业务，只作历史展示；没有值就不占位（验收 016）。 -->
+          <el-descriptions-item v-if="profile.settlement_currency" label="历史主体结算币种">
+            <span class="muted">{{ profile.settlement_currency }}（历史）</span>
+          </el-descriptions-item>
           <el-descriptions-item label="税率">{{ formatSupplierTaxRate(profile.tax_rate) }}</el-descriptions-item>
           <el-descriptions-item label="网关用户名">{{ profile.gateway_username || "未填写" }}</el-descriptions-item>
           <el-descriptions-item label="备注">{{ profile.remark || "未填写" }}</el-descriptions-item>
@@ -1605,7 +1610,7 @@ function backToList() {
           subject-type="CUSTOMER"
           :subject-id="customerId"
           :can-manage="canManageF12"
-          :currency="profile.settlement_currency"
+          :currency="derivedCurrency"
           @changed="loadProfile"
         />
         <div v-else class="hint">加载客户档案后显示合同与授信记录。</div>
@@ -1933,11 +1938,9 @@ function backToList() {
       <el-form label-position="top" :disabled="profileSaving">
         <el-form-item label="联系人"><el-input v-model="profileForm.contact" maxlength="64" aria-label="联系人" placeholder="客户侧对接人" /></el-form-item>
         <el-form-item label="商务主体属性">
-          <el-select v-model="profileForm.subjectAttribute" aria-label="商务主体属性" placeholder="未登记（保持原值）" clearable>
-            <el-option label="国内主体" value="DOMESTIC" />
-            <el-option label="海外主体" value="OVERSEAS" />
-          </el-select>
-          <div class="hint">改动后结算币种与区域由后端同步派生（国内 CNY / 海外 USD），税率不会自动重算。</div>
+          <!-- 需求 10：分类由注册地区派生，这里只读；要改分类请改注册地区（客户档案由后端按 region 回填）。 -->
+          <el-input :model-value="profile?.subject_attribute === 'OVERSEAS' ? '海外主体' : profile?.subject_attribute === 'DOMESTIC' ? '国内主体' : '未知'" disabled aria-label="商务主体属性" />
+          <div class="hint">由注册地区派生，不再手填；结算币种同样由注册地区决定。</div>
         </el-form-item>
         <el-form-item label="税率 %"><el-input v-model="profileForm.taxRate" inputmode="decimal" aria-label="税率" placeholder="例如 6 或 6.25；留空表示未填写" /></el-form-item>
         <el-form-item label="网关用户名"><el-input v-model="profileForm.gateway" maxlength="128" aria-label="网关用户名" placeholder="客户调用侧账号" /></el-form-item>
@@ -1976,7 +1979,7 @@ function backToList() {
       :node-id="contractNodeId"
       :nodes="flow?.nodes ?? []"
       :models="modelRows"
-      :currency="profile?.settlement_currency || 'CNY'"
+      :currency="derivedCurrency"
       :can-manage="canEdit"
       @completed="onContractCompleted"
     />

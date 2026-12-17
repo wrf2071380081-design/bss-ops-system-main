@@ -257,6 +257,10 @@ SELECT cp.id, cp.subject_id, ls.legal_name, COALESCE(ls.uscc, ''), ls.subject_ty
 
 // UpdateCustomerProfile 维护主体资料（联系人 / 税率 / 网关用户名 / 备注）。
 // 与创建一样落在 customer_profile 上；留痕写一条 operation_log，便于「操作记录」Tab 看到。
+//
+// 需求 10 起不再动 subject_attribute / settlement_currency / region：
+// 主体分类由 region 派生（域层已拒绝属性写入），这里再跟着改币种就等于
+// 又让"手填属性"从后门生效了。
 func (s *CustomerRegistryStore) UpdateCustomerProfile(ctx context.Context, in customer.UpdateCustomerProfileRecord) error {
 	if s == nil || s.db == nil {
 		return customer.ErrCustomerCreateUnavailable
@@ -264,26 +268,19 @@ func (s *CustomerRegistryStore) UpdateCustomerProfile(ctx context.Context, in cu
 	if in.CustomerID <= 0 {
 		return customer.ErrCustomerProfileNotFound
 	}
-	// 主体属性是权威字段：一旦本次上送了新属性，结算币种与 region 同步派生，
-	// 不允许只改币种不改属性（调用方也拿不到独立改币种的口子）。
 	query := fmt.Sprintf(`UPDATE %s
    SET contact_name=$2, tax_rate=$3::numeric, gateway_username=$4, remark=$5,
-       updated_at=now(), updated_by=$6, request_id=$7,
-       subject_attribute   = COALESCE($8::text, subject_attribute),
-       settlement_currency = CASE WHEN $8::text IS NULL THEN settlement_currency
-                                  WHEN $8 = 'DOMESTIC' THEN 'CNY' ELSE 'USD' END,
-       region              = CASE WHEN $8::text IS NULL THEN region
-                                  WHEN $8 = 'DOMESTIC' THEN 'CN' ELSE 'OVERSEAS' END
+       updated_at=now(), updated_by=$6, request_id=$7
  WHERE id=$1`, s.table("customer_profile"))
-	result, err := s.db.ExecContext(ctx, query, in.CustomerID, in.ContactName, in.TaxRate, in.GatewayUsername, in.Remark, in.OperatorID, in.RequestID, in.SubjectAttribute)
+	result, err := s.db.ExecContext(ctx, query, in.CustomerID, in.ContactName, in.TaxRate, in.GatewayUsername, in.Remark, in.OperatorID, in.RequestID)
 	if err != nil {
 		return mapCustomerRegistryError(err)
 	}
 	if affected, err := result.RowsAffected(); err == nil && affected == 0 {
 		return customer.ErrCustomerProfileNotFound
 	}
-	after := fmt.Sprintf(`{"contact_name":%s,"gateway_username":%s,"remark":%s,"tax_rate":%s,"subject_attribute":%s}`,
-		jsonText(in.ContactName), jsonText(in.GatewayUsername), jsonText(in.Remark), jsonText(in.TaxRate), jsonText(in.SubjectAttribute))
+	after := fmt.Sprintf(`{"contact_name":%s,"gateway_username":%s,"remark":%s,"tax_rate":%s}`,
+		jsonText(in.ContactName), jsonText(in.GatewayUsername), jsonText(in.Remark), jsonText(in.TaxRate))
 	logQuery := fmt.Sprintf(`INSERT INTO %s (entity_type, entity_id, action, operator_id, operator_name_snapshot, reason, after, request_id)
 SELECT 'customer_profile', $1, 'UPDATE', $2, COALESCE(st.name, ''), $3, $4::jsonb, $5
   FROM (SELECT 1) seed LEFT JOIN %s st ON st.id = $2`, s.table("operation_log"), s.table("internal_staff"))
@@ -291,6 +288,53 @@ SELECT 'customer_profile', $1, 'UPDATE', $2, COALESCE(st.name, ''), $3, $4::json
 		return mapCustomerRegistryError(err)
 	}
 	return nil
+}
+
+// UpdateCustomerTaxRate 只改税率，并把「谁 / 什么时候 / 改成什么 / 为什么」写进 operation_log。
+//
+// 留痕返回值取自这条 operation_log（维护人姓名快照 + 写入时间），
+// 不去读 customer_profile.updated_at —— 那次更新可能来自别处的资料修改，会张冠李戴。
+func (s *CustomerRegistryStore) UpdateCustomerTaxRate(ctx context.Context, in customer.UpdateTaxRateRecord) (*customer.TaxRateMeta, error) {
+	if s == nil || s.db == nil {
+		return nil, customer.ErrCustomerCreateUnavailable
+	}
+	if in.CustomerID <= 0 {
+		return nil, customer.ErrCustomerProfileNotFound
+	}
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return nil, mapCustomerRegistryError(err)
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	var before sql.NullString
+	if err := tx.QueryRowContext(ctx, `SELECT tax_rate::text FROM `+s.table("customer_profile")+` WHERE id=$1`, in.CustomerID).Scan(&before); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil, customer.ErrCustomerProfileNotFound
+		}
+		return nil, mapCustomerRegistryError(err)
+	}
+	if _, err := tx.ExecContext(ctx, `UPDATE `+s.table("customer_profile")+` SET tax_rate=$2::numeric, updated_at=now(), updated_by=$3, request_id=$4 WHERE id=$1`,
+		in.CustomerID, in.TaxRate, in.OperatorID, in.RequestID); err != nil {
+		return nil, mapCustomerRegistryError(err)
+	}
+	beforeJSON := "null"
+	if before.Valid {
+		beforeJSON = fmt.Sprintf(`{"tax_rate":%q}`, before.String)
+	}
+	afterJSON := fmt.Sprintf(`{"tax_rate":%s}`, jsonText(in.TaxRate))
+	var meta customer.TaxRateMeta
+	logQuery := fmt.Sprintf(`INSERT INTO %s (entity_type, entity_id, action, operator_id, operator_name_snapshot, "before", "after", reason, request_id)
+VALUES ('customer_profile', $1, 'UPDATE_TAX_RATE', $2, COALESCE((SELECT name FROM %s WHERE id=$2), ''), $3::jsonb, $4::jsonb, $5, $6)
+RETURNING operator_name_snapshot, created_at`, s.table("operation_log"), s.table("internal_staff"))
+	if err := tx.QueryRowContext(ctx, logQuery, in.CustomerID, in.OperatorID, beforeJSON, afterJSON, in.Note, in.RequestID).Scan(&meta.By, &meta.At); err != nil {
+		return nil, mapCustomerRegistryError(err)
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, mapCustomerRegistryError(err)
+	}
+	meta.At = meta.At.UTC()
+	return &meta, nil
 }
 
 // jsonText 把可空字符串转成 JSON 字面量（nil → null）。

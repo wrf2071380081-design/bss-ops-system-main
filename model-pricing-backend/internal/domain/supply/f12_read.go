@@ -46,15 +46,20 @@ type F12ContractRecord struct {
 	UpdatedAt          time.Time  `json:"updated_at"`
 	// AppliesToPlatforms 适用业务平台（v2 任务 02）；空 = 未登记适用范围。
 	AppliesToPlatforms []string `json:"applies_to_platforms"`
+	// SettlementCurrency 合同结算币种（需求 10）；空串 = 币种未记录，前端显示「币种未记录」。
+	SettlementCurrency string `json:"settlement_currency"`
 }
 
 type F12CreditRecord struct {
-	ID                 string     `json:"id"`
-	SubjectType        string     `json:"subject_type"`
-	SubjectID          string     `json:"subject_id"`
-	Direction          string     `json:"direction"`
-	Amount             string     `json:"amount"`
-	Currency           string     `json:"currency"`
+	ID          string `json:"id"`
+	SubjectType string `json:"subject_type"`
+	SubjectID   string `json:"subject_id"`
+	Direction   string `json:"direction"`
+	Amount      string `json:"amount"`
+	Currency    string `json:"currency"`
+	// Status 是**版本行**的状态（ACTIVE / ARCHIVED，需求 10）。
+	// 与 F12CurrentCredit.Status（AVAILABLE/AMBIGUOUS_VERSION/... 投影判定）不是一回事。
+	Status             string     `json:"status"`
 	DocumentName       string     `json:"document_name,omitempty"`
 	DocumentNo         string     `json:"document_no,omitempty"`
 	FileID             string     `json:"file_id,omitempty"`
@@ -91,9 +96,22 @@ type F12ContractPage struct {
 type F12CreditPage struct {
 	List    []*F12CreditRecord  `json:"list"`
 	Current []*F12CurrentCredit `json:"current_credit"`
-	Total   int64               `json:"total"`
-	Page    int                 `json:"page"`
-	Size    int                 `json:"size"`
+	// Totals 是「按币种分别累计」的当前授信额度（需求 10 §5.2）：
+	// 同一币种内先取各链最新版本再相加，**不同币种绝不相加**。
+	Totals []F12CreditTotal `json:"totals"`
+	// UnrecordedCurrency 是币种未记录的当前授信：单独展示，不进 Totals，不做汇率折算。
+	// credit_line.currency 是 NOT NULL，正常为空数组；保留桶位是为了契约稳定，
+	// 一旦出现脏数据（空串币种）会归到这里，而不是被悄悄算进某个币种的合计。
+	UnrecordedCurrency []*F12CreditRecord `json:"unrecorded_currency"`
+	Total              int64              `json:"total"`
+	Page               int                `json:"page"`
+	Size               int                `json:"size"`
+}
+
+// F12CreditTotal 是「一个币种的当前授信额度合计」。
+type F12CreditTotal struct {
+	Currency string `json:"currency"`
+	Amount   string `json:"amount"`
 }
 
 // F12ReadStore exposes only the compatibility fields present in native v36.
@@ -153,6 +171,10 @@ func (r *F12Reader) ListContracts(ctx context.Context, q F12ContractQuery) (*F12
 		if row == nil || !validID(row.ID) || row.SubjectType != q.SubjectType || row.SubjectID != q.SubjectID || (row.Status != "PROCESSING" && row.Status != "ARCHIVED") || (q.Status != "" && row.Status != q.Status) || row.Version == 0 || row.Version > math.MaxInt32 || !validF12SourceContext(row.SourceFlowID, row.SourceModuleKey, row.SourceFlowRevision, true) || row.CreatedAt.IsZero() || row.UpdatedAt.Before(row.CreatedAt) || seen[row.ID] {
 			return nil, ErrReadContract
 		}
+		// 合同币种允许为空（未记录）；填了必须是三字母大写。
+		if row.SettlementCurrency != "" && !currencyCode.MatchString(row.SettlementCurrency) {
+			return nil, ErrReadContract
+		}
 		seen[row.ID] = true
 	}
 	if rows == nil {
@@ -165,7 +187,7 @@ var f12AmountText = regexp.MustCompile(`^-?(0|[1-9][0-9]*)(\.[0-9]{1,2})?$`)
 
 func validF12CreditRecord(row *F12CreditRecord, q F12CreditQuery) bool {
 	expectedDirection := f12CreditDirection(q.SubjectType)
-	if expectedDirection == "" || row == nil || !validID(row.ID) || row.SubjectType != q.SubjectType || row.SubjectID != q.SubjectID || row.Direction != expectedDirection || (q.Direction != "" && row.Direction != q.Direction) || !currencyCode.MatchString(row.Currency) || (q.Currency != "" && row.Currency != q.Currency) || row.Version == 0 || row.Version > math.MaxInt32 || !validF12SourceContext(row.SourceFlowID, row.SourceModuleKey, row.SourceFlowRevision, true) || row.CreatedAt.IsZero() || !f12AmountText.MatchString(row.Amount) {
+	if expectedDirection == "" || row == nil || !validID(row.ID) || row.SubjectType != q.SubjectType || row.SubjectID != q.SubjectID || row.Direction != expectedDirection || (q.Direction != "" && row.Direction != q.Direction) || !currencyCode.MatchString(row.Currency) || (q.Currency != "" && row.Currency != q.Currency) || (row.Status != "ACTIVE" && row.Status != "ARCHIVED") || row.Version == 0 || row.Version > math.MaxInt32 || !validF12SourceContext(row.SourceFlowID, row.SourceModuleKey, row.SourceFlowRevision, true) || row.CreatedAt.IsZero() || !f12AmountText.MatchString(row.Amount) {
 		return false
 	}
 	parts := strings.SplitN(strings.TrimPrefix(row.Amount, "-"), ".", 2)
@@ -236,11 +258,23 @@ func (r *F12Reader) ListCredits(ctx context.Context, q F12CreditQuery) (*F12Cred
 	}
 	groups := map[string][]*F12CreditRecord{}
 	maxVersions := map[string]uint64{}
+	unrecorded := make([]*F12CreditRecord, 0)
 	for _, row := range latest {
-		if !validF12CreditRecord(row, q) || (q.AsOf != nil && row.CreatedAt.After(*q.AsOf)) || seen["latest:"+row.ID] {
+		if row == nil || !validID(row.ID) || row.SubjectType != q.SubjectType || row.SubjectID != q.SubjectID || row.Direction != f12CreditDirection(q.SubjectType) || (q.AsOf != nil && row.CreatedAt.After(*q.AsOf)) || seen["latest:"+row.ID] {
 			return nil, ErrReadContract
 		}
 		seen["latest:"+row.ID] = true
+		// 币种未记录：不进 current、不进 totals，单独给前端一个桶（不做汇率折算）。
+		if strings.TrimSpace(row.Currency) == "" {
+			if _, err := decimal.NewFromString(row.Amount); err != nil || row.Version == 0 {
+				return nil, ErrReadContract
+			}
+			unrecorded = append(unrecorded, row)
+			continue
+		}
+		if !validF12CreditRecord(row, q) {
+			return nil, ErrReadContract
+		}
 		key := f12CreditDimension(row)
 		if row.Version < maxVersions[key] {
 			return nil, ErrReadContract
@@ -251,8 +285,10 @@ func (r *F12Reader) ListCredits(ctx context.Context, q F12CreditQuery) (*F12Cred
 		}
 		groups[key] = append(groups[key], row)
 	}
+	// 历史行只需要不比该链的当前版本更新；链已被作废（latest 里没有它）时
+	// maxVersions 没有这个键，历史行照常展示 —— 归档不等于抹掉历史。
 	for _, row := range rows {
-		if maxVersions[f12CreditDimension(row)] < row.Version {
+		if max, ok := maxVersions[f12CreditDimension(row)]; ok && max < row.Version {
 			return nil, ErrReadContract
 		}
 	}
@@ -262,6 +298,7 @@ func (r *F12Reader) ListCredits(ctx context.Context, q F12CreditQuery) (*F12Cred
 	}
 	sort.Strings(keys)
 	current := make([]*F12CurrentCredit, 0, len(keys))
+	totalsByCurrency := map[string]decimal.Decimal{}
 	for _, key := range keys {
 		candidates := groups[key]
 		row := candidates[0]
@@ -275,11 +312,23 @@ func (r *F12Reader) ListCredits(ctx context.Context, q F12CreditQuery) (*F12Cred
 			projection.Status = "AVAILABLE"
 			copy := *row
 			projection.Record = &copy
+			sum := totalsByCurrency[row.Currency].Add(decimal.RequireFromString(row.Amount))
+			totalsByCurrency[row.Currency] = sum
 		}
 		current = append(current, projection)
+	}
+	// 按币种分别合计，排序固定（币种字母序），前端不需要再算一次。
+	totalKeys := make([]string, 0, len(totalsByCurrency))
+	for currency := range totalsByCurrency {
+		totalKeys = append(totalKeys, currency)
+	}
+	sort.Strings(totalKeys)
+	totals := make([]F12CreditTotal, 0, len(totalKeys))
+	for _, currency := range totalKeys {
+		totals = append(totals, F12CreditTotal{Currency: currency, Amount: totalsByCurrency[currency].StringFixed(2)})
 	}
 	if rows == nil {
 		rows = []*F12CreditRecord{}
 	}
-	return &F12CreditPage{List: rows, Current: current, Total: total, Page: q.Page, Size: q.Size}, nil
+	return &F12CreditPage{List: rows, Current: current, Totals: totals, UnrecordedCurrency: unrecorded, Total: total, Page: q.Page, Size: q.Size}, nil
 }

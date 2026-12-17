@@ -31,7 +31,10 @@ export interface SupplierWorkspaceRow {
   phone: string;
   resource_count: number;
   credit_amount: string;
-  credit_status: "AVAILABLE" | "NOT_RECORDED" | "AMBIGUOUS_VERSION" | "INVALID_LEGACY_AMOUNT";
+  /** MULTI_CURRENCY：该主体有多条不同币种的当前授信，单一金额无法表达（需求 10）。 */
+  credit_status: "AVAILABLE" | "NOT_RECORDED" | "AMBIGUOUS_VERSION" | "INVALID_LEGACY_AMOUNT" | "MULTI_CURRENCY";
+  /** 当前授信所在链的币种（需求 10）：单链时有值，多链为空。 */
+  credit_currency?: string;
   settlement_currency: string;
   /** settlement_currency 的同值别名（v2 契约名）。 */
   settle_currency?: string;

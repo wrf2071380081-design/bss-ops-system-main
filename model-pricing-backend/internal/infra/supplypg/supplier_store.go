@@ -600,6 +600,27 @@ func (t *supplierTransaction) AppendSupplierOperation(ctx context.Context, op su
 	return nil
 }
 
+// LastOperationActor 读某主体最近一条指定动作的审计留痕（维护人姓名快照 + 时间）。
+//
+// 只给「单字段维护」回显用（需求 10 税率维护）：不参与判定，读不到也不报错——
+// 返回空串让前端显示「—」，比整笔操作因为读留痕失败而回滚更合理。
+func (t *supplierTransaction) LastOperationActor(ctx context.Context, supplierID, action string) (string, time.Time, error) {
+	if t == nil || t.tx == nil || !modelIdentity(supplierID) || strings.TrimSpace(action) == "" {
+		return "", time.Time{}, supply.ErrReadContract
+	}
+	var name string
+	var at time.Time
+	err := t.tx.QueryRowContext(ctx, `SELECT COALESCE(operator_name_snapshot,''), created_at FROM `+t.store.table("operation_log")+`
+WHERE entity_type='supplier' AND entity_id=$1 AND action=$2 ORDER BY id DESC LIMIT 1`, supplierID, action).Scan(&name, &at)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", time.Time{}, nil
+	}
+	if err != nil {
+		return "", time.Time{}, mapSupplierStorageError(err)
+	}
+	return name, at, nil
+}
+
 func (s *SupplierStore) Get(ctx context.Context, id string) (*supply.Supplier, error) {
 	if s == nil || s.db == nil {
 		return nil, supply.ErrDependencyUnavailable

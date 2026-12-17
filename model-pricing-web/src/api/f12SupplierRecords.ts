@@ -1,6 +1,6 @@
 import { apiFileDownloadRequest, apiRequest } from "./http";
 import { normalizeF12Contracts, normalizeF12Credits, normalizeF12CreditInput, normalizeF12LatestContract } from "./f12SupplierRecords.contract";
-import type { F12ContractRecord, F12Platform, F12SubjectType } from "./f12SupplierRecords.contract";
+import type { F12ContractRecord, F12CreditRecord, F12Platform, F12SubjectType } from "./f12SupplierRecords.contract";
 import { normalizeF12Readiness } from "./f12Readiness.contract";
 
 const defaultPage = 1, defaultSize = 20;
@@ -94,19 +94,23 @@ export const f12SubjectRecordsApi = {
   attachmentFile(subjectType: F12SubjectType, subjectID: string, fileID: string, purpose: "CONTRACT" | "CREDIT") {
     return apiFileDownloadRequest({ url: `${attachmentsURL}/${encodeURIComponent(fileID)}`, params: { subject_type: subjectType, subject_id: subjectID, purpose } });
   },
-  async createContract(input: { subjectType: F12SubjectType; subjectID: string; documentName: string; documentNo: string; fileID: string; reason: string; appliesToPlatforms?: F12Platform[] }, lifecycle: string, flowContext?: F12FlowWriteContext) {
+  async createContract(input: { subjectType: F12SubjectType; subjectID: string; documentName: string; documentNo: string; fileID: string; reason: string; appliesToPlatforms?: F12Platform[]; settlementCurrency?: string }, lifecycle: string, flowContext?: F12FlowWriteContext) {
     const body = { subject_type: input.subjectType, subject_id: input.subjectID, document_name: input.documentName.trim(), document_no: input.documentNo.trim(), file_id: input.fileID,
       // 不选平台就不传该字段（后端把空当作「未登记适用范围」），不要送空数组以外的占位。
       ...(input.appliesToPlatforms && input.appliesToPlatforms.length ? { applies_to_platforms: input.appliesToPlatforms } : {}),
+      // 需求 10：不选币种就不传 = 币种未记录（不推断成 CNY）。
+      ...(input.settlementCurrency ? { settlement_currency: input.settlementCurrency.trim().toUpperCase() } : {}),
       ...flowFields(flowContext), reason: input.reason.trim() };
     const row = await apiRequest<unknown>({ method: "POST", url: contractsURL, data: body, idempotency: { scope: contractsURL, payload: body, lifecycle } });
     assertF12WriteReceipt(row, { subjectType: input.subjectType, subjectID: input.subjectID, version: 1, status: "PROCESSING" });
   },
-  async reviseContract(contractKey: string, expectedVersion: number, input: { subjectType: F12SubjectType; subjectID: string; documentName: string; documentNo: string; fileID: string; reason: string; appliesToPlatforms?: F12Platform[] }, lifecycle: string, flowContext?: F12FlowWriteContext) {
+  async reviseContract(contractKey: string, expectedVersion: number, input: { subjectType: F12SubjectType; subjectID: string; documentName: string; documentNo: string; fileID: string; reason: string; appliesToPlatforms?: F12Platform[]; settlementCurrency?: string }, lifecycle: string, flowContext?: F12FlowWriteContext) {
     const url = `${contractsURL}/${contractKey}/versions`;
     const body = { subject_type: input.subjectType, subject_id: input.subjectID, document_name: input.documentName.trim(), document_no: input.documentNo.trim(), file_id: input.fileID,
       // 续版显式带上平台；不带时后端会沿用上一版本，不会清空。
       ...(input.appliesToPlatforms && input.appliesToPlatforms.length ? { applies_to_platforms: input.appliesToPlatforms } : {}),
+      // 合同币种不沿用上一版：不传就是「未记录」（空是合法状态，见设计 §3.2）。
+      ...(input.settlementCurrency ? { settlement_currency: input.settlementCurrency.trim().toUpperCase() } : {}),
       ...flowFields(flowContext), expected_latest_version: String(expectedVersion), reason: input.reason.trim() };
     const row = await apiRequest<unknown>({ method: "POST", url, data: body, idempotency: { scope: url, payload: body, lifecycle } });
     assertF12WriteReceipt(row, { subjectType: input.subjectType, subjectID: input.subjectID, version: expectedVersion + 1, key: contractKey });
@@ -125,6 +129,26 @@ export const f12SubjectRecordsApi = {
       document_name: input.documentName.trim(), document_no: input.documentNo.trim(), file_id: input.fileID, ...flowFields(flowContext), expected_latest_version: String(input.expectedVersion), reason: input.reason.trim() };
     const row = await apiRequest<unknown>({ method: "POST", url: creditsURL, data: body, idempotency: { scope: creditsURL, payload: body, lifecycle } });
     assertF12WriteReceipt(row, { subjectType: input.subjectType, subjectID: input.subjectID, version: input.expectedVersion + 1 });
+  },
+  /**
+   * 作废一份授信（需求 10）：只把「该链当前最新版」置 ARCHIVED，不新增版本、版本号不变。
+   *
+   * 必须带 expected_latest_version（乐观锁）：别人已追加新版时服务端回 409，
+   * 不能"我看着 v2 点作废，结果作废的是 v3"。
+   */
+  async archiveCredit(record: F12CreditRecord, reason: string, lifecycle: string, flowContext?: F12FlowWriteContext) {
+    if (!/^[1-9]\d*$/.test(record.id)) throw new Error("授信 ID 不合法，暂不能作废。");
+    if (!record.version) throw new Error("缺少授信版本号，暂不能作废。");
+    const url = `${creditsURL}/${record.id}/archive`;
+    const body = { ...flowFields(flowContext), expected_latest_version: String(record.version), reason: reason.trim() };
+    const row = await apiRequest<unknown>({ method: "POST", url, data: body, idempotency: { scope: url, payload: body, lifecycle } });
+    // 回执：版本号不变、状态必须是 ARCHIVED，主体/ID 与目标一致——否则视为写坏了，不能提示成功。
+    if (!row || typeof row !== "object" || Array.isArray(row)) throw new Error("授信作废回执格式不正确。");
+    const receipt = row as Record<string, unknown>;
+    if (String(receipt.id) !== record.id || receipt.subject_type !== record.subject_type || receipt.subject_id !== record.subject_id ||
+        String(receipt.version) !== String(record.version) || receipt.status !== "ARCHIVED") {
+      throw new Error("授信作废回执与当前操作不匹配。");
+    }
   },
 };
 

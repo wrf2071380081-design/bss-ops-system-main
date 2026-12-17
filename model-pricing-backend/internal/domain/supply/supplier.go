@@ -65,23 +65,15 @@ func RegionForAttribute(attribute string) string {
 	}
 }
 
-// DefaultTaxRateForAttribute 是新建主体的税率缺省值（比率口径，4 位小数，与库 numeric(6,4) 对齐）：
-// 国内 6%，海外 0%。返回 nil 表示「不该给默认值」（属性为空或不属于枚举）。
+// 税率没有「后端默认值」了（2026-12-17，与交互原型对齐）：
 //
-// 位数必须与 canonicalSupplierData / supplierTaxRateFromDB / 前端 toFixed(4) 一致：
-// 读侧与提交侧位数不同会让 supplierDataEqual 的 DeepEqual 判不等，每次编辑白建一条版本。
-func DefaultTaxRateForAttribute(attribute string) *string {
-	var rate string
-	switch attribute {
-	case SubjectAttributeDomestic:
-		rate = "0.0600"
-	case SubjectAttributeOverseas:
-		rate = "0.0000"
-	default:
-		return nil
-	}
-	return &rate
-}
+//	原型的语义是「输入框里预填 6，用户可见可改可清空」，不是「后端静默补 6%」。
+//	后端静默补的后果是：库里出现一批「前端没传、后端自己写的」税率，
+//	运营无法区分「确认过 6%」和「没人填于是系统猜了 6%」——这正是需求 10 要消灭的东西。
+//
+//	所以建档只存用户提交的值：不传 → NULL（未登记），填 0 → 0.0000（明确零税率）。
+//	「按地区默认」只保留在展示层（设计 §4.5 三档：明确登记 > 地区默认 > 未记录）。
+//	预填由前端在建档表单里做（客户建档向导 / 客户工作台新建弹窗 / 供应商档案表单）。
 
 // 审计状态：读取时由存储层计算，不落库、不参与快照比对。
 //
@@ -140,6 +132,21 @@ type Supplier struct {
 	// AuditStatus 标记这条档案的审计链是否完整；空值表示完整。
 	// 写快照前必须置空，避免把「读取结论」写进历史。
 	AuditStatus string `json:"audit_status,omitempty"`
+}
+
+// SupplierTaxRateResult 是「维护税率」的结果：只含税率与留痕，不回整份档案。
+//
+// 为什么不直接回 Supplier：税率维护是单字段动作，回整份档案会让调用方以为
+// 其它字段也可能被改过；留痕（谁/何时）才是这类单字段维护真正需要展示的东西。
+type SupplierTaxRateResult struct {
+	TaxRate *string
+	Meta    SupplierTaxRateMeta
+}
+
+// SupplierTaxRateMeta 是税率维护留痕（与客户侧同一形状，需求 10 §4.3）。
+type SupplierTaxRateMeta struct {
+	By string    `json:"by"`
+	At time.Time `json:"at"`
 }
 
 func (s *Supplier) Clone() *Supplier {
@@ -355,4 +362,7 @@ type SupplierTransaction interface {
 	CurrencyEnabled(context.Context, string) (bool, error)
 	StaffActive(context.Context, string) (bool, error)
 	AppendSupplierOperation(context.Context, SupplierOperation) error
+	// LastOperationActor 读某主体最近一条指定动作的审计留痕（维护人姓名快照 + 时间）。
+	// 只用于把「谁在什么时候改的」回给前端，不参与任何业务判定。
+	LastOperationActor(context.Context, string, string) (string, time.Time, error)
 }

@@ -21,14 +21,26 @@ const emit = defineEmits<{
 }>();
 
 const emptyForm = (): SupplierEntityForm => ({
-  // 新建时主体属性**不预选**（不能默认国内）；region/币种由它派生，这里的默认值不参与提交。
-  name: "", subject_attribute: "", region: "CN", registration_no: "", contact: "", phone: "", tax_rate_percent: "", settlement_currency: "CNY", remark: "",
+  // 新建时主体属性**不预选**（不能默认国内）；region/结算币种由后端按它派生，表单不再维护币种（需求 10）。
+  name: "", subject_attribute: "", region: "CN", registration_no: "", contact: "", phone: "", tax_rate_percent: "", remark: "",
   contact_title: "", contact_email: "", default_settlement: "", default_payment: "", invoice_preference: "",
   min_consumption: "", data_training_policy: "", log_retention_policy: "", default_sla: "",
 });
 const form = reactive<SupplierEntityForm>(emptyForm());
 const reason = ref("");
 const validationError = ref("");
+
+/**
+ * 用户是否手动改过税率（照抄原型的 taxEdited）。
+ *
+ * 预填只在**新建**且用户没碰过时跟随主体属性：国内预填 6、海外留空。
+ * 编辑已有档案时一律带库里的值（reset 负责），绝不预填覆盖。
+ */
+const taxEdited = ref(false);
+function prefillTaxRate(attribute: string) {
+  if (props.profile || taxEdited.value) return;
+  form.tax_rate_percent = attribute === "DOMESTIC" ? "6" : "";
+}
 
 function reset() {
   Object.assign(form, props.profile ? {
@@ -39,7 +51,6 @@ function reset() {
     contact: props.profile.contact,
     phone: props.profile.phone,
     tax_rate_percent: props.profile.tax_rate === null ? "" : new Decimal(props.profile.tax_rate).mul(100).toFixed(),
-    settlement_currency: props.profile.settlement_currency,
     remark: props.profile.remark,
     contact_title: props.profile.contact_title ?? "",
     contact_email: props.profile.contact_email ?? "",
@@ -53,6 +64,7 @@ function reset() {
   } : emptyForm());
   reason.value = "";
   validationError.value = "";
+  taxEdited.value = false;
 }
 
 watch(() => props.modelValue, open => { if (open) reset(); });
@@ -101,11 +113,15 @@ function validateInternalIntake() {
         <el-form-item label="联系人" required><el-input v-model="form.contact" maxlength="64" /></el-form-item>
         <el-form-item label="联系电话"><el-input v-model="form.phone" maxlength="32" /></el-form-item>
         <el-form-item label="商务主体属性" required>
-          <el-radio-group v-model="form.subject_attribute" aria-label="商务主体属性">
+          <el-radio-group v-model="form.subject_attribute" aria-label="商务主体属性" @change="prefillTaxRate">
             <el-radio value="DOMESTIC">国内主体</el-radio>
             <el-radio value="OVERSEAS">海外主体</el-radio>
           </el-radio-group>
-          <div class="muted">决定结算币种（国内 CNY / 海外 USD）与初始税率（国内 6% / 海外 0%）。</div>
+          <div class="muted">决定结算币种（国内 CNY / 海外 USD）；国内会预填 6% 税率，在下方可改可清空。</div>
+        </el-form-item>
+        <el-form-item label="税率（%）" class="span-2">
+          <el-input v-model="form.tax_rate_percent" inputmode="decimal" placeholder="留空=未登记；国内默认预填 6" @input="taxEdited = true" />
+          <div class="muted">国内预填 6%，可改可清空；清空保存为「未登记」，填 0 才是明确零税率。</div>
         </el-form-item>
       </div>
     </el-form>
@@ -124,11 +140,7 @@ function validateInternalIntake() {
             <el-option label="海外主体" value="OVERSEAS" />
           </el-select>
         </el-form-item>
-        <el-form-item label="税率（百分比）"><el-input v-model="form.tax_rate_percent" inputmode="decimal" placeholder="留空表示未填写；例如 6 或 6.25" /></el-form-item>
-        <el-form-item label="结算币种">
-          <el-input :model-value="form.subject_attribute === 'OVERSEAS' ? '美元 USD' : '人民币 CNY'" disabled />
-          <div class="muted">由主体属性派生，不可单独修改。</div>
-        </el-form-item>
+        <el-form-item label="税率（百分比）"><el-input v-model="form.tax_rate_percent" inputmode="decimal" placeholder="留空表示未登记；例如 6 或 6.25" @input="taxEdited = true" /></el-form-item>
         <el-form-item label="备注" class="span-2"><el-input v-model="form.remark" type="textarea" :rows="2" maxlength="500" placeholder="选填，例如合作背景或特殊约定" /></el-form-item>
       </div>
 

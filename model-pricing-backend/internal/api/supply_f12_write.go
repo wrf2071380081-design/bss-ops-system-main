@@ -25,6 +25,8 @@ type f12ContractWriteRequest struct {
 	Reason               string `json:"reason"`
 	// AppliesToPlatforms 适用业务平台（多选），v2 任务 02；不传 = 未登记适用范围。
 	AppliesToPlatforms []string `json:"applies_to_platforms"`
+	// SettlementCurrency 合同结算币种（需求 10）；不传 = 币种未记录，不从主体币种推断。
+	SettlementCurrency string `json:"settlement_currency"`
 }
 
 type f12ContractRevisionRequest struct {
@@ -40,6 +42,8 @@ type f12ContractRevisionRequest struct {
 	Reason                string `json:"reason"`
 	// AppliesToPlatforms 适用平台（多选）。续版不传 = 沿用上一版本的适用范围。
 	AppliesToPlatforms []string `json:"applies_to_platforms"`
+	// SettlementCurrency 合同结算币种（需求 10）；不传 = 未记录（空是合法状态，不沿用上一版）。
+	SettlementCurrency string `json:"settlement_currency"`
 }
 
 type f12ContractArchiveRequest struct {
@@ -114,7 +118,7 @@ func f12ContractCommand(req f12ContractWriteRequest, expectedFlowRevision uint64
 		SubjectType: req.SubjectType, SubjectID: req.SubjectID, DocumentName: req.DocumentName,
 		DocumentNo: req.DocumentNo, FileID: req.FileID, SourceFlowID: req.SourceFlowID,
 		SourceModuleKey: req.SourceModuleKey, ExpectedFlowRevision: expectedFlowRevision, Reason: req.Reason,
-		AppliesToPlatforms: req.AppliesToPlatforms,
+		AppliesToPlatforms: req.AppliesToPlatforms, SettlementCurrency: req.SettlementCurrency,
 	})
 }
 
@@ -177,7 +181,7 @@ func (h *supplyF12WriteHandler) reviseContract(c *gin.Context) {
 		SubjectType: req.SubjectType, SubjectID: req.SubjectID, DocumentName: req.DocumentName, DocumentNo: req.DocumentNo,
 		FileID: req.FileID, SourceFlowID: req.SourceFlowID, SourceModuleKey: req.SourceModuleKey,
 		ExpectedFlowRevision: expectedFlowRevision, Reason: req.Reason,
-		AppliesToPlatforms: req.AppliesToPlatforms,
+		AppliesToPlatforms: req.AppliesToPlatforms, SettlementCurrency: req.SettlementCurrency,
 	})
 	if err != nil {
 		supplyHTTPError(c, err)
@@ -269,6 +273,59 @@ func (h *supplyF12WriteHandler) addCreditVersion(c *gin.Context) {
 	}
 	row, err := h.writer.AddCreditVersion(c.Request.Context(), meta, expected, command)
 	if err == nil && (row == nil || row.SubjectType != command.SubjectType || row.SubjectID != command.SubjectID || row.CreatedBy != meta.ActorID || row.Version != expected+1 || row.Amount != command.Amount || row.Direction != command.Direction || row.Currency != command.Currency || row.DocumentName != command.DocumentName || row.DocumentNo != command.DocumentNo || row.FileID != command.FileID) {
+		err = supply.ErrReadContract
+	}
+	h.result(c, row, err)
+}
+
+// f12CreditArchiveRequest 作废一份授信凭证（需求 10）。
+//
+// 不传币种/平台：作废对象是路径里的 id，它属于哪条链由库里那一行决定，
+// 让调用方再传一遍等于给两个真相来源（传错就会"看着 A 链作废了 B 链"）。
+type f12CreditArchiveRequest struct {
+	ExpectedLatestVersion string `json:"expected_latest_version"`
+	SourceFlowID          string `json:"source_flow_id"`
+	SourceModuleKey       string `json:"source_module_key"`
+	ExpectedFlowRevision  string `json:"expected_flow_revision"`
+	Reason                string `json:"reason"`
+}
+
+// archiveCredit 作废当前最新版授信（M 权限由路由的 requireSupplyInternalStaff 兜住）。
+//
+// 语义：只把这一行置 ARCHIVED，版本号不动（历史版本仍可查）。
+// 作废后该链没有当前授信；要重新有授信只能沿原链续版（version=max+1）。
+func (h *supplyF12WriteHandler) archiveCredit(c *gin.Context) {
+	if !h.ready(c) {
+		return
+	}
+	creditID := c.Param("id")
+	if _, err := planPositiveID(creditID); err != nil {
+		supplyHTTPError(c, err)
+		return
+	}
+	var req f12CreditArchiveRequest
+	if err := decodeSupplyRequest(c, &req, []string{"expected_latest_version", "reason"}); err != nil {
+		supplyHTTPError(c, err)
+		return
+	}
+	expected, err := f12ExpectedVersion(req.ExpectedLatestVersion, false)
+	if err != nil || expected == math.MaxInt32 {
+		supplyHTTPError(c, supplyRequestError("expected_latest_version", "invalid version"))
+		return
+	}
+	expectedFlowRevision, err := f12ExpectedFlowRevision(req.SourceFlowID, req.SourceModuleKey, req.ExpectedFlowRevision)
+	if err != nil {
+		supplyHTTPError(c, err)
+		return
+	}
+	meta, err := supplyWriteMeta(c, strings.TrimSpace(req.Reason))
+	if err != nil {
+		supplyHTTPError(c, err)
+		return
+	}
+	command := supply.F12CreditArchiveCommand{SourceFlowID: strings.TrimSpace(req.SourceFlowID), SourceModuleKey: strings.TrimSpace(req.SourceModuleKey), ExpectedFlowRevision: expectedFlowRevision}
+	row, err := h.writer.ArchiveCreditVersion(c.Request.Context(), meta, creditID, expected, command)
+	if err == nil && (row == nil || row.ID != creditID || row.Status != "ARCHIVED" || row.Version != expected) {
 		err = supply.ErrReadContract
 	}
 	h.result(c, row, err)

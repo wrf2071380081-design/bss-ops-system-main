@@ -214,15 +214,18 @@ WHERE s.status IN ('PROCESSING','COMPLETED','REJECTED') ORDER BY s.id DESC`)
 
 // SupplierWorkspaceRow 供应商管理列表行。
 type SupplierWorkspaceRow struct {
-	ID                 int64    `json:"id"`
-	Name               string   `json:"name"`
-	Aliases            []string `json:"aliases"`
-	Region             string   `json:"region"`
-	Phone              string   `json:"phone"`
-	ResourceCount      int      `json:"resource_count"`
-	CreditAmount       string   `json:"credit_amount"`
-	CreditStatus       string   `json:"credit_status"`
-	SettlementCurrency string   `json:"settlement_currency"`
+	ID            int64    `json:"id"`
+	Name          string   `json:"name"`
+	Aliases       []string `json:"aliases"`
+	Region        string   `json:"region"`
+	Phone         string   `json:"phone"`
+	ResourceCount int      `json:"resource_count"`
+	CreditAmount  string   `json:"credit_amount"`
+	CreditStatus  string   `json:"credit_status"`
+	// CreditCurrency 是当前授信所在链的币种（需求 10）：单链时有值，多链为空。
+	// 授信不再由主体 settlement_currency 决定，金额符号必须看这里。
+	CreditCurrency     string `json:"credit_currency"`
+	SettlementCurrency string `json:"settlement_currency"`
 	// SettleCurrency 是 settlement_currency 的同值别名（v2 契约名），不新增库列。
 	SettleCurrency string `json:"settle_currency"`
 	// SubjectAttribute 是商务主体属性；历史数据为 NULL 时回退到 region（仍空才是「待核对」）。
@@ -263,7 +266,7 @@ func (r *SupplyChainRuntime) ListSuppliers(ctx context.Context) ([]SupplierWorks
 	for rows.Next() {
 		var item SupplierWorkspaceRow
 		var aliasesJSON string
-		if err := rows.Scan(&item.ID, &item.Name, &aliasesJSON, &item.Region, &item.Phone, &item.ResourceCount, &item.CreditAmount, &item.CreditStatus, &item.SettlementCurrency, &item.SubjectAttribute, &item.TaxRate, &item.ContractStatus, &item.CooperationStage, &item.HandlingStatus); err != nil {
+		if err := rows.Scan(&item.ID, &item.Name, &aliasesJSON, &item.Region, &item.Phone, &item.ResourceCount, &item.CreditAmount, &item.CreditStatus, &item.CreditCurrency, &item.SettlementCurrency, &item.SubjectAttribute, &item.TaxRate, &item.ContractStatus, &item.CooperationStage, &item.HandlingStatus); err != nil {
 			return nil, err
 		}
 		if err := json.Unmarshal([]byte(aliasesJSON), &item.Aliases); err != nil || item.Aliases == nil {
@@ -314,7 +317,7 @@ func (r *SupplyChainRuntime) ListSuppliersPage(ctx context.Context, query Suppli
 	for rows.Next() {
 		var item SupplierWorkspaceRow
 		var aliasesJSON string
-		if err := rows.Scan(&item.ID, &item.Name, &aliasesJSON, &item.Region, &item.Phone, &item.ResourceCount, &item.CreditAmount, &item.CreditStatus, &item.SettlementCurrency, &item.SubjectAttribute, &item.TaxRate, &item.ContractStatus, &item.CooperationStage, &item.HandlingStatus); err != nil {
+		if err := rows.Scan(&item.ID, &item.Name, &aliasesJSON, &item.Region, &item.Phone, &item.ResourceCount, &item.CreditAmount, &item.CreditStatus, &item.CreditCurrency, &item.SettlementCurrency, &item.SubjectAttribute, &item.TaxRate, &item.ContractStatus, &item.CooperationStage, &item.HandlingStatus); err != nil {
 			_ = rows.Close()
 			return nil, err
 		}
@@ -406,7 +409,7 @@ func supplierWorkspaceListQuery(aliasTableAvailable bool) string {
 	}
 	return `SELECT s.id,s.name,` + aliases + `,s.region,COALESCE(s.phone,''),
        (SELECT count(*) FROM public.resource res WHERE res.supplier_id=s.id),
-       COALESCE(current_credit.amount,''),current_credit.status,COALESCE(s.settlement_currency,''),COALESCE(s.subject_attribute,''),COALESCE(s.tax_rate::text,''),
+       COALESCE(current_credit.amount,''),current_credit.status,COALESCE(current_credit.currency,''),COALESCE(s.settlement_currency,''),COALESCE(s.subject_attribute,''),COALESCE(s.tax_rate::text,''),
        -- 合同状态三档优先级（从高到低，不要随意调换）：
        --   1) 「办理中」：存在 enabled 且未完成的 CONTRACT 节点（IN_PROGRESS / WAITING_PREDECESSOR），
        --      或 contract 表里有 PROCESSING 记录
@@ -443,17 +446,28 @@ func supplierWorkspaceListQuery(aliasTableAvailable bool) string {
             THEN '有未完成事项' ELSE '无未完成事项' END
 FROM public.supplier s
 LEFT JOIN LATERAL (
+  -- 需求 10：授信按自身币种/平台成链，不再按主体 settlement_currency 过滤。
+  -- 原来那句 c.currency = NULLIF(s.settlement_currency,'') 就是「主体统一结算币种」
+  -- 在代码里的实际体现：一旦主体币种不再维护（空串），它会让整列授信查不到。
+  --
+  -- 顺序不能反：子查询先按完整链取 max(version)（不带 status），外层再判 ACTIVE，
+  -- 否则「v2 已作废、v1 仍 ACTIVE」的链会拿 v1 复活。
   SELECT CASE WHEN count(*)=1 AND min(c.amount)>0 THEN min(c.amount)::text ELSE '' END AS amount,
          CASE WHEN count(*)=0 THEN 'NOT_RECORDED'
+              WHEN count(DISTINCT c.currency)>1 THEN 'MULTI_CURRENCY'
               WHEN count(*)>1 THEN 'AMBIGUOUS_VERSION'
               WHEN min(c.amount)<=0 THEN 'INVALID_LEGACY_AMOUNT'
-              ELSE 'AVAILABLE' END AS status
+              ELSE 'AVAILABLE' END AS status,
+         -- 单链时把币种带出去，前端不再拿主体 settlement_currency 猜符号。
+         CASE WHEN count(*)=1 THEN min(c.currency) ELSE '' END AS currency
   FROM public.credit_line c
   WHERE c.subject_type='SUPPLIER' AND c.subject_id=s.id AND c.direction='SUPPLIER_TO_US'
-    AND c.currency=NULLIF(s.settlement_currency,'')
+    AND c.status='ACTIVE'
     AND c.version=(SELECT max(latest.version) FROM public.credit_line latest
                    WHERE latest.subject_type='SUPPLIER' AND latest.subject_id=s.id
-                     AND latest.direction='SUPPLIER_TO_US' AND latest.currency=NULLIF(s.settlement_currency,''))
+                     AND latest.direction='SUPPLIER_TO_US'
+                     AND latest.currency IS NOT DISTINCT FROM c.currency
+                     AND latest.platform IS NOT DISTINCT FROM c.platform)
 ) current_credit ON TRUE
 ORDER BY s.id`
 }
@@ -484,10 +498,10 @@ func supplierWorkspacePageQueries(aliasTableAvailable bool, query SupplierWorksp
  AND ($3='' OR p.contract_status=$3)
  AND ($4='' OR p.cooperation_stage=$4)
  AND ($5='' OR p.handling_status=$5)`
-	cte := `WITH projected(id,name,aliases,region,phone,resource_count,credit_amount,credit_status,settlement_currency,subject_attribute,tax_rate,contract_status,cooperation_stage,handling_status) AS (` + projection + `) `
+	cte := `WITH projected(id,name,aliases,region,phone,resource_count,credit_amount,credit_status,credit_currency,settlement_currency,subject_attribute,tax_rate,contract_status,cooperation_stage,handling_status) AS (` + projection + `) `
 	countSQL := cte + `SELECT count(*) FROM projected p WHERE ` + where
 	offset := (query.Page - 1) * query.Size
-	pageSQL := cte + `SELECT p.id,p.name,p.aliases,p.region,p.phone,p.resource_count,p.credit_amount,p.credit_status,p.settlement_currency,p.subject_attribute,p.tax_rate,p.contract_status,p.cooperation_stage,p.handling_status
+	pageSQL := cte + `SELECT p.id,p.name,p.aliases,p.region,p.phone,p.resource_count,p.credit_amount,p.credit_status,p.credit_currency,p.settlement_currency,p.subject_attribute,p.tax_rate,p.contract_status,p.cooperation_stage,p.handling_status
 FROM projected p WHERE ` + where + fmt.Sprintf(` ORDER BY %s %s,p.id ASC LIMIT $6 OFFSET $7`, sortColumn, sortOrder)
 	countArgs := []any{query.Keyword, query.Region, query.ContractStatus, query.CooperationStage, query.HandlingStatus}
 	pageArgs := append(append([]any{}, countArgs...), query.Size, offset)

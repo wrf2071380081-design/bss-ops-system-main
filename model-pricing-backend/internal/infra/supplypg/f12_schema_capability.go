@@ -21,6 +21,9 @@ type f12ColumnRequirement struct {
 	table  string
 	column string
 	kind   string
+	// notNull 为真时要求列是 NOT NULL。历史写列都是可空列（"没填"要能落 NULL），
+	// 需求 10 的 credit_line.status 是唯一必填列（DEFAULT 'ACTIVE'）。
+	notNull bool
 }
 
 var f12WriteColumns = []f12ColumnRequirement{
@@ -36,6 +39,8 @@ var f12WriteColumns = []f12ColumnRequirement{
 	// 迁移 000085 新增：适用业务平台。插入语句会写这一列，缺列必须给出干净的 503
 	// 而不是让 INSERT 直接报 SQL 错。
 	{table: "contract", column: "applies_to_platforms", kind: "jsonb"},
+	// 迁移 000113 新增：合同结算币种（可空，空=币种未记录）。
+	{table: "contract", column: "settlement_currency", kind: "text"},
 	{table: "credit_line", column: "document_name", kind: "text"},
 	{table: "credit_line", column: "document_no", kind: "text"},
 	{table: "credit_line", column: "file_id", kind: "text"},
@@ -46,6 +51,9 @@ var f12WriteColumns = []f12ColumnRequirement{
 	{table: "credit_line", column: "created_by", kind: "bigint"},
 	// 迁移 000085 新增：授信适用业务平台（NULL=历史未登记）。
 	{table: "credit_line", column: "platform", kind: "text"},
+	// 迁移 000113 新增：授信版本状态。INSERT/UPDATE 都会写这一列，
+	// 缺列时必须在启动/写入前给出干净的 503，而不是让 SQL 直接报错。
+	{table: "credit_line", column: "status", kind: "text", notNull: true},
 }
 
 // f12VersionUniqueIndexKeys 是「换版唯一性」必须存在的唯一索引（列名按字母序拼）。
@@ -149,7 +157,7 @@ func f12VersionUniqueIndexesCompatible(indexes map[string]struct{}) bool {
 func f12WriteSchemaCompatible(columns map[string]f12ColumnType) bool {
 	for _, requirement := range f12WriteColumns {
 		column, ok := columns[requirement.table+"."+requirement.column]
-		if !ok || !column.nullable || !f12ColumnTypeCompatible(requirement.kind, column) {
+		if !ok || column.nullable == requirement.notNull || !f12ColumnTypeCompatible(requirement.kind, column) {
 			return false
 		}
 	}

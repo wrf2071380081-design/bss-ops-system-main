@@ -50,6 +50,10 @@ type F12ContractWriteCommand struct {
 	Reason               string
 	// AppliesToPlatforms 是适用业务平台（多选），v2 任务 02；空 = 未登记适用范围。
 	AppliesToPlatforms []string
+	// SettlementCurrency 是合同结算币种（需求 10 §3.2）：三字母大写或空。
+	// 空 = 币种未记录（历史合同/暂不登记），**不推断成 CNY** ——
+	// 合同币种与主体币种没有派生关系，猜一个等于替业务签字。
+	SettlementCurrency string
 }
 
 func ValidateF12ContractArchiveCommand(input F12ContractArchiveCommand) (F12ContractArchiveCommand, error) {
@@ -60,6 +64,22 @@ func ValidateF12ContractArchiveCommand(input F12ContractArchiveCommand) (F12Cont
 	}
 	if input.SourceFlowRevision != 0 {
 		return F12ContractArchiveCommand{}, invalid("source_flow_revision", "must be assigned by the trusted flow provider")
+	}
+	return input, nil
+}
+
+// ValidateF12CreditArchiveCommand 校验授信作废的来源上下文（与合同归档同口径）。
+//
+// 币种/平台/金额不在入参里：作废的对象是「某一行的 id」，其链键由库里那一行决定，
+// 让调用方再传一遍币种等于给了两个真相来源。
+func ValidateF12CreditArchiveCommand(input F12CreditArchiveCommand) (F12CreditArchiveCommand, error) {
+	input.SourceFlowID = strings.TrimSpace(input.SourceFlowID)
+	input.SourceModuleKey = strings.TrimSpace(input.SourceModuleKey)
+	if !validF12ExpectedFlowContext(input.SourceFlowID, input.SourceModuleKey, input.ExpectedFlowRevision) {
+		return F12CreditArchiveCommand{}, invalid("expected_flow_revision", "flow, module, and expected revision must form a valid source context")
+	}
+	if input.SourceFlowRevision != 0 {
+		return F12CreditArchiveCommand{}, invalid("source_flow_revision", "must be assigned by the trusted flow provider")
 	}
 	return input, nil
 }
@@ -116,6 +136,11 @@ func ValidateF12ContractWriteCommand(input F12ContractWriteCommand) (F12Contract
 		return F12ContractWriteCommand{}, err
 	}
 	input.AppliesToPlatforms = platforms
+	// 合同结算币种：允许为空（未记录），填了必须是三字母大写。
+	input.SettlementCurrency = strings.ToUpper(strings.TrimSpace(input.SettlementCurrency))
+	if input.SettlementCurrency != "" && !currencyCode.MatchString(input.SettlementCurrency) {
+		return F12ContractWriteCommand{}, invalid("settlement_currency", "expected a three-letter uppercase currency or empty")
+	}
 	return input, nil
 }
 

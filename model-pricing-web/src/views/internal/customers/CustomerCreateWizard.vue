@@ -19,6 +19,7 @@
 import { onMounted, reactive, ref, watch } from "vue";
 import { useRouter } from "vue-router";
 import { ElMessage } from "element-plus";
+import Decimal from "decimal.js";
 import { customerDetailApi, type CustomerProfileDTO } from "../../../api/customerDetail";
 import { ApiError } from "../../../domain/common";
 import { workbenchApi, type WorkbenchPersonDTO } from "../../../modules/workbench/api/workbench";
@@ -52,26 +53,38 @@ const created = ref<CustomerProfileDTO>();
 const form = reactive({
   legalName: "",
   ownerSalesOperatorId: "",
-  /** 商务主体属性：新建必选、不预选。 */
-  subjectAttribute: "" as "" | "DOMESTIC" | "OVERSEAS",
-  region: "CN",
-  settlementCurrency: "CNY",
+  /** 注册地区：新建必选、不预选。主体分类（国内/海外主体）与结算币种都由它派生（需求 10）。 */
+  region: "" as "" | "CN" | "OVERSEAS",
+  /** 税率按**百分数**录入（预填 6 表示 6%），提交时换算成比率 0.0600。 */
   taxRate: "",
   billingCycle: "",
   paymentType: "PREPAID",
   uscc: "",
 });
 
-const TAX_RATE = /^(?:0(?:\.\d{1,4})?|1(?:\.0{1,4})?)$/;
+/** 百分数口径：0~100，最多两位小数（与库 numeric(6,4) 的比率精度对齐）。 */
+const TAX_RATE_PERCENT = /^(?:100(?:\.0{1,2})?|\d{1,2}(?:\.\d{1,2})?)$/;
+/**
+ * 用户是否手动改过税率（原型 taxEdited 的同一思路）。
+ *
+ * 预填只在「用户没碰过」时跟随注册地区：国内预填 6、海外留空。
+ * 一旦用户改过（包括清空），就再也不覆盖——否则切地区会把用户填的值冲掉。
+ */
+const taxEdited = ref(false);
+function prefillTaxRate(region: string) {
+  if (taxEdited.value) return;
+  form.taxRate = region === "CN" ? "6" : "";
+}
 
 function reset() {
   step.value = 1;
   submitting.value = false;
   error.value = "";
   created.value = undefined;
+  taxEdited.value = false;
   Object.assign(form, {
     // 主体属性必选且**不预选**（不能默认国内）；区域/币种由它派生。
-    legalName: "", ownerSalesOperatorId: "", subjectAttribute: "", region: "CN", settlementCurrency: "CNY",
+    legalName: "", ownerSalesOperatorId: "", region: "",
     taxRate: "", billingCycle: "", paymentType: "PREPAID", uscc: "",
   });
 }
@@ -105,8 +118,8 @@ function validateStep1() {
   if (!name) return "请填写客户名称。";
   if ([...name].length > 128) return "客户名称不能超过 128 个字符。";
   if (!positiveId(form.ownerSalesOperatorId)) return "请选择销售归属。";
-  if (form.subjectAttribute !== "DOMESTIC" && form.subjectAttribute !== "OVERSEAS") return "请选择商务主体属性（国内/海外）。";
-  if (form.taxRate.trim() && !TAX_RATE.test(form.taxRate.trim())) return "税率必须是 0 到 1 之间、最多 4 位小数的数字（如 0.06）。";
+  if (form.region !== "CN" && form.region !== "OVERSEAS") return "请选择注册地区（国内/海外）。";
+  if (form.taxRate.trim() && !TAX_RATE_PERCENT.test(form.taxRate.trim())) return "税率必须是 0 到 100 之间的百分数、最多两位小数（如 6 或 6.25）。";
   if (form.billingCycle.trim()) {
     const cycle = Number(form.billingCycle.trim());
     if (!Number.isSafeInteger(cycle) || cycle < 1 || cycle > 365) return "账期天数必须在 1 到 365 之间（不填则默认 30）。";
@@ -128,11 +141,12 @@ async function submitStep1() {
       legal_name: form.legalName.trim(),
       subject_type: "COMPANY", // v1 只支持企业主体（个人主体后端直接 400）
       uscc: form.uscc.trim() || undefined,
-      subject_attribute: form.subjectAttribute as "DOMESTIC" | "OVERSEAS",
-      region: form.subjectAttribute === "OVERSEAS" ? "OVERSEAS" : "CN",
-      settlement_currency: form.subjectAttribute === "OVERSEAS" ? "USD" : "CNY",
-      // 留空 = 不传，由后端按属性给缺省税率（国内 6% / 海外 0%）。
-      tax_rate: form.taxRate.trim() || undefined,
+      // 需求 10：注册地区是唯一权威，主体分类与结算币种由后端派生；
+      // 不再上送 subject_attribute / settlement_currency（传了也不采信）。
+      region: form.region as "CN" | "OVERSEAS",
+      // 留空 = 不传 = 后端落 NULL（未登记）；填了就把百分数换算成比率（6 → 0.0600）。
+      // 预填值也走这里：用户没改过时预填的 6 会真的写进库（原件口径：可见、可改、可清空）。
+      tax_rate: form.taxRate.trim() ? new Decimal(form.taxRate.trim()).div(100).toFixed(4) : undefined,
       owner_sales_operator_id: Number(form.ownerSalesOperatorId),
       payment_type: form.paymentType,
       billing_cycle: form.billingCycle.trim() ? Number(form.billingCycle.trim()) : undefined,
@@ -217,18 +231,16 @@ onMounted(() => { void loadPeople(); });
               <el-option v-for="person in people" :key="person.id" :label="person.name" :value="String(person.id)" />
             </el-select>
           </el-form-item>
-          <el-form-item label="商务主体属性 *">
-            <el-radio-group v-model="form.subjectAttribute">
-              <el-radio value="DOMESTIC">国内主体</el-radio>
-              <el-radio value="OVERSEAS">海外主体</el-radio>
+          <el-form-item label="注册地区 *">
+            <el-radio-group v-model="form.region" @change="prefillTaxRate">
+              <el-radio value="CN">国内</el-radio>
+              <el-radio value="OVERSEAS">海外</el-radio>
             </el-radio-group>
+            <div class="hint">主体分类（国内/海外主体）与结算币种都由注册地区派生，不再手填。</div>
           </el-form-item>
-          <el-form-item label="结算币种">
-            <el-input :model-value="form.subjectAttribute === 'OVERSEAS' ? '美元 USD' : '人民币 CNY'" disabled />
-            <div class="hint">由主体属性派生，不可单独选择。</div>
-          </el-form-item>
-          <el-form-item label="税率">
-            <el-input v-model="form.taxRate" placeholder="留空按属性取默认（国内 6% / 海外 0%）；填 0.06 表示 6%" />
+          <el-form-item label="税率（%）">
+            <el-input v-model="form.taxRate" inputmode="decimal" placeholder="留空=未登记；国内默认预填 6（0 与留空是两回事）" @input="taxEdited = true" />
+            <div class="hint">国内默认预填 6%（可见、可改、可清空）；清空保存为「未登记」，填 0 才是明确零税率。</div>
           </el-form-item>
           <el-form-item label="账期天数">
             <el-input v-model="form.billingCycle" inputmode="numeric" placeholder="不填默认 30（1~365）" />

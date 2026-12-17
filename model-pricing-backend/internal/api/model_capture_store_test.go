@@ -77,11 +77,11 @@ func TestModelCaptureBatchStore(t *testing.T) {
 	if err = db.QueryRowContext(ctx, "SELECT current_database()").Scan(&actual); err != nil || actual != name {
 		t.Fatalf("wrong fixture %q: %v", actual, err)
 	}
-	migration, err := os.ReadFile("../../migrations/000113_model_capture.up.sql")
+	migration, err := os.ReadFile("../../migrations/000114_model_capture.up.sql")
 	if err != nil {
 		t.Fatal(err)
 	}
-	trialMigration, err := os.ReadFile("../../migrations/000115_model_capture_vendor_trial.up.sql")
+	trialMigration, err := os.ReadFile("../../migrations/000116_model_capture_vendor_trial.up.sql")
 	if err != nil {
 		t.Fatal(err)
 	}
