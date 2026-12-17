@@ -15,10 +15,16 @@ async function qualificationFileBase64(file: File): Promise<string> {
 }
 
 export const supplierEntitiesApi = {
-  async list(params: { page: number; size: number; keyword?: string; region?: string; pendingClaim?: boolean }, signal?: AbortSignal) {
+  async list(params: { page: number; size: number; keyword?: string; region?: string; pendingClaim?: boolean; sortBy?: "region" | "subject_attribute" | "name" | "id"; sortOrder?: "asc" | "desc" }, signal?: AbortSignal) {
     // 待认领筛选走服务端（pending_claim=1），不在前端过滤整页。
-    const { pendingClaim, ...rest } = params;
-    const query = pendingClaim ? { ...rest, pending_claim: 1 } : rest;
+    // 需求 11：组合列两个排序键也走服务端——本列表是分页的，前端排序只排得到当前页。
+    const { pendingClaim, sortBy, sortOrder, ...rest } = params;
+    const query = {
+      ...rest,
+      ...(pendingClaim ? { pending_claim: 1 } : {}),
+      ...(sortBy ? { sort_by: sortBy } : {}),
+      ...(sortOrder ? { sort_order: sortOrder } : {}),
+    };
     return normalizeSupplierEntityPage(await apiRequest<unknown>({ url: base, params: query, signal }), params.page, params.size);
   },
   /**

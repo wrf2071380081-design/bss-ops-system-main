@@ -56,7 +56,8 @@ export interface SupplierWorkspaceQuery {
   contract_status?: "办理中" | "已归档" | "未登记";
   cooperation_stage?: string;
   handling_status?: string;
-  sort_by?: "id" | "name" | "region" | "resource_count" | "contract_status" | "cooperation_stage" | "handling_status";
+  /** 需求 11：组合列两个排序键分别排（region=注册地，subject_classification=主体分类）。 */
+  sort_by?: "id" | "name" | "region" | "resource_count" | "subject_classification" | "contract_status" | "cooperation_stage" | "handling_status";
   sort_order?: "asc" | "desc";
 }
 

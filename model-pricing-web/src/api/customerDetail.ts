@@ -277,8 +277,11 @@ export interface CreateCustomerPayload {
   subject_attribute?: "DOMESTIC" | "OVERSEAS";
   /** 首次业务区域：客户第一次接触/落地区域。一次性事实，与注册地区语义不同。 */
   first_region?: "CN" | "OVERSEAS";
-  /** 注册地区（CN / OVERSEAS）：主体分类与结算币种的唯一权威来源。 */
-  region: "CN" | "OVERSEAS" | string;
+  /**
+   * 注册地区（CN / OVERSEAS）：主体分类与结算币种的唯一权威来源。
+   * 需求 11 起可空——商机允许「未记录」，后端写 NULL，不推断成国内。
+   */
+  region?: "CN" | "OVERSEAS" | string;
   /**
    * @deprecated 需求 10 起结算币种由 region 派生，后端不再采信。
    * 保留字段只为兼容尚未改造的调用方；新代码不要传。

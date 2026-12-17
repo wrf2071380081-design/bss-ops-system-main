@@ -19,7 +19,6 @@
 import { onMounted, reactive, ref, watch } from "vue";
 import { useRouter } from "vue-router";
 import { ElMessage } from "element-plus";
-import Decimal from "decimal.js";
 import { customerDetailApi, type CustomerProfileDTO } from "../../../api/customerDetail";
 import { ApiError } from "../../../domain/common";
 import { workbenchApi, type WorkbenchPersonDTO } from "../../../modules/workbench/api/workbench";
@@ -50,42 +49,32 @@ const error = ref("");
 /** Step1 建成的客户；有值就代表"再也不能回到 Step1 重建"。 */
 const created = ref<CustomerProfileDTO>();
 
+/**
+ * 商机建档表单（需求 11 §6.3）：**6 个字段**。
+ *
+ * 客户名称*、注册地区、企业注册编号、联系人、销售负责人*、备注。
+ * 不再有：首次业务区域、商务主体属性、结算币种、税率、账期、结算方式——
+ * 建出来的是「商机」（established=false），这些商务条件开通后再谈。
+ * 注册地区可空：不选就是「未记录」，不推断成国内。
+ */
 const form = reactive({
   legalName: "",
   ownerSalesOperatorId: "",
-  /** 注册地区：新建必选、不预选。主体分类（国内/海外主体）与结算币种都由它派生（需求 10）。 */
   region: "" as "" | "CN" | "OVERSEAS",
-  /** 税率按**百分数**录入（预填 6 表示 6%），提交时换算成比率 0.0600。 */
-  taxRate: "",
-  billingCycle: "",
-  paymentType: "PREPAID",
   uscc: "",
+  contactName: "",
+  remark: "",
 });
-
-/** 百分数口径：0~100，最多两位小数（与库 numeric(6,4) 的比率精度对齐）。 */
-const TAX_RATE_PERCENT = /^(?:100(?:\.0{1,2})?|\d{1,2}(?:\.\d{1,2})?)$/;
-/**
- * 用户是否手动改过税率（原型 taxEdited 的同一思路）。
- *
- * 预填只在「用户没碰过」时跟随注册地区：国内预填 6、海外留空。
- * 一旦用户改过（包括清空），就再也不覆盖——否则切地区会把用户填的值冲掉。
- */
-const taxEdited = ref(false);
-function prefillTaxRate(region: string) {
-  if (taxEdited.value) return;
-  form.taxRate = region === "CN" ? "6" : "";
-}
 
 function reset() {
   step.value = 1;
   submitting.value = false;
   error.value = "";
   created.value = undefined;
-  taxEdited.value = false;
   Object.assign(form, {
     // 主体属性必选且**不预选**（不能默认国内）；区域/币种由它派生。
     legalName: "", ownerSalesOperatorId: "", region: "",
-    taxRate: "", billingCycle: "", paymentType: "PREPAID", uscc: "",
+    uscc: "", contactName: "", remark: "",
   });
 }
 
@@ -118,12 +107,8 @@ function validateStep1() {
   if (!name) return "请填写客户名称。";
   if ([...name].length > 128) return "客户名称不能超过 128 个字符。";
   if (!positiveId(form.ownerSalesOperatorId)) return "请选择销售归属。";
-  if (form.region !== "CN" && form.region !== "OVERSEAS") return "请选择注册地区（国内/海外）。";
-  if (form.taxRate.trim() && !TAX_RATE_PERCENT.test(form.taxRate.trim())) return "税率必须是 0 到 100 之间的百分数、最多两位小数（如 6 或 6.25）。";
-  if (form.billingCycle.trim()) {
-    const cycle = Number(form.billingCycle.trim());
-    if (!Number.isSafeInteger(cycle) || cycle < 1 || cycle > 365) return "账期天数必须在 1 到 365 之间（不填则默认 30）。";
-  }
+  // 注册地区选填（不选 = 未记录）；填了必须是枚举值。
+  if (form.region !== "" && form.region !== "CN" && form.region !== "OVERSEAS") return "注册地区只能是国内或海外。";
   return "";
 }
 
@@ -141,16 +126,13 @@ async function submitStep1() {
       legal_name: form.legalName.trim(),
       subject_type: "COMPANY", // v1 只支持企业主体（个人主体后端直接 400）
       uscc: form.uscc.trim() || undefined,
-      // 需求 10：注册地区是唯一权威，主体分类与结算币种由后端派生；
-      // 不再上送 subject_attribute / settlement_currency（传了也不采信）。
-      region: form.region as "CN" | "OVERSEAS",
-      // 留空 = 不传 = 后端落 NULL（未登记）；填了就把百分数换算成比率（6 → 0.0600）。
-      // 预填值也走这里：用户没改过时预填的 6 会真的写进库（原件口径：可见、可改、可清空）。
-      tax_rate: form.taxRate.trim() ? new Decimal(form.taxRate.trim()).div(100).toFixed(4) : undefined,
+      // 需求 10：注册地区是唯一权威（分类与币种由后端派生）；需求 11：可空 = 未记录。
+      region: form.region || undefined,
       owner_sales_operator_id: Number(form.ownerSalesOperatorId),
-      payment_type: form.paymentType,
-      billing_cycle: form.billingCycle.trim() ? Number(form.billingCycle.trim()) : undefined,
-      reason: "新建客户",
+      // 需求 11：新增了这两个字段（6 字段里的联系人 / 备注），税率不再在这里填。
+      contact_name: form.contactName.trim() || undefined,
+      remark: form.remark.trim() || undefined,
+      reason: "新增商机",
     });
     created.value = profile;
     step.value = 2;
@@ -231,33 +213,26 @@ onMounted(() => { void loadPeople(); });
               <el-option v-for="person in people" :key="person.id" :label="person.name" :value="String(person.id)" />
             </el-select>
           </el-form-item>
-          <el-form-item label="注册地区 *">
-            <el-radio-group v-model="form.region" @change="prefillTaxRate">
-              <el-radio value="CN">国内</el-radio>
+          <el-form-item label="注册地区">
+            <el-radio-group v-model="form.region">
+              <el-radio value="CN">中国</el-radio>
               <el-radio value="OVERSEAS">海外</el-radio>
+              <el-radio value="">未记录</el-radio>
             </el-radio-group>
-            <div class="hint">主体分类（国内/海外主体）与结算币种都由注册地区派生，不再手填。</div>
+            <div class="hint">选填。不选就是「未记录」，不推断成国内；主体分类与结算币种由它派生。</div>
           </el-form-item>
-          <el-form-item label="税率（%）">
-            <el-input v-model="form.taxRate" inputmode="decimal" placeholder="留空=未登记；国内默认预填 6（0 与留空是两回事）" @input="taxEdited = true" />
-            <div class="hint">国内默认预填 6%（可见、可改、可清空）；清空保存为「未登记」，填 0 才是明确零税率。</div>
+          <el-form-item label="企业注册编号">
+            <el-input v-model="form.uscc" maxlength="18" placeholder="统一社会信用代码，选填" />
           </el-form-item>
-          <el-form-item label="账期天数">
-            <el-input v-model="form.billingCycle" inputmode="numeric" placeholder="不填默认 30（1~365）" />
+          <el-form-item label="联系人">
+            <el-input v-model="form.contactName" maxlength="64" placeholder="选填" />
           </el-form-item>
-          <el-form-item label="结算方式">
-            <el-select v-model="form.paymentType" class="full">
-              <el-option label="预付 PREPAID" value="PREPAID" />
-              <el-option label="月结 MONTHLY" value="MONTHLY" />
-              <el-option label="按量付费 PAYG" value="PAYG" />
-            </el-select>
-          </el-form-item>
-          <el-form-item label="统一社会信用代码">
-            <el-input v-model="form.uscc" maxlength="18" placeholder="18 位字母数字，可留空" />
+          <el-form-item label="备注">
+            <el-input v-model="form.remark" maxlength="500" placeholder="选填" />
           </el-form-item>
         </div>
       </el-form>
-      <div class="hint">客户主体类型当前仅支持企业（个人主体待后续开放）。重名会直接提示，不会建出重复客户。</div>
+      <div class="hint">建出来的是「商机」：正式开通后才转「合作」。客户主体类型当前仅支持企业（个人主体待后续开放）。重名会直接提示，不会建出重复客户。</div>
     </template>
 
     <!-- ================= Step 2 ================= -->

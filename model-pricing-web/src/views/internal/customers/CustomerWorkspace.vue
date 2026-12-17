@@ -30,7 +30,7 @@ const canQuote = computed(() => permissions.canAction(PERMISSIONS.CUSTOMER_QUOTE
 // 主体责任人（客户归属销售）/ 领导 / 运营 修改与导出（2026-12-11 产品口径）。
 // 当前办理人（运营/商务派单）后端放行；前端拿不到派单信息，这里按角色覆盖最常见的运营场景。
 const quoteOwnerID = computed(() => {
-  if (!form.customerId || form.isNewCustomer) return 0;
+  if (!form.customerId) return 0;
   const row = rows.value.find(item => String(item.id) === String(form.customerId));
   return Number(row?.owner_sales_operator_id || 0);
 });
@@ -41,7 +41,7 @@ const canWriteAnyQuote = computed(() => {
 const canEditQuote = computed(() => {
   if (!canQuote.value) return false;
   // 新建客户：建完归属就是本人，放行。
-  if (form.isNewCustomer || !form.customerId) return true;
+  if (!form.customerId) return true;
   if (canWriteAnyQuote.value) return true;
   return Boolean(quoteOwnerID.value) && Number(session.user?.staffId) === quoteOwnerID.value;
 });
@@ -55,7 +55,24 @@ const quoteView = ref<"edit" | "records" | "logs">("edit");
 function unique(values: string[]) {
   return Array.from(new Set(values.filter(Boolean)));
 }
-const regionText = (region: string) => region === "OVERSEAS" ? "海外" : "国内";
+// 需求 11：注册地区可为空（商机可以没有地区）→ 显示「未记录」，绝不落到「国内」。
+const regionText = (region: string) => region === "OVERSEAS" ? "海外" : region === "CN" ? "国内" : "未记录";
+// 主体分类由 region 派生，缺失时显示「未知」（与「未记录」是两种不同表述，别都写成「—」）。
+const subjectAttributeText = (value?: string) => value === "DOMESTIC" ? "国内主体" : value === "OVERSEAS" ? "海外主体" : "未知";
+
+/**
+ * 组合列「注册地 / 主体分类」的两个排序键（需求 11 §6.1）。
+ *
+ * 为什么不用 el-table 的 sortable：它是**列级**绑定，一列只能挂一个排序键；
+ * 而这一格要"点注册地按地区排、点分类按分类排"。所以自己维护 key+order，
+ * 表头两个 span 分别点击，表格数据走 sortedRows。客户列表是一次取满 200 条
+ * 在前端过滤的，所以排序在全集上生效（不是只排当前页）。
+ */
+const comboSort = reactive({ key: "" as "" | "region" | "subject", order: "asc" as "asc" | "desc" });
+function toggleComboSort(key: "region" | "subject") {
+  if (comboSort.key === key) comboSort.order = comboSort.order === "asc" ? "desc" : "asc";
+  else { comboSort.key = key; comboSort.order = "asc"; }
+}
 const currencyText = (currency: string) => currency === "USD" ? "美元 USD" : "人民币 CNY";
 const currencySymbol = (currency: string) => currency === "USD" ? "$" : "¥";
 /**
@@ -150,6 +167,13 @@ const filteredRows = computed(() => rows.value.filter(row => {
   return true;
 }));
 
+const sortedRows = computed(() => {
+  if (!comboSort.key) return filteredRows.value;
+  const read = (row: CustomerWorkspaceRow) => comboSort.key === "region" ? regionText(row.region) : subjectAttributeText(row.subject_attribute);
+  const factor = comboSort.order === "asc" ? 1 : -1;
+  return [...filteredRows.value].sort((left, right) => read(left).localeCompare(read(right), "zh-Hans-CN") * factor);
+});
+
 async function loadCustomers() {
   loading.value = true;
   loadError.value = "";
@@ -179,8 +203,6 @@ const approvalRows = ref<CustomerApprovalRow[]>([]);
 const form = reactive({
   customerId: "",
   customerName: "",
-  /** 原型里客户不是从客户管理新建的，而是在报价单「关联客户」选「+ 新建客户」时顺手建出来。 */
-  isNewCustomer: false,
   /** 我方签约主体：原型是可填的空输入框（不锁死成系统默认主体）。 */
   ourCompany: "",
   // 原型：区域不选就点「添加模型」会拦。默认留空，逼一次显式选择。
@@ -234,9 +256,9 @@ const candidateTotal = ref(0);
 const customerOptions = computed(() => rows.value.map(row => ({
   id: String(row.id), name: row.name, region: row.region, owner: row.owner_name,
 })));
-/** 下拉首项「+ 新建客户」：报价单是客户进入系统的唯一入口。 */
-const NEW_CUSTOMER_ID = "__new__";
-const filteredCustomers = computed(() => [{ id: NEW_CUSTOMER_ID, name: "+ 新建客户", region: "CN", owner: "" }, ...customerOptions.value]);
+// 需求 11：报价单「关联客户」不再提供「+ 新建客户」。
+// 建档入口统一收到客户管理页的「新增商机」（原型 :21888 也只有那一个入口）；
+// 在这里顺手建客户会绕过 established=false 的商机语义，也绕过销售归属的默认值。
 
 /** 结算币种跟业务区域走：国内=人民币、海外=美元（需求 10 起不再读主体的历史 settlement_currency）。 */
 const currencyOfRegion = (region: string) => region === "OVERSEAS" ? "USD" : "CNY";
@@ -258,12 +280,6 @@ function onRegionChange(region: string) {
 }
 
 function onCustomerChange(customerId: string) {
-  if (customerId === NEW_CUSTOMER_ID) {
-    form.isNewCustomer = true;
-    form.customerName = "";
-    return;
-  }
-  form.isNewCustomer = false;
   const option = customerOptions.value.find(item => item.id === customerId);
   if (!option) { form.customerName = ""; return; }
   form.customerName = option.name;
@@ -280,7 +296,6 @@ function startNewQuote(row?: CustomerWorkspaceRow) {
   editingQuote.value = null;
   form.customerId = row ? String(row.id) : "";
   form.customerName = "";
-  form.isNewCustomer = false;
   form.region = row?.region || "";
   form.currency = currencyOfRegion(form.region);
   form.remark = "";
@@ -648,9 +663,7 @@ function confirmPicker() {
 
 function validateBeforeSubmit() {
   if (!form.region) return "请先选择客户业务区域";
-  if (form.isNewCustomer) {
-    if (!form.customerName.trim()) return "请填写客户名称。";
-  } else if (!positiveId(form.customerId)) return "请先选择关联客户。";
+  if (!positiveId(form.customerId)) return "请先选择关联客户。";
   if (!form.ourCompany.trim()) return "请填写我方公司。";
   if (!lines.value.length) return "请至少添加一个模型。";
   const bad = lines.value.find(line => !positiveId(line.resourceId) || !isDecimalAmount(line.quoteCoefficient) || Number(line.quoteCoefficient) <= 0);
@@ -667,11 +680,13 @@ function validateBeforeSubmit() {
 
 const submitting = ref(false);
 /**
- * 新增客户（v0.2.3 原型「新增潜在客户」；规则 38/48 要求它与「新增供应商」同式同排，
- * 置于客户列表页签行的右侧）。
+ * 新增商机（需求 11；0.3.3 原型 :21888 的「新增商机」按钮）。
  *
- * 2026-12-01：之前按走查手册 3.9a 的旧口径没做这个入口，客户管理页只能靠
- * 「客户报价单 → 关联客户 → + 新建客户」顺带建档，与产品规则冲突。
+ * 语义变化：建出来的**不是客户，是商机**——established=false，
+ * 首次正式开通后才转合作（后端在开通时置真）。所以：
+ *   · 弹窗只留 6 个字段（名称*、注册地区、企业注册编号、联系人、销售负责人*、备注）；
+ *   · 不预设业务区域 / 商务属性 / 结算币种（区域没选就是「未记录」，不推断）；
+ *   · 报价单「关联客户」不再有「+ 新建客户」，建档入口只有这一处。
  * 权限与建档命令沿用原口径：同一个 POST /api/internal/customers。
  */
 const customerDialog = ref(false);
@@ -679,29 +694,15 @@ const creatingCustomer = ref(false);
 const customerFormError = ref("");
 const customerForm = reactive({
   legalName: "",
-  /** 首次业务区域：客户第一次接触/落地区域，一次性事实，与主体属性语义不同。 */
-  firstRegion: "" as "" | "CN" | "OVERSEAS",
-  /** 注册地区：主体分类与结算币种由它派生（需求 10），不再单独选主体属性。 */
+  /** 注册地区：可空（未记录）。主体分类与结算币种由它派生（需求 10），不单独选。 */
   region: "" as "" | "CN" | "OVERSEAS",
+  /** 企业注册编号（统一社会信用代码），选填。 */
+  uscc: "",
   /** 销售负责人：默认当前登录人，可改派（原型：默认填自己，允许选其他人）。 */
   salesOperatorId: "",
   contactName: "",
   remark: "",
-  /** 税率按百分数录入（预填 6 = 6%），提交时换算成比率（0.0600）。 */
-  taxRate: "",
 });
-
-/**
- * 用户是否手动改过税率（照抄原型的 taxEdited）。
- * 预填只在"没碰过"时跟随注册地区：国内 6、海外空；改过之后绝不覆盖。
- */
-const customerTaxEdited = ref(false);
-function prefillCustomerTax(region: string) {
-  if (customerTaxEdited.value) return;
-  customerForm.taxRate = region === "CN" ? "6" : "";
-}
-/** 百分数口径：0~100，最多两位小数。 */
-const CUSTOMER_TAX_PERCENT = /^(?:100(?:\.0{1,2})?|\d{1,2}(?:\.\d{1,2})?)$/;
 
 const salesPeople = ref<WorkbenchPersonDTO[]>([]);
 async function loadSalesPeople() {
@@ -714,10 +715,9 @@ function openCreateCustomerDialog() {
   customerForm.salesOperatorId = session.user?.staffId ? String(session.user.staffId) : "";
   customerForm.legalName = "";
   customerForm.region = "";
+  customerForm.uscc = "";
   customerForm.contactName = "";
   customerForm.remark = "";
-  customerForm.taxRate = "";
-  customerTaxEdited.value = false;
   customerFormError.value = "";
   customerDialog.value = true;
 }
@@ -727,13 +727,6 @@ async function submitCreateCustomer() {
   customerFormError.value = "";
   const legalName = customerForm.legalName.trim();
   if (!legalName) { customerFormError.value = "请填写客户名称。"; return; }
-  if (customerForm.region !== "CN" && customerForm.region !== "OVERSEAS") {
-    customerFormError.value = "请选择注册地区（国内 / 海外）。"; return;
-  }
-  const taxInput = customerForm.taxRate.trim();
-  if (taxInput && !CUSTOMER_TAX_PERCENT.test(taxInput)) {
-    customerFormError.value = "税率必须是 0 到 100 之间的百分数、最多两位小数（如 6 或 6.25）。"; return;
-  }
   const operatorId = Number(customerForm.salesOperatorId || session.user?.staffId || 0);
   if (!operatorId) {
     customerFormError.value = "请选择销售负责人。";
@@ -744,18 +737,17 @@ async function submitCreateCustomer() {
     const profile = await customerDetailApi.createCustomer({
       legal_name: legalName,
       subject_type: "COMPANY",
-      // 需求 10：只送注册地区，主体分类与结算币种由后端派生。
-      first_region: customerForm.firstRegion as "CN" | "OVERSEAS",
-      region: customerForm.region,
+      // 需求 11：只送这 5 个（名称已在上面），不送地区时后端按「未记录」落库。
+      // 不再有 first_region / subject_attribute / settlement_currency / tax_rate。
+      uscc: customerForm.uscc.trim() || undefined,
+      region: customerForm.region || undefined,
       owner_sales_operator_id: Number(operatorId),
       contact_name: customerForm.contactName.trim() || undefined,
       remark: customerForm.remark.trim() || undefined,
-      // 预填的 6 也走这里：没改过就按 6% 落库（可见、可改、可清空）；清空 = 未登记（NULL）。
-      tax_rate: taxInput ? new Decimal(taxInput).div(100).toFixed(4) : undefined,
-      reason: "新增潜在客户",
+      reason: "新增商机",
     });
     customerDialog.value = false;
-    ElMessage.success("客户已创建");
+    ElMessage.success("商机已创建，正式开通后转「合作」");
     await router.push(`/internal/customers/${profile.id}`);
   } catch (value) {
     const candidates = subjectConflictsFrom(value);
@@ -769,45 +761,10 @@ async function submitCreateCustomer() {
     creatingCustomer.value = false;
   }
 }
-/**
- * 新客户先落档案再出报价：客户档案要销售归属（owner_sales_operator_id），取当前登录人。
- * 查重命中时后端回 400 + data.candidates，本函数打开候选出口并返回 null（不当失败处理）。
- */
-async function ensureCustomer(): Promise<string | null> {
-  if (!form.isNewCustomer) return form.customerId;
-  const operatorId = session.user?.staffId;
-  if (!operatorId) throw new Error("当前登录身份缺少销售归属，无法新建客户；请改用正式内部账号，或先在客户管理选择已有客户。");
-  const profile = await createCustomerOrOfferDuplicates(operatorId);
-  if (!profile) return null;
-  const customerId = String(profile.id);
-  form.customerId = customerId;
-  form.isNewCustomer = false;
-  void loadCustomers();
-  return customerId;
-}
 
 // 主体查重命中（供应商/客户共用同一契约）：只换出口，判据完全由后端给，
 // 前端不自己比名称/编号。候选结构不符时退回原来的抛错路径。
 const duplicateOpen = ref(false), duplicateCandidates = ref<SubjectConflict[]>([]), duplicateMessage = ref("");
-async function createCustomerOrOfferDuplicates(operatorId: number) {
-  try {
-    return await customerDetailApi.createCustomer({
-      legal_name: form.customerName.trim(),
-      subject_type: "COMPANY",
-      // 需求 10：业务区域即注册地区，主体分类与结算币种由后端派生，不再上送属性/币种。
-      region: form.region,
-      owner_sales_operator_id: operatorId,
-      reason: "客户报价单新建客户",
-    });
-  } catch (error) {
-    const candidates = subjectConflictsFrom(error);
-    if (!candidates.length) throw error;
-    duplicateCandidates.value = candidates;
-    duplicateMessage.value = message(error);
-    duplicateOpen.value = true;
-    return null;
-  }
-}
 function openDuplicateArchive(candidate: SubjectConflict) {
   duplicateOpen.value = false;
   void router.push(`/internal/customers/${candidate.id}`);
@@ -846,8 +803,7 @@ async function saveDraft(exportAfter: boolean, exportFormat: "xlsx" | "detail" =
   if (submitting.value) return;
   submitting.value = true;
   try {
-    const customerId = await ensureCustomer();
-    if (!customerId) return; // 查重命中：已打开候选出口，不当作失败弹 toast
+    const customerId = form.customerId;
     const validTo = new Date(Date.now() + 30 * 24 * 3600 * 1000).toISOString();
     // 一条报价行（模型 + 来源）展开成该来源的全部价项：单价 = 官方价 × 报价系数。
     // 系数一并提交——它是主数据，导出按系数出，不能事后从单价倒推。
@@ -1067,9 +1023,9 @@ onMounted(async () => {
       <div class="tabbar-left">
         <button class="tab" :class="{ active: activeTab === 'list' }" @click="activeTab = 'list'">客户列表</button>
         <button class="tab" :class="{ active: activeTab === 'quote' }" @click="activeTab = 'quote'">客户报价单</button>
-      <!-- 2026-12-01：按规则 38/48 补回「新增客户」，与「新增供应商」同式同排。 -->
+      <!-- 需求 11：入口语义从「新增客户」改为「新增商机」（建出来 established=false）。 -->
       <div class="tabbar-actions">
-        <el-button type="primary" :loading="creatingCustomer" @click="openCreateCustomerDialog">新增客户</el-button>
+        <el-button type="primary" :loading="creatingCustomer" @click="openCreateCustomerDialog">新增商机</el-button>
       </div>
       </div>
       <!-- 2026-11-19：列表页顶部的「新建报价」已下线。报价统一从「客户报价单」页签发起，
@@ -1102,7 +1058,7 @@ onMounted(async () => {
         <el-button text @click="loadCustomers">重新加载</el-button>
       </el-alert>
 
-      <el-table v-loading="loading" :data="filteredRows" row-key="id" class="grid">
+      <el-table v-loading="loading" :data="sortedRows" row-key="id" class="grid">
         <el-table-column label="客户名称" min-width="190">
           <template #default="{ row }">
             <div class="cell-main">{{ row.name }}</div>
@@ -1111,14 +1067,20 @@ onMounted(async () => {
         <el-table-column label="销售" width="110">
           <template #default="{ row }">{{ row.owner_name || "未分配" }}</template>
         </el-table-column>
-        <el-table-column label="主体属性" width="110">
-          <template #default="{ row }">
-            <el-tag v-if="row.subject_attribute" size="small" :type="row.subject_attribute === 'OVERSEAS' ? 'warning' : 'success'">{{ row.subject_attribute === 'OVERSEAS' ? '海外主体' : '国内主体' }}</el-tag>
-            <el-tag v-else size="small" type="info" effect="plain">待核对</el-tag>
+        <!-- 需求 11：注册地 + 主体分类合成一列（一格两行），两个表头分别排序。 -->
+        <el-table-column width="150">
+          <template #header>
+            <span class="combo-head">
+              <button type="button" class="combo-head-btn" :class="{ active: comboSort.key === 'region' }" @click="toggleComboSort('region')">注册地{{ comboSort.key === 'region' ? (comboSort.order === 'asc' ? ' ▲' : ' ▼') : '' }}</button>
+              <button type="button" class="combo-head-btn" :class="{ active: comboSort.key === 'subject' }" @click="toggleComboSort('subject')">主体分类{{ comboSort.key === 'subject' ? (comboSort.order === 'asc' ? ' ▲' : ' ▼') : '' }}</button>
+            </span>
           </template>
-        </el-table-column>
-        <el-table-column label="国内/海外" width="100">
-          <template #default="{ row }">{{ regionText(row.region) }}</template>
+          <template #default="{ row }">
+            <div class="combo-cell">
+              <span :class="{ muted: !row.region }">{{ regionText(row.region) }}</span>
+              <span class="muted">{{ subjectAttributeText(row.subject_attribute) }}</span>
+            </div>
+          </template>
         </el-table-column>
         <el-table-column label="已开通模型数" width="120" align="right">
           <template #default="{ row }">
@@ -1192,10 +1154,10 @@ onMounted(async () => {
             <div class="field">
               <label>关联客户</label>
               <el-select v-model="form.customerId" filterable clearable placeholder="搜索客户名称" @change="onCustomerChange">
-                <el-option v-for="item in filteredCustomers" :key="item.id" :value="item.id" :label="item.id === NEW_CUSTOMER_ID ? '+ 新建客户' : `${item.name} · ${regionText(item.region)} · ${item.owner}`" />
+                <el-option v-for="item in customerOptions" :key="item.id" :value="item.id" :label="`${item.name} · ${regionText(item.region)} · ${item.owner}`" />
               </el-select>
             </div>
-            <div class="field"><label>客户名称</label><el-input v-model="form.customerName" :disabled="!form.isNewCustomer" :placeholder="form.isNewCustomer ? '填写新客户名称' : '选择关联客户后自动带出'" /></div>
+            <div class="field"><label>客户名称</label><el-input v-model="form.customerName" disabled placeholder="选择关联客户后自动带出" /></div>
             <div class="field"><label>我方公司</label><el-input v-model="form.ourCompany" maxlength="128" placeholder="填写签约主体公司" /></div>
             <div class="field">
               <label>国内 / 海外业务区域</label>
@@ -1513,30 +1475,23 @@ onMounted(async () => {
 
     <!-- 客户池查重命中：候选由后端给，选一条去它的客户档案继续办理 -->
     <SubjectDuplicateDialog v-model="duplicateOpen" pool="CUSTOMER" :message="duplicateMessage" :candidates="duplicateCandidates" @open="openDuplicateArchive" />
-    <!-- 新增客户（原型「新增潜在客户」）：客户名称 / 首次业务区域 / 商务主体属性 / 联系人 / 备注 -->
-    <el-dialog v-model="customerDialog" title="新增潜在客户" width="min(560px, 94vw)" :close-on-click-modal="false">
+    <!-- 新增商机（需求 11 §6.3）：6 个字段，只有名称与销售负责人必填。
+         没有业务区域 / 商务主体属性 / 结算币种——区域不选就是「未记录」。 -->
+    <el-dialog v-model="customerDialog" title="新增商机" width="min(560px, 94vw)" :close-on-click-modal="false">
       <el-alert v-if="customerFormError" :title="customerFormError" type="error" :closable="false" show-icon />
       <el-form label-position="top" :disabled="creatingCustomer">
         <el-form-item label="客户名称" required>
           <el-input v-model="customerForm.legalName" maxlength="128" placeholder="填写客户名称" />
         </el-form-item>
-        <el-form-item label="首次业务区域" required>
-          <el-select v-model="customerForm.firstRegion" placeholder="请选择" style="width: 100%">
-            <el-option value="CN" label="国内" />
+        <el-form-item label="注册地区">
+          <el-select v-model="customerForm.region" clearable placeholder="未记录" style="width: 100%">
+            <el-option value="CN" label="中国" />
             <el-option value="OVERSEAS" label="海外" />
           </el-select>
-          <small class="muted">客户第一次接触/落地所在区域。只记录这一次，之后主体属性变化不会改动它。</small>
+          <small class="muted">选填。不选就是「未记录」，不推断成国内；主体分类与结算币种由它派生。</small>
         </el-form-item>
-        <el-form-item label="注册地区" required>
-          <el-select v-model="customerForm.region" placeholder="请选择（不预选）" style="width: 100%" @change="prefillCustomerTax">
-            <el-option value="CN" label="国内" />
-            <el-option value="OVERSEAS" label="海外" />
-          </el-select>
-          <small class="muted">主体分类（国内/海外主体）与结算币种都由注册地区派生，不再手填。与首次业务区域是两件事。</small>
-        </el-form-item>
-        <el-form-item label="税率（%）">
-          <el-input v-model="customerForm.taxRate" inputmode="decimal" placeholder="留空=未登记；国内默认预填 6（0 与留空是两回事）" @input="customerTaxEdited = true" />
-          <small class="muted">国内默认预填 6%，可改可清空；清空保存为「未登记」，填 0 才是明确零税率。</small>
+        <el-form-item label="企业注册编号">
+          <el-input v-model="customerForm.uscc" maxlength="18" placeholder="统一社会信用代码，选填" />
         </el-form-item>
         <el-form-item label="联系人">
           <el-input v-model="customerForm.contactName" maxlength="64" placeholder="选填" />
@@ -1553,7 +1508,7 @@ onMounted(async () => {
       </el-form>
       <template #footer>
         <el-button :disabled="creatingCustomer" @click="customerDialog = false">取消</el-button>
-        <el-button type="primary" :loading="creatingCustomer" @click="submitCreateCustomer">保存并查看</el-button>
+        <el-button type="primary" :loading="creatingCustomer" @click="submitCreateCustomer">保存</el-button>
       </template>
     </el-dialog>
   </section>
@@ -1618,4 +1573,12 @@ onMounted(async () => {
 .warn { color: #b87327; }
 .mono { font-variant-numeric: tabular-nums; }
 @media (max-width: 1200px) { .form-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); } .card-foot { flex-direction: column; align-items: stretch; } }
+
+/* 需求 11：组合列（一格两行 + 两个可点表头）。表头两行与单元格两行对齐，
+   点击各自触发排序，箭头只出现在当前排序键上。 */
+.combo-head{display:flex;flex-direction:column;align-items:flex-start;line-height:1.35}
+.combo-head-btn{padding:0;border:0;background:none;font:inherit;color:var(--app-text-muted);cursor:pointer}
+.combo-head-btn:hover{color:var(--el-color-primary)}
+.combo-head-btn.active{color:var(--el-color-primary);font-weight:600}
+.combo-cell{display:flex;flex-direction:column;line-height:1.35}
 </style>

@@ -101,12 +101,25 @@ const message = (value: unknown) => value instanceof ApiError ? value.message : 
 let listRequest: AbortController | undefined;
 let active = true;
 
+/** 需求 11 组合列的两个排序键（服务端排序：本列表分页，前端只能排当前页）。 */
+const comboSortKey = ref<"" | "region" | "subject_attribute">("");
+const comboSortOrder = ref<"asc" | "desc">("asc");
+function sortByComboKey(key: "region" | "subject_attribute") {
+  if (comboSortKey.value === key) comboSortOrder.value = comboSortOrder.value === "asc" ? "desc" : "asc";
+  else { comboSortKey.value = key; comboSortOrder.value = "asc"; }
+  query();
+}
+
 async function load() {
   listRequest?.abort();
   const request = listRequest = new AbortController();
   loading.value = true; error.value = "";
   try {
-    const result = await supplierEntitiesApi.list({ page: page.value, size: size.value, keyword: filters.keyword.trim() || undefined, region: filters.region || undefined, pendingClaim: filters.pendingClaim }, request.signal);
+    const result = await supplierEntitiesApi.list({
+      page: page.value, size: size.value, keyword: filters.keyword.trim() || undefined,
+      region: filters.region || undefined, pendingClaim: filters.pendingClaim,
+      sortBy: comboSortKey.value || undefined, sortOrder: comboSortKey.value ? comboSortOrder.value : undefined,
+    }, request.signal);
     if (!active || request.signal.aborted) return;
     if (page.value > 1 && result.list.length === 0 && result.total > 0) {
       page.value = Math.ceil(result.total / size.value);
@@ -273,8 +286,21 @@ onBeforeUnmount(() => { active = false; listRequest?.abort(); window.removeEvent
       <el-empty v-if="!rows.length && !loading && !error" description="暂无供应商主体" />
       <el-table v-else :key="tableKey" :data="rows" row-key="id">
         <el-table-column label="供应商主体" min-width="210"><template #default="{ row }"><strong>{{ row.name }}</strong><div v-if="row.aliases.length" class="muted">曾用名：{{ row.aliases.join("、") }}</div><div class="muted mono">ID {{ row.id }} · 修订 {{ row.revision }}</div></template></el-table-column>
-        <el-table-column label="主体属性" width="110"><template #default="{ row }"><el-tag v-if="row.subject_attribute" size="small" :type="row.subject_attribute === 'OVERSEAS' ? 'warning' : 'success'">{{ subjectAttributeLabel(row.subject_attribute) }}</el-tag><el-tag v-else size="small" type="info" effect="plain">待核对</el-tag></template></el-table-column>
-        <el-table-column label="区域" width="100"><template #default="{ row }">{{ regionLabel(row.region) }}</template></el-table-column>
+        <!-- 需求 11：注册地 + 主体分类合成一列（一格两行），两个表头分别排序。 -->
+        <el-table-column width="150">
+          <template #header>
+            <span class="combo-head">
+              <button type="button" class="combo-head-btn" :class="{ active: comboSortKey === 'region' }" @click="sortByComboKey('region')">注册地{{ comboSortKey === 'region' ? (comboSortOrder === 'asc' ? ' ▲' : ' ▼') : '' }}</button>
+              <button type="button" class="combo-head-btn" :class="{ active: comboSortKey === 'subject_attribute' }" @click="sortByComboKey('subject_attribute')">主体分类{{ comboSortKey === 'subject_attribute' ? (comboSortOrder === 'asc' ? ' ▲' : ' ▼') : '' }}</button>
+            </span>
+          </template>
+          <template #default="{ row }">
+            <div class="combo-cell">
+              <span :class="{ muted: !row.region }">{{ row.region ? regionLabel(row.region) : "未记录" }}</span>
+              <span class="muted">{{ row.subject_attribute ? subjectAttributeLabel(row.subject_attribute) : "未知" }}</span>
+            </div>
+          </template>
+        </el-table-column>
         <!-- 需求 10：结算币种不再进列表（它已不是业务依据），这一列只留税率。 -->
         <el-table-column v-if="showTax" label="税率" min-width="110"><template #default="{ row }">{{ formatTax(row.tax_rate) }}</template></el-table-column>
         <el-table-column v-if="showContact" label="联系人" min-width="170"><template #default="{ row }">{{ row.contact || "未填写" }}<div class="muted">{{ row.phone || "未填写电话" }}</div></template></el-table-column>
@@ -360,4 +386,11 @@ onBeforeUnmount(() => { active = false; listRequest?.abort(); window.removeEvent
 
 <style scoped>
 .supplier-entity-panel{padding:22px}.heading-actions{display:flex;gap:10px}.entity-filters{display:flex;gap:10px;max-width:700px;margin:18px 0}.entity-filters>.el-input{max-width:350px}.entity-filters>.el-select{width:160px}.supplier-entity-table{min-height:280px}.entity-state{margin-top:5px}.entity-form-grid{display:grid;grid-template-columns:1fr 1fr;column-gap:18px}.entity-form-grid :deep(.el-select){width:100%}.catalog-pagination{display:flex;justify-content:flex-end;padding-top:16px}.muted{color:#8a9099;font-size:12px;margin-top:5px}.mono{font-family:ui-monospace,SFMono-Regular,Consolas,monospace}@media(max-width:700px){.entity-filters{display:grid;grid-template-columns:1fr}.entity-filters>.el-input,.entity-filters>.el-select{max-width:none;width:100%}.entity-form-grid{grid-template-columns:1fr}.heading-actions{flex-wrap:wrap}}
+
+/* 需求 11：组合列（一格两行 + 两个可点表头），与客户侧同式。 */
+.combo-head{display:flex;flex-direction:column;align-items:flex-start;line-height:1.35}
+.combo-head-btn{padding:0;border:0;background:none;font:inherit;color:var(--app-text-muted);cursor:pointer}
+.combo-head-btn:hover{color:var(--el-color-primary)}
+.combo-head-btn.active{color:var(--el-color-primary);font-weight:600}
+.combo-cell{display:flex;flex-direction:column;line-height:1.35}
 </style>
