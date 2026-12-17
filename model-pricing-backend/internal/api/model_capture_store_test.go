@@ -560,6 +560,7 @@ func TestModelCaptureBatchStore(t *testing.T) {
 		t.Fatal("scheduled discovery did not include the newly enabled vendor")
 	})
 	t.Run("employee prefill and price-only batches", func(t *testing.T) { testCaptureInteractive(t, store, registry) })
+	t.Run("dispatch recovery", func(t *testing.T) { testCaptureDispatch(t, store, registry) })
 	t.Run("review details", func(t *testing.T) { testCaptureReviewDetails(t, store) })
 }
 

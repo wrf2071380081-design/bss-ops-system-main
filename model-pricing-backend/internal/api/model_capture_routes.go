@@ -102,7 +102,12 @@ func registerCaptureWorker(router *gin.Engine, catalog *CatalogBusinessStore, de
 	s := captureStore{db: catalog.db, deps: deps}
 	group := router.Group("/api/agent/model-capture")
 	group.Use(captureServiceAuth(secret))
+	enabled := captureExecutionAgent() != nil
 	group.POST("/start", func(c *gin.Context) {
+		if !enabled {
+			captureError(c, errCaptureUnavailable, true)
+			return
+		}
 		var input captureStart
 		if err := captureDecode(c, &input, 128<<10); err != nil {
 			captureError(c, err, true)
@@ -123,38 +128,6 @@ func registerCaptureWorker(router *gin.Engine, catalog *CatalogBusinessStore, de
 		}
 		c.JSON(http.StatusOK, captureStartResponse(input, out))
 	})
-	group.POST("/claim", func(c *gin.Context) {
-		var input struct {
-			Vendors               []captureVendor `json:"vendors"`
-			SupportsVendorSources bool            `json:"supportsVendorSources,omitempty"`
-		}
-		if err := captureDecode(c, &input, 128<<10); err != nil {
-			captureError(c, err, true)
-			return
-		}
-		job, err := s.claimWithVendorSources(c.Request.Context(), input.Vendors, input.SupportsVendorSources)
-		if err != nil {
-			captureError(c, err, true)
-			return
-		}
-		body := gin.H{}
-		if job != nil {
-			body["job"] = job
-		}
-		c.JSON(http.StatusOK, body)
-	})
-	group.POST("/result", func(c *gin.Context) {
-		var input captureDelivery
-		if err := captureDecode(c, &input, 64<<20); err != nil {
-			captureError(c, err, true)
-			return
-		}
-		if err := s.deliver(c.Request.Context(), input); err != nil {
-			captureError(c, err, true)
-			return
-		}
-		c.JSON(http.StatusOK, gin.H{"ok": true})
-	})
 }
 
 func registerCaptureEmployee(group *gin.RouterGroup, catalog *CatalogBusinessStore, deps *SupplyDeps) {
@@ -173,8 +146,9 @@ func registerCaptureEmployee(group *gin.RouterGroup, catalog *CatalogBusinessSto
 		return
 	}
 	s := captureStore{db: catalog.db, deps: deps}
-	assistant := configuredCaptureAssistant(os.Getenv("MODEL_BSS_AGENT_WEB_ORIGIN"), os.Getenv("MODEL_BSS_AGENT_CATALOG_TOKEN"))
-	prefill := configuredCaptureAgent(os.Getenv("MODEL_BSS_AGENT_WEB_ORIGIN"), os.Getenv("MODEL_BSS_AGENT_CATALOG_TOKEN"), "/internal/bss/model-capture/prefill")
+	origin, token := captureExecutionConfig()
+	assistant := configuredCaptureAssistant(origin, token)
+	prefill := configuredCaptureAgent(origin, token, "/internal/bss/model-capture/prefill")
 	g.GET("/queue", func(c *gin.Context) { s.httpQueue(c, assistant != nil) })
 	g.POST("/assist", s.httpAssist(assistant))
 	g.POST("/prefill", middleware.RequirePerm(perm.M1Edit), s.httpPrefill(prefill))
@@ -205,6 +179,10 @@ func registerCaptureEmployee(group *gin.RouterGroup, catalog *CatalogBusinessSto
 }
 
 func (s captureStore) httpStart(c *gin.Context) {
+	if captureExecutionAgent() == nil {
+		captureError(c, errCaptureUnavailable, false)
+		return
+	}
 	var input captureStart
 	if err := captureDecode(c, &input, 128<<10); err != nil {
 		captureError(c, err, false)
@@ -280,7 +258,7 @@ func (s captureStore) httpQueue(c *gin.Context, assistantEnabled bool) {
 		return
 	}
 	canEdit := hasCatalogPerm(op.Perms, "M1:E")
-	out, err := s.queue(c.Request.Context(), page, size, status, source, batch, values.Get("vendor"), canEdit,
+	out, err := s.queue(c.Request.Context(), page, size, status, source, batch, values.Get("vendor"), canEdit && captureExecutionAgent() != nil,
 		canEdit && s.deps != nil && s.deps.IdemStore != nil && s.deps.Writer != nil && captureFlag("MODEL_BSS_MODEL_CAPTURE_WRITE_ENABLED"))
 	if err != nil {
 		captureError(c, err, false)
@@ -298,6 +276,10 @@ func (s captureStore) httpDecide(c *gin.Context) {
 	op := middleware.OperatorFrom(c)
 	if input.Decision == "recollect" && !hasCatalogPerm(op.Perms, "M1:E") {
 		captureError(c, errCatalogForbidden, false)
+		return
+	}
+	if input.Decision == "recollect" && captureExecutionAgent() == nil {
+		captureError(c, errCaptureUnavailable, false)
 		return
 	}
 	reviewer := strconv.FormatInt(op.StaffID, 10)
