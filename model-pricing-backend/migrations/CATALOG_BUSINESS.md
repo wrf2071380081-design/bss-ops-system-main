@@ -1,5 +1,23 @@
 # 官方采集业务存储版本
 
+## 当前版本
+
+创建任务、领取任务、回传结果、审核和同步统一使用 BSS 的 `model-capture` 接口。无需设置版本开关。请按[模型抓取与审核协议](../../contracts/catalog-business/model-capture.md)核对迁移版本、服务凭据和正式入库授权。
+
+旧版 `POST /api/agent/catalog/business` 只接受历史查询，包括 `status`、`request`、`baseline`、`draft-list`、`evidence-read` 和 `plans-list`。`GET /api/internal/agent-catalog/model-status` 继续提供员工有权查看的历史状态。旧采集计划仅供查询，当前计划仍由 DSH 调度。下文记录早期迁移步骤和当时的行为。
+
+### 迁移到 116
+
+先暂停写入、备份并确认 `public.schema_migrations` 无脏记录。同一版本号可能对应两套结构，先核实实际的列和采集表。
+
+- 普通主线库按[迁移规范](../../docs/迁移规范.md)顺序执行缺失脚本并逐条登记，116 后新增迁移使用 14 位时间戳。113 新增授信状态和合同结算币种，114 建采集表，115 建辅助核对表，116 增加厂商启用及来源配置。
+- 旧采集库仅有一条 106–108 或 113–115 的版本记录，已建采集基础表，但没有主线 113 的两个字段。从后端目录执行 `psql -X -v ON_ERROR_STOP=1 -f scripts/upgrade-legacy-model-capture.sql`，连接参数必须指定目标库。脚本锁定版本表，校验结构并在一个事务内补齐缺失迁移，保留采集、核对和回执数据。脚本仅登记本次核实或执行的区间（106–116 或 113–116）。更早的基线须单独核实，不能根据未登记清单重跑历史脚本。
+- 部分升级、脏版本或结构不符时停止，查明差异。禁止仅将版本号改为 116。
+
+验收时检查版本 116、dirty=false、`credit_line.status`、`ck_credit_line_status`、`idx_credit_line_active`、`contract.settlement_currency` 和 `capture_vendors.enabled/onboarding`，核对升级前后原有数据摘要。服务回退时保留新结构，含数据的库不要执行采集 down 脚本。
+
+## 早期版本 79–80
+
 `000079_catalog_business` 将官方模型采集的批次、候选快照、审核、证据索引和采集计划归入 BSS 的 `model_catalog` schema。DSH 通过带独立服务凭据的 `POST /api/agent/catalog/business` 调用，不直连 BSS 数据库。请求协议为 `catalog-business.v1`，员工读写仍校验 BSS 会话与业务权限。
 
 升级前停止采集入口和调度、双库备份。合并 main 后 BSS 目标版本为 81；首次切换业务归属时，先导入旧采集计划并核对原 ID 与配置，再执行 Agent 14 及后续版本，配套部署 API、Runtime 和 Web。BSS API 配置 `MODEL_BSS_AGENT_CATALOG_TOKEN`，DSH Runtime/Web 配置相同的 `BSS_AGENT_CATALOG_BUSINESS_TOKEN`，至少 32 位随机值，不复用控制接口凭据。计划配置归 BSS，到点执行仍在 DSH；其他类型计划不迁移。

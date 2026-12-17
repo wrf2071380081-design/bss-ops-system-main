@@ -130,7 +130,7 @@ psql -c "select column_name from information_schema.columns where table_name='xx
 ## 需求 06 实现
 
 改了：<文件列表>
-迁移：000113_xxx.up.sql / .down.sql
+迁移：YYYYMMDDHHMMSS_xxx.up.sql / .down.sql
 自测：
   go build ./...        pass
   go test ./internal/... pass（N 个包）

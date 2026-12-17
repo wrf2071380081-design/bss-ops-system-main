@@ -62,19 +62,24 @@ func TestCatalogVisibility(t *testing.T) {
 	}
 }
 
-func TestCatalogOrigin(t *testing.T) {
-	for _, tc := range []struct {
-		key, scope string
-		owner      int64
-		valid      bool
-	}{
-		{"manual:3:request", "manual", 3, true}, {"personal:4:request", "personal", 4, true},
-		{"daily:2026-11-24", "platform", 0, true}, {"manual:0:x", "", 0, false},
-		{"personal:abc:x", "", 0, false}, {"unknown:3:x", "", 0, false},
-	} {
-		scope, owner, err := catalogOrigin(tc.key)
-		if (err == nil) != tc.valid || (tc.valid && (scope != tc.scope || owner != tc.owner)) {
-			t.Errorf("%s: %s %d %v", tc.key, scope, owner, err)
-		}
+func TestCatalogHistoryCannotExecuteLegacyCommands(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	secret := strings.Repeat("s", 40)
+	router := gin.New()
+	store := &CatalogBusinessStore{}
+	registerCatalogBusiness(router, store, catalogTestSessions{}, secret)
+	for _, op := range []string{"claim", "complete", "fail", "approve", "reject", "draft-save", "draft-remove", "receipt-save", "evidence-record", "plan-save", "plan-pause", "plans-bulk", "plans-claim", "plans-settle"} {
+		t.Run(op, func(t *testing.T) {
+			req := httptest.NewRequest("POST", "/api/agent/catalog/business", strings.NewReader(`{"schemaVersion":"catalog-business.v1","vendor":"deepseek","operation":"`+op+`"}`))
+			req.Header.Set("Authorization", "Bearer "+secret)
+			res := httptest.NewRecorder()
+			router.ServeHTTP(res, req)
+			if res.Code != 409 || !strings.Contains(res.Body.String(), "CATALOG_LEGACY_READ_ONLY") {
+				t.Fatalf("unexpected legacy response: %d %s", res.Code, res.Body.String())
+			}
+			if _, err := store.execute(t.Context(), catalogCommand{Vendor: "deepseek", Operation: op}, catalogActor{staff: 1}); err != errCatalogForbidden {
+				t.Fatalf("legacy command still executable: %v", err)
+			}
+		})
 	}
 }

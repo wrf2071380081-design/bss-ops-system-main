@@ -65,6 +65,15 @@ func (s *ModelService) validateOfficialSources(ctx context.Context, model *Stand
 }
 
 func (s *ModelService) Create(ctx context.Context, meta WriteMeta, data ModelData) (*StandardModel, error) {
+	return s.create(ctx, meta, data, "ACTIVE")
+}
+
+// Capture can register an incomplete model for maintenance before suppliers can select it.
+func (s *ModelService) CreateUntypedCapture(ctx context.Context, meta WriteMeta, data ModelData) (*StandardModel, error) {
+	return s.create(ctx, meta, data, "INACTIVE")
+}
+
+func (s *ModelService) create(ctx context.Context, meta WriteMeta, data ModelData, status string) (*StandardModel, error) {
 	if err := s.checkWrite(meta, ""); err != nil {
 		return nil, err
 	}
@@ -85,6 +94,7 @@ func (s *ModelService) Create(ctx context.Context, meta WriteMeta, data ModelDat
 		if err != nil {
 			return err
 		}
+		model.Status = status
 		if err = tx.Create(ctx, model.Clone()); err != nil {
 			return err
 		}
@@ -192,6 +202,15 @@ func (s *ModelService) SaveManual(ctx context.Context, meta WriteMeta, id string
 }
 
 func (s *ModelService) Update(ctx context.Context, meta WriteMeta, id string, expectedRevision uint64, data ModelData) (*StandardModel, error) {
+	return s.update(ctx, meta, id, expectedRevision, data, false)
+}
+
+// This transition is reserved for a capture-created untyped record whose type has been approved.
+func (s *ModelService) CompleteUntypedCapture(ctx context.Context, meta WriteMeta, id string, expectedRevision uint64, data ModelData) (*StandardModel, error) {
+	return s.update(ctx, meta, id, expectedRevision, data, true)
+}
+
+func (s *ModelService) update(ctx context.Context, meta WriteMeta, id string, expectedRevision uint64, data ModelData, completeCapture bool) (*StandardModel, error) {
 	if err := s.checkWrite(meta, id); err != nil {
 		return nil, err
 	}
@@ -214,6 +233,12 @@ func (s *ModelService) Update(ctx context.Context, meta WriteMeta, id string, ex
 		next, changed, err := current.Updated(meta, expectedRevision, data, now)
 		if err != nil {
 			return err
+		}
+		if completeCapture {
+			if current.Status != "INACTIVE" || current.Data.ModelType != "" || data.ModelType == "" {
+				return ErrRevisionConflict
+			}
+			next.Status = "ACTIVE"
 		}
 		if changed {
 			if err = tx.Update(ctx, next.Clone(), expectedRevision); err != nil {

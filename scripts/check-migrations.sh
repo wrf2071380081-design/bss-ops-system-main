@@ -14,7 +14,7 @@
 #
 # 输出：
 #   空        → 数据库已是最新
-#   有内容    → 这些版本的文件还没执行（逐行列出）
+#   列出 up   → 这些文件未登记，先核实历史基线与实际结构
 #
 # 退出码：0=无差异，1=有未执行，2=参数/连接错误
 
@@ -44,14 +44,35 @@ done
 if [[ ! -d "$DIR" ]]; then
   echo "迁移目录不存在: $DIR" >&2; exit 2
 fi
-FILES="$(ls "$DIR"/*.up.sql 2>/dev/null | xargs -n1 basename 2>/dev/null \
-  | grep -oE '^[0-9]{6,14}' | sort -u)"
+shopt -s nullglob
+export LC_ALL=C
+versions=()
+for path in "$DIR"/*.up.sql "$DIR"/*.down.sql; do
+  name="${path##*/}"
+  if [[ ! "$name" =~ ^([0-9]{6}|[0-9]{14})_(.+)\.(up|down)\.sql$ ]]; then
+    echo "迁移文件名不合法: $name" >&2; exit 2
+  fi
+  v=${BASH_REMATCH[1]}
+  stem=${path%.*.sql}
+  if [[ ! -f "$stem.up.sql" || ! -f "$stem.down.sql" ]]; then
+    echo "迁移缺少配对文件: $name" >&2; exit 2
+  fi
+  if [[ ${#v} == 6 && "$v" > 000116 ]]; then
+    echo "000116 后请使用 14 位时间戳: $name" >&2; exit 2
+  fi
+  if [[ "$name" == *.up.sql ]]; then versions+=("$v"); fi
+done
+FILES="$(printf '%s\n' "${versions[@]}" | sort)"
+duplicates="$(printf '%s\n' "$FILES" | uniq -d)"
+if [[ -n "$duplicates" ]]; then
+  echo "迁移版本重复: $duplicates" >&2; exit 2
+fi
 if [[ -z "$FILES" ]]; then
   echo "目录里没有 *.up.sql: $DIR" >&2; exit 2
 fi
 
 # ---------- 2) 库里跑了哪些 ----------
-sql="select lpad(version::text,6,'0') from schema_migrations order by version"
+sql="select case when dirty is not false then 'dirty:' || version::text when version < 1000000 then lpad(version::text,6,'0') else version::text end from public.schema_migrations order by version"
 case "$MODE" in
   docker)
     RAN="$(docker exec -i "$TARGET" psql -U "$PGUSER" -d "$DB" -Atc "$sql" 2>/dev/null)" \
@@ -67,6 +88,9 @@ case "$MODE" in
       || { echo "psql 命令失败: $TARGET" >&2; exit 2; } ;;
 esac
 
+if [[ "$RAN" == *dirty:* ]]; then
+  echo "迁移存在脏记录，请核实后再执行" >&2; exit 2
+fi
 if [[ -z "$RAN" ]]; then
   echo "schema_migrations 是空的（或连接到了空库）" >&2; exit 2
 fi
@@ -82,15 +106,19 @@ if [[ -z "$PENDING" ]]; then
   exit 0
 fi
 
-echo "以下迁移**尚未执行**："
+echo "以下迁移未登记，请核对基线与实际结构后再执行："
 echo "$PENDING" | while read -r v; do
   [[ -z "$v" ]] && continue
-  f="$(ls "$DIR" | grep -E "^${v}_" | head -1)"
-  echo "  ${v}  ${f}"
+  matches=("$DIR"/"${v}"_*.up.sql)
+  echo "  ${v}  ${matches[0]##*/}"
 done
 echo
+if [[ "$MODE" != docker ]]; then
+  echo "请按 docs/迁移规范.md 在目标库执行并逐条登记。"
+  exit 1
+fi
 echo "执行方式（手工，项目无 migrate CLI）："
-echo "  docker exec -i $TARGET psql -U $PGUSER -d $DB -f - < <上面的文件>"
+echo "  docker exec -i $TARGET psql -U $PGUSER -d $DB -X -v ON_ERROR_STOP=1 -f - < <上面的文件>"
 echo "  docker exec -i $TARGET psql -U $PGUSER -d $DB -c \"insert into schema_migrations(version,dirty) values (<版本>,false)\""
 echo
 echo "⚠️  第二步不能漏：只 psql -f 不插记录，下次会重复执行"

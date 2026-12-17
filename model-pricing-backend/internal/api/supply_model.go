@@ -174,13 +174,14 @@ func supplyHTTPError(c *gin.Context, err error) {
 // @Param keyword query string false "关键词"
 // @Param status query string false "ACTIVE/INACTIVE"
 // @Param verify_status query string false "INCOMPLETE/UNVERIFIED/VERIFIED"
+// @Param include_untyped query bool false "在维护列表中返回类型待补齐的标准模型"
 // @Param sort_by query string false "id/name/company/model_type/verify_status/checked_at/updated_at"
 // @Param order query string false "asc/desc"
 // @Success 200 {object} response.Body{data=supplyModelPageDTO}
 // @Failure 400,401,403,503 {object} response.Body
 // @Router /api/internal/standard-models [get]
 func (h *supplyModelHandler) list(c *gin.Context) {
-	values, err := supplyQuery(c, "page", "size", "keyword", "company", "model_type", "companies", "model_types", "supplier_ids", "regions", "status", "verify_status", "sort_by", "order")
+	values, err := supplyQuery(c, "page", "size", "keyword", "company", "model_type", "companies", "model_types", "supplier_ids", "regions", "status", "verify_status", "sort_by", "order", "include_untyped")
 	if err != nil {
 		supplyHTTPError(c, err)
 		return
@@ -191,6 +192,7 @@ func (h *supplyModelHandler) list(c *gin.Context) {
 		return
 	}
 	query := supply.ModelListQuery{Page: page, Size: size, Keyword: values.Get("keyword"), Company: values.Get("company"), ModelType: values.Get("model_type"), Status: values.Get("status"), VerifyStatus: values.Get("verify_status"), SortBy: values.Get("sort_by"), Order: values.Get("order")}
+	query.IncludeUntyped = values.Get("include_untyped") == "true"
 	for _, field := range []struct {
 		key    string
 		target *[]string

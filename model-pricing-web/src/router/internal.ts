@@ -80,6 +80,10 @@ export const internalRoutes: RouteRecordRaw = {
       },
     },
     {
+      path: "catalog-review",
+      redirect: { path: "/internal/workbench", query: { catalogReview: "1" } },
+    },
+    {
       path: "models",
       component: StandardModelList,
       meta: {
