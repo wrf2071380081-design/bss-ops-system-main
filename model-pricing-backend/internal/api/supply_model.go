@@ -113,8 +113,11 @@ func supplyHTTPError(c *gin.Context, err error) {
 		// 主体查重命中（v2 任务 02）：400 + 候选，前端据此引导「选择已有档案」。
 	case errors.Is(err, supply.ErrSubjectOwnerMissing):
 		response.Error(c, apperr.New(apperr.ErrConflict.Code, err.Error(), 409))
-	case errors.Is(err, supply.ErrContractActiveExists), errors.Is(err, supply.ErrCreditPlatformExists), errors.Is(err, supply.ErrCreditCurrencyMismatch):
+	case errors.Is(err, supply.ErrContractActiveExists), errors.Is(err, supply.ErrCreditPlatformExists):
 		// v2 任务 02：合同/授信的商务约束，文案可直接给用户看。
+		response.Error(c, apperr.New(apperr.ErrConflict.Code, err.Error(), 409))
+	case errors.Is(err, supply.ErrCreditArchived):
+		// 需求 10：该链最新版已作废，重复作废回 409；文案直接给用户看，别落到通用"请刷新"。
 		response.Error(c, apperr.New(apperr.ErrConflict.Code, err.Error(), 409))
 	case errors.Is(err, supply.ErrSubjectAttributeRequired), errors.Is(err, supply.ErrSubjectCurrencyMismatch):
 		// v2 任务 01：主体属性/币种的口径错误要给中文人话，不能落到「字段校验失败：xxx」。
@@ -173,13 +176,14 @@ func supplyHTTPError(c *gin.Context, err error) {
 // @Param keyword query string false "关键词"
 // @Param status query string false "ACTIVE/INACTIVE"
 // @Param verify_status query string false "INCOMPLETE/UNVERIFIED/VERIFIED"
+// @Param include_untyped query bool false "在维护列表中返回类型待补齐的标准模型"
 // @Param sort_by query string false "id/name/company/model_type/verify_status/checked_at/updated_at"
 // @Param order query string false "asc/desc"
 // @Success 200 {object} response.Body{data=supplyModelPageDTO}
 // @Failure 400,401,403,503 {object} response.Body
 // @Router /api/internal/standard-models [get]
 func (h *supplyModelHandler) list(c *gin.Context) {
-	values, err := supplyQuery(c, "page", "size", "keyword", "company", "model_type", "companies", "model_types", "supplier_ids", "regions", "status", "verify_status", "sort_by", "order")
+	values, err := supplyQuery(c, "page", "size", "keyword", "company", "model_type", "companies", "model_types", "supplier_ids", "regions", "status", "verify_status", "sort_by", "order", "include_untyped")
 	if err != nil {
 		supplyHTTPError(c, err)
 		return
@@ -190,6 +194,7 @@ func (h *supplyModelHandler) list(c *gin.Context) {
 		return
 	}
 	query := supply.ModelListQuery{Page: page, Size: size, Keyword: values.Get("keyword"), Company: values.Get("company"), ModelType: values.Get("model_type"), Status: values.Get("status"), VerifyStatus: values.Get("verify_status"), SortBy: values.Get("sort_by"), Order: values.Get("order")}
+	query.IncludeUntyped = values.Get("include_untyped") == "true"
 	for _, field := range []struct {
 		key    string
 		target *[]string

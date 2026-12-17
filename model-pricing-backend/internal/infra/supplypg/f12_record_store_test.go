@@ -44,15 +44,17 @@ func TestMapF12StorageErrorPreservesConflictAndOwnershipSemantics(t *testing.T) 
 func TestF12WriteSchemaCapabilityRejectsMissingOrIncompatibleColumns(t *testing.T) {
 	columns := make(map[string]f12ColumnType, len(f12WriteColumns))
 	for _, requirement := range f12WriteColumns {
+		// notNull 的列（credit_line.status）在库里是 NOT NULL，其余写列必须可空。
+		nullable := !requirement.notNull
 		switch requirement.kind {
 		case "text":
-			columns[requirement.table+"."+requirement.column] = f12ColumnType{dataType: "text", udtName: "text", nullable: true}
+			columns[requirement.table+"."+requirement.column] = f12ColumnType{dataType: "text", udtName: "text", nullable: nullable}
 		case "revision":
-			columns[requirement.table+"."+requirement.column] = f12ColumnType{dataType: "integer", udtName: "int4", nullable: true}
+			columns[requirement.table+"."+requirement.column] = f12ColumnType{dataType: "integer", udtName: "int4", nullable: nullable}
 		case "bigint":
-			columns[requirement.table+"."+requirement.column] = f12ColumnType{dataType: "bigint", udtName: "int8", nullable: true}
+			columns[requirement.table+"."+requirement.column] = f12ColumnType{dataType: "bigint", udtName: "int8", nullable: nullable}
 		case "jsonb":
-			columns[requirement.table+"."+requirement.column] = f12ColumnType{dataType: "jsonb", udtName: "jsonb", nullable: true}
+			columns[requirement.table+"."+requirement.column] = f12ColumnType{dataType: "jsonb", udtName: "jsonb", nullable: nullable}
 		}
 	}
 	if !f12WriteSchemaCompatible(columns) {

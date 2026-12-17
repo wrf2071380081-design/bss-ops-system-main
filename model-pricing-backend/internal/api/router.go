@@ -167,6 +167,7 @@ func New(deps Deps) *gin.Engine {
 	r.GET("/healthz", HealthzHandler(deps.Health))
 	registerOpsAlertIngress(r, deps.OpsAlerts, os.Getenv("MODEL_BSS_OPS_ALERT_SOURCE_ID"), os.Getenv("MODEL_BSS_OPS_ALERT_INGEST_TOKEN"))
 	registerCatalogBusiness(r, deps.CatalogBusiness, deps.SessionReader, os.Getenv("MODEL_BSS_AGENT_CATALOG_TOKEN"))
+	registerCaptureWorker(r, deps.CatalogBusiness, deps.SupplyRoutes, deps.SessionReader, os.Getenv("MODEL_BSS_AGENT_CATALOG_TOKEN"))
 	// 构建戳：部署后用它核对线上二进制是否就是本地 HEAD，无需人工比对界面。
 	r.GET("/api/version", func(c *gin.Context) {
 		c.JSON(http.StatusOK, gin.H{"code": 0, "message": "ok", "data": gin.H{"sha": BuildSHA, "built_at": BuildAt}})
@@ -241,8 +242,8 @@ func registerPortal(api *gin.RouterGroup, portal string, deps Deps) {
 
 	if portal == "internal" {
 		protected.GET("/auth/session", employeeSessionSnapshot)
-		registerAgentCatalog(protected, os.Getenv("MODEL_BSS_AGENT_WEB_ORIGIN"))
 		registerCatalogModelStatus(protected, deps.CatalogBusiness)
+		registerCaptureEmployee(protected, deps.CatalogBusiness, deps.SupplyRoutes)
 	}
 
 	// 冒烟验证路由：仅当 MODEL_BSS_SMOKE=1 时挂载（生产默认关闭）。
@@ -482,6 +483,7 @@ func registerPortal(api *gin.RouterGroup, portal string, deps Deps) {
 		)
 		// 资源口径报价：候选=供应域可报价资源，出单按「官方价项 × 采购系数」算 floor。
 		protected.GET("/customers/:id/quote-candidates", middleware.RequirePerm(perm.M9View), ch.ListResourceQuoteCandidates)
+		protected.GET("/agent/customers/:id/quote-candidates", middleware.RequirePerm(perm.M9View), newAgentCandidates(ch.svc, deps.SupplyRoutes))
 		protected.GET("/quote-candidates",
 			middleware.RequirePerm(perm.M9View),
 			ch.ListResourceQuoteCandidates,
@@ -531,6 +533,7 @@ func registerPortal(api *gin.RouterGroup, portal string, deps Deps) {
 		protected.GET("/quotes/pending", middleware.RequirePerm(perm.M4View), qh.ListPendingQuotes)
 		protected.POST("/quotes/activate-due", middleware.RequirePerm(perm.M4Edit), qh.ActivateDueQuotes)
 		protected.GET("/quotes/:id/diff", middleware.RequirePerm(perm.M4View), qh.GetQuoteDiff)
+		protected.GET("/agent/quotes/:id/assignment-requirements", middleware.RequirePerm(perm.M4View), middleware.RequirePerm(perm.M4Approve), qh.AgentAssignmentRequirements)
 		protected.POST("/quotes/:id/approve",
 			middleware.RequirePerm(perm.M4Approve),
 			middleware.Idempotency(deps.IdemStore, middleware.DefaultBizKey),

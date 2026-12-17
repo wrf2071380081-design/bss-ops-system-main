@@ -2,6 +2,7 @@ import Decimal from "decimal.js";
 import type { StandardModelData, StandardModelDTO, StandardPrice } from "./standardModels.types.ts";
 
 export const modelTypeLabels: Record<string, string> = { TEXT: "文本", IMAGE: "图片", VIDEO: "视频", AUDIO: "音频" };
+export const inputModalityLabels: Record<string, string> = { ...modelTypeLabels, FILE: "文件" };
 export const factLabels: Record<string, string> = { DISCLOSED: "已披露", UNDISCLOSED: "未披露", UNVERIFIED: "未核实" };
 export const abilityLabels: Record<string, string> = { SUPPORTED: "支持", UNSUPPORTED: "不支持", UNDISCLOSED: "未披露", UNVERIFIED: "未核实" };
 export const taskLabels: Record<string, string> = {
@@ -47,7 +48,8 @@ export function validateStandardModel(data: StandardModelData): StandardFieldIss
   for (const key of ["company", "name", "official_id", "model_type", "checked_at"] as const) if (typeof data[key] !== "string") issue(key, "请填写文本");
   if (data.model_type && !modelTypeLabels[data.model_type]) issue("model_type", "请选择支持的模型类型");
   for (const key of ["input_modalities", "output_modalities"] as const) {
-    if (!Array.isArray(data[key]) || data[key].some(value => !modelTypeLabels[value]) || new Set(data[key]).size !== data[key].length) issue(key, "请选择不重复的有效模态");
+    const labels = key === "input_modalities" ? inputModalityLabels : modelTypeLabels;
+    if (!Array.isArray(data[key]) || data[key].some(value => !Object.hasOwn(labels, value)) || new Set(data[key]).size !== data[key].length) issue(key, "请选择不重复的有效模态");
   }
   for (const key of ["capacity", "api_access", "lifecycle"] as const) {
     const seen = new Set<string>();

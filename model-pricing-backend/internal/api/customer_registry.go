@@ -56,8 +56,12 @@ func customerRegistryErrToAppErr(err error) apperr.Error {
 		errors.Is(err, customer.ErrCustomerCurrencyInvalid),
 		errors.Is(err, customer.ErrCustomerSubjectAttributeRequired),
 		errors.Is(err, customer.ErrCustomerSubjectAttributeInvalid),
+		// 需求 10：主体分类由注册地区派生，手填/改属性一律 400，文案指向"改注册地区"。
+		errors.Is(err, customer.ErrCustomerSubjectAttributeDerived),
 		errors.Is(err, customer.ErrCustomerCurrencyMismatch),
 		errors.Is(err, customer.ErrCustomerTaxRateInvalid),
+		errors.Is(err, customer.ErrCustomerTaxNoteRequired),
+		errors.Is(err, customer.ErrCustomerReasonTooLong),
 		errors.Is(err, customer.ErrCustomerReasonRequired),
 		errors.Is(err, customer.ErrCustomerContactTooLong),
 		errors.Is(err, customer.ErrCustomerGatewayTooLong),
@@ -80,11 +84,13 @@ type createCustomerBody struct {
 	LegalName   string `json:"legal_name"`
 	SubjectType string `json:"subject_type"`
 	USCC        string `json:"uscc"`
-	Region      string `json:"region"`
-	// SubjectAttribute 新建必填（DOMESTIC/OVERSEAS）；region / settlement_currency 由后端派生。
+	// Region 是**唯一权威**：主体分类（DOMESTIC/OVERSEAS）与结算币种都由它派生（需求 10）。
+	Region string `json:"region"`
+	// SubjectAttribute / SettlementCurrency 只为兼容老前端保留接收，业务上不再采信：
+	// 传了与 region 派生值不一致的会被拒（提示去改注册地区），一致则忽略。
 	SubjectAttribute     string `json:"subject_attribute"`
-	FirstRegion          string `json:"first_region"`
 	SettlementCurrency   string `json:"settlement_currency"`
+	FirstRegion          string `json:"first_region"`
 	TaxRate              string `json:"tax_rate"`
 	OwnerSalesOperatorID int64  `json:"owner_sales_operator_id"`
 	// ContactName / Remark：原型「新增潜在客户」表单的联系人与备注（规则 38/48 的新增客户入口）。
@@ -105,7 +111,7 @@ type createCustomerBody struct {
 // @Produce json
 // @Security BearerAuth
 // @Param Idempotency-Key header string true "幂等键"
-// @Param body body createCustomerBody true "legal_name / region / settlement_currency / owner_sales_operator_id 必填"
+// @Param body body createCustomerBody true "legal_name / region / owner_sales_operator_id 必填；主体分类与结算币种由 region 派生"
 // @Success 200 {object} api.APIResponse "code=0；data=CustomerProfile"
 // @Failure 400 {object} api.APIResponse "code=10001 校验失败（名称/区域/币种/税率/账期/销售）"
 // @Failure 401 {object} api.APIResponse "code=10002 未认证"
@@ -157,9 +163,22 @@ type updateCustomerProfileBody struct {
 	TaxRate         string `json:"tax_rate"`
 	GatewayUsername string `json:"gateway_username"`
 	Remark          string `json:"remark"`
-	// SubjectAttribute 可选：内部员工改属性时上送，币种/区域随之后端派生；空串 = 不改。
+	// SubjectAttribute 已废弃（需求 10）：主体分类由注册地区派生，传了直接 400。
+	// 字段仍接收，是为了让老前端拿到明确的错误文案，而不是静默忽略。
 	SubjectAttribute string `json:"subject_attribute"`
 	Reason           string `json:"reason"`
+}
+
+// updateCustomerTaxRateBody 税率独立维护请求体（需求 10 §4.3）。
+//
+// tax_rate 用 *string 区分三件事：
+//
+//	不传字段   → nil，本接口按「清空为未登记」处理（PUT 语义是整体替换）
+//	"0"        → 明确零税率
+//	"0.0600"   → 登记税率
+type updateCustomerTaxRateBody struct {
+	TaxRate *string `json:"tax_rate"`
+	Note    string  `json:"note"`
 }
 
 // UpdateCustomerProfile 维护客户主体资料（M8:E + 幂等）。
@@ -209,6 +228,49 @@ func (h *CustomerRegistryHandler) UpdateCustomerProfile(c *gin.Context) {
 	}
 	middleware.SetIdempotencyResult(c, profile)
 	response.Success(c, customerProfileView(profile))
+}
+
+// UpdateCustomerTaxRate 维护客户税率（M8:E + 幂等，需求 10 §4.3）。
+//
+// @Summary 维护客户税率（M8:E）
+// @Description 单独维护税率：不传 tax_rate 或传 null = 清空为「未记录」；传 "0" = 明确零税率（与未记录严格区分）。响应带维护人与维护时间的留痕。
+// @Tags 客户报价
+// @Accept json
+// @Produce json
+// @Security BearerAuth
+// @Param Idempotency-Key header string true "幂等键"
+// @Param id path int64 true "customer_profile.id"
+// @Param body body updateCustomerTaxRateBody true "note 必填"
+// @Success 200 {object} api.APIResponse "code=0；data=CustomerTaxRateView"
+// @Failure 400 {object} api.APIResponse "code=10001 税率超范围 / 未填说明"
+// @Failure 403 {object} api.APIResponse "code=10003 无 M8:E 或超出数据域"
+// @Failure 404 {object} api.APIResponse "code=10004 客户不存在"
+// @Router /api/internal/customers/{id}/tax-rate [put]
+func (h *CustomerRegistryHandler) UpdateCustomerTaxRate(c *gin.Context) {
+	op := middleware.OperatorFrom(c)
+	if op == nil {
+		response.Error(c, apperr.ErrUnauthorized)
+		return
+	}
+	id, err := strconv.ParseInt(c.Param("id"), 10, 64)
+	if err != nil || id <= 0 {
+		response.Error(c, apperr.New(apperr.ErrInvalidParams.Code, "customer id 非法", apperr.ErrInvalidParams.Status))
+		return
+	}
+	var body updateCustomerTaxRateBody
+	if err := c.ShouldBindJSON(&body); err != nil {
+		response.Error(c, apperr.New(apperr.ErrInvalidParams.Code, fmt.Sprintf("JSON 解析失败：%s", err.Error()), apperr.ErrInvalidParams.Status))
+		return
+	}
+	view, err := h.svc.UpdateTaxRate(c.Request.Context(), id, customer.UpdateTaxRateInput{
+		TaxRate: body.TaxRate, Note: body.Note,
+	}, scopeOf(op), op.StaffID, requestIDOf(c))
+	if err != nil {
+		response.Error(c, customerRegistryErrToAppErr(err))
+		return
+	}
+	middleware.SetIdempotencyResult(c, view)
+	response.Success(c, view)
 }
 
 // GetCustomerProfile 客户基础档案（M8:V）。

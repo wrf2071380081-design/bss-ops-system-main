@@ -89,6 +89,16 @@ func TestModalitySpecificPricesAndUnknownFactsBlockVerification(t *testing.T) {
 	}
 }
 
+func TestFileInputKeepsHumanVerification(t *testing.T) {
+	data := completeModelData()
+	data.InputModalities = []string{"TEXT", "FILE"}
+	model, err := NewStandardModel("1", "7", data, modelNow)
+	if err != nil || !slices.Equal(model.Data.InputModalities, data.InputModalities) ||
+		model.VerifyStatus != "UNVERIFIED" || model.Readiness().Ready {
+		t.Fatalf("invalid file input draft: %+v %v", model, err)
+	}
+}
+
 func TestModelRejectsIllegalSuppliedFieldsAndFutureDates(t *testing.T) {
 	cases := []struct {
 		name   string
@@ -97,6 +107,9 @@ func TestModelRejectsIllegalSuppliedFieldsAndFutureDates(t *testing.T) {
 		{"calendar date", func(d *ModelData) { d.CheckedAt = "2026-02-30" }},
 		{"future in Shanghai", func(d *ModelData) { d.CheckedAt = "2026-10-21" }},
 		{"unknown modality", func(d *ModelData) { d.InputModalities = []string{"UNKNOWN"} }},
+		{"duplicate file input", func(d *ModelData) { d.InputModalities = []string{"FILE", "FILE"} }},
+		{"file output", func(d *ModelData) { d.OutputModalities = []string{"FILE"} }},
+		{"file model type", func(d *ModelData) { d.ModelType = "FILE" }},
 		{"unknown fact state", func(d *ModelData) { d.Capacity[0].Disclosure = "MAYBE" }},
 		{"disclosed without value", func(d *ModelData) { d.Capacity[0].Value = "" }},
 		{"duplicate capability", func(d *ModelData) { d.Abilities = append(d.Abilities, d.Abilities[0]) }},

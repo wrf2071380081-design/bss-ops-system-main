@@ -429,16 +429,19 @@ func (r *AuthRepo) CreateSupplierWithAccount(ctx context.Context, in auth.Suppli
 		// 各写各的 now() 会立刻被判为不一致。
 		now := time.Now().UTC().Truncate(time.Microsecond)
 		// 商务字段：属性由用户显式选择（v0.2.3 版本变更说明 §3.2：不由平台、部署位置、
-		// 税率或币种反推），币种与税率一律由属性派生——派生函数只在 supply 包里有一份。
+		// 税率或币种反推），结算币种由属性派生——派生函数只在 supply 包里有一份。
+		//
+		// 税率不派生（2026-12-17）：自助注册没有税率输入，落 NULL（未登记），
+		// 由运营事后在「维护税率」里登记；后端不再替用户写一个"没确认过的 6%"。
 		attribute := supply.SubjectAttributeOf(in.SubjectAttribute)
 		if attribute != supply.SubjectAttributeDomestic && attribute != supply.SubjectAttributeOverseas {
 			return auth.ErrSubjectAttributeRequired
 		}
 		settlementCurrency := supply.SettleCurrencyForAttribute(attribute)
-		taxRate := supply.DefaultTaxRateForAttribute(attribute)
-		if settlementCurrency == "" || taxRate == nil {
+		if settlementCurrency == "" {
 			return auth.ErrSubjectAttributeRequired
 		}
+		var taxRate *string
 		region := supply.RegionForAttribute(attribute)
 		// 兼容老前端传 region：给了就必须与属性派生值一致，否则是自相矛盾的请求。
 		if in.Region != "" && in.Region != region {
@@ -450,7 +453,7 @@ func (r *AuthRepo) CreateSupplierWithAccount(ctx context.Context, in auth.Suppli
 			                       subject_attribute, settlement_currency, tax_rate, created_at, updated_at)
 			 VALUES (?, ?, ?, ?, ?, 'ACTIVE', ?, ?, ?, ?, ?) RETURNING id`,
 			in.CompanyName, region, in.CreditCode, in.Contact, in.Phone,
-			attribute, settlementCurrency, *taxRate, now, now,
+			attribute, settlementCurrency, taxRate, now, now,
 		).Row().Scan(&supplierID); err != nil {
 			if isDuplicateKey(err) {
 				return auth.ErrSupplierExists

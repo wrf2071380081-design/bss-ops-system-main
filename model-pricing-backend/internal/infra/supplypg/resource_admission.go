@@ -258,10 +258,12 @@ WHERE subject_type='SUPPLIER' AND subject_id=$1 AND status='ACTIVE'`
 //   - 版本口径：按 (subject,direction,currency,platform) 各链取 max(version)，
 //     即「最新且未被新版本取代」的那条；不能直接拿 version 最大的历史行当有效
 //   - 金额/币种不参与判定（规则 14 只要求「有可用授信」）
-//   - credit_line **没有 status 列**，有效性完全由版本链表达
+//   - 需求 10 起 credit_line 有 status：**先取链 max(version)，再判那一版 ACTIVE**
+//     （顺序不能反——先筛 status 再取 max 会让已作废链的旧版本复活）
 func validCreditCountSQL(table string) string {
 	return `SELECT count(*) FROM ` + table + ` c
 WHERE c.subject_type='SUPPLIER' AND c.subject_id=$1 AND c.direction='SUPPLIER_TO_US'
+  AND c.status='ACTIVE'
   AND c.version = (
     SELECT max(c2.version) FROM ` + table + ` c2
      WHERE c2.subject_type = c.subject_type AND c2.subject_id = c.subject_id

@@ -492,8 +492,12 @@ func (h *supplySupplierHandler) create(c *gin.Context) {
 	// 注意 subject_attribute 故意**不放进 required 列表**：那里缺失只会返回
 	// 「字段校验失败：subject_attribute」这种机械文案；交给领域层校验才能给出
 	// 「请选择商务主体属性（国内/海外）」这句给用户看的话（单一校验点）。
-	// region / settlement_currency 仍要求出现以保持原契约，但值会被属性派生覆盖。
-	if err := decodeSupplyRequest(c, &req, []string{"name", "region", "tax_rate", "settlement_currency", "reason"}); err != nil {
+	//
+	// settlement_currency 也不再要求出现（2026-12-17）：它是**派生值**，
+	// 前端已按需求 10 停止上送（送错还会被 ErrSubjectCurrencyMismatch 拦）。
+	// 仍要求出现等于逼前端送一个后端根本不采信的字段，只会把「少送一个键」
+	// 变成「新建供应商标 400」。
+	if err := decodeSupplyRequest(c, &req, []string{"name", "region", "tax_rate", "reason"}); err != nil {
 		supplyHTTPError(c, err)
 		return
 	}
@@ -526,7 +530,7 @@ func (h *supplySupplierHandler) update(c *gin.Context) {
 		return
 	}
 	var req supplySupplierRequest
-	if err := decodeSupplyRequest(c, &req, []string{"expected_revision", "name", "region", "tax_rate", "settlement_currency", "reason"}); err != nil {
+	if err := decodeSupplyRequest(c, &req, []string{"expected_revision", "name", "region", "tax_rate", "reason"}); err != nil {
 		supplyHTTPError(c, err)
 		return
 	}
@@ -555,6 +559,73 @@ func (h *supplySupplierHandler) update(c *gin.Context) {
 		return
 	}
 	h.result(c, profile)
+}
+
+// supplyTaxRateRequest 税率独立维护入参（需求 10 §4.3）。
+//
+// tax_rate 用指针：不传或传 null = 清空（落 NULL，显示「未登记」）；
+// 传 "0" = 明确零税率。两者在业务上是两件事，不能合并。
+type supplyTaxRateRequest struct {
+	TaxRate          *string `json:"tax_rate"`
+	ExpectedRevision string  `json:"expected_revision"`
+	Note             string  `json:"note"`
+}
+
+type supplyTaxRateDTO struct {
+	TaxRate string                     `json:"tax_rate"`
+	TaxMeta supply.SupplierTaxRateMeta `json:"tax_meta"`
+}
+
+// updateTaxRate 维护供应商税率（PUT /supplier-entities/:id/tax-rate）。
+//
+// 与客户侧 `PUT /internal/customers/:id/tax-rate` 同形：note 必填（写进审计 reason），
+// 带 expected_revision 乐观锁——供应商档案是版本化实体，并发编辑必须能被挡住。
+func (h *supplySupplierHandler) updateTaxRate(c *gin.Context) {
+	if !h.ready(c) {
+		return
+	}
+	id := c.Param("id")
+	if _, err := planPositiveID(id); err != nil {
+		supplyHTTPError(c, err)
+		return
+	}
+	var req supplyTaxRateRequest
+	if err := decodeSupplyRequest(c, &req, []string{"expected_revision", "note"}); err != nil {
+		supplyHTTPError(c, err)
+		return
+	}
+	note := strings.TrimSpace(req.Note)
+	if note == "" {
+		supplyHTTPError(c, supplyRequestError("note", "请填写修改说明"))
+		return
+	}
+	expected, err := planRevisionToken(req.ExpectedRevision)
+	if err != nil {
+		supplyHTTPError(c, supplyRequestError("expected_revision", "invalid revision"))
+		return
+	}
+	meta, err := supplyWriteMeta(c, note)
+	if err != nil {
+		supplyHTTPError(c, err)
+		return
+	}
+	// 与资料维护同口径：维护授权看 M3:E，归属/在办流程由服务层判。
+	meta.CanMaintain = supplyCanEditSupplier(c)
+	result, err := h.writer.UpdateTaxRate(c.Request.Context(), meta, id, expected, req.TaxRate)
+	if err != nil {
+		supplyHTTPError(c, err)
+		return
+	}
+	if result == nil {
+		supplyHTTPError(c, supply.ErrReadContract)
+		return
+	}
+	dto := supplyTaxRateDTO{TaxMeta: supply.SupplierTaxRateMeta{By: result.Meta.By, At: result.Meta.At}}
+	if result.TaxRate != nil {
+		dto.TaxRate = *result.TaxRate
+	}
+	middleware.SetIdempotencyResult(c, dto)
+	response.Success(c, dto)
 }
 
 type supplyBuyerChangeRequest struct {

@@ -40,7 +40,7 @@ docker start model_bss_pg          # host 5433 / db model_bss / user app / 无�
 
 # 后端
 cd model-pricing-backend
-go run ./cmd/server                # 读 configs/config.yaml
+bash scripts/dev-server.sh         # 读 configs/config.yaml，可用 make dev
 
 # 前端
 cd model-pricing-web
@@ -61,6 +61,8 @@ sms:
 ```
 
 > `configs/config.yaml` **不在 git 里**（含密钥），需要找负责人要一份。
+
+模型采集按[联调场景](../deploy/model-capture/README.md)选择配置。所有组员都可以用 `deploy/model-capture/.env` 连接共享测试 Agent，或用同目录的 `.env.local` 联调本机 Agent。`make dev` 和 `make run` 优先读取 `.env.local`，Docker 需显式选择配置，直接执行 `go run ./cmd/server` 不加载这两个文件。
 
 ---
 

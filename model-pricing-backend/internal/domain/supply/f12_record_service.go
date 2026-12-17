@@ -8,8 +8,6 @@ import (
 type F12RecordSubject struct {
 	Type string
 	ID   string
-	// SettleCurrency 是主体结算币种（v2 任务 02）：授信金额币种必须与它一致，不自动换汇。
-	SettleCurrency string
 }
 
 type F12RecordOperation struct {
@@ -50,12 +48,17 @@ type F12RecordTransaction interface {
 	NextID(context.Context, F12RecordIDKind) (string, error)
 	ContractVersionsForUpdate(context.Context, string) ([]*F12ContractVersion, error)
 	CreditVersionsForUpdate(context.Context, string, string, string, string, string) ([]*F12CreditVersion, error)
+	// CreditVersionByID 按主键读一行授信（不锁），只用于作废时定位「这行属于哪条链」。
+	// 真正的并发保护靠 SubjectForUpdate + CreditVersionsForUpdate 的行锁。
+	CreditVersionByID(context.Context, string) (*F12CreditVersion, error)
 	// ActiveContractExists 判断同主体是否已有未归档合同（一份有效合同的落实）。
 	ActiveContractExists(context.Context, string, string) (bool, error)
 	// CreditPlatformTaken 判断同主体同平台是否已有首次登记（version=1）的授信。
 	CreditPlatformTaken(context.Context, string, string, string) (bool, error)
 	AppendF12ContractVersion(context.Context, *F12ContractVersion) error
 	AppendF12CreditVersion(context.Context, *F12CreditVersion) error
+	// ArchiveF12CreditVersion 只改 status（UPDATE 当前行），不新增版本。
+	ArchiveF12CreditVersion(context.Context, *F12CreditVersion) error
 	AppendF12Operation(context.Context, F12RecordOperation) error
 }
 
@@ -346,16 +349,7 @@ func (s *F12RecordService) AddCreditVersion(ctx context.Context, meta WriteMeta,
 			return err
 		}
 		canonical.SourceFlowRevision = flowRevision
-		// v2 任务 02：锁主体行后做两条硬约束。
-		//   1) 授信币种必须等于主体结算币种（不自动换汇）；
-		//   2) 同主体同平台只允许一条首次登记（续版 version>1 不受限）。
-		subject, err := tx.SubjectForUpdate(ctx, canonical.SubjectType, canonical.SubjectID)
-		if err != nil {
-			return err
-		}
-		if subject.SettleCurrency != "" && canonical.Currency != subject.SettleCurrency {
-			return ErrCreditCurrencyMismatch
-		}
+		// f12WriteSubject 已锁主体并校验授权；授信币种独立于主体历史币种。
 		if canonical.Platform != "" {
 			taken, err := tx.CreditPlatformTaken(ctx, canonical.SubjectType, canonical.SubjectID, canonical.Platform)
 			if err != nil {
@@ -405,6 +399,72 @@ func (s *F12RecordService) AddCreditVersion(ctx context.Context, meta WriteMeta,
 			return err
 		}
 		copy := *record
+		result = &copy
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	return result, nil
+}
+
+// ArchiveCreditVersion 作废一份授信凭证（需求 10）。
+//
+// 事务骨架与 ArchiveContract 一致（锁主体 → 取链 → 乐观锁 → 审计），
+// 但落地动作是 **UPDATE 当前行 status='ARCHIVED'**，不是追加版本：
+// 授信的语义是「这份凭证失效了」，不是「又新增了一份凭证」；
+// 追加一条 ARCHIVED 版本会造出「最新版是 ARCHIVED」的怪状态，还要让累计逻辑额外跳过它。
+//
+// 版本号不动：链上的历史版本原样保留，归档只让整条链「没有当前授信」
+// （累计时先取链 max(version)，再看那一版是不是 ACTIVE，顺序不能反）。
+func (s *F12RecordService) ArchiveCreditVersion(ctx context.Context, meta WriteMeta, id string, expectedLatest uint64, input F12CreditArchiveCommand) (*F12CreditVersion, error) {
+	if err := s.checkWrite(meta); err != nil {
+		return nil, err
+	}
+	if !validID(id) {
+		return nil, invalid("id", "expected a positive bigint string")
+	}
+	canonical, err := ValidateF12CreditArchiveCommand(input)
+	if err != nil {
+		return nil, err
+	}
+	var result *F12CreditVersion
+	err = s.work.Within(ctx, func(tx F12RecordTransaction) error {
+		if tx == nil {
+			return ErrDependencyUnavailable
+		}
+		// 先按主键读出这一行，才知道它属于哪个主体、哪条链（币种/平台/方向都由库里那行决定）。
+		target, err := tx.CreditVersionByID(ctx, id)
+		if err != nil {
+			return err
+		}
+		if target == nil || target.ID != id || !validID(target.SubjectID) {
+			return ErrReadContract
+		}
+		flowRevision, err := f12WriteSubject(ctx, tx, meta.ActorID, target.SubjectType, target.SubjectID, canonical.SourceFlowID, canonical.SourceModuleKey, canonical.ExpectedFlowRevision)
+		if err != nil {
+			return err
+		}
+		canonical.SourceFlowRevision = flowRevision
+		// 整条链加行锁：并发作废 / 并发续版都会被这把锁串行化。
+		existing, err := tx.CreditVersionsForUpdate(ctx, target.SubjectType, target.SubjectID, target.Direction, target.Currency, target.Platform)
+		if err != nil {
+			return err
+		}
+		archived, err := ArchiveF12CreditVersion(existing, expectedLatest, id, meta.ActorID, meta.Reason, canonical)
+		if err != nil {
+			return err
+		}
+		if err := tx.ArchiveF12CreditVersion(ctx, archived); err != nil {
+			return err
+		}
+		now := s.now().UTC().Truncate(time.Microsecond)
+		before := *archived
+		before.Status = "ACTIVE"
+		if err := appendF12RecordOperation(ctx, tx, meta, "credit_line", id, "ARCHIVE", nil, nil, &before, archived, now); err != nil {
+			return err
+		}
+		copy := *archived
 		result = &copy
 		return nil
 	})

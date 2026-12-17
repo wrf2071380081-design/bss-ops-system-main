@@ -15,10 +15,12 @@ type ModelListQuery struct {
 	Companies, ModelTypes, SupplierIDs, Regions       []string
 	SortBy, Order                                     string
 	Page, Size                                        int
+	IncludeUntyped                                    bool
 	// Adapter obligations: NULLS LAST in both directions, then a stable ID tie break.
 	NullsLast  bool
 	TieBreakBy string
 }
+
 // ModelFailure 表示列表里某一行读不出来。列表不再整页失败：这一行降级成占位行，
 // 只保留平面列上可信的展示字段（ID 必须有，其余可能为空）。
 //

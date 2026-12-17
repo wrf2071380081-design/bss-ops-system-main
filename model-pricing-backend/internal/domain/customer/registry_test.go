@@ -5,6 +5,9 @@ import (
 	"errors"
 	"strings"
 	"testing"
+	"time"
+
+	"model_bss/pkg/perm"
 )
 
 // 客户创建与基础档案的领域测试（G4-B1）。
@@ -27,6 +30,22 @@ type fakeRegistryStore struct {
 
 	updated   []UpdateCustomerProfileRecord
 	updateErr error
+
+	taxUpdates []UpdateTaxRateRecord
+	taxMeta    *TaxRateMeta
+	taxErr     error
+}
+
+// UpdateCustomerTaxRate 记录税率维护入参（需求 10）。
+func (f *fakeRegistryStore) UpdateCustomerTaxRate(_ context.Context, in UpdateTaxRateRecord) (*TaxRateMeta, error) {
+	f.taxUpdates = append(f.taxUpdates, in)
+	if f.taxErr != nil {
+		return nil, f.taxErr
+	}
+	if f.taxMeta != nil {
+		return f.taxMeta, nil
+	}
+	return &TaxRateMeta{By: "测试员", At: time.Date(2026, 12, 16, 10, 0, 0, 0, time.UTC)}, nil
 }
 
 func (f *fakeRegistryStore) UpdateCustomerProfile(_ context.Context, in UpdateCustomerProfileRecord) error {
@@ -131,13 +150,14 @@ func TestRegistryCreateValidationMatrix(t *testing.T) {
 		{"个人主体 v1 不支持", func(in *CreateCustomerInput) { in.SubjectType = "INDIVIDUAL" }, ErrCustomerIndividualUnsupported},
 		{"USCC 17 位", func(in *CreateCustomerInput) { in.USCC = "91310000TEST001XY" }, ErrCustomerUSCCInvalid},
 		{"USCC 含小写以外的非法字符", func(in *CreateCustomerInput) { in.USCC = "91310000TEST001-X" }, ErrCustomerUSCCInvalid},
-		{"主体属性缺失", func(in *CreateCustomerInput) { in.SubjectAttribute = "" }, ErrCustomerSubjectAttributeRequired},
-		{"主体属性非法", func(in *CreateCustomerInput) { in.SubjectAttribute = "MARS" }, ErrCustomerSubjectAttributeInvalid},
+		// 需求 10：分类由 region 派生，「缺属性」不再是错误，「与 region 冲突」才是。
+		{"主体属性与地区冲突", func(in *CreateCustomerInput) { in.SubjectAttribute = SubjectAttributeOverseas }, ErrCustomerSubjectAttributeDerived},
+		{"主体属性非法", func(in *CreateCustomerInput) { in.SubjectAttribute = "MARS" }, ErrCustomerSubjectAttributeDerived},
 		{"区域非法", func(in *CreateCustomerInput) { in.Region = "APAC" }, ErrCustomerRegionInvalid},
-		{"区域与属性不一致", func(in *CreateCustomerInput) { in.Region = "OVERSEAS" }, ErrCustomerRegionInvalid},
-		{"币种与属性不一致", func(in *CreateCustomerInput) { in.SettlementCurrency = "USD" }, ErrCustomerCurrencyMismatch},
-		{"币种非法", func(in *CreateCustomerInput) { in.SettlementCurrency = "EUR" }, ErrCustomerCurrencyInvalid},
-		{"币种位数不对", func(in *CreateCustomerInput) { in.SettlementCurrency = "CN" }, ErrCustomerCurrencyInvalid},
+		// 需求 10：币种由 region 派生，传了不一致的币种按「与属性不一致」拒绝（含非法值）。
+		{"币种与地区不一致", func(in *CreateCustomerInput) { in.SettlementCurrency = "USD" }, ErrCustomerCurrencyMismatch},
+		{"币种非法", func(in *CreateCustomerInput) { in.SettlementCurrency = "EUR" }, ErrCustomerCurrencyMismatch},
+		{"币种位数不对", func(in *CreateCustomerInput) { in.SettlementCurrency = "CN" }, ErrCustomerCurrencyMismatch},
 		{"税率为负", func(in *CreateCustomerInput) { in.TaxRate = "-0.1" }, ErrCustomerTaxRateInvalid},
 		{"税率大于 1", func(in *CreateCustomerInput) { in.TaxRate = "1.01" }, ErrCustomerTaxRateInvalid},
 		{"税率超过 4 位小数", func(in *CreateCustomerInput) { in.TaxRate = "0.12345" }, ErrCustomerTaxRateInvalid},
@@ -270,20 +290,26 @@ func TestRegistryWithoutStoreFailsLoudly(t *testing.T) {
 	}
 }
 
-// TestRegistryCreateTaxRateByAttribute 新建时税率缺省值按主体属性给：
-// 国内 6%、海外 0%；「显式传 0」必须落 0 而不是 NULL（明确零税率 ≠ 未填写）。
-func TestRegistryCreateTaxRateByAttribute(t *testing.T) {
+// TestRegistryCreateDerivesTaxRateByRegion 是需求 10 之后的税率口径：
+//
+//	未填  → NULL（未登记；展示层按 region 给「按地区默认」建议值，不写进库）
+//	"0"   → 0.0000（明确零税率，与"未登记"严格区分）
+//	"0.06"→ 0.0600（归一化到 4 位小数）
+//
+// 以前未填会按属性补 6% / 0%，把系统猜的值写成了运营登记的事实，需求 10 改掉。
+func TestRegistryCreateDerivesTaxRateByRegion(t *testing.T) {
 	cases := []struct {
 		name     string
 		attr     string
 		region   string
 		currency string
 		taxInput string
-		want     string
+		want     string // "" = 期望 NULL
 	}{
-		{"国内未填 → 6%", SubjectAttributeDomestic, "CN", "CNY", "", "0.0600"},
-		{"海外未填 → 0%", SubjectAttributeOverseas, "OVERSEAS", "USD", "", "0.0000"},
+		{"国内未填 → 未登记(NULL)", SubjectAttributeDomestic, "CN", "CNY", "", ""},
+		{"海外未填 → 未登记(NULL)", SubjectAttributeOverseas, "OVERSEAS", "USD", "", ""},
 		{"国内显式传 0 → 保留 0", SubjectAttributeDomestic, "CN", "CNY", "0", "0.0000"},
+		{"国内显式传 0.06 → 归一化", SubjectAttributeDomestic, "CN", "CNY", "0.06", "0.0600"},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
@@ -295,13 +321,94 @@ func TestRegistryCreateTaxRateByAttribute(t *testing.T) {
 				t.Fatalf("unexpected: %v", err)
 			}
 			got := store.created[0].TaxRate
-			if got == nil || *got != c.want {
+			if c.want == "" {
+				if got != nil {
+					t.Fatalf("未填写应落 NULL（未登记），got %v", *got)
+				}
+			} else if got == nil || *got != c.want {
 				t.Fatalf("税率期望 %s，got %v", c.want, got)
 			}
-			if store.created[0].SubjectAttribute != c.attr {
-				t.Fatalf("主体属性未透传：got %q", store.created[0].SubjectAttribute)
+			// 主体分类由 region 派生（需求 10）。
+			if store.created[0].SubjectAttribute != SubjectAttributeOf(c.region) {
+				t.Fatalf("主体属性应由 region 派生：got %q", store.created[0].SubjectAttribute)
 			}
 		})
+	}
+}
+
+// TestRegistryCreateDerivesCategoryFromRegion 覆盖验收 013/014/015：
+// 分类由注册地区派生；与地区不一致的手填属性一律拒绝。
+func TestRegistryCreateDerivesCategoryFromRegion(t *testing.T) {
+	store := &fakeRegistryStore{}
+	svc := NewRegistryService(store)
+	in := validCreateInput()
+	in.Region, in.SubjectAttribute, in.SettlementCurrency = "OVERSEAS", "", ""
+	if _, err := svc.Create(context.Background(), in, 42, "req"); err != nil {
+		t.Fatalf("只传 region 必须能建档：%v", err)
+	}
+	if store.created[0].SubjectAttribute != SubjectAttributeOverseas || store.created[0].SettlementCurrency != "USD" {
+		t.Fatalf("海外地区应派生 OVERSEAS/USD，got %q/%q", store.created[0].SubjectAttribute, store.created[0].SettlementCurrency)
+	}
+
+	conflict := validCreateInput()
+	conflict.Region, conflict.SubjectAttribute = "OVERSEAS", SubjectAttributeDomestic
+	if _, err := svc.Create(context.Background(), conflict, 42, "req"); !errors.Is(err, ErrCustomerSubjectAttributeDerived) {
+		t.Fatalf("与地区冲突的主体分类应被拒，got %v", err)
+	}
+}
+
+// TestRegistryUpdateProfileRejectsSubjectAttribute 验收 015：
+// 改主体资料的接口不能再改分类，必须提示去改注册地区。
+func TestRegistryUpdateProfileRejectsSubjectAttribute(t *testing.T) {
+	store := &fakeRegistryStore{profile: &CustomerProfile{ID: 1, OwnerSalesOperatorID: 7}, found: true, inScope: true}
+	svc := NewRegistryService(store)
+	_, err := svc.UpdateProfile(context.Background(), 1, UpdateCustomerProfileInput{
+		ContactName: "张三", Reason: "改资料", SubjectAttribute: SubjectAttributeOverseas,
+	}, OwnerScope{Roles: []string{perm.RoleLeader}}, 42, "req")
+	if !errors.Is(err, ErrCustomerSubjectAttributeDerived) {
+		t.Fatalf("改主体属性应被拒，got %v", err)
+	}
+	if len(store.updated) != 0 {
+		t.Fatal("被拒的请求不得落库")
+	}
+}
+
+// TestRegistryUpdateTaxRateKeepsNullAndZeroApart 覆盖验收 010/011/012：
+// 留空存 NULL、填 0 存 0.0000、响应带维护人与时间。
+func TestRegistryUpdateTaxRateKeepsNullAndZeroApart(t *testing.T) {
+	store := &fakeRegistryStore{profile: &CustomerProfile{ID: 1, OwnerSalesOperatorID: 7}, found: true, inScope: true}
+	svc := NewRegistryService(store)
+
+	// 清空：tax_rate 不传 → nil → 落 NULL。
+	view, err := svc.UpdateTaxRate(context.Background(), 1, UpdateTaxRateInput{Note: "未确认"}, OwnerScope{Roles: []string{perm.RoleLeader}}, 42, "req-1")
+	if err != nil {
+		t.Fatalf("清空税率应允许：%v", err)
+	}
+	if store.taxUpdates[0].TaxRate != nil || view.TaxRate != "" {
+		t.Fatalf("未填写必须落 NULL，got %v / %q", store.taxUpdates[0].TaxRate, view.TaxRate)
+	}
+	if view.TaxMeta == nil || view.TaxMeta.By == "" || view.TaxMeta.At.IsZero() {
+		t.Fatalf("响应必须带维护留痕，got %+v", view.TaxMeta)
+	}
+
+	// 明确 0%：与 NULL 严格区分。
+	zero := "0"
+	if _, err := svc.UpdateTaxRate(context.Background(), 1, UpdateTaxRateInput{TaxRate: &zero, Note: "确认零税率"}, OwnerScope{Roles: []string{perm.RoleLeader}}, 42, "req-2"); err != nil {
+		t.Fatalf("明确零税率应允许：%v", err)
+	}
+	if got := store.taxUpdates[1].TaxRate; got == nil || *got != "0.0000" {
+		t.Fatalf("明确 0 应存 0.0000，got %v", got)
+	}
+
+	// 未填说明 → 400。
+	if _, err := svc.UpdateTaxRate(context.Background(), 1, UpdateTaxRateInput{TaxRate: &zero}, OwnerScope{Roles: []string{perm.RoleLeader}}, 42, "req-3"); !errors.Is(err, ErrCustomerTaxNoteRequired) {
+		t.Fatalf("缺说明应被拒，got %v", err)
+	}
+
+	// 超范围 → 400。
+	bad := "1.5"
+	if _, err := svc.UpdateTaxRate(context.Background(), 1, UpdateTaxRateInput{TaxRate: &bad, Note: "越界"}, OwnerScope{Roles: []string{perm.RoleLeader}}, 42, "req-4"); !errors.Is(err, ErrCustomerTaxRateInvalid) {
+		t.Fatalf("税率越界应被拒，got %v", err)
 	}
 }
 

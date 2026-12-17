@@ -170,6 +170,32 @@ func (tx *f12RecordServiceTx) AppendF12CreditVersion(_ context.Context, record *
 	return nil
 }
 
+// CreditVersionByID 与 store 同口径：按主键读一行（不锁）。
+func (tx *f12RecordServiceTx) CreditVersionByID(_ context.Context, id string) (*F12CreditVersion, error) {
+	tx.fixture.events = append(tx.fixture.events, "credit-by-id")
+	for _, row := range append(append([]*F12CreditVersion{}, tx.fixture.credits...), tx.pendingCredits...) {
+		if row != nil && row.ID == id {
+			copy := *row
+			return &copy, nil
+		}
+	}
+	return nil, ErrNotFound
+}
+
+// ArchiveF12CreditVersion 与 store 同口径：就地改 status，不新增行（需求 10）。
+func (tx *f12RecordServiceTx) ArchiveF12CreditVersion(_ context.Context, record *F12CreditVersion) error {
+	tx.fixture.events = append(tx.fixture.events, "archive-credit")
+	for index, row := range tx.fixture.credits {
+		if row != nil && row.ID == record.ID {
+			archived := *row
+			archived.Status = record.Status
+			tx.fixture.credits[index] = &archived
+			return nil
+		}
+	}
+	return ErrRevisionConflict
+}
+
 func (tx *f12RecordServiceTx) AppendF12Operation(_ context.Context, operation F12RecordOperation) error {
 	tx.fixture.events = append(tx.fixture.events, "operation")
 	if tx.fixture.logErr != nil {
@@ -351,33 +377,34 @@ func TestF12RecordServiceAllowsReusingAttachmentFromSameContractChain(t *testing
 	}
 }
 
-// TestF12CreditRejectsCurrencyMismatchAndSecondPlatformCredit 覆盖 v2 任务 02 的两条授信硬约束：
-//  1. 授信币种必须等于主体结算币种（不自动换汇）；
-//  2. 同主体同平台只允许一条首次登记（version=1），换平台允许。
-func TestF12CreditRejectsCurrencyMismatchAndSecondPlatformCredit(t *testing.T) {
+// TestF12CreditAllowsForeignCurrencyButOneFirstRegistrationPerPlatform 覆盖需求 10 之后的授信硬约束：
+//  1. **授信币种不再受主体结算币种约束**（需求 10 删掉了 ErrCreditCurrencyMismatch）：
+//     同一主体登记 USD 授信必须成功，否则「多币种授信」无从谈起；
+//  2. 同主体同平台只允许一条首次登记（version=1），换平台允许（v2 任务 02 保留）。
+func TestF12CreditAllowsForeignCurrencyButOneFirstRegistrationPerPlatform(t *testing.T) {
 	base := F12CreditVersion{
 		ID: "901", SubjectType: "SUPPLIER", SubjectID: "10", Direction: "SUPPLIER_TO_US", Amount: "100.00", Currency: "CNY",
 		DocumentName: "授信协议", DocumentNo: "S-10-L1", FileID: "file-901", CreatedBy: "7", Version: 1, Platform: "CN",
-		CreatedAt: time.Date(2026, 10, 20, 0, 0, 0, 0, time.UTC),
+		Status: "ACTIVE", CreatedAt: time.Date(2026, 10, 20, 0, 0, 0, 0, time.UTC),
 	}
 	fixture := &f12RecordServiceFixture{
-		// 主体结算币种 CNY：USD 授信必须被拒。
-		subject: &F12RecordSubject{Type: "SUPPLIER", ID: "10", SettleCurrency: "CNY"}, authorized: true, fileOwned: true, nextID: "902",
+		// 主体历史结算币种是 CNY：USD 授信**不再**因此被拒（需求 10）。
+		subject: &F12RecordSubject{Type: "SUPPLIER", ID: "10"}, authorized: true, fileOwned: true, nextID: "902",
 		credits: []*F12CreditVersion{&base},
 	}
 	service := NewF12RecordService(f12RecordServiceUOW{fixture: fixture}, nil)
 	meta := WriteMeta{ActorID: "7", Reason: "授信登记", RequestID: "f12-credit-guard"}
 
-	mismatch := F12CreditWriteCommand{
+	foreign := F12CreditWriteCommand{
 		SubjectType: "SUPPLIER", SubjectID: "10", Direction: "SUPPLIER_TO_US", Amount: "80", Currency: "USD",
-		DocumentName: "授信协议", DocumentNo: "S-10-L2", FileID: "file-902", Reason: "币种不一致",
+		DocumentName: "授信协议", DocumentNo: "S-10-L2", FileID: "file-902", Reason: "海外授信",
 	}
-	if _, err := service.AddCreditVersion(context.Background(), meta, 0, mismatch); err != ErrCreditCurrencyMismatch {
-		t.Fatalf("币种不一致应被拒，got %v", err)
+	if _, err := service.AddCreditVersion(context.Background(), meta, 0, foreign); err != nil {
+		t.Fatalf("不同币种授信应允许，got %v", err)
 	}
 
 	// 同平台（CN）第二条首次登记：已有同平台授信，拒绝。
-	samePlatform := mismatch
+	samePlatform := foreign
 	samePlatform.Currency = "CNY"
 	samePlatform.Platform = "CN"
 	samePlatform.DocumentNo = "S-10-L3"
@@ -391,6 +418,77 @@ func TestF12CreditRejectsCurrencyMismatchAndSecondPlatformCredit(t *testing.T) {
 	otherPlatform.DocumentNo = "S-10-L4"
 	if _, err := service.AddCreditVersion(context.Background(), meta, 0, otherPlatform); err != nil {
 		t.Fatalf("不同平台应允许，got %v", err)
+	}
+}
+
+// TestF12CreditArchiveOnlyUpdatesCurrentVersion 覆盖需求 10 的作废口径：
+//   - 只允许作废「链上当前最新版」，且必须是 ACTIVE；
+//   - 落地是 UPDATE（不新增版本），版本号保持不变；
+//   - 归档后沿原链续版仍然允许（验收 008b）。
+func TestF12CreditArchiveOnlyUpdatesCurrentVersion(t *testing.T) {
+	v1 := &F12CreditVersion{
+		ID: "911", SubjectType: "SUPPLIER", SubjectID: "10", Direction: "SUPPLIER_TO_US", Amount: "100.00", Currency: "CNY",
+		DocumentName: "授信协议", DocumentNo: "S-10-L1", FileID: "file-911", CreatedBy: "7", Version: 1, Platform: "CN",
+		Status: "ACTIVE", CreatedAt: time.Date(2026, 10, 20, 0, 0, 0, 0, time.UTC),
+	}
+	v2 := &F12CreditVersion{
+		ID: "912", SubjectType: "SUPPLIER", SubjectID: "10", Direction: "SUPPLIER_TO_US", Amount: "120.00", Currency: "CNY",
+		DocumentName: "授信协议", DocumentNo: "S-10-L2", FileID: "file-912", CreatedBy: "7", Version: 2, Platform: "CN",
+		Status: "ACTIVE", CreatedAt: time.Date(2026, 10, 21, 0, 0, 0, 0, time.UTC),
+	}
+	newFixture := func() *f12RecordServiceFixture {
+		return &f12RecordServiceFixture{
+			subject: &F12RecordSubject{Type: "SUPPLIER", ID: "10"}, authorized: true, fileOwned: true, nextID: "913",
+			credits: []*F12CreditVersion{v1, v2},
+		}
+	}
+	meta := WriteMeta{ActorID: "7", Reason: "换新凭证", RequestID: "f12-credit-archive"}
+
+	// ① 目标不是当前最新版（想作废 v1，但链上已是 v2）→ 409。
+	stale := newFixture()
+	if _, err := NewF12RecordService(f12RecordServiceUOW{fixture: stale}, nil).ArchiveCreditVersion(context.Background(), meta, "911", 2, F12CreditArchiveCommand{}); err != ErrRevisionConflict {
+		t.Fatalf("作废非当前版本应被拒，got %v", err)
+	}
+
+	// ② 乐观锁过期（前端以为最新是 v1）→ 409，且什么都没改。
+	conflict := newFixture()
+	if _, err := NewF12RecordService(f12RecordServiceUOW{fixture: conflict}, nil).ArchiveCreditVersion(context.Background(), meta, "912", 1, F12CreditArchiveCommand{}); err != ErrRevisionConflict {
+		t.Fatalf("乐观锁过期应被拒，got %v", err)
+	}
+
+	// ③ 正常作废：只改 status，不新增行、版本号不变。
+	ok := newFixture()
+	got, err := NewF12RecordService(f12RecordServiceUOW{fixture: ok}, nil).ArchiveCreditVersion(context.Background(), meta, "912", 2, F12CreditArchiveCommand{})
+	if err != nil {
+		t.Fatalf("ArchiveCreditVersion() error = %v", err)
+	}
+	if got.Status != "ARCHIVED" || got.Version != 2 || got.ID != "912" {
+		t.Fatalf("归档结果 = %#v，want id=912 version=2 ARCHIVED", got)
+	}
+	if len(ok.credits) != 2 {
+		t.Fatalf("授信归档不得新增行，got %d 行", len(ok.credits))
+	}
+	if _, err := NewF12RecordService(f12RecordServiceUOW{fixture: ok}, nil).ArchiveCreditVersion(context.Background(), meta, "912", 2, F12CreditArchiveCommand{}); err != ErrCreditArchived {
+		t.Fatalf("重复作废应回「已作废」，got %v", err)
+	}
+
+	// ④ 归档后沿原链续版（验收 008b）：version=max+1，链重新有当前授信。
+	renew := newFixture()
+	renewService := NewF12RecordService(f12RecordServiceUOW{fixture: renew}, nil)
+	if _, err := renewService.ArchiveCreditVersion(context.Background(), meta, "912", 2, F12CreditArchiveCommand{}); err != nil {
+		t.Fatalf("ArchiveCreditVersion() error = %v", err)
+	}
+	renewed, err := renewService.AddCreditVersion(context.Background(), WriteMeta{ActorID: "7", Reason: "重新登记", RequestID: "f12-credit-renew"}, 2, F12CreditWriteCommand{
+		SubjectType: "SUPPLIER", SubjectID: "10", Direction: "SUPPLIER_TO_US", Amount: "150", Currency: "CNY",
+		DocumentName: "授信协议", DocumentNo: "S-10-L3", FileID: "file-913", Reason: "归档后重新登记",
+		// 平台必须带：链键是 (主体,方向,币种,平台)，漏了就会去查一条不存在的链。
+		Platform: "CN",
+	})
+	if err != nil {
+		t.Fatalf("归档后续版应允许，got %v", err)
+	}
+	if renewed.Version != 3 || renewed.Status != "ACTIVE" {
+		t.Fatalf("续版结果 = version %d status %q，want 3/ACTIVE", renewed.Version, renewed.Status)
 	}
 }
 

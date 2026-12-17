@@ -8,9 +8,10 @@ function values(source: unknown, validate: (value: string) => boolean): string[]
   return list;
 }
 export function buildModelFilters(query: StandardModelQuery): Record<string, string | number | undefined> {
-  const { companies, model_types, supplier_ids, regions, ...base } = query;
+  const { companies, model_types, supplier_ids, regions, include_untyped, ...base } = query;
   if ((base.company && companies?.length) || (base.model_type && model_types?.length)) invalid();
   const result: Record<string, string | number | undefined> = { ...base };
+  if (include_untyped) result.include_untyped = "true";
   const specs: [string, unknown, (value: string) => boolean][] = [
     ["companies", companies, value => [...value].length <= 200], ["model_types", model_types, value => !!modelTypeLabels[value]],
     ["supplier_ids", supplier_ids, value => { standardModelVersion(value); return true; }], ["regions", regions, value => ["CN", "OVERSEAS"].includes(value)],

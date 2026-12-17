@@ -99,7 +99,7 @@ const profile = ref<SupplierEntityDTO>();
 const profileFormOpen = ref(false), profileSaving = ref(false), reloadingProfileConflict = ref(false), profileSaveError = ref(""), profileSaveConflict = ref(false), profileReloadKey = ref(0);
 // 档案改成页面内表单（原型样式）：编辑内容先落在草稿里，点「保存修改」才入库并写审计。
 const profileDraft = ref<SupplierEntityForm>({
-  name: "", subject_attribute: "", region: "CN", registration_no: "", contact: "", phone: "", tax_rate_percent: "", settlement_currency: "CNY", remark: "",
+  name: "", subject_attribute: "", region: "CN", registration_no: "", contact: "", phone: "", tax_rate_percent: "", remark: "",
   contact_title: "", contact_email: "", default_settlement: "", default_payment: "", invoice_preference: "",
   min_consumption: "", data_training_policy: "", log_retention_policy: "", default_sla: "",
 });
@@ -116,7 +116,6 @@ watch(() => profile.value, (value) => {
     // 库里是比率（0.06），表单按百分数展示（6）。
     tax_rate_percent: value.tax_rate === null || value.tax_rate === undefined || value.tax_rate === ""
       ? "" : String(Number(value.tax_rate) * 100),
-    settlement_currency: value.settlement_currency,
     remark: value.remark ?? "",
     contact_title: value.contact_title ?? "",
     contact_email: value.contact_email ?? "",
@@ -373,10 +372,9 @@ const contractNode = computed(() => contractFlow.value?.nodes?.find(node => node
 const contractDone = computed(() => ["COMPLETED", "DONE"].includes(contractNode.value?.status || ""));
 const contractAssignee = computed(() => contractNode.value?.assignee_name || flowSummary.value.contractAssignee || "");
 const contractCanHandle = computed(() => Boolean(contractFlow.value?.can_handle_contract));
-// 合同/授信只看币种标签（原型不在表单里选），来源依次是主体结算币种、主体地域。
+// 合同/授信只看币种标签（原型不在表单里选），需求 10 起一律按主体地域派生，
+// 不再读主体的历史 settlement_currency（那一列已不再维护）。
 const f12Currency = computed(() => {
-  const code = (profile.value?.settlement_currency || "").toUpperCase();
-  if (code === "USD" || code === "CNY") return code;
   const region = profile.value?.region || contractFlow.value?.region;
   return region === "OVERSEAS" ? "USD" : "CNY";
 });

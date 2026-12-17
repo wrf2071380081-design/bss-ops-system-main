@@ -44,7 +44,8 @@ func validateFacts(path string, facts []OfficialFact) error {
 	return nil
 }
 
-func validateModelData(data ModelData, now time.Time) error {
+// ValidateModalities accepts incomplete drafts. Files are input-only.
+func (data ModelData) ValidateModalities() error {
 	if data.ModelType != "" && !modelTypeKnown(data.ModelType) {
 		return invalid("model_type", "unsupported model type")
 	}
@@ -54,11 +55,19 @@ func validateModelData(data ModelData, now time.Time) error {
 	}{{"input_modalities", data.InputModalities}, {"output_modalities", data.OutputModalities}} {
 		seen := map[string]bool{}
 		for _, value := range entry.values {
-			if !modelTypeKnown(value) || seen[value] {
+			known := modelTypeKnown(value) || (entry.key == "input_modalities" && value == "FILE")
+			if !known || seen[value] {
 				return invalid(entry.key, "expected distinct known modalities")
 			}
 			seen[value] = true
 		}
+	}
+	return nil
+}
+
+func validateModelData(data ModelData, now time.Time) error {
+	if err := data.ValidateModalities(); err != nil {
+		return err
 	}
 	for _, entry := range []struct {
 		key    string

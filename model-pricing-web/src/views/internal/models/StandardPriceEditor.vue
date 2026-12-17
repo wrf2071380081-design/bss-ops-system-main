@@ -1,10 +1,11 @@
 <script setup lang="ts">
 import { computed, ref, watch } from "vue";
 import { dimensionLabels, taskLabels } from "../../../api/standardModels.contract";
-import { parsePriceUnit, priceUnitText } from "../../../api/standardModelEditor";
+import { parsePriceUnit, priceUnitText, primaryPriceDimension } from "../../../api/standardModelEditor";
 import type { StandardPrice } from "../../../api/standardModels.types";
 const rows = defineModel<StandardPrice[]>({ required: true });
 const props = withDefaults(defineProps<{ disabled: boolean; modelType?: string; showExtras?: boolean; detailsOnly?: boolean }>(), { showExtras: true, detailsOnly: false });
+const expanded = ref<Record<string, boolean>>({});
 const units = ref<string[]>([]), created = new Set<string>();
 watch(() => rows.value, value => { units.value = value.map(priceUnitText); }, { immediate: true, flush: "sync" });
 const dirty = computed(() => rows.value.some((price, index) => units.value[index] !== priceUnitText(price)));
@@ -31,10 +32,26 @@ defineExpose({ getRows, dirty });
       <tr v-if="!rows.length"><td colspan="6" class="empty">尚未填写官方价格</td></tr>
     </tbody></table></div>
     <el-button v-if="!disabled && !detailsOnly" class="add-price" @click="add">＋ 增加计费项</el-button>
-    <details v-if="showExtras && rows.length" :open="detailsOnly" class="price-extra"><summary>补充计费信息</summary><div v-for="(price, index) in rows" :key="price.item_key" class="price-extra-row"><strong>{{ price.label || `计费项 ${index + 1}` }}</strong><label>计费任务<el-select v-model="price.task_type" :disabled="disabled" :aria-label="`第${index + 1}项计费任务`"><el-option v-for="(text, key) in taskLabels" :key="key" :label="text" :value="key" /></el-select></label><label class="full">官方价格来源<el-input v-model="price.source_url" :aria-label="`第${index + 1}项价格来源`" placeholder="https://…（选填）" :disabled="disabled" /></label><label v-for="(text, key) in dimensionLabels" :key="key">{{ text }}<el-input :model-value="price.dimensions[key] || ''" :aria-label="`第${index + 1}项${text}`" :disabled="disabled" @update:model-value="(value: string) => dimension(price, key, value)" /></label></div></details>
+    <details v-if="showExtras && rows.length" :open="detailsOnly" class="price-extra">
+      <summary>补充计费信息</summary>
+      <div v-for="(price, index) in rows" :key="price.item_key" class="price-extra-row">
+        <strong>{{ price.label || `计费项 ${index + 1}` }}</strong>
+        <label>计费任务<el-select v-model="price.task_type" :disabled="disabled" :aria-label="`第${index + 1}项计费任务`">
+          <el-option v-for="(text, key) in taskLabels" :key="key" :label="text" :value="key" />
+        </el-select></label>
+        <label>官方价格来源<el-input v-model="price.source_url" :aria-label="`第${index + 1}项价格来源`" placeholder="https://…（选填）" :disabled="disabled" /></label>
+        <label v-for="(text, key) in dimensionLabels" v-show="expanded[price.item_key] || primaryPriceDimension(price, key)" :key="key">{{ text }}
+          <el-input :model-value="price.dimensions[key] || ''" :aria-label="`第${index + 1}项${text}`"
+            :disabled="disabled" @update:model-value="(value: string) => dimension(price, key, value)" />
+        </label>
+        <button type="button" class="more-conditions full" :aria-expanded="!!expanded[price.item_key]"
+          @click="expanded[price.item_key] = !expanded[price.item_key]">{{ expanded[price.item_key] ? "收起更多计费条件" : "更多计费条件" }}</button>
+      </div>
+    </details>
   </section>
 </template>
 <style scoped>
+.more-conditions{justify-self:start;padding:0;border:none;background:none;color:var(--el-color-primary);font:inherit;cursor:pointer}
 .price-editor{width:100%;min-width:0}.price-table-scroll{overflow:auto;border:1px solid #e3e6eb;border-radius:6px}.price-table{width:100%;min-width:800px;border-collapse:collapse;table-layout:fixed}.price-table th,.price-table td{padding:8px;text-align:left;border-bottom:1px solid #eceef1}.price-table th{background:#f8f9fb;font-size:12px;color:#727781;font-weight:500}.price-table th:nth-child(1){width:125px}.price-table th:nth-child(2){width:110px}.price-table th:nth-child(3){width:85px}.price-table th:nth-child(4){width:155px}.price-table th:nth-child(5){width:220px}.price-table th:last-child{width:70px}.price-table .el-select{width:100%}.add-price{margin:8px 0}.empty{font-size:12px;text-align:center!important;color:#8b9098;padding:16px!important}.price-extra{font-size:12px;color:#8b9098;margin:4px 0}.price-extra summary{cursor:pointer}.price-extra-row{display:grid;grid-template-columns:1fr 1fr;gap:10px;padding:12px 0;border-bottom:1px solid #eceef1}.price-extra-row>strong,.price-extra-row>.full{grid-column:1/-1}.price-extra-row label{display:grid;gap:5px}@media(max-width:600px){.price-extra-row{grid-template-columns:1fr}}
 .price-table-scroll{border:0;border-radius:0}.price-table{min-width:1010px}.price-table th,.price-table td{padding:10px}.price-table th{height:40px;font-size:12px;background:#f7f8fa}.price-table th:nth-child(1),.price-table th:nth-child(2),.price-table th:nth-child(3),.price-table th:nth-child(4){width:150px}.price-table th:nth-child(5){width:235px}.price-table th:last-child{width:60px}.price-table :deep(.el-input__wrapper),.price-table :deep(.el-select__wrapper){min-height:34px}.add-price{display:flex;width:100%;height:30px;margin:8px 0 0;font-size:12px;font-weight:400;color:#263b57;border-color:#e0e5ed;border-radius:5px}
 .price-table-scroll::-webkit-scrollbar{height:12px}.price-table-scroll::-webkit-scrollbar-track{background:#f1f2f4}.price-table-scroll::-webkit-scrollbar-thumb{border:2px solid #f1f2f4;border-radius:8px;background:#969696}

@@ -10,7 +10,6 @@ import (
 	"os"
 	"strings"
 	"testing"
-	"time"
 )
 
 func TestCatalogBusinessPostgres(t *testing.T) {
@@ -31,9 +30,6 @@ func TestCatalogBusinessPostgres(t *testing.T) {
 	if !strings.HasSuffix(name, "_catalog_test") {
 		t.Fatal("refusing non-test database")
 	}
-	if _, err = db.Exec("DROP SCHEMA IF EXISTS model_catalog CASCADE"); err != nil {
-		t.Fatal(err)
-	}
 	ddl, err := os.ReadFile("../../migrations/000079_catalog_business.up.sql")
 	if err != nil {
 		t.Fatal(err)
@@ -49,126 +45,62 @@ func TestCatalogBusinessPostgres(t *testing.T) {
 		t.Fatal(err)
 	}
 	store := NewCatalogBusinessStore(db)
-	a := catalogActor{staff: 3, account: 5, edit: true, manage: true}
-	b := catalogActor{staff: 4, account: 6, edit: true}
-	call := func(q catalogCommand, actor catalogActor) any {
-		t.Helper()
-		v, e := store.execute(ctx, q, actor)
-		if e != nil {
-			t.Fatalf("%s: %v", q.Operation, e)
+	// Once fixtures exist, PostgreSQL itself must reject any hidden migration,
+	// expired-job repair or lazy baseline write from the history read path.
+	db.SetMaxOpenConns(1)
+	const first = "7b37facf-6099-44c3-b9a5-0dec773bcd01"
+	const platform = "7b37facf-6099-44c3-b9a5-0dec773bcd02"
+	const stale = "7b37facf-6099-44c3-b9a5-0dec773bcd03"
+	if _, err = db.Exec(`
+ INSERT INTO model_catalog.runs(id,vendor,trigger,scope,owner_staff_id,origin_key,started_at,finished_at,status,result) VALUES
+ ('` + first + `','deepseek','MANUAL','manual',3,'manual:3:first','2025-01-01','2025-01-02','SUCCEEDED','{"models":[{"id":"deepseek-chat","status":"NEW"}]}'),
+ ('` + platform + `','deepseek','SCHEDULED','platform',0,'daily:shared','2025-02-01','2025-02-02','SUCCEEDED','{"models":[]}'),
+ ('` + stale + `','deepseek','MANUAL','manual',4,'manual:4:late','2025-03-01',NULL,'RUNNING',NULL);
+ INSERT INTO model_catalog.review_drafts(run_id,model_id,staff_id,overrides) VALUES ('` + first + `','deepseek-chat',3,'{"name":"saved"}');
+ INSERT INTO model_catalog.requests(vendor,request_key,run_id) VALUES ('deepseek','manual:3:first','` + first + `');
+ INSERT INTO model_catalog.plans(id,scope,account_id,staff_id,title,created_by,updated_by) VALUES ('7b37facf-6099-44c3-b9a5-0dec773bcd04','personal',5,3,'saved-plan',3,3);
+ SET default_transaction_read_only = on;`); err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		if _, err := db.Exec("RESET default_transaction_read_only"); err != nil {
+			t.Error(err)
+			return
 		}
-		return v
-	}
-	claim := func(key string, actor catalogActor) string {
+		if _, err := db.Exec(`
+   DELETE FROM model_catalog.review_drafts WHERE run_id='` + first + `';
+   DELETE FROM model_catalog.requests WHERE run_id='` + first + `';
+   DELETE FROM model_catalog.plans WHERE id='7b37facf-6099-44c3-b9a5-0dec773bcd04';
+   DELETE FROM model_catalog.runs WHERE id IN ('` + first + `','` + platform + `','` + stale + `');`); err != nil {
+			t.Error(err)
+		}
+	}()
+	a, b := catalogActor{staff: 3}, catalogActor{staff: 4}
+	read := func(op, id string, actor catalogActor) any {
 		t.Helper()
-		v := call(catalogCommand{Operation: "claim", Vendor: "deepseek", Trigger: "MANUAL", Key: key}, actor).(gin.H)
-		return v["id"].(string)
+		result, err := store.execute(ctx, catalogCommand{Operation: op, Vendor: "deepseek", RunID: id, Key: "first"}, actor)
+		if err != nil {
+			t.Fatalf("%s: %v", op, err)
+		}
+		return result
 	}
-	result := json.RawMessage(`{"sourceUrl":"https://api-docs.deepseek.com/quick_start/pricing","models":[{"id":"deepseek-chat","status":"NEW","contextLength":"128K"}]}`)
-	complete := func(id string) {
-		t.Helper()
-		call(catalogCommand{Operation: "complete", Vendor: "deepseek", RunID: id, Result: result}, catalogActor{})
+	for _, op := range []string{"status", "baseline", "draft-list"} {
+		if _, err = store.execute(ctx, catalogCommand{Operation: op, Vendor: "deepseek", RunID: first}, b); !errors.Is(err, errCatalogForbidden) {
+			t.Fatalf("%s disclosed a private run: %v", op, err)
+		}
 	}
-	first := claim("manual:3:first", a)
-	complete(first)
-	if id := claim("manual:3:first", a); id != first {
-		t.Fatal("claim was not idempotent")
+	if read("status", first, a).(gin.H)["canReview"] != false || read("status", stale, b).(gin.H)["latestAttempt"].(*catalogRun).Status != "RUNNING" {
+		t.Fatal("history query offered edits or repaired a stale job")
 	}
-	if _, e := store.execute(ctx, catalogCommand{Operation: "status", Vendor: "deepseek", RunID: first}, b); !errors.Is(e, errCatalogForbidden) {
-		t.Fatalf("personal run leaked: %v", e)
+	if read("baseline", platform, a).(gin.H)["id"] != first || read("baseline", stale, b).(gin.H)["id"] != platform || read("baseline", platform, b) != nil {
+		t.Fatal("incorrect personal or platform history fallback")
 	}
-	second := claim("manual:3:second", a)
-	baseline := call(catalogCommand{Operation: "baseline", Vendor: "deepseek", RunID: second}, a).(gin.H)
-	if baseline["id"] != first || baseline["kind"] != "PERSONAL" {
-		t.Fatalf("wrong baseline: %v", baseline)
+	if read("request", "", a).(gin.H)["id"] != first || read("request", "", b).(gin.H)["id"] != nil {
+		t.Fatal("historical request ownership changed")
 	}
-	complete(second)
-	platform := claim("daily:shared", catalogActor{})
-	complete(platform)
-	personalBaseline := call(catalogCommand{Operation: "baseline", Vendor: "deepseek", RunID: platform}, a).(gin.H)
-	if personalBaseline["id"] != second || personalBaseline["kind"] != "PERSONAL" {
-		t.Fatal("shared run lost personal-first comparison")
-	}
-	if _, e := store.execute(ctx, catalogCommand{Operation: "status", Vendor: "deepseek", RunID: platform}, b); e != nil {
-		t.Fatal(e)
-	}
-	// A third employee must fall back to the shared record, never staff 3's private record.
-	third := claim("manual:4:third", b)
-	v := call(catalogCommand{Operation: "baseline", Vendor: "deepseek", RunID: third}, b).(gin.H)
-	if v["id"] != platform || v["kind"] != "GLOBAL" {
-		t.Fatalf("unsafe fallback: %v", v)
-	}
-	complete(third)
-	call(catalogCommand{Operation: "draft-save", Vendor: "deepseek", RunID: second, ModelID: "deepseek-chat", Overrides: json.RawMessage(`{"name":"DeepSeek"}`)}, a)
-	draft := call(catalogCommand{Operation: "draft-list", Vendor: "deepseek", RunID: second}, a).(json.RawMessage)
-	if !strings.Contains(string(draft), "DeepSeek") {
-		t.Fatal("draft missing")
-	}
-	pub := json.RawMessage(`{"deepseek-chat":{"id":"deepseek-chat","contextLength":"128K"}}`)
-	q := catalogCommand{Operation: "approve", Vendor: "deepseek", RunID: second, ModelIDs: []string{"deepseek-chat"}, Published: pub}
-	if _, e := store.execute(ctx, q, a); !errors.Is(e, errCatalogStale) {
-		t.Fatalf("approved without write receipt: %v", e)
-	}
-	call(catalogCommand{Operation: "receipt-save", Vendor: "deepseek", RunID: second, ModelID: "deepseek-chat", Key: "write-1", Result: json.RawMessage(`{"status":"WRITTEN"}`)}, a)
-	call(q, a)
-	if _, e := store.execute(ctx, q, a); !errors.Is(e, errCatalogStale) {
-		t.Fatalf("duplicate approval accepted: %v", e)
-	}
-	p := json.RawMessage(`{"scope":"platform","title":"官方采集","active":true,"localTime":"09:00","recurrence":"daily","vendors":["deepseek"]}`)
-	if _, e := store.execute(ctx, catalogCommand{Operation: "plan-save", Plan: p}, b); !errors.Is(e, errCatalogForbidden) {
-		t.Fatalf("unprivileged plan editor: %v", e)
-	}
-	saved := call(catalogCommand{Operation: "plan-save", Plan: p}, a).(gin.H)
-	id := saved["id"].(string)
-	stale, _ := json.Marshal(map[string]any{"id": id, "scope": "platform", "title": "stale", "active": true, "localTime": "09:00", "recurrence": "daily", "vendors": []string{"deepseek"}, "revision": 0})
-	if _, e := store.execute(ctx, catalogCommand{Operation: "plan-save", Plan: stale}, a); !errors.Is(e, errCatalogStale) {
-		t.Fatalf("stale edit accepted: %v", e)
-	}
-	if _, e := db.Exec("UPDATE model_catalog.plans SET next_at=now()-interval '1 minute' WHERE id=$1", id); e != nil {
-		t.Fatal(e)
-	}
-	due := call(catalogCommand{Operation: "plans-claim", Key: "platform"}, catalogActor{}).([]any)
-	if len(due) != 1 {
-		t.Fatalf("due plan not claimed: %v", due)
-	}
-	if again := call(catalogCommand{Operation: "plans-claim", Key: "platform"}, catalogActor{}).([]any); len(again) != 0 {
-		t.Fatal("claimed slot twice")
-	}
-	if _, e := db.Exec("UPDATE model_catalog.plan_occurrences SET lease_until=now()-interval '1 second'"); e != nil {
-		t.Fatal(e)
-	}
-	retry := call(catalogCommand{Operation: "plans-claim", Key: "platform"}, catalogActor{}).([]any)
-	if len(retry) != 1 || retry[0].(gin.H)["requestId"] != due[0].(gin.H)["requestId"] {
-		t.Fatal("restart did not reuse request")
-	}
-	requestID := due[0].(gin.H)["requestId"].(string)
-	staleReceipt := call(catalogCommand{Operation: "plans-settle", Key: requestID, Attempt: 1, Error: "SUCCEEDED", Result: json.RawMessage(`[]`)}, catalogActor{}).(gin.H)
-	if staleReceipt["rowCount"] != int64(0) {
-		t.Fatal("late plan receipt replaced a reclaimed lease")
-	}
-	currentReceipt := call(catalogCommand{Operation: "plans-settle", Key: requestID, Attempt: 2, Error: "SUCCEEDED", Result: json.RawMessage(`[]`)}, catalogActor{}).(gin.H)
-	if currentReceipt["rowCount"] != int64(1) {
-		t.Fatal("current lease could not settle")
-	}
-	// A trusted internal-employee gateway attests shared-plan access, without granting model-edit rights.
-	colleague := catalogActor{staff: 4, account: 6, manage: true}
-	edit, _ := json.Marshal(map[string]any{"id": id, "scope": "platform", "title": "共享采集", "active": false, "localTime": "10:00", "recurrence": "weekly:2", "vendors": []string{"deepseek"}, "revision": 1})
-	call(catalogCommand{Operation: "plan-save", Plan: edit}, colleague)
-	remove, _ := json.Marshal(map[string]any{"items": []any{map[string]any{"id": id, "revision": 2}}, "action": "delete"})
-	call(catalogCommand{Operation: "plans-bulk", Plan: remove}, colleague)
-	var retained int
-	if e := db.QueryRow("SELECT count(*) FROM model_catalog.plan_occurrences WHERE plan_id=$1", id).Scan(&retained); e != nil || retained != 1 {
-		t.Fatalf("deleted execution history: %d %v", retained, e)
-	}
-	listed := call(catalogCommand{Operation: "plans-list"}, colleague).(json.RawMessage)
-	if strings.Contains(string(listed), id) {
-		t.Fatal("removed plan still visible")
-	}
-	if _, e := store.execute(ctx, catalogCommand{Operation: "plan-save", Plan: edit}, colleague); !errors.Is(e, errCatalogStale) {
-		t.Fatalf("removed plan was editable: %v", e)
-	}
-	var next time.Time
-	if e := db.QueryRow("SELECT model_catalog.schedule_occurrence('monthly:31','09:00','2026-02-01+08',NULL,NULL)").Scan(&next); e != nil || next.In(time.FixedZone("CST", 8*3600)).Day() != 28 {
-		t.Fatalf("monthly end: %v %v", next, e)
+	if !strings.Contains(string(read("draft-list", first, a).(json.RawMessage)), "saved") ||
+		!strings.Contains(string(read("plans-list", "", a).(json.RawMessage)), "saved-plan") ||
+		strings.Contains(string(read("plans-list", "", b).(json.RawMessage)), "saved-plan") {
+		t.Fatal("incorrect visibility of historical drafts or schedules")
 	}
 }

@@ -72,6 +72,19 @@ export const supplierEntitiesApi = {
     const value = await apiRequest<unknown>({ method: "POST", url: `${base}/${sourceID}/merge-preview`, data: { target_supplier_id: targetID }, signal });
     return normalizeSupplierMergePreview(value, sourceID, targetID);
   },
+  /**
+   * 维护税率（需求 10 §4.3）：留空=未登记（落 NULL），填 0=明确零税率，两者不能合并。
+   *
+   * taxRate 传 null 表示清空；带 expected_revision 做乐观锁（供应商档案是版本化实体）。
+   */
+  async updateTaxRate(id: string, input: { taxRate: string | null; note: string; expectedRevision: string }, lifecycle: string) {
+    const url = `${base}/${id}/tax-rate`;
+    const body = { tax_rate: input.taxRate, expected_revision: input.expectedRevision, note: input.note.trim() };
+    return apiRequest<{ tax_rate: string; tax_meta: { by: string; at: string } }>({
+      method: "PUT", url, data: body, idempotency: { scope: url, payload: body, lifecycle },
+    });
+  },
+
   async save(form: SupplierEntityForm, reason: string, lifecycle: string, current?: SupplierEntityDTO) {
     const body = buildSupplierEntitySave(form, reason, current?.revision);
     const url = current ? `${base}/${current.id}` : base;

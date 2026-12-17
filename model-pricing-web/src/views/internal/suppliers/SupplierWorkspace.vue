@@ -63,10 +63,13 @@ const currencyText = (code: string) => code === "USD" ? "美元 USD" : code === 
 const subjectAttributeText = (value?: string) => value === "DOMESTIC" ? "国内主体" : value === "OVERSEAS" ? "海外主体" : "";
 const contractStatusPlain = (status: string) => status === "未登记";
 const currencyAmount = (row: SupplierWorkspaceRow) => {
+  // 需求 10：多币种授信不合并展示（币种之间不相加），交给详情页按币种看。
+  if (row.credit_status === "MULTI_CURRENCY") return "多币种，见详情";
   if (row.credit_status === "AMBIGUOUS_VERSION") return "版本冲突，待核对";
   if (row.credit_status === "INVALID_LEGACY_AMOUNT") return "额度异常，待核对";
   if (!row.credit_amount) return "待记录";
-  const symbol = row.settlement_currency === "USD" ? "$" : "¥";
+  // 金额符号看授信自己的币种（credit_currency），不再拿主体 settlement_currency 猜。
+  const symbol = (row.credit_currency || row.settlement_currency) === "USD" ? "$" : "¥";
   const amount = Number(row.credit_amount);
   return Number.isFinite(amount) ? `${symbol}${amount.toLocaleString()}` : row.credit_amount;
 };
