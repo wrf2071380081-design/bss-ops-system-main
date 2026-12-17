@@ -476,9 +476,13 @@ func supplierWorkspacePageQueries(aliasTableAvailable bool, query SupplierWorksp
 	if query.Page < 1 || query.Size < 1 || query.Size > 100 || query.Page > int(^uint(0)>>1)/query.Size {
 		return "", "", nil, nil, fmt.Errorf("invalid supplier workspace pagination")
 	}
+	// 需求 11：组合列「注册地 / 主体分类」的两个排序键要分开（两个表头各点各的）。
+	// region 原本就有；subject_classification 是这次补的——它排的是主体分类（DOMESTIC/OVERSEAS），
+	// 语义上**不动** established（那是"已有/潜在"，与客户的"合作/商机"不同源）。
 	sortColumns := map[string]string{
 		"id": "p.id", "name": "lower(p.name)", "region": "p.region", "resource_count": "p.resource_count",
-		"contract_status": "p.contract_status", "cooperation_stage": "p.cooperation_stage", "handling_status": "p.handling_status",
+		"subject_classification": "p.subject_attribute",
+		"contract_status":        "p.contract_status", "cooperation_stage": "p.cooperation_stage", "handling_status": "p.handling_status",
 	}
 	sortColumn, ok := sortColumns[query.SortBy]
 	if !ok {

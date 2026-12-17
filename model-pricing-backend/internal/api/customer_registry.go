@@ -90,7 +90,6 @@ type createCustomerBody struct {
 	// 传了与 region 派生值不一致的会被拒（提示去改注册地区），一致则忽略。
 	SubjectAttribute     string `json:"subject_attribute"`
 	SettlementCurrency   string `json:"settlement_currency"`
-	FirstRegion          string `json:"first_region"`
 	TaxRate              string `json:"tax_rate"`
 	OwnerSalesOperatorID int64  `json:"owner_sales_operator_id"`
 	// ContactName / Remark：原型「新增潜在客户」表单的联系人与备注（规则 38/48 的新增客户入口）。
@@ -135,7 +134,6 @@ func (h *CustomerRegistryHandler) CreateCustomer(c *gin.Context) {
 		USCC:                 body.USCC,
 		Region:               body.Region,
 		SubjectAttribute:     body.SubjectAttribute,
-		FirstRegion:          body.FirstRegion,
 		SettlementCurrency:   body.SettlementCurrency,
 		TaxRate:              body.TaxRate,
 		OwnerSalesOperatorID: body.OwnerSalesOperatorID,

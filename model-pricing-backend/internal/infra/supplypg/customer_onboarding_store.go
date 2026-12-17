@@ -702,6 +702,19 @@ UPDATE %s SET status = 'OPENED' WHERE flow_id = $1 AND standard_model_id = $2 AN
 		}
 		opened++
 	}
+	// 需求 11：真正开通出至少一个模型 = 商机转合作。
+	//
+	// 只把 false 置 true，**没有任何路径改回 false** —— 所以「停用」不会让阶段回退
+	// （停用是 status 维度的事，阶段是 established 维度的事，两个维度分开）。
+	// 放在「全取消」判断之前：全部取消时 opened==0，本句自然不会执行。
+	if opened > 0 {
+		if _, err := tx.ExecContext(ctx, fmt.Sprintf(`
+UPDATE %s SET established = TRUE, updated_at = $2 WHERE id = $1 AND established = FALSE`,
+			s.table("customer_profile")), ownerID, now); err != nil {
+			return nil, mapOnboardingError(err)
+		}
+	}
+
 	// 全取消不等于全成功（06-state §127）：一个都没开通时把流程按取消收口，不写 COMPLETED。
 	if opened == 0 && canceled > 0 {
 		if _, err := tx.ExecContext(ctx, fmt.Sprintf(`

@@ -130,11 +130,18 @@ RETURNING id`, s.table("legal_subject"))
 	}
 
 	// 3) 客户档案。
-	//    subject_attribute 由上层校验并派生好区域/币种，这里只落库，不再做业务判断。
+	//    subject_attribute / settlement_currency 由上层按 region 派生，这里只落库。
+	//
+	//    需求 11 的三点差异：
+	//      · region 可空（NULL = 未记录）——所以用 NULLIF 把空串转成 NULL；
+	//        用 '' 会撞 ck_customer_region（只允许 CN/OVERSEAS）；
+	//      · established 显式写 FALSE：列默认是 TRUE（迁移要对存量客户保真），
+	//        建档不写就会把每条新商机都当成"已合作"；
+	//      · 不再写 first_region：列还在，只是这个入口不再产生值。
 	profileQuery := fmt.Sprintf(`
 INSERT INTO %s (subject_id, region, subject_attribute, settlement_currency, tax_rate, owner_sales_operator_id,
-                payment_type, billing_cycle, request_id, created_by, updated_by, contact_name, remark, first_region)
-VALUES ($1, $2, $3, $4, $5::numeric, $6, $7, $8, NULLIF($9, ''), $10, $10, NULLIF($11, ''), NULLIF($12, ''), NULLIF($13, ''))
+                payment_type, billing_cycle, request_id, created_by, updated_by, contact_name, remark, established)
+VALUES ($1, NULLIF($2,''), NULLIF($3,''), $4, $5::numeric, $6, $7, $8, NULLIF($9, ''), $10, $10, NULLIF($11, ''), NULLIF($12, ''), FALSE)
 RETURNING id, credit_limit::text, credit_used::text, status, contract_status, created_at, updated_at`,
 		s.table("customer_profile"))
 	profile := customer.CustomerProfile{
@@ -158,7 +165,7 @@ RETURNING id, credit_limit::text, credit_used::text, status, contract_status, cr
 	if err := tx.QueryRowContext(ctx, profileQuery,
 		subjectID, in.Region, in.SubjectAttribute, in.SettlementCurrency, nullableRegistryText(in.TaxRate),
 		in.OwnerSalesOperatorID, in.PaymentType, in.BillingCycle, in.RequestID, in.OperatorID,
-		in.ContactName, in.Remark, in.FirstRegion,
+		in.ContactName, in.Remark,
 	).Scan(&profile.ID, &profile.CreditLimit, &profile.CreditUsed, &profile.Status,
 		&profile.ContractStatus, &profile.CreatedAt, &profile.UpdatedAt); err != nil {
 		return nil, mapCustomerRegistryError(err)
@@ -212,7 +219,7 @@ VALUES ('customer_profile', $1, 'CREATE', $2,
 func (s *CustomerRegistryStore) GetCustomerProfile(ctx context.Context, customerID int64, scope customer.OwnerScope) (*customer.CustomerProfile, bool, bool, error) {
 	query := fmt.Sprintf(`
 SELECT cp.id, cp.subject_id, ls.legal_name, COALESCE(ls.uscc, ''), ls.subject_type,
-       cp.region, COALESCE(cp.subject_attribute, ''), cp.settlement_currency, COALESCE(cp.tax_rate::text, ''),
+       COALESCE(cp.region, ''), COALESCE(cp.subject_attribute, ''), COALESCE(cp.settlement_currency, ''), COALESCE(cp.tax_rate::text, ''),
        -- 与客户列表同一口径：按 CONTRACT 节点推导，而不是读静态列。
        COALESCE((
          SELECT CASE

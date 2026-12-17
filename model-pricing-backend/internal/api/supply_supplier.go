@@ -174,7 +174,7 @@ func (h *supplySupplierHandler) list(c *gin.Context) {
 		supplyHTTPError(c, supply.ErrDependencyUnavailable)
 		return
 	}
-	values, err := supplyQuery(c, "page", "size", "keyword", "region", "pending_claim")
+	values, err := supplyQuery(c, "page", "size", "keyword", "region", "pending_claim", "sort_by", "sort_order")
 	if err != nil {
 		supplyHTTPError(c, err)
 		return
@@ -189,7 +189,19 @@ func (h *supplySupplierHandler) list(c *gin.Context) {
 	if err != nil {
 		pendingClaim = false
 	}
-	result, err := h.reader.List(c.Request.Context(), supply.SupplierListQuery{Page: page, Size: size, Keyword: values.Get("keyword"), Region: values.Get("region"), PendingClaim: pendingClaim})
+	// 需求 11：主体档案列表的组合列要「注册地 / 主体分类」各自排序，
+	// 所以排序参数走服务端（这里分页，前端排序只能排当前页）。
+	// 白名单之外的键一律忽略，别把任意列名拼进 SQL。
+	sortBy := strings.TrimSpace(values.Get("sort_by"))
+	switch sortBy {
+	case "region", "subject_attribute", "name", "id":
+	default:
+		sortBy = ""
+	}
+	result, err := h.reader.List(c.Request.Context(), supply.SupplierListQuery{
+		Page: page, Size: size, Keyword: values.Get("keyword"), Region: values.Get("region"), PendingClaim: pendingClaim,
+		SortBy: sortBy, SortOrder: strings.TrimSpace(values.Get("sort_order")),
+	})
 	if err != nil {
 		supplyHTTPError(c, err)
 		return

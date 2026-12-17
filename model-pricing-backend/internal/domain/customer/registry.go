@@ -147,7 +147,6 @@ type CreateCustomerInput struct {
 	// SubjectAttribute 新建必填（DOMESTIC/OVERSEAS）。它决定 SettlementCurrency 与 Region，
 	// 后两者由后端派生，前端传了不一致的值按参数错误拒绝。
 	SubjectAttribute     string `json:"subject_attribute"`
-	FirstRegion          string `json:"first_region"`
 	SettlementCurrency   string `json:"settlement_currency"`
 	TaxRate              string `json:"tax_rate"`
 	OwnerSalesOperatorID int64  `json:"owner_sales_operator_id"`
@@ -170,9 +169,7 @@ type CreateCustomerRecord struct {
 	Region      string
 	// SubjectAttribute 写入 customer_profile.subject_attribute（DOMESTIC/OVERSEAS）。
 	// 新客户必有值（入口强制）；保留 string 而非指针是因为创建路径不接受「未登记」。
-	SubjectAttribute string
-	// FirstRegion 写入 customer_profile.first_region（CN/OVERSEAS）。仅创建时写，之后不更新。
-	FirstRegion          string
+	SubjectAttribute     string
 	SettlementCurrency   string
 	TaxRate              *string // nil = 未填写；否则已归一化到 4 位小数
 	OwnerSalesOperatorID int64
@@ -548,7 +545,10 @@ func normalizeCreateInput(in CreateCustomerInput, operatorID int64, requestID st
 			region = "OVERSEAS"
 		}
 	}
-	if !customerRegions[region] {
+	// 需求 11：注册地区可空——商城机「只填名称」也能保存（设计 §4.2 ⑤）。
+	// region 为空 = 未记录：主体分类与结算币种都派生为空，界面显示「未记录 / 未知」。
+	// 唯一不能做的是「拿 CN 兜底」：那会把未知地区显示成国内，等于替用户推断。
+	if region != "" && !customerRegions[region] {
 		return nil, ErrCustomerRegionInvalid
 	}
 	wantAttribute, wantCurrency := SubjectAttributeOf(region), SettlementCurrencyOf(region)
@@ -560,15 +560,8 @@ func normalizeCreateInput(in CreateCustomerInput, operatorID int64, requestID st
 	}
 	subjectAttribute, currency := wantAttribute, wantCurrency
 
-	// 首次业务区域：一次性事实，与主体属性同值域（CN/OVERSEAS）。
-	// 未传时回落到主体派生区域，保证历史调用方（老前端）不被打断；
-	// 传了非法值则拒绝，避免脏值进库。
-	firstRegion := strings.ToUpper(strings.TrimSpace(in.FirstRegion))
-	if firstRegion == "" {
-		firstRegion = region
-	} else if firstRegion != "CN" && firstRegion != "OVERSEAS" {
-		return nil, ErrCustomerSubjectAttributeInvalid
-	}
+	// 需求 11：不再有「首次业务区域」（first_region）——它和注册地区是两件事，
+	// 建档弹窗只剩 6 个字段，没有它。列保留不删（不删有数据的列），只是不再写入。
 
 	var taxRate *string
 	if trimmed := strings.TrimSpace(in.TaxRate); trimmed != "" {
@@ -612,7 +605,6 @@ func normalizeCreateInput(in CreateCustomerInput, operatorID int64, requestID st
 		USCC:                 uscc,
 		Region:               region,
 		SubjectAttribute:     subjectAttribute,
-		FirstRegion:          firstRegion,
 		SettlementCurrency:   currency,
 		TaxRate:              taxRate,
 		OwnerSalesOperatorID: in.OwnerSalesOperatorID,

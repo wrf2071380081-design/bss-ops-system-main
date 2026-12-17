@@ -293,6 +293,10 @@ type SupplierListQuery struct {
 	Region     string
 	// PendingClaim 只看「待认领」（无归属流水 + 审计不完整）。走服务端过滤，不在前端筛整页。
 	PendingClaim bool
+	// SortBy / SortOrder 只给主体档案列表用（需求 11 组合列两个排序键）。
+	// 取值由 api 层白名单校验，仓储只接受已校验的列名映射。
+	SortBy    string
+	SortOrder string
 }
 type SupplierPage struct {
 	List  []Supplier `json:"list"`

@@ -53,10 +53,13 @@ type CustomerWorkspaceRow struct {
 	CooperationStage string `json:"cooperation_stage"`
 	HandlingStatus   string `json:"handling_status"`
 	Status           string `json:"status"`
-	CreditLimit      string `json:"credit_limit"`
-	CreditUsed       string `json:"credit_used"`
-	ActiveQuotes     int    `json:"active_quotes"`
-	PendingQuotes    int    `json:"pending_quotes"`
+	// Established 是否已转合作（需求 11）：true=已合作、false=商机。
+	// 合作阶段现在**读这个字段**，不再由"有报价/有绑定"推算。
+	Established   bool   `json:"established"`
+	CreditLimit   string `json:"credit_limit"`
+	CreditUsed    string `json:"credit_used"`
+	ActiveQuotes  int    `json:"active_quotes"`
+	PendingQuotes int    `json:"pending_quotes"`
 	// OpenedModelCount 已开通模型数：按 standard_model_id 去重，只算当前生效（ACTIVE）的绑定。
 	// 与原型一致（proto-app.js 的「已开通模型数」= 未归档且 state='已开通' 的模型去重计数）；
 	// 禁用/禁用待确认/恢复待确认/来源待处理/停供**都不计入**——「已开通」表示"现在能用"，
@@ -132,7 +135,9 @@ func (rt *CustomerWorkspaceRuntime) ListCustomers(ctx context.Context, op *middl
 	rows, err := rt.raw.QueryContext(ctx, `
 		SELECT cp.id, ls.legal_name, cp.level_code, st.name, cp.owner_sales_operator_id, cp.status,
 		       cp.credit_limit::text, cp.credit_used::text,
-		       cp.region, COALESCE(cp.subject_attribute, ''), cp.settlement_currency, COALESCE(cp.tax_rate::text, ''),
+		       -- region 可为 NULL（需求 11：商机可以没有注册地区），扫描目标是 string，
+		       -- 不 COALESCE 会直接 scan error 把整个列表打成 500。
+		       COALESCE(cp.region, ''), COALESCE(cp.subject_attribute, ''), cp.settlement_currency, COALESCE(cp.tax_rate::text, ''),
 		       -- 合同状态按 CONTRACT 节点推导（与供应商列表同一套口径），不再读 cp.contract_status：
 		       -- 那个字段只在建客户时写入默认值、全库没有任何更新路径，导致列表永远"待记录"，
 		       -- 与档案里已经登记的合同完全脱节。
@@ -147,7 +152,9 @@ func (rt *CustomerWorkspaceRuntime) ListCustomers(ctx context.Context, op *middl
 		          FROM customer_resource_link l
 		         WHERE l.customer_profile_id = cp.id
 		           AND l.archived = FALSE
-		           AND l.state = 'ACTIVE')
+		           AND l.state = 'ACTIVE'),
+		       -- 需求 11：合作阶段的事实来源（顺序必须与 Scan 一致，放在已开通模型数之后）。
+		       cp.established
 		  FROM customer_profile cp
 		  JOIN legal_subject ls ON ls.id = cp.subject_id
 		  JOIN internal_staff st ON st.id = cp.owner_sales_operator_id
@@ -187,34 +194,36 @@ func (rt *CustomerWorkspaceRuntime) ListCustomers(ctx context.Context, op *middl
 		if err := rows.Scan(&row.ID, &row.Name, &row.LevelCode, &row.OwnerName, &row.OwnerSalesOperator,
 			&row.Status, &row.CreditLimit, &row.CreditUsed,
 			&row.Region, &row.SubjectAttribute, &row.SettlementCurrency, &row.TaxRate, &row.ContractStatus,
-			&row.ActiveQuotes, &row.PendingQuotes, &row.OpenedModelCount); err != nil {
+			&row.ActiveQuotes, &row.PendingQuotes, &row.OpenedModelCount, &row.Established); err != nil {
 			return nil, 0, err
 		}
 		// 币种别名 + 主体属性展示回退（只影响展示，不改库）。
 		row.SettleCurrency = row.SettlementCurrency
 		row.SubjectAttribute = effectiveSubjectAttribute(row.SubjectAttribute, row.Region)
 		row.Source = ""
-		// 服务状态口径（A1，2026-11-03）：**在原口径上加 OR，不推翻**。
-		// 原口径只有「有生效报价才服务中」，导致客户开通全流程走完、绑定已 ACTIVE
-		// 的客户在列表里仍显示「潜在客户」——用户点完会以为流程没生效。
-		// 这里复用同一行已经算好的 opened_model_count（archived=FALSE AND state='ACTIVE'
-		// 的绑定数）作为第二个判据：既不新增 join / 子查询（避免行数膨胀与 N+1），
-		// 也保证「有生效报价的老客户」不会掉回潜在客户（无回归）。
+		// 需求 11（本需求核心）：**合作阶段看 established 这个事实，不再看报价**。
 		//
-		// 注意（刻意保留的副作用，不要「优化」成只改 ServiceStatus）：
-		// 这个 case **同时决定合作阶段与服务状态**——有生效绑定即视为「已有合作」，
-		// 有未完成报价视为「接入中」，两者都没有才是「潜在」。
-		// 理由：客户已经有在跑的服务绑定，还标「潜在」自相矛盾；
-		// 若只给 ServiceStatus 赋值，会出现「合作阶段=潜在 + 服务状态=服务中」这种更难看的分叉。
+		// 老口径是「有生效报价 或 有开通绑定 → 合作；有未完成报价 → 也合作」，
+		// 结果"只是在报价、还没开通"的客户也显示合作——阶段成了推测。
+		// 现在：首次正式开通时把 established 置真（customer_onboarding_store.CompleteConfig），
+		// 停用不回退（没有任何路径把它改回 false），列表只读它。
+		//
+		// 服务状态（ServiceStatus）**保持原逻辑**，两个维度解耦：
+		//   合作阶段 = 是否曾经正式开通（事实）
+		//   服务状态 = 现在在服务/接入中/还没开始（当下状态）
+		// 「合作 + 服务中」「合作 + 潜在客户（全部停用）」「商机 + 接入中（在报价没开通）」
+		// 都是合法组合，不要为了"看起来一致"再把两个 case 合回一个。
+		if row.Established {
+			row.CooperationStage = "合作"
+		} else {
+			row.CooperationStage = "潜在"
+		}
 		switch {
 		case row.ActiveQuotes > 0 || row.OpenedModelCount > 0:
-			row.CooperationStage = "合作"
 			row.ServiceStatus = "服务中"
 		case row.PendingQuotes > 0:
-			row.CooperationStage = "合作"
 			row.ServiceStatus = "接入中"
 		default:
-			row.CooperationStage = "潜在"
 			row.ServiceStatus = "潜在客户"
 		}
 		if row.PendingQuotes > 0 {

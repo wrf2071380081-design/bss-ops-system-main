@@ -6,6 +6,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"math"
 	"reflect"
@@ -643,6 +644,15 @@ func (s *SupplierStore) Get(ctx context.Context, id string) (*supply.Supplier, e
 	return profile, nil
 }
 
+// sortOrderOf 把入参收敛成 ASC/DESC（非法值一律 ASC，不报错——
+// 排序方向错了是体验问题，不该让整个列表 400）。
+func sortOrderOf(value string) string {
+	if strings.EqualFold(value, "desc") {
+		return "DESC"
+	}
+	return "ASC"
+}
+
 func (s *SupplierStore) List(ctx context.Context, query supply.SupplierListQuery) (*supply.SupplierPage, error) {
 	if s == nil || s.db == nil || query.Page < 1 || query.Size < 1 || query.Size > 100 {
 		return nil, supply.ErrDependencyUnavailable
@@ -668,7 +678,20 @@ func (s *SupplierStore) List(ctx context.Context, query supply.SupplierListQuery
 	if err := tx.QueryRowContext(ctx, `SELECT count(*) FROM `+s.table("supplier")+where, query.Region, query.Keyword).Scan(&total); err != nil {
 		return nil, err
 	}
-	rows, err := tx.QueryContext(ctx, `SELECT id::text FROM `+s.table("supplier")+where+` ORDER BY updated_at DESC,id DESC LIMIT $3 OFFSET $4`, query.Region, query.Keyword, query.Size, (query.Page-1)*query.Size)
+	// 排序：只按白名单里的列名拼 SQL（值一律来自调用方的枚举校验，不接受任意输入）。
+	// 需求 11：主体档案列表的组合列要「注册地 / 主体分类」各自排序。
+	orderBy := `updated_at DESC,id DESC`
+	switch query.SortBy {
+	case "region":
+		orderBy = fmt.Sprintf("region %s NULLS LAST,id ASC", sortOrderOf(query.SortOrder))
+	case "subject_attribute":
+		orderBy = fmt.Sprintf("subject_attribute %s NULLS LAST,id ASC", sortOrderOf(query.SortOrder))
+	case "name":
+		orderBy = fmt.Sprintf("lower(name) %s,id ASC", sortOrderOf(query.SortOrder))
+	case "id":
+		orderBy = fmt.Sprintf("id %s", sortOrderOf(query.SortOrder))
+	}
+	rows, err := tx.QueryContext(ctx, `SELECT id::text FROM `+s.table("supplier")+where+` ORDER BY `+orderBy+` LIMIT $3 OFFSET $4`, query.Region, query.Keyword, query.Size, (query.Page-1)*query.Size)
 	if err != nil {
 		return nil, err
 	}

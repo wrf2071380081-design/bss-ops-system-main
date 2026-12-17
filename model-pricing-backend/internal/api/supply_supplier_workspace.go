@@ -39,7 +39,8 @@ func parseSupplierWorkspaceQuery(values url.Values) (SupplierWorkspaceQuery, err
 	if sortBy == "" {
 		sortBy = "id"
 	}
-	sortColumns := map[string]bool{"id": true, "name": true, "region": true, "resource_count": true, "contract_status": true, "cooperation_stage": true, "handling_status": true}
+	// 需求 11：组合列「注册地 / 主体分类」两个排序键分开排，后者是这次新增的。
+	sortColumns := map[string]bool{"id": true, "name": true, "region": true, "resource_count": true, "subject_classification": true, "contract_status": true, "cooperation_stage": true, "handling_status": true}
 	if !sortColumns[sortBy] {
 		return SupplierWorkspaceQuery{}, supplyRequestError("sort_by", "unsupported supplier sort field")
 	}
