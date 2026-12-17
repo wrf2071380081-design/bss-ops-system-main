@@ -69,5 +69,9 @@ COMMENT ON COLUMN public.contract.settlement_currency IS
 \ir ../migrations/000116_model_capture_vendor_trial.up.sql
 \endif
 
-UPDATE public.schema_migrations SET version = 116 WHERE NOT dirty;
+-- The single legacy marker now denotes one of the newly applied main migrations.
+-- Register only the range verified or applied above. Earlier history is independent.
+INSERT INTO public.schema_migrations (version, dirty)
+SELECT n, false FROM generate_series(CASE WHEN :'needs_roles'::boolean THEN 106 ELSE 113 END, 116) AS n
+ON CONFLICT (version) DO NOTHING;
 COMMIT;

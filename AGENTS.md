@@ -33,6 +33,10 @@
    （本项目原则：改语义、改显示名，不删列）
 
 5. 迁移必须幂等（IF NOT EXISTS）+ 带 down 脚本
+   **新迁移一律用 14 位时间戳命名**（`20261217143000_xxx.up.sql`），
+   不再用 6 位连号（多人并行必撞，已撞两次）。
+   规范详见 `docs/迁移规范.md`；部署前跑 `bash scripts/check-migrations.sh`，
+   输出不为空就不能发。
 
 6. 金额一律 decimal / numeric，禁止 float64
 ```
@@ -81,7 +85,17 @@ chcp 65001
 
 ---
 
-## 五、目录速览
+## 五、迁移
+
+```
+命名      YYYYMMDDHHMMSS_描述.{up|down}.sql（14 位时间戳，不用连号）
+执行      手工 psql -f + 手工插 schema_migrations（项目没有 migrate CLI）
+校验      bash scripts/check-migrations.sh   输出为空才干净
+坑        psql -f 不写 schema_migrations，漏第二步下次会重复执行
+详见      docs/迁移规范.md
+```
+
+## 六、目录速览
 
 ```
 model-pricing-backend/     Go 后端

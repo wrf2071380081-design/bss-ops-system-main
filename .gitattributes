@@ -4,3 +4,5 @@ model-pricing-backend/migrations/** text eol=lf
 
 # shell 脚本同理（部署机是 Linux）
 model-pricing-backend/scripts/*.sh text eol=lf
+scripts/check-migrations.sh text eol=lf
+model-pricing-backend/scripts/upgrade-legacy-model-capture.sql text eol=lf
