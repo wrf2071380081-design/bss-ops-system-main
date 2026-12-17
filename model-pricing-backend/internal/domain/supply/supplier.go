@@ -65,23 +65,15 @@ func RegionForAttribute(attribute string) string {
 	}
 }
 
-// DefaultTaxRateForAttribute 是新建主体的税率缺省值（比率口径，4 位小数，与库 numeric(6,4) 对齐）：
-// 国内 6%，海外 0%。返回 nil 表示「不该给默认值」（属性为空或不属于枚举）。
+// 税率没有「后端默认值」了（2026-12-17，与交互原型对齐）：
 //
-// 位数必须与 canonicalSupplierData / supplierTaxRateFromDB / 前端 toFixed(4) 一致：
-// 读侧与提交侧位数不同会让 supplierDataEqual 的 DeepEqual 判不等，每次编辑白建一条版本。
-func DefaultTaxRateForAttribute(attribute string) *string {
-	var rate string
-	switch attribute {
-	case SubjectAttributeDomestic:
-		rate = "0.0600"
-	case SubjectAttributeOverseas:
-		rate = "0.0000"
-	default:
-		return nil
-	}
-	return &rate
-}
+//	原型的语义是「输入框里预填 6，用户可见可改可清空」，不是「后端静默补 6%」。
+//	后端静默补的后果是：库里出现一批「前端没传、后端自己写的」税率，
+//	运营无法区分「确认过 6%」和「没人填于是系统猜了 6%」——这正是需求 10 要消灭的东西。
+//
+//	所以建档只存用户提交的值：不传 → NULL（未登记），填 0 → 0.0000（明确零税率）。
+//	「按地区默认」只保留在展示层（设计 §4.5 三档：明确登记 > 地区默认 > 未记录）。
+//	预填由前端在建档表单里做（客户建档向导 / 客户工作台新建弹窗 / 供应商档案表单）。
 
 // 审计状态：读取时由存储层计算，不落库、不参与快照比对。
 //

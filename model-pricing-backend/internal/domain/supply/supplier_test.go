@@ -416,3 +416,33 @@ func TestSupplierUpdateTaxRateKeepsNullAndZeroApart(t *testing.T) {
 		t.Fatal("税率越界应被拒")
 	}
 }
+
+// TestSupplierCreateDoesNotInventTaxRate 覆盖 2026-12-17 的口径：
+// 建档不再由后端补默认税率（6%/0%），不传就落 NULL（未登记）——
+// 否则库里会出现「没人确认过、系统自己写的 6%」，运营分不清"确认过"和"猜的"。
+// 「按地区预填 6%」是前端建档表单的职责。
+func TestSupplierCreateDoesNotInventTaxRate(t *testing.T) {
+	db := newSupplierMemory()
+	svc := supplierService(db)
+	data := supplierProfileData()
+	data.TaxRate = nil
+	created, err := svc.Create(context.Background(), writeMeta("7"), data)
+	if err != nil {
+		t.Fatalf("create supplier: %v", err)
+	}
+	if created.Data.TaxRate != nil {
+		t.Fatalf("未传税率必须落 NULL，got %v", *created.Data.TaxRate)
+	}
+
+	// 明确传 0 仍然是「确认零税率」，与未传严格区分。
+	zero := supplierProfileData()
+	zero.Name = "零税率供应商"
+	zero.TaxRate = supplierTaxRate("0")
+	confirmed, err := svc.Create(context.Background(), writeMeta("7"), zero)
+	if err != nil {
+		t.Fatalf("create zero-tax supplier: %v", err)
+	}
+	if confirmed.Data.TaxRate == nil || *confirmed.Data.TaxRate != "0.0000" {
+		t.Fatalf("明确 0 必须保留 0.0000，got %v", confirmed.Data.TaxRate)
+	}
+}

@@ -62,13 +62,19 @@ func (s *SupplierService) Create(ctx context.Context, meta WriteMeta, data Suppl
 	if SubjectAttributeOf(data.SubjectAttribute) == "" {
 		return nil, ErrSubjectAttributeRequired
 	}
-	// 未显式填写税率时按属性给缺省值：国内 6%、海外 0%。
-	// 显式传 0 与不传是两件事：传 0 保留 0（明确零税率），不传才落默认。
-	if data.TaxRate == nil {
-		data.TaxRate = DefaultTaxRateForAttribute(SubjectAttributeOf(data.SubjectAttribute))
+	// 税率不做后端默认值（2026-12-17）：不传就落 NULL（未登记），
+	// 「按地区预填 6%」是前端建档表单的事。理由见 supplier.go 里那段说明。
+	//
+	// 先归一化再进事务：结算币种是**派生值**（由主体属性决定），前端已不再上送。
+	// 若直接拿原始入参去查币种目录，空币种会被判「目录里没有这个币种」，
+	// 表现成「字段校验失败：settlement_currency」——明明错在"没推导"，却报在币种字段上。
+	canonical, err := canonicalSupplierData(data)
+	if err != nil {
+		return nil, err
 	}
+	data = canonical
 	var result *Supplier
-	err := s.work.Within(ctx, func(tx SupplierTransaction) error {
+	err = s.work.Within(ctx, func(tx SupplierTransaction) error {
 		if tx == nil {
 			return ErrDependencyUnavailable
 		}

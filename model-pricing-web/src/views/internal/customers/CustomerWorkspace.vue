@@ -11,6 +11,7 @@ import { ApiError } from "../../../domain/common";
 import { formatDateTime } from "../../../domain/date";
 import { isDecimalAmount } from "../../../domain/money";
 import { formatSupplierTaxRate } from "../../../domain/supplierTax";
+import Decimal from "decimal.js";
 import { PERMISSIONS } from "../../../domain/permissions";
 import { usePermissionStore } from "../../../stores/permission";
 import { useSessionStore } from "../../../stores/session";
@@ -686,7 +687,21 @@ const customerForm = reactive({
   salesOperatorId: "",
   contactName: "",
   remark: "",
+  /** 税率按百分数录入（预填 6 = 6%），提交时换算成比率（0.0600）。 */
+  taxRate: "",
 });
+
+/**
+ * 用户是否手动改过税率（照抄原型的 taxEdited）。
+ * 预填只在"没碰过"时跟随注册地区：国内 6、海外空；改过之后绝不覆盖。
+ */
+const customerTaxEdited = ref(false);
+function prefillCustomerTax(region: string) {
+  if (customerTaxEdited.value) return;
+  customerForm.taxRate = region === "CN" ? "6" : "";
+}
+/** 百分数口径：0~100，最多两位小数。 */
+const CUSTOMER_TAX_PERCENT = /^(?:100(?:\.0{1,2})?|\d{1,2}(?:\.\d{1,2})?)$/;
 
 const salesPeople = ref<WorkbenchPersonDTO[]>([]);
 async function loadSalesPeople() {
@@ -701,6 +716,8 @@ function openCreateCustomerDialog() {
   customerForm.region = "";
   customerForm.contactName = "";
   customerForm.remark = "";
+  customerForm.taxRate = "";
+  customerTaxEdited.value = false;
   customerFormError.value = "";
   customerDialog.value = true;
 }
@@ -712,6 +729,10 @@ async function submitCreateCustomer() {
   if (!legalName) { customerFormError.value = "请填写客户名称。"; return; }
   if (customerForm.region !== "CN" && customerForm.region !== "OVERSEAS") {
     customerFormError.value = "请选择注册地区（国内 / 海外）。"; return;
+  }
+  const taxInput = customerForm.taxRate.trim();
+  if (taxInput && !CUSTOMER_TAX_PERCENT.test(taxInput)) {
+    customerFormError.value = "税率必须是 0 到 100 之间的百分数、最多两位小数（如 6 或 6.25）。"; return;
   }
   const operatorId = Number(customerForm.salesOperatorId || session.user?.staffId || 0);
   if (!operatorId) {
@@ -729,6 +750,8 @@ async function submitCreateCustomer() {
       owner_sales_operator_id: Number(operatorId),
       contact_name: customerForm.contactName.trim() || undefined,
       remark: customerForm.remark.trim() || undefined,
+      // 预填的 6 也走这里：没改过就按 6% 落库（可见、可改、可清空）；清空 = 未登记（NULL）。
+      tax_rate: taxInput ? new Decimal(taxInput).div(100).toFixed(4) : undefined,
       reason: "新增潜在客户",
     });
     customerDialog.value = false;
@@ -1505,11 +1528,15 @@ onMounted(async () => {
           <small class="muted">客户第一次接触/落地所在区域。只记录这一次，之后主体属性变化不会改动它。</small>
         </el-form-item>
         <el-form-item label="注册地区" required>
-          <el-select v-model="customerForm.region" placeholder="请选择（不预选）" style="width: 100%">
+          <el-select v-model="customerForm.region" placeholder="请选择（不预选）" style="width: 100%" @change="prefillCustomerTax">
             <el-option value="CN" label="国内" />
             <el-option value="OVERSEAS" label="海外" />
           </el-select>
           <small class="muted">主体分类（国内/海外主体）与结算币种都由注册地区派生，不再手填。与首次业务区域是两件事。</small>
+        </el-form-item>
+        <el-form-item label="税率（%）">
+          <el-input v-model="customerForm.taxRate" inputmode="decimal" placeholder="留空=未登记；国内默认预填 6（0 与留空是两回事）" @input="customerTaxEdited = true" />
+          <small class="muted">国内默认预填 6%，可改可清空；清空保存为「未登记」，填 0 才是明确零税率。</small>
         </el-form-item>
         <el-form-item label="联系人">
           <el-input v-model="customerForm.contactName" maxlength="64" placeholder="选填" />

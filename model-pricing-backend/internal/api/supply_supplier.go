@@ -492,8 +492,12 @@ func (h *supplySupplierHandler) create(c *gin.Context) {
 	// 注意 subject_attribute 故意**不放进 required 列表**：那里缺失只会返回
 	// 「字段校验失败：subject_attribute」这种机械文案；交给领域层校验才能给出
 	// 「请选择商务主体属性（国内/海外）」这句给用户看的话（单一校验点）。
-	// region / settlement_currency 仍要求出现以保持原契约，但值会被属性派生覆盖。
-	if err := decodeSupplyRequest(c, &req, []string{"name", "region", "tax_rate", "settlement_currency", "reason"}); err != nil {
+	//
+	// settlement_currency 也不再要求出现（2026-12-17）：它是**派生值**，
+	// 前端已按需求 10 停止上送（送错还会被 ErrSubjectCurrencyMismatch 拦）。
+	// 仍要求出现等于逼前端送一个后端根本不采信的字段，只会把「少送一个键」
+	// 变成「新建供应商标 400」。
+	if err := decodeSupplyRequest(c, &req, []string{"name", "region", "tax_rate", "reason"}); err != nil {
 		supplyHTTPError(c, err)
 		return
 	}
@@ -526,7 +530,7 @@ func (h *supplySupplierHandler) update(c *gin.Context) {
 		return
 	}
 	var req supplySupplierRequest
-	if err := decodeSupplyRequest(c, &req, []string{"expected_revision", "name", "region", "tax_rate", "settlement_currency", "reason"}); err != nil {
+	if err := decodeSupplyRequest(c, &req, []string{"expected_revision", "name", "region", "tax_rate", "reason"}); err != nil {
 		supplyHTTPError(c, err)
 		return
 	}
