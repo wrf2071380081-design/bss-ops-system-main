@@ -10,7 +10,6 @@ export interface SupplierEntityForm {
   contact: string;
   phone: string;
   tax_rate_percent: string;
-  settlement_currency: "CNY" | "USD";
   /** 主体档案备注（原型「基础资料」最后一行）。 */
   remark: string;
   /** 以下 9 项对应 v0.2.1 原型的联系人信息与「主体默认商务与合规条款」。
@@ -34,8 +33,11 @@ export interface SupplierEntitySaveBody {
   contact: string;
   phone: string;
   tax_rate: string | null;
-  /** 结算币种由后端按主体属性派生；这里始终送派生值，不会出现与属性冲突的组合。 */
-  settlement_currency: "CNY" | "USD";
+  /**
+   * @deprecated 需求 10：结算币种由后端按主体属性派生，前端不再上送。
+   * 传了就得与属性一致（否则 400），所以干脆不传，避免两处口径。
+   */
+  settlement_currency?: "CNY" | "USD";
   remark: string;
   contact_title: string;
   contact_email: string;
@@ -174,7 +176,6 @@ export function buildSupplierEntitySave(form: SupplierEntityForm, reason: string
   // 商务主体属性必选且不预选；区域与结算币种由它派生，不再单独校验前端选择。
   if (form.subject_attribute !== "DOMESTIC" && form.subject_attribute !== "OVERSEAS") throw new Error("请选择商务主体属性（国内/海外）。");
   const region: "CN" | "OVERSEAS" = form.subject_attribute === "OVERSEAS" ? "OVERSEAS" : "CN";
-  const currency: "CNY" | "USD" = form.subject_attribute === "OVERSEAS" ? "USD" : "CNY";
   if (!reason.trim()) throw new Error("请填写操作说明。");
   const taxInput = form.tax_rate_percent.trim();
   let taxRate: string | null = null;
@@ -188,7 +189,7 @@ export function buildSupplierEntitySave(form: SupplierEntityForm, reason: string
   }
   const body: SupplierEntitySaveBody = {
     name, subject_attribute: form.subject_attribute, region, registration_no: form.registration_no.trim(), contact: form.contact.trim(), phone: form.phone.trim(),
-    tax_rate: taxRate, settlement_currency: currency, remark: form.remark.trim(), reason: reason.trim(),
+    tax_rate: taxRate, remark: form.remark.trim(), reason: reason.trim(),
     contact_title: freeText(form.contact_title, 64, "联系人职务"),
     contact_email: freeText(form.contact_email, 128, "联系人邮箱"),
     default_settlement: freeText(form.default_settlement, 128, "默认账期"),

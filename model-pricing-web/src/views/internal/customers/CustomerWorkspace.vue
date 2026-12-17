@@ -88,10 +88,10 @@ const FILTERS_STORAGE_KEY = "customer-workspace:filters";
 type CustomerFilters = {
   /** 原型是「搜索客户名称 / 曾用名」的自由文本；我们库里没有曾用名字段，只按法定名称匹配。 */
   keyword: string;
-  owners: string[]; regions: string[]; contracts: string[]; currencies: string[]; stages: string[]; handlings: string[];
+  owners: string[]; regions: string[]; contracts: string[]; stages: string[]; handlings: string[];
 };
 const emptyFilters = (): CustomerFilters => ({
-  keyword: "", owners: [], regions: [], contracts: [], currencies: [], stages: [], handlings: [],
+  keyword: "", owners: [], regions: [], contracts: [], stages: [], handlings: [],
 });
 function readFilters(): CustomerFilters {
   const base = emptyFilters();
@@ -134,7 +134,6 @@ const options = computed(() => ({
   owners: unique(rows.value.map(row => row.owner_name)),
   regions: unique(rows.value.map(row => regionText(row.region))),
   contracts: unique(rows.value.map(row => row.contract_status)),
-  currencies: unique(rows.value.map(row => currencyText(row.settlement_currency))),
   stages: unique(rows.value.map(row => row.cooperation_stage)),
   handlings: unique(rows.value.map(row => row.handling_status)),
 }));
@@ -145,7 +144,6 @@ const filteredRows = computed(() => rows.value.filter(row => {
   if (filters.owners.length && !filters.owners.includes(row.owner_name)) return false;
   if (filters.regions.length && !filters.regions.includes(regionText(row.region))) return false;
   if (filters.contracts.length && !filters.contracts.includes(row.contract_status)) return false;
-  if (filters.currencies.length && !filters.currencies.includes(currencyText(row.settlement_currency))) return false;
   if (filters.stages.length && !filters.stages.includes(row.cooperation_stage)) return false;
   if (filters.handlings.length && !filters.handlings.includes(row.handling_status)) return false;
   return true;
@@ -231,15 +229,15 @@ const DEFAULT_MARGIN = "10";
 // 候选资源（供应域已判可报价）。资源口径报价不再走价目表：基准价 = 官方价 × 采购系数。
 const candidateTotal = ref(0);
 
+// 需求 10：授信/报价的币种不再取主体的历史 settlement_currency，一律按业务区域派生。
 const customerOptions = computed(() => rows.value.map(row => ({
-  id: String(row.id), name: row.name, region: row.region,
-  currency: row.settlement_currency, owner: row.owner_name,
+  id: String(row.id), name: row.name, region: row.region, owner: row.owner_name,
 })));
 /** 下拉首项「+ 新建客户」：报价单是客户进入系统的唯一入口。 */
 const NEW_CUSTOMER_ID = "__new__";
-const filteredCustomers = computed(() => [{ id: NEW_CUSTOMER_ID, name: "+ 新建客户", region: "CN", currency: "CNY", owner: "" }, ...customerOptions.value]);
+const filteredCustomers = computed(() => [{ id: NEW_CUSTOMER_ID, name: "+ 新建客户", region: "CN", owner: "" }, ...customerOptions.value]);
 
-/** 结算币种跟业务区域走：国内=人民币、海外=美元（客户档案的 settlement_currency 优先）。 */
+/** 结算币种跟业务区域走：国内=人民币、海外=美元（需求 10 起不再读主体的历史 settlement_currency）。 */
 const currencyOfRegion = (region: string) => region === "OVERSEAS" ? "USD" : "CNY";
 // 业务区域一变，之前选的模型可能来自另一个区域（海外客户买国内节点这种组合不成立），
 // 统一清空并明确告知，避免带着混区明细继续提交。
@@ -269,7 +267,7 @@ function onCustomerChange(customerId: string) {
   if (!option) { form.customerName = ""; return; }
   form.customerName = option.name;
   clearLinesOnRegionChange(option.region);
-  form.currency = option.currency || currencyOfRegion(option.region);
+  form.currency = currencyOfRegion(option.region);
 }
 
 // 关联客户变化时不再重算基准价——资源口径的基准价来自候选资源的采购成本。
@@ -283,7 +281,7 @@ function startNewQuote(row?: CustomerWorkspaceRow) {
   form.customerName = "";
   form.isNewCustomer = false;
   form.region = row?.region || "";
-  form.currency = row?.settlement_currency || "CNY";
+  form.currency = currencyOfRegion(form.region);
   form.remark = "";
   lines.value = [];
   if (row) onCustomerChange(String(row.id));
@@ -682,7 +680,8 @@ const customerForm = reactive({
   legalName: "",
   /** 首次业务区域：客户第一次接触/落地区域，一次性事实，与主体属性语义不同。 */
   firstRegion: "" as "" | "CN" | "OVERSEAS",
-  subjectAttribute: "" as "" | "DOMESTIC" | "OVERSEAS",
+  /** 注册地区：主体分类与结算币种由它派生（需求 10），不再单独选主体属性。 */
+  region: "" as "" | "CN" | "OVERSEAS",
   /** 销售负责人：默认当前登录人，可改派（原型：默认填自己，允许选其他人）。 */
   salesOperatorId: "",
   contactName: "",
@@ -699,7 +698,7 @@ function openCreateCustomerDialog() {
   void loadSalesPeople();
   customerForm.salesOperatorId = session.user?.staffId ? String(session.user.staffId) : "";
   customerForm.legalName = "";
-  customerForm.subjectAttribute = "";
+  customerForm.region = "";
   customerForm.contactName = "";
   customerForm.remark = "";
   customerFormError.value = "";
@@ -711,8 +710,8 @@ async function submitCreateCustomer() {
   customerFormError.value = "";
   const legalName = customerForm.legalName.trim();
   if (!legalName) { customerFormError.value = "请填写客户名称。"; return; }
-  if (!customerForm.subjectAttribute) {
-    customerFormError.value = "请选择商务主体属性（国内主体 / 海外主体）。"; return;
+  if (customerForm.region !== "CN" && customerForm.region !== "OVERSEAS") {
+    customerFormError.value = "请选择注册地区（国内 / 海外）。"; return;
   }
   const operatorId = Number(customerForm.salesOperatorId || session.user?.staffId || 0);
   if (!operatorId) {
@@ -721,14 +720,12 @@ async function submitCreateCustomer() {
   }
   creatingCustomer.value = true;
   try {
-    const attribute = customerForm.subjectAttribute;
     const profile = await customerDetailApi.createCustomer({
       legal_name: legalName,
       subject_type: "COMPANY",
-      subject_attribute: attribute,
+      // 需求 10：只送注册地区，主体分类与结算币种由后端派生。
       first_region: customerForm.firstRegion as "CN" | "OVERSEAS",
-      region: attribute === "OVERSEAS" ? "OVERSEAS" : "CN",
-      settlement_currency: attribute === "OVERSEAS" ? "USD" : "CNY",
+      region: customerForm.region,
       owner_sales_operator_id: Number(operatorId),
       contact_name: customerForm.contactName.trim() || undefined,
       remark: customerForm.remark.trim() || undefined,
@@ -774,11 +771,8 @@ async function createCustomerOrOfferDuplicates(operatorId: number) {
     return await customerDetailApi.createCustomer({
       legal_name: form.customerName.trim(),
       subject_type: "COMPANY",
-      // 报价单里没有单独的「主体属性」选择：业务区域即平台区域，按它派生属性（国内→DOMESTIC）。
-      // 需要精确区分主体属性时到客户档案维护（v2 任务 01 的属性编辑口）。
-      subject_attribute: form.region === "OVERSEAS" ? "OVERSEAS" : "DOMESTIC",
+      // 需求 10：业务区域即注册地区，主体分类与结算币种由后端派生，不再上送属性/币种。
       region: form.region,
-      settlement_currency: form.currency,
       owner_sales_operator_id: operatorId,
       reason: "客户报价单新建客户",
     });
@@ -1071,9 +1065,6 @@ onMounted(async () => {
         <el-select v-model="filters.contracts" multiple filterable clearable collapse-tags placeholder="合同状态" class="flt" filter-placeholder="输入匹配已有选项">
           <el-option v-for="item in options.contracts" :key="item" :label="item" :value="item" />
         </el-select>
-        <el-select v-model="filters.currencies" multiple filterable clearable collapse-tags placeholder="结算币种" class="flt" filter-placeholder="输入匹配已有选项">
-          <el-option v-for="item in options.currencies" :key="item" :label="item" :value="item" />
-        </el-select>
         <el-select v-model="filters.stages" multiple filterable clearable collapse-tags placeholder="合作/商机" class="flt" filter-placeholder="输入匹配已有选项">
           <el-option v-for="item in options.stages" :key="item" :label="item" :value="item" />
         </el-select>
@@ -1111,18 +1102,16 @@ onMounted(async () => {
             <span class="mono">{{ row.opened_model_count }}</span>
           </template>
         </el-table-column>
-        <el-table-column label="授信额度" width="140" align="right">
+        <!-- 需求 10：credit_limit 是历史的单值字段，只作留档展示；真实授信以 credit_line 为准（见主体详情的授信凭证区）。 -->
+        <el-table-column label="授信额度（历史）" width="150" align="right">
           <template #default="{ row }">
-            <span class="mono">{{ creditText(row.settlement_currency, row.credit_limit) }}</span>
+            <span class="mono">{{ creditText(currencyOfRegion(row.region), row.credit_limit) }}</span>
           </template>
         </el-table-column>
         <el-table-column label="合同状态" width="110">
           <template #default="{ row }">
             <el-tag size="small" :type="row.contract_status === '已归档' ? 'success' : row.contract_status === '办理中' ? 'warning' : 'info'">{{ row.contract_status }}</el-tag>
           </template>
-        </el-table-column>
-        <el-table-column label="结算币种" width="120">
-          <template #default="{ row }">{{ currencyText(row.settlement_currency) }}</template>
         </el-table-column>
         <el-table-column label="税率" width="100">
           <template #default="{ row }">{{ formatSupplierTaxRate(row.tax_rate) }}</template>
@@ -1515,12 +1504,12 @@ onMounted(async () => {
           </el-select>
           <small class="muted">客户第一次接触/落地所在区域。只记录这一次，之后主体属性变化不会改动它。</small>
         </el-form-item>
-        <el-form-item label="商务主体属性" required>
-          <el-select v-model="customerForm.subjectAttribute" placeholder="请选择（不预选）" style="width: 100%">
-            <el-option value="DOMESTIC" label="国内主体" />
-            <el-option value="OVERSEAS" label="海外主体" />
+        <el-form-item label="注册地区" required>
+          <el-select v-model="customerForm.region" placeholder="请选择（不预选）" style="width: 100%">
+            <el-option value="CN" label="国内" />
+            <el-option value="OVERSEAS" label="海外" />
           </el-select>
-          <small class="muted">当前商务身份，决定结算币种与税率：国内主体＝CNY / 6%，海外主体＝USD / 0%。与首次业务区域是两件事。</small>
+          <small class="muted">主体分类（国内/海外主体）与结算币种都由注册地区派生，不再手填。与首次业务区域是两件事。</small>
         </el-form-item>
         <el-form-item label="联系人">
           <el-input v-model="customerForm.contactName" maxlength="64" placeholder="选填" />

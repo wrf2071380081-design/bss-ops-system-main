@@ -25,6 +25,8 @@ export interface F12ContractRecord {
   actual_operator_id?: string;
   /** 适用业务平台（v2 任务 02）；空数组 = 未登记适用范围。 */
   applies_to_platforms?: F12Platform[];
+  /** 合同结算币种（需求 10）；空串 = 币种未记录，不从主体币种推断。 */
+  settlement_currency?: string;
   signed_at: string | null; created_at: string; updated_at: string;
 }
 export interface F12CreditRecord {
@@ -36,6 +38,8 @@ export interface F12CreditRecord {
   actual_operator_id?: string;
   /** 适用业务平台（v2 任务 02）；缺省 = 历史未登记。 */
   platform?: F12Platform;
+  /** 版本行状态（需求 10）：ACTIVE=有效，ARCHIVED=已作废；缺省按 ACTIVE 处理（老后端）。 */
+  status?: "ACTIVE" | "ARCHIVED";
 }
 export interface F12CurrentCredit {
   direction: F12CreditDirection; currency: string;
@@ -133,6 +137,8 @@ export function normalizeF12Contract(value: unknown, subjectType: F12SubjectType
     ...flowSource(row, createdBy),
     ...(typeof row.is_latest === "boolean" ? { is_latest: row.is_latest } : {}),
     ...(platformsOf(row) ? { applies_to_platforms: platformsOf(row) } : {}),
+    // 需求 10：空串/缺省都表示「币种未记录」，不要补成 CNY。
+    ...(contractCurrency(row) ? { settlement_currency: contractCurrency(row) } : {}),
     signed_at: timestamp(row.signed_at, true), created_at: createdAt, updated_at: updatedAt };
 }
 
@@ -164,7 +170,23 @@ export function normalizeF12Credit(value: unknown, subjectType: F12SubjectType =
     ...(optionalText(row, "reason") ? { reason: optionalText(row, "reason") } : {}),
     ...(createdBy ? { created_by: createdBy } : {}),
     ...(platformOf(row) ? { platform: platformOf(row) } : {}),
+    ...(creditStatusOf(row) ? { status: creditStatusOf(row) } : {}),
     ...flowSource(row, createdBy) };
+}
+
+/** 合同结算币种：三字母大写才算登记过；空串/缺省/null 一律当「未记录」（需求 10）。 */
+function contractCurrency(row: Record<string, unknown>): string {
+  const value = row.settlement_currency;
+  if (value === undefined || value === null || value === "") return "";
+  if (typeof value !== "string" || !/^[A-Z]{3}$/.test(value)) throw new Error("合同结算币种格式不正确。");
+  return value;
+}
+/** 授信版本状态：缺省（老后端）不写字段，未知值直接报错——不能把作废的当有效。 */
+function creditStatusOf(row: Record<string, unknown>): "ACTIVE" | "ARCHIVED" | undefined {
+  const value = row.status;
+  if (value === undefined || value === null || value === "") return undefined;
+  if (value !== "ACTIVE" && value !== "ARCHIVED") throw new Error("授信版本状态不正确。");
+  return value;
 }
 
 function page<T>(value: unknown, validate: (row: unknown) => T, expectedPage: number, expectedSize: number) {

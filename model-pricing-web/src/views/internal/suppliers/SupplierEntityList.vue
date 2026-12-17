@@ -2,6 +2,7 @@
 import { computed, onBeforeUnmount, onMounted, reactive, ref } from "vue";
 import { useRoute, useRouter } from "vue-router";
 import Decimal from "decimal.js";
+import { ElMessage } from "element-plus";
 import { supplierEntitiesApi } from "../../../api/supplierEntities";
 import type { SupplierEntityDTO, SupplierEntityForm } from "../../../api/supplierEntities.contract";
 import { ApiError } from "../../../domain/common";
@@ -15,7 +16,6 @@ import { workbenchApi, type WorkbenchPersonDTO } from "../../../modules/workbenc
 
 const regionLabels = { CN: "国内", OVERSEAS: "海外" } as const;
 const subjectAttributeLabels = { DOMESTIC: "国内主体", OVERSEAS: "海外主体" } as const;
-const currencyLabels = { CNY: "人民币 CNY", USD: "美元 USD" } as const;
 const route = useRoute(), router = useRouter();
 const routeValue = (value: unknown) => typeof value === "string" ? value : Array.isArray(value) && typeof value[0] === "string" ? value[0] : "";
 const rows = ref<SupplierEntityDTO[]>([]), loading = ref(false), error = ref("");
@@ -59,6 +59,10 @@ const session = useSessionStore();
 const canChangeBuyer = computed(() => session.user?.roleCodes?.includes("PLATFORM_ADMIN") === true);
 const buyerOpen = ref(false), buyerSaving = ref(false), buyerError = ref(""), buyerTarget = ref<SupplierEntityDTO>();
 const buyerForm = reactive({ staffId: "", reason: "" });
+
+// 税率独立维护（需求 10 §4.3）：留空=未登记、填 0=明确零税率，表单必须能表达这两种。
+const taxOpen = ref(false), taxSaving = ref(false), taxError = ref(""), taxTarget = ref<SupplierEntityDTO>();
+const taxForm = reactive({ percent: "", note: "" });
 const buyerPeople = ref<WorkbenchPersonDTO[]>([]), buyerPeopleLoading = ref(false);
 const buyerName = computed(() => buyerPeople.value.find(p => String(p.id) === buyerForm.staffId)?.name || "");
 
@@ -132,7 +136,53 @@ function openMergePreview(profile: SupplierEntityDTO) { mergePreviewSource.value
 /** ⋯ 下拉的分发：低频操作都从这儿进，命令值见模板里的 command。 */
 function onRowCommand(command: string, row: SupplierEntityDTO) {
   if (command === "buyer") { openBuyerDialog(row); return; }
-  if (command === "merge") { openMergePreview(row); }
+  if (command === "merge") { openMergePreview(row); return; }
+  if (command === "tax") { openTaxDialog(row); }
+}
+
+/**
+ * 打开「维护税率」弹窗（需求 10 §4.3）。
+ *
+ * 为什么单独一个入口而不是直接在档案表单里改：档案表单是整表单保存，
+ * 「留空=未登记」与「填 0=明确零税率」在整表单里表达不出来，也不会留维护说明。
+ */
+function openTaxDialog(row: SupplierEntityDTO) {
+  if (taxSaving.value || !row.can_edit) return;
+  taxTarget.value = row;
+  // 库里是比率（0.06），表单按百分数显示（6）；null/空串都显示为空 = 未登记。
+  taxForm.percent = row.tax_rate === null || row.tax_rate === undefined || row.tax_rate === "" ? "" : String(Number(row.tax_rate) * 100);
+  taxForm.note = "";
+  taxError.value = "";
+  taxOpen.value = true;
+}
+
+async function submitTax() {
+  const row = taxTarget.value;
+  if (!row || taxSaving.value) return;
+  const note = taxForm.note.trim();
+  if (!note) { taxError.value = "请填写修改说明。"; return; }
+  const percent = taxForm.percent.trim();
+  // 空 = 未登记（传 null）；填了必须是 0~100 的百分数，最多两位小数。
+  let rate: string | null = null;
+  if (percent) {
+    let parsed: Decimal;
+    try { parsed = new Decimal(percent); } catch { taxError.value = "税率需填写 0～100 之间的百分比。"; return; }
+    if (!parsed.isFinite() || parsed.isNegative() || parsed.greaterThan(100)) { taxError.value = "税率需填写 0～100 之间的百分比。"; return; }
+    if (parsed.decimalPlaces() > 2) { taxError.value = "当前数据库最多支持 0.01 个百分点精度。"; return; }
+    // 库里是 numeric(6,4) 的比率：上送 4 位小数，与档案保存同一口径。
+    rate = parsed.div(100).toFixed(4);
+  }
+  taxSaving.value = true; taxError.value = "";
+  try {
+    const result = await supplierEntitiesApi.updateTaxRate(row.id, { taxRate: rate, note, expectedRevision: row.revision }, crypto.randomUUID());
+    taxOpen.value = false;
+    await load();
+    ElMessage.success(`税率已更新为 ${result.tax_rate ? `${new Decimal(result.tax_rate).mul(100).toFixed(2)}%` : "未登记"}（${result.tax_meta.by || "—"}）`);
+  } catch (value) {
+    taxError.value = message(value) || "税率更新失败，请重试。";
+  } finally {
+    taxSaving.value = false;
+  }
 }
 /** 打开候选档案：落到该主体的「档案与办理」（F12 合同授信面板所在页签）。 */
 function openDuplicateArchive(candidate: SubjectConflict) {
@@ -183,7 +233,6 @@ function formatTax(rate: string | null) { return rate === null ? "未填写" : `
 function regionLabel(value: SupplierEntityDTO["region"]) { return regionLabels[value]; }
 /** 主体属性缺失（历史档案未登记）返回空串，模板据此显示灰色「待核对」，不阻断其它操作。 */
 function subjectAttributeLabel(value: SupplierEntityDTO["subject_attribute"]) { return value ? subjectAttributeLabels[value] : ""; }
-function currencyLabel(value: SupplierEntityDTO["settlement_currency"]) { return currencyLabels[value]; }
 function formatDate(value: string) { return new Date(value).toLocaleString("zh-CN", { hour12: false }); }
 function changePage(value: number) { page.value = value; void load(); }
 function openF12(profile: SupplierEntityDTO) { f12Supplier.value = profile; f12Open.value = true; }
@@ -226,7 +275,8 @@ onBeforeUnmount(() => { active = false; listRequest?.abort(); window.removeEvent
         <el-table-column label="供应商主体" min-width="210"><template #default="{ row }"><strong>{{ row.name }}</strong><div v-if="row.aliases.length" class="muted">曾用名：{{ row.aliases.join("、") }}</div><div class="muted mono">ID {{ row.id }} · 修订 {{ row.revision }}</div></template></el-table-column>
         <el-table-column label="主体属性" width="110"><template #default="{ row }"><el-tag v-if="row.subject_attribute" size="small" :type="row.subject_attribute === 'OVERSEAS' ? 'warning' : 'success'">{{ subjectAttributeLabel(row.subject_attribute) }}</el-tag><el-tag v-else size="small" type="info" effect="plain">待核对</el-tag></template></el-table-column>
         <el-table-column label="区域" width="100"><template #default="{ row }">{{ regionLabel(row.region) }}</template></el-table-column>
-        <el-table-column v-if="showTax" label="税率 / 结算币种" min-width="170"><template #default="{ row }">{{ formatTax(row.tax_rate) }}<div class="muted">{{ currencyLabel(row.settlement_currency) }}</div></template></el-table-column>
+        <!-- 需求 10：结算币种不再进列表（它已不是业务依据），这一列只留税率。 -->
+        <el-table-column v-if="showTax" label="税率" min-width="110"><template #default="{ row }">{{ formatTax(row.tax_rate) }}</template></el-table-column>
         <el-table-column v-if="showContact" label="联系人" min-width="170"><template #default="{ row }">{{ row.contact || "未填写" }}<div class="muted">{{ row.phone || "未填写电话" }}</div></template></el-table-column>
         <el-table-column label="主体状态" width="130"><template #default="{ row }"><el-tag :type="row.status === 'FROZEN' ? 'danger' : 'success'">{{ row.status === 'FROZEN' ? '已冻结' : '正常' }}</el-tag><div class="muted entity-state">{{ row.established ? "已完成首次接入" : "尚未完成首次接入" }}</div></template></el-table-column>
         <el-table-column label="归属采购人" min-width="150"><template #default="{ row }">
@@ -249,6 +299,8 @@ onBeforeUnmount(() => { active = false; listRequest?.abort(); window.removeEvent
                 <!-- 「变更归属」只有 PLATFORM_ADMIN 能用；收进下拉也要保留权限判断，别把 403 提前变成可点。 -->
                 <el-dropdown-item command="buyer" :disabled="!canChangeBuyer">变更归属采购人</el-dropdown-item>
                 <el-dropdown-item command="merge">合并预览</el-dropdown-item>
+                <!-- 需求 10：税率独立维护（留空=未登记、0=明确零税率，单独留痕）。 -->
+                <el-dropdown-item command="tax" :disabled="!row.can_edit">维护税率</el-dropdown-item>
               </el-dropdown-menu>
             </template>
           </el-dropdown>
@@ -283,8 +335,26 @@ onBeforeUnmount(() => { active = false; listRequest?.abort(); window.removeEvent
     </template>
   </el-dialog>
 
+  <!-- 税率独立维护（需求 10 §4.3）：留空与 0 是两件事，说明必填，成功后带维护人。 -->
+  <el-dialog v-model="taxOpen" :title="`维护税率 · ${taxTarget?.name || ''}`" width="min(460px, 94vw)" :close-on-click-modal="false">
+    <el-alert v-if="taxError" :title="taxError" type="error" :closable="false" show-icon />
+    <el-form label-position="top" :disabled="taxSaving">
+      <el-form-item label="税率（百分比）">
+        <el-input v-model="taxForm.percent" inputmode="decimal" placeholder="留空 = 未登记；填 0 表示明确零税率" />
+        <small class="muted">当前：{{ formatTax(taxTarget?.tax_rate ?? null) }}。留空与 0 保存结果不同：留空是「没登记」，0 是「确认不征税」。</small>
+      </el-form-item>
+      <el-form-item label="修改说明" required>
+        <el-input v-model="taxForm.note" type="textarea" :rows="2" maxlength="200" show-word-limit placeholder="例如：按合同约定确认零税率 / 待对方确认，先清空" />
+      </el-form-item>
+    </el-form>
+    <template #footer>
+      <el-button :disabled="taxSaving" @click="taxOpen = false">取消</el-button>
+      <el-button type="primary" :loading="taxSaving" @click="submitTax">保存</el-button>
+    </template>
+  </el-dialog>
+
   <el-dialog v-model="f12Open" :title="`${f12Supplier?.name || '供应商'} · 合同与授信`" width="min(900px, 96vw)" destroy-on-close>
-    <F12SubjectPanel v-if="f12Supplier" subject-type="SUPPLIER" :subject-id="f12Supplier.id" :can-manage="f12Supplier.can_edit" :currency="f12Supplier.settlement_currency" @changed="load" />
+    <F12SubjectPanel v-if="f12Supplier" subject-type="SUPPLIER" :subject-id="f12Supplier.id" :can-manage="f12Supplier.can_edit" :currency="f12Supplier.region === 'OVERSEAS' ? 'USD' : 'CNY'" @changed="load" />
   </el-dialog>
 </template>
 
