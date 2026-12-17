@@ -330,7 +330,9 @@ onBeforeUnmount(() => controller.abort());
             <summary>{{ group.title }} <span v-if="group.registration">单独勾选 · 已选 {{ registrationCount }} 项</span>
               <span v-else>已取得 {{ group.obtained }} 项 · 本次未取得 {{ group.fields.length - group.obtained }} 项</span></summary>
             <div v-for="field in group.fields" :key="field.id" class="grid field" :class="[fieldKind(field), field.status]">
-            <div v-if="fieldKind(field) === 'missing'">{{ fieldLabel(field) }}</div>
+            <div v-if="fieldKind(field) === 'missing'">{{ fieldLabel(field) }}
+              <small v-if="reviewFieldReason(field)">{{ reviewFieldReason(field) }}</small>
+            </div>
             <div v-else>
               <el-checkbox v-if="row.pending && field.status === 'pending' && choice !== 'recollect'" :model-value="selected[row.id]?.includes(field.id)"
                 :disabled="submitting || !allowed(field)" :aria-label="fieldLabel(field)"

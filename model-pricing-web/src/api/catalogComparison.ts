@@ -55,7 +55,7 @@ export function fieldKind(field: ReviewField) {
   return hasValue(field.current) ? "changed" : "added";
 }
 export function reviewFieldReason(field: ReviewField) {
-  if (fieldKind(field) === "missing") return;
+  if (fieldKind(field) === "missing") return field.reason === "保留原有资料" ? undefined : field.reason;
   if (field.requiresConfirmation && field.canAdopt && field.status === "pending") {
     return "已取得候选值，原文证据未自动核齐。请查看官方来源并人工确认后采纳。";
   }
@@ -140,6 +140,17 @@ export function comparisonFields(row: CatalogEvent) {
   for (const f of row.contextFields ?? []) {
     if (!byId.has(f.id) && (!row.priceOnly || isPrice(f))) byId.set(f.id, f.status === "reference" ? f : {...f, status:"reference", canAdopt:false});
   }
+  // A rejected observation can share its path with an existing, retained BSS value.
+  const retained = new Map<string, ReviewField>();
+  for (const field of byId.values()) {
+    if (field.path && field.current && fieldKind(field) === "missing") retained.set(field.path, field);
+  }
+  for (const field of byId.values()) {
+    const saved = field.path && retained.get(field.path);
+    if (!saved || field.current || fieldKind(field) !== "missing") continue;
+    if (field.reason) byId.set(saved.id, { ...saved, reason: field.reason });
+    byId.delete(field.id);
+  }
   const all = [...byId.values()];
   const type = all.find(f => columnFor(f)?.path === "model_type");
   const modelType = type && fieldKind(type) !== "missing" ? type.candidate.value : type?.current?.value;
@@ -151,6 +162,7 @@ export function comparisonFields(row: CatalogEvent) {
     for (const col of cols) {
       const matches = real.filter(f => columnFor(f) === col);
       if (matches.length) fields.push(...matches);
+      else if (col.path === "rate_limit" && real.some(f => /^api_access\.(rpm|tpm|rpd|concurrency_limit)$/.test(f.path ?? "") && fieldKind(f) !== "missing")) continue;
       else fields.push({ id:"empty:" + modelFieldPath(col), path:modelFieldPath(col), label:col.label, group:modelGroups[group],
         status:"reference", kind:"missing", canAdopt:false, candidate:{value:""} });
     }

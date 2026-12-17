@@ -279,6 +279,18 @@ func (s captureStore) claim(ctx context.Context, registry []captureVendor) (*cap
 }
 
 func (s captureStore) claimWithVendorSources(ctx context.Context, registry []captureVendor, supportsVendorSources bool) (*captureJob, error) {
+	return s.claimVendor(ctx, registry, captureClaimOptions{supportsVendorSources: supportsVendorSources})
+}
+
+type captureClaimOptions struct {
+	supportsVendorSources bool
+	dispatch              bool
+	expiredOnly           bool
+}
+
+// The dispatcher also owns failures when an Agent is unavailable or no
+// longer supports a queued vendor. No other worker can pick up those jobs.
+func (s captureStore) claimVendor(ctx context.Context, registry []captureVendor, options captureClaimOptions) (*captureJob, error) {
 	job, err := captureTransaction(ctx, s.db, func(tx *sql.Tx) (*captureJob, error) {
 		ids := []string{}
 		slices.SortFunc(registry, func(a, b captureVendor) int { return strings.Compare(a.ID, b.ID) })
@@ -298,7 +310,7 @@ func (s captureStore) claimWithVendorSources(ctx context.Context, registry []cap
 				return nil, err
 			}
 		}
-		if len(ids) == 0 && !supportsVendorSources {
+		if len(ids) == 0 && !options.supportsVendorSources && !options.dispatch {
 			return nil, errCaptureInvalid
 		}
 		job := captureJob{Attempt: uuid.NewString(), SupportsProgress: true}
@@ -307,16 +319,19 @@ func (s captureStore) claimWithVendorSources(ctx context.Context, registry []cap
 			SELECT j.batch_id,j.vendor,b.scope,v.onboarding FROM model_catalog.capture_jobs j
 			JOIN model_catalog.capture_batches b ON b.id=j.batch_id
 			LEFT JOIN model_catalog.capture_vendors v ON v.id=j.vendor
-			WHERE ((v.onboarding IS NULL AND j.vendor IN(SELECT jsonb_array_elements_text($1::jsonb)))
-				OR ($3::boolean AND v.onboarding IS NOT NULL AND (v.enabled OR b.scope->>'kind'='trial')))
-				AND (j.status='QUEUED' OR (j.status='RUNNING' AND j.lease_until<=clock_timestamp()))
+			WHERE ((v.onboarding IS NULL AND ($4::boolean OR j.vendor IN(SELECT jsonb_array_elements_text($1::jsonb))))
+				OR (($3::boolean OR $4::boolean) AND v.onboarding IS NOT NULL AND (v.enabled OR b.scope->>'kind'='trial')))
+				AND (NOT $5::boolean OR b.created_at<=clock_timestamp()-interval '8 minutes')
+				AND (j.status='QUEUED' OR (j.status='RUNNING' AND j.lease_until<=clock_timestamp()
+					AND j.snapshot->'_execution' IS NULL))
 			ORDER BY b.created_at,j.vendor LIMIT 1 FOR UPDATE OF j SKIP LOCKED
 		) UPDATE model_catalog.capture_jobs j SET status='RUNNING',attempt=$2,
 			summary=CASE WHEN j.snapshot ? '_firstFailure' THEN '自动重抓中' ELSE '' END,
-			lease_until=clock_timestamp()+interval '8 minutes'
+			lease_until=clock_timestamp()+interval '30 seconds'
 		FROM next WHERE (j.batch_id,j.vendor)=(next.batch_id,next.vendor)
 		RETURNING j.batch_id::text,j.vendor,next.scope,to_json(j.model_ids),next.onboarding,j.snapshot->'_inventory'`,
-			captureJSON(ids), job.Attempt, supportsVendorSources).Scan(&job.BatchID, &job.Vendor, &scope, &models, &vendorSource, &inventory)
+			captureJSON(ids), job.Attempt, options.supportsVendorSources, options.dispatch, options.expiredOnly).
+			Scan(&job.BatchID, &job.Vendor, &scope, &models, &vendorSource, &inventory)
 		if errors.Is(err, sql.ErrNoRows) {
 			return nil, nil
 		}
@@ -930,7 +945,7 @@ func (s captureStore) deliver(ctx context.Context, d captureDelivery) error {
 			d.Summary = strings.TrimSuffix("自动重抓 · "+d.Summary, " · ")
 		}
 		if _, err = tx.ExecContext(ctx, `WITH incoming AS (
-			SELECT CASE WHEN jsonb_typeof($5::jsonb)='object' THEN $5::jsonb - '_firstFailure' - '_inventory' - '_coverage' ELSE '{}'::jsonb END AS data
+			SELECT CASE WHEN jsonb_typeof($5::jsonb)='object' THEN $5::jsonb - '_firstFailure' - '_inventory' - '_coverage' - '_execution' ELSE '{}'::jsonb END AS data
 		) UPDATE model_catalog.capture_jobs j SET status=$3,summary=$4,finished_at=clock_timestamp(),lease_until=NULL,
 			snapshot=CASE WHEN jsonb_typeof(data->'progress')='object'
 				THEN jsonb_set(data,'{progress}',(data->'progress') || jsonb_build_object('changed',$7::int,'reused',$8::int))

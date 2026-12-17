@@ -93,7 +93,7 @@ func TestModelCaptureAssistancePostgres(t *testing.T) {
 
 	t.Setenv("MODEL_BSS_MODEL_CAPTURE_ASSIST_ENABLED", "true")
 	t.Setenv("MODEL_BSS_AGENT_WEB_ORIGIN", server.URL)
-	t.Setenv("MODEL_BSS_AGENT_CATALOG_TOKEN", "local fixture service token only")
+	t.Setenv("MODEL_BSS_AGENT_EXECUTION_TOKEN", uuid.NewString())
 	router := gin.New()
 	group := router.Group("/api/internal", func(c *gin.Context) {
 		operator := &middleware.Operator{PortalType: "INTERNAL", OperatorType: "STAFF", StaffID: 1}

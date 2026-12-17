@@ -23,8 +23,6 @@ func TestModelCaptureRoutesUseOnlyBSSWorkflow(t *testing.T) {
 		"POST /api/internal/model-capture/decisions":   true,
 		"POST /api/internal/model-capture/sync":        true,
 		"POST /api/agent/model-capture/start":          true,
-		"POST /api/agent/model-capture/claim":          true,
-		"POST /api/agent/model-capture/result":         true,
 	}
 	for _, route := range router.Routes() {
 		key := route.Method + " " + route.Path
@@ -36,10 +34,10 @@ func TestModelCaptureRoutesUseOnlyBSSWorkflow(t *testing.T) {
 	if len(required) > 0 {
 		t.Errorf("missing capture routes %v", required)
 	}
-	for _, path := range []string{"start", "claim", "result"} {
+	for path, status := range map[string]int{"start": 401, "claim": 404, "result": 404} {
 		w := httptest.NewRecorder()
 		router.ServeHTTP(w, httptest.NewRequest("POST", "/api/agent/model-capture/"+path, nil))
-		if w.Code != 401 {
+		if w.Code != status {
 			t.Fatalf("unauthenticated %s: %d", path, w.Code)
 		}
 	}

@@ -39,7 +39,7 @@
 
 `officialUrl` 仅用作本次查询的线索。仅允许厂商登记范围内的公开 HTTPS 文档，链接不适用时继续从官方入口查找。准确匹配单一型号后，`RUNNING` 可携带递增的 `revision` 和当前累计 `model` 快照。客户端按任务和版本去重，保留人工编辑，变更型号或链接后丢弃过期结果。旧版仅返回终态草稿也可使用。输入模态允许 `FILE`，输出模态及模型类型不使用该枚举。智能补全不会修改商业计价基准。
 
-BSS 通过现有服务凭据向 Agent Web 的 `POST /internal/bss/model-capture/prefill` 传递由服务端确定的 `actorId` 和型号线索，查询时只传 `actorId`、`taskId`。状态包括 `QUEUED`、`RUNNING`、`SUCCEEDED`、`AMBIGUOUS`、`FAILED`。任务结束后在同一 Agent Web 进程保留 30 分钟。补全结果不写共享审核队列。弹窗只更新草稿，正式写入仍经原有手动保存流程。
+BSS 通过独立执行凭据向 Agent Web 的 `POST /internal/bss/model-capture/prefill` 传递由服务端确定的 `actorId` 和型号线索，查询时只传 `actorId`、`taskId`。状态包括 `QUEUED`、`RUNNING`、`SUCCEEDED`、`AMBIGUOUS`、`FAILED`。任务结束后在同一 Agent Web 进程保留 30 分钟。补全结果不写共享审核队列。弹窗只更新草稿，正式写入仍经原有手动保存流程。
 
 ## 全部在库模型
 
@@ -47,22 +47,32 @@ BSS 通过现有服务凭据向 Agent Web 的 `POST /internal/bss/model-capture/
 
 - `GET /queue` 可返回 `inventoryPreview`，包含在库总数 `total`、可定位数 `locatable`、跳过数 `skipped` 和 `reasons[]`。每项含 `code`、`reason`、`count`，原因按厂商未接入、未启用、缺少官方 ID、映射冲突分类。预览仅供参考，任务创建时重新计算。
 - 新在库批次保存创建时的 `inventoryPreview`。批次和各 `vendorRuns[]` 的 `coverage` 按正式模型去重。目标数 `target` 等于成功 `succeeded`、未匹配 `unmatched`、失败 `failed` 和待处理数之和。跳过的模型不计入目标。成功表示已收到可关联的型号，不代表所有规格和价格均已取得。旧批次缺失的统计不按零处理。
-- `POST /claim` 的 `job.modelIds` 限定本厂商的原厂 ID。可选 `job.targetModels[]` 逐项使用 `officialId` 标识任务内原厂 ID，并提供名称、厂商、类型及过滤后的官方来源。缺少提示时仍按任务 ID 采集。链接必须通过原厂地址校验。
-- `POST /result` 只接受原厂 ID 精确命中且能关联到目标正式模型的资料。相似版本、重复 ID 和范围外型号不得生成新增候选。多个已确认别名指向同一模型时只计一次成功。厂商执行失败时未取得的目标计为失败，厂商已执行但未核实的目标计为未匹配。未取得资料不清空原值。
+- 提交任务时， `job.modelIds` 限定本厂商的原厂 ID。可选 `job.targetModels[]` 逐项使用 `officialId` 标识任务内原厂 ID，并提供名称、厂商、类型及过滤后的官方来源。缺少提示时仍按任务 ID 采集。链接必须通过原厂地址校验。
+- BSS 拉取并校验结果时只接受原厂 ID 精确命中且能关联到目标正式模型的资料。相似版本、重复 ID 和范围外型号不得生成新增候选。多个已确认别名指向同一模型时只计一次成功。厂商执行失败时未取得的目标计为失败，厂商已执行但未核实的目标计为未匹配。未取得资料不清空原值。
 
 ## Agent 接口
 
-首轮厂商任务全部结束后，BSS 在同一事务内为 `vendors`、`discover`、`all`、`prices` 批次的可重试失败厂商重新排队一次。已交付候选的厂商、部分完成和成功结果保持原状。Agent 通过 `snapshot.failure` 提供分类、耗时、可选 HTTP 状态和 `retryable`。明确标为 `false` 时跳过重试。重试使用新的领取标识，原回报仍可幂等重送，查询结果的 `vendorRuns[].autoRetried` 标明重试进度。
+首轮厂商任务全部结束后，BSS 在同一事务内为 `vendors`、`discover`、`all`、`prices` 批次的可重试失败厂商重新排队一次。已交付候选的厂商、部分完成和成功结果保持原状。Agent 通过 `snapshot.failure` 提供分类、耗时、可选 HTTP 状态和 `retryable`。明确标为 `false` 时跳过重试。重试使用新的尝试标识，原结果仍可幂等读取，查询结果的 `vendorRuns[].autoRetried` 标明重试进度。
 
-Agent 使用 BSS 采集服务凭据访问 `/api/agent/model-capture`。由 DSH 员工触发时使用员工会话。平台任务按固定计划触发标识提交，记录计划 ID 和应执行时间。
+### 同环境业务触发与独立执行
 
-| 请求 | 职责 |
+DSH 员工对话和平台计划经 `POST /api/agent/model-capture/start` 向本环境 BSS 创建批次。使用反向业务凭据，员工手动触发另带本环境员工会话，计划任务带计划 ID 和应执行时间。
+
+所有批次均由所属 BSS 后台调度。BSS 访问 Agent Web 的 `/internal/bss/model-capture`，使用独立 `Authorization: Bearer <执行令牌>`。每个 BSS 实例对应独立的稳定客户端 ID，由服务端按令牌确定。Agent 无需回调开发机。停用旧版领取与回传接口。
+
+| 相对路径 | 职责 |
 | --- | --- |
-| POST /start | 接收 DSH 员工或平台计划的批次请求 |
-| POST /claim | 上报 Agent 厂商能力并领取一个厂商任务。BSS 返回批次 ID、厂商、作用范围、相关正式模型的官方 ID 及本次领取标识。厂商范围的任务可附上上一轮厂商抓取的原始型号 ID。支持新厂商的 Agent 上报 `supportsVendorSources: true` 后，才会领到带 `vendorSource` 的试抓及已启用新厂商任务 |
-| POST /result | 回传相同批次、厂商和领取标识及结构化模型、字段证据和完成状态。重试同一交付应返回原结果 |
+| GET /capabilities | 返回 `protocol: capture-execution-v1`、`vendors` 与 `supportsVendorSources: true`。BSS 检查协议并刷新厂商能力 |
+| POST /execute | 提交 `{protocol,job}`，最多 8 MiB。job 包含 batchId、vendor、scope、modelIds、attempt（UUID），可携带已有型号、已确认来源及缺失提示。试抓及已启用的自定义厂商带 vendorSource |
+| GET /execute/{taskId} | 与提交返回相同的 `{taskId,status,count}`。状态为 QUEUED、RUNNING、SUCCEEDED、PARTIAL、FAILED 或 CANCELLED |
+| GET /execute/{taskId}/result?offset=0 | 成功、部分成功或失败时返回 `{result,nextOffset?}`。按 nextOffset 取下一页。首页含摘要和可选快照，后续页摘要为空且无快照。每页最多 20 个型号、4 MiB，总计最多 64 MiB |
+| POST /execute/{taskId}/cancel | 取消所属任务，已有终态的任务保留结果 |
 
-仅当 `scope.kind=model` 时，领取响应中的 `job.targetModel` 可附带当前正式模型的 `name`、`company`、`officialId`，以及可选的 `modelType`、`nativeIds` 和 `sources`。`nativeIds` 只包含该厂商与该模型已确认的原始 ID。`sources` 每项只含 `kind` 和 `url`，限官网、官方文档或官方定价的公开 HTTPS 链接，排除用户凭据、查询参数和片段。提示读取失败或超时时省略 `targetModel`，任务领取结果和原有 `job.modelIds` 不变。
+同一客户端以 `job.attempt` 为任务 ID。重发相同内容返回原任务，内容变化返回 409。未授权返回 403，跨客户端或已过期返回 404，队列已满返回 429。Agent 单进程使用持久卷中独立的 `capture-execution-v1` 目录，重启后重新调度未完成采集，每客户端最多同时执行 2 个任务，全局 4 个。终态保留 24 小时。
+
+BSS 发送前保存目标和请求。中断后按原任务继续查询，逐页校验批次、厂商、尝试 ID、状态和数量。完整拉取后由本地事务处理候选和审核。浏览器断开不影响批次执行。切换目标前排空在途批次。
+
+仅当 `scope.kind=model` 时，提交的 `job.targetModel` 可附带当前正式模型的 `name`、`company`、`officialId`，以及可选的 `modelType`、`nativeIds` 和 `sources`。`nativeIds` 只包含该厂商与该模型已确认的原始 ID。`sources` 每项只含 `kind` 和 `url`，限官网、官方文档或官方定价的公开 HTTPS 链接，排除用户凭据、查询参数和片段。提示读取失败或超时时省略 `targetModel`，任务范围和原有 `job.modelIds` 不变。
 
 上游模型 API ID 保持原文。收到型号后，BSS 依据厂商和原始 ID 查找已确认映射或匹配正式记录。证据不充分或无法区分的型号进入核对。BSS 负责正式模型 ID、正式版本以及平台名称。供应商模型、资源及报价继续从现有正式模型路径读取。
 
@@ -72,7 +82,7 @@ BSS 用固定规则比较同一型号的结构化字段。Token 缩写规范化�
 
 核对弹窗可对有官方摘录的身份疑点、资料冲突和复杂计费按需调用 DSH 平台模型。BSS 只发送所选字段的官方摘录和必要对照，Agent 通过配置的模型返回说明、待核实问题和原文引用。引用须匹配给定摘录。BSS 迁移 000115 新增独立的 `capture_assistance` 表，保存请求员工、时间、候选和正式基线版本。字段审核状态、候选版本和正式数据继续走各自的流程。
 
-可分别启用 BSS 的 `MODEL_BSS_MODEL_CAPTURE_ASSIST_ENABLED` 和 Agent Web 的 `BSS_AGENT_MODEL_CAPTURE_ASSIST_ENABLED`。BSS 通过 `MODEL_BSS_AGENT_WEB_ORIGIN` 和现有采集服务凭据调用 Agent。模型不可用时，人工审核继续可用。相同候选版本重复打开时复用说明。
+可分别启用 BSS 的 `MODEL_BSS_MODEL_CAPTURE_ASSIST_ENABLED` 和 Agent Web 的 `BSS_AGENT_MODEL_CAPTURE_ASSIST_ENABLED`。BSS 通过 `MODEL_BSS_AGENT_WEB_ORIGIN` 和独立执行凭据调用 Agent。模型不可用时，人工审核继续可用。相同候选版本重复打开时复用说明。
 
 Agent 已配置 DSH 平台模型时，新版采集可在固定解析之后调用模型补查官方规格和计费，或对已知官网表头变化做受验证的修复。计费补查须核对原始型号、原文和来源哈希，未经过规则解析的计费只作为结构化审核参考。可以用 Agent Web 的 `BSS_AGENT_MODEL_CAPTURE_EXTRACTION_ENABLED=false` 单独关闭抓取期间的模型调用。单模型审核弹窗会优先分析至多三条适合核对的差异，公式和金额仍以固定比较结果及官方证据为准。其他候选、审核及供应商业务不等待模型。
 
@@ -82,12 +92,12 @@ Agent 已配置 DSH 平台模型时，新版采集可在固定解析之后调用
 
 ## 切换与历史
 
-先在隔离环境按序应用 BSS 主线迁移至 000113（授信状态及合同结算币种），再应用模型抓取迁移 000114、000115、000116 和 Agent 迁移 000024。Agent 用待交付表保留尚未收到 BSS 回执的结果。该表可在回执成功后清理。验证手动和计划触发、回传、逐字段核对、正式新增或更新及故障隔离。现有 BSS 历史表继续按原权限只读查询。
+先在隔离环境按序应用 BSS 主线迁移至 000113（授信状态及合同结算币种），再应用模型抓取迁移 000114、000115、000116 和 Agent 迁移 000024。切换前排空旧版待交付表并保留历史数据。验证手动和计划触发、回传、逐字段核对、正式新增或更新及故障隔离。现有 BSS 历史表继续按原权限只读查询。
 
 仅已执行旧版模型抓取 000106–000108 或 000113–000115、且尚无主线授信状态和合同结算币种列的库：暂停写入并备份，在常规迁移前从 BSS 后端目录对该库运行 `psql -X -f scripts/upgrade-legacy-model-capture.sql`。脚本按旧结构校验，补齐主线迁移和缺失的抓取迁移，在同一事务中补齐授信状态、约束、索引与合同结算币种后逐条登记到 000116。仅适用于单行旧版本记录，已逐条登记的库应先核对历史记录。普通主线库不要运行此脚本；不可直接强制改版本号或回退删除已有抓取表。
 
 切换时先处理旧在途任务，备份两个库。从 Agent 平台目录运行 `node scripts/export-shared-catalog.mjs <目录>/model-capture-history.json`，通过 Agent 的运行环境提供 `BSS_AGENT_DIRECTORY_DATABASE_URL`。在导出文件所在目录使用 `psql -f <BSS 后端目录>/scripts/import-model-capture-history.sql` 导入同环境 BSS。导入只写采集业务表，保留原审核决定和入库回执，已同步记录只作为历史。原 BSS 私人批次继续由旧的只读路径提供。
 
-采集统一使用 BSS `model-capture` 接口，不需要前端本地配置或版本开关。Agent Web 通过 `BSS_AGENT_GO_ORIGIN`（缺省使用 `BSS_EMPLOYEE_AUTH_ORIGIN`）访问 BSS。为 BSS API 的 `MODEL_BSS_AGENT_CATALOG_TOKEN` 和 Agent 的 `BSS_AGENT_CATALOG_BUSINESS_TOKEN` 配置相同的独立随机凭据，至少 32 个字符。将 `BSS_AGENT_MODEL_CAPTURE_REVIEW_URL` 设为员工可访问的 BSS 工作台地址，带 `?catalogReview=1`。
+采集统一使用 BSS `model-capture` 接口，不需要前端本地配置或版本开关。BSS 使用 `MODEL_BSS_AGENT_WEB_ORIGIN` 和 `MODEL_BSS_AGENT_EXECUTION_TOKEN` 连接 Agent Web，后者通过 `BSS_AGENT_EXECUTION_CLIENTS` 登记各客户端。仅同环境 DSH 反向调用时，Agent Web 通过 `BSS_AGENT_GO_ORIGIN`（缺省使用 `BSS_EMPLOYEE_AUTH_ORIGIN`）访问 BSS。为 BSS API 的 `MODEL_BSS_AGENT_CATALOG_TOKEN` 和 Agent 的 `BSS_AGENT_CATALOG_BUSINESS_TOKEN` 配置相同的独立随机凭据，至少 32 个字符。将 `BSS_AGENT_MODEL_CAPTURE_REVIEW_URL` 设为员工可访问的 BSS 工作台地址，带 `?catalogReview=1`。
 
-停用旧任务执行器，核对 Agent 库 `agent_catalog.shared_schedule` 的周期和启停状态。Agent Web 上报厂商能力后即可创建任务。正式入库仍要求员工权限及 BSS 独立写入许可 `MODEL_BSS_MODEL_CAPTURE_WRITE_ENABLED=true`。旧接口只保留已授权的历史查询。
+停用旧任务执行器，核对 Agent 库 `agent_catalog.shared_schedule` 的周期和启停状态。BSS 主动取得 Agent Web 厂商能力后即可创建任务。正式入库仍要求员工权限及 BSS 独立写入许可 `MODEL_BSS_MODEL_CAPTURE_WRITE_ENABLED=true`。旧接口只保留已授权的历史查询。

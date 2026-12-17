@@ -17,6 +17,29 @@ const unchanged: ReviewField = {
 };
 const row = { fields: [price], contextFields: [oldPrice, unchanged] } as CatalogEvent;
 
+test("a rejected endpoint keeps the existing value and the rejection reason on one row", () => {
+  const kept: ReviewField = {...unchanged, path:"api_access.endpoint", kind:"missing", candidate:{value:"本次未取得证据"},
+    current:{value:"/v1/chat"}, reason:"保留原有资料"};
+  const rejected: ReviewField = {...kept, id:"missing", current:undefined, candidate:{value:""}, reason:"未找到对应原文"};
+  for (const contextFields of [[kept,rejected],[rejected,kept]]) {
+    const api = comparisonRows({...row,contextFields},"unavailable",[]).find(g=>g.title.startsWith("API"))!;
+    const endpoints=api.fields.filter(f=>f.path==="api_access.endpoint");
+    assert.equal(endpoints.length,1);
+    assert.equal(endpoints[0]?.current?.value,"/v1/chat");
+    assert.equal(endpoints[0]?.reason,rejected.reason);
+    assert.equal(endpoints[0]?.canAdopt,false);
+  }
+});
+
+test("specific rate limits replace the empty generic row and keep separate metrics and evidence", () => {
+  const limits = ["rpm", "tpm"].map(key => ({ ...unchanged, id:key, path:"api_access."+key, label:key }));
+  const data = { ...row, contextFields: limits };
+  const api = comparisonRows(data, "all", []).find(g=>g.title.startsWith("API"))!;
+  assert.deepEqual(api.fields.map(fieldLabel), ["API 接口","访问条件","每分钟请求限制","每分钟 Token 限制"]);
+  assert.equal(api.obtained,2);
+  assert.equal(comparisonRows(data,"unavailable",[]).find(g=>g.title.startsWith("API"))?.fields.length,2);
+});
+
 test("separate additions and earlier currencies without offering reference data as a selection", () => {
   assert.deepEqual(comparisonRows(row, "all", []).map(group => group.title), ["基本信息", "输入／输出模态", "容量与规格", "核心能力", "API、限流与访问条件", "发布日期、版本与生命周期", "官方价格与计费条件 · CNY", "官方价格与计费条件 · USD", "原厂官方资料 URL"]);
   assert.deepEqual(comparisonRows(row, "selected", ["usd", "cny"]).flatMap(group => group.fields), [price]);

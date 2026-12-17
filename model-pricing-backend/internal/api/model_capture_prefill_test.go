@@ -223,7 +223,7 @@ func TestCapturePrefillRunningDraftIsActorScoped(t *testing.T) {
 	defer server.Close()
 
 	t.Setenv("MODEL_BSS_AGENT_WEB_ORIGIN", server.URL)
-	t.Setenv("MODEL_BSS_AGENT_CATALOG_TOKEN", strings.Repeat("t", 32))
+	t.Setenv("MODEL_BSS_AGENT_EXECUTION_TOKEN", strings.Repeat("t", 32))
 	r := gin.New()
 	var actor int64 = 7
 	group := r.Group("/api/internal", func(c *gin.Context) {
@@ -331,7 +331,7 @@ func testCaptureInteractive(t *testing.T, store captureStore, registry []capture
 	}))
 	defer server.Close()
 	t.Setenv("MODEL_BSS_AGENT_WEB_ORIGIN", server.URL)
-	t.Setenv("MODEL_BSS_AGENT_CATALOG_TOKEN", token)
+	t.Setenv("MODEL_BSS_AGENT_EXECUTION_TOKEN", token)
 	r := gin.New()
 	var actor int64 = 7
 	g := r.Group("/api/internal", func(c *gin.Context) {

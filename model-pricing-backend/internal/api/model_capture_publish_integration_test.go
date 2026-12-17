@@ -26,6 +26,8 @@ func TestModelCapturePublishKeepsOfficialIdentityAndOtherPrices(t *testing.T) {
 	}
 
 	t.Setenv("MODEL_BSS_MODEL_CAPTURE_WRITE_ENABLED", "false")
+	t.Setenv("MODEL_BSS_AGENT_WEB_ORIGIN", "https://agent.invalid")
+	t.Setenv("MODEL_BSS_AGENT_EXECUTION_TOKEN", uuid.NewString())
 	ctx := context.Background()
 	options := newCompositionOptions(t)
 	db := options.DB
