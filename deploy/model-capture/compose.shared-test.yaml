@@ -1,4 +1,4 @@
-# Developer's Docker BSS -> shared test Agent. Load deploy/model-capture/.env explicitly.
+# Developer's Docker BSS -> Agent on the test server. Load deploy/model-capture/.env explicitly.
 # Merge last so existing API environment entries cannot keep the old origin or token.
 services:
   api:

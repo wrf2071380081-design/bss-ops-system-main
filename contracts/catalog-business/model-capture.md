@@ -60,6 +60,8 @@ DSH 员工对话和平台计划经 `POST /api/agent/model-capture/start` 向本�
 
 所有批次均由所属 BSS 后台调度。BSS 访问 Agent Web 的 `/internal/bss/model-capture`，使用独立 `Authorization: Bearer <执行令牌>`。每个 BSS 实例对应独立的稳定客户端 ID，由服务端按令牌确定。Agent 无需回调开发机。停用旧版领取与回传接口。
 
+仅共享测试环境可启用开发机自助配对。初始化脚本向 `POST /internal/bss/model-capture/enroll` 发送空正文和 `Authorization: Pair <32 字节随机值的十六进制表示>`。这个临时值只保留在发起进程中。202 返回 `code` 和 `approvalUrl`，脚本每 3 秒使用相同请求查询一次。员工在测试 Agent 的 `/employee/capture-pair` 确认配对码，服务端重新向配对的 BSS 校验员工会话与 M1:V、M1:E 权限。五分钟内确认后，下一次查询返回 200 和 `token`，只能领取一次。脚本成功验证能力后保存令牌，后续仍用原有 Bearer 协议。每次新授权独立分配客户端，有效期 30 天。配对码只保存在单个 Web 进程，重启后重新配对。静态客户端和生产部署不依赖登记接口。
+
 | 相对路径 | 职责 |
 | --- | --- |
 | GET /capabilities | 返回 `protocol: capture-execution-v1`、`vendors` 与 `supportsVendorSources: true`。BSS 检查协议并刷新厂商能力 |
