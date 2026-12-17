@@ -1,0 +1,13 @@
+# Optional corporate CA for the shared test profile. Go also reads the system CA bundle.
+services:
+  api:
+    environment:
+      SSL_CERT_DIR: /etc/ssl/certs:/run/bss-ca
+      CURL_CA_BUNDLE: /run/bss-ca/test-agent-ca.pem
+    volumes:
+      - type: bind
+        source: ../model-capture/test-agent-ca.pem
+        target: /run/bss-ca/test-agent-ca.pem
+        read_only: true
+        bind:
+          create_host_path: false

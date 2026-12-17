@@ -1,0 +1,11 @@
+**
+!model-pricing-web/package.json
+!model-pricing-web/package-lock.json
+!model-pricing-web/src/**
+!model-pricing-web/public/**
+!model-pricing-web/tsconfig.json
+!model-pricing-web/vite.config.ts
+!model-pricing-web/index.html
+!deploy/local/nginx.conf
+**/.env*
+**/config.yaml

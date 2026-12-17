@@ -1,0 +1,8 @@
+# Only merged for a local pair. Never pass reverse credentials to a shared Agent.
+networks:
+  bss-agent-link:
+    name: ${LOCAL_AGENT_LINK:?}
+services:
+  api:
+    environment:
+      MODEL_BSS_AGENT_CATALOG_TOKEN: ${MODEL_BSS_AGENT_CATALOG_TOKEN:-}

@@ -1,0 +1,20 @@
+FROM golang:1.26-alpine AS build
+WORKDIR /src
+ARG GOPROXY=https://proxy.golang.org,direct
+COPY model-pricing-backend/go.mod model-pricing-backend/go.sum ./
+RUN go mod download
+COPY model-pricing-backend/ ./
+RUN --mount=type=cache,target=/root/.cache/go-build \
+    CGO_ENABLED=0 go build -tags timetzdata -trimpath -buildvcs=false -o /server ./cmd/server
+
+# Reuse the web runtime's curl and CA bundle without contacting an apk mirror.
+FROM nginx:1.28.0-alpine
+RUN curl --version && test -s /etc/ssl/certs/ca-certificates.crt && mkdir /data && chown 10001:10001 /data
+WORKDIR /app
+COPY --from=build /server /app/server
+COPY model-pricing-backend/configs/config.example.yaml /app/configs/config.yaml
+USER 10001:10001
+EXPOSE 8080
+STOPSIGNAL SIGTERM
+HEALTHCHECK --interval=5s --timeout=3s --start-period=15s CMD curl -fsS http://127.0.0.1:8080/healthz || exit 1
+ENTRYPOINT ["/app/server"]

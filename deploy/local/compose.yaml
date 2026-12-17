@@ -1,0 +1,81 @@
+services:
+  db:
+    image: postgres:15-alpine
+    environment:
+      POSTGRES_USER: app
+      POSTGRES_DB: model_bss
+      POSTGRES_PASSWORD: ${BSS_DB_PASSWORD:?Run deploy/local/init.ps1 first}
+    ports:
+      - "127.0.0.1:${BSS_DB_PORT:-5433}:5432"
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+      - ./init-db.sh:/docker-entrypoint-initdb.d/10-bss.sh:ro
+      - ./demo-quote.sql:/bss/demo-quote.sql:ro
+      - ../../model-pricing-backend/migrations:/bss/migrations:ro
+    healthcheck:
+      # The bootstrap server only listens on a Unix socket.
+      test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-U", "app", "-d", "model_bss"]
+      interval: 3s
+      timeout: 3s
+      retries: 10
+      start_period: 120s
+
+  migrate:
+    image: postgres:15-alpine
+    depends_on:
+      db:
+        condition: service_healthy
+    environment:
+      PGHOST: db
+      PGDATABASE: model_bss
+      PGUSER: app
+      PGPASSWORD: ${BSS_DB_PASSWORD:?Run deploy/local/init.ps1 first}
+      PGOPTIONS: -c default_transaction_read_only=on
+    volumes:
+      - ../../model-pricing-backend/migrations:/model-pricing-backend/migrations:ro
+      - ../../scripts/check-migrations.sh:/scripts/check-migrations.sh:ro
+      - ./verify-db.sh:/bss/verify-db.sh:ro
+    entrypoint: ["bash", "/bss/verify-db.sh"]
+
+  api:
+    build:
+      context: ../..
+      dockerfile: deploy/local/Dockerfile.api
+      args:
+        GOPROXY: ${BSS_GOPROXY:-https://proxy.golang.org,direct}
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+    environment:
+      MODEL_BSS_HTTP_PORT: "8080"
+      MODEL_BSS_DB_HOST: db
+      MODEL_BSS_DB_PORT: "5432"
+      MODEL_BSS_DB_USER: app
+      MODEL_BSS_DB_NAME: model_bss
+      MODEL_BSS_DB_PASSWORD: ${BSS_DB_PASSWORD:?Run deploy/local/init.ps1 first}
+      MODEL_BSS_SMS_MODE: fixed
+      MODEL_BSS_TEST_PLATFORM_ENABLE: "false"
+      MODEL_BSS_TEST_PLATFORM_REPORT_DIR: /data/reports
+      MODEL_BSS_UPLOAD_DIR: /data/uploads
+      MODEL_BSS_SUPPLIER_QUALIFICATION_STORE_DIR: /data/qualifications
+      MODEL_BSS_F12_ATTACHMENT_STORE_DIR: /data/attachments
+    volumes:
+      - files:/data
+    ports:
+      - "127.0.0.1:${BSS_API_PORT:-8080}:8080"
+
+  web:
+    build:
+      context: ../..
+      dockerfile: deploy/local/Dockerfile.web
+      args:
+        NPM_CONFIG_REGISTRY: ${BSS_NPM_REGISTRY:-https://registry.npmjs.org/}
+    depends_on:
+      api:
+        condition: service_healthy
+    ports:
+      - "127.0.0.1:${BSS_WEB_PORT:-5173}:80"
+
+volumes:
+  pgdata:
+  files:
