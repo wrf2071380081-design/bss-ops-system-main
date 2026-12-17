@@ -42,11 +42,17 @@ func (n *nativeWorkflowActions) GetResourceWorkflow(ctx context.Context, actor, 
 	if !resource.EverAdmitted {
 		result.CanBind = true
 		result.CanRefreshTests = true
-		// 待测试也可直接接入：测试是可选的质量动作，不作为技术接入的前置条件。
 		result.CanAdmit = resource.State == "PENDING_TEST" || resource.State == "PENDING_ACCESS"
 	}
 	if err != nil && !errors.Is(err, supply.ErrForbidden) && !errors.Is(err, supply.ErrRevisionConflict) {
 		return nil, err
+	}
+	if result.CanAdmit && resource.FormalConfigID != "" {
+		passed, err := n.native.State.HasPassedInternalConnectivity(ctx, tx, resource.ID)
+		if err != nil {
+			return nil, err
+		}
+		result.InternalConnectivityPassed = &passed
 	}
 	rows, err := tx.QueryContext(ctx, `SELECT sr.id::text,l."after"->>'source_revision' FROM public.submission_row_with_config sr JOIN public.submission s ON s.id=sr.submission_id JOIN public.operation_log l ON l.entity_type='submission' AND l.entity_id=s.id AND l.action='APPROVE' AND l."after"->>'contract'='supply.handling_approval' WHERE sr.resource_id=$1 AND s.kind='PRICE_CHANGE' AND s.status='PROCESSING' AND sr.row_status NOT IN ('ADMITTED','COMPLETED') ORDER BY sr.id`, id)
 	if err != nil {
@@ -85,5 +91,12 @@ func (n *nativeWorkflowActions) GetResourceWorkflow(ctx context.Context, actor, 
 }
 func NewNativeSupplyWorkflowProviders(db *sql.DB, state *supplypg.ResourceStateStore) SupplyResourceWorkflowProviders {
 	native := &supplypg.NativeHandling{DB: db, State: state}
-	return SupplyResourceWorkflowProviders{Admission: supplypg.ResourceAdmissionHooks{Proof: native.Proof, CompleteRow: native.CompleteAdmission}, ApprovedPrice: supplypg.ApprovedPriceHooks{Verify: native.VerifyPrice, Complete: native.CompletePrice}, Actions: &nativeWorkflowActions{native: native}, Evidence: native}
+	return SupplyResourceWorkflowProviders{
+		Admission: supplypg.ResourceAdmissionHooks{
+			Proof: native.Proof, CompleteRow: native.CompleteAdmission,
+			InternalConnectivityPassed: state.HasPassedInternalConnectivity,
+		},
+		ApprovedPrice: supplypg.ApprovedPriceHooks{Verify: native.VerifyPrice, Complete: native.CompletePrice},
+		Actions:       &nativeWorkflowActions{native: native}, Evidence: native,
+	}
 }

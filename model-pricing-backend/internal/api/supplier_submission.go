@@ -201,8 +201,9 @@ type submissionWriteRow struct {
 	// ResourceID 是改价 / 上下架申请指向的已接入资源（供应商门户只认自己名下的）。
 	ResourceID string `json:"resource_id"`
 	// 整单保存沿用申报行的字段名，也兼容单行接口的 base_url / api_key。
-	TestBaseURL string `json:"test_base_url"`
-	TestAPIKey  string `json:"test_api_key"`
+	TestBaseURL string           `json:"test_base_url"`
+	TestAPIKey  string           `json:"test_api_key"`
+	Protocols   *[]protocolInput `json:"protocols"`
 }
 
 type submissionWrite struct {
@@ -216,7 +217,10 @@ type submissionWrite struct {
 
 // ---- handler ----
 
-type supplierSubmissionHandler struct{ svc *SupplierSubmissionService }
+type supplierSubmissionHandler struct {
+	svc             *SupplierSubmissionService
+	protocolCatalog ProtocolCatalogPort
+}
 
 // 前端测试类别 ↔ 平台门类。映射必须留在 API 边界：平台只认 baseline/stress。
 // 2026-11-25：平台已下线 baseline/comprehensive 的连通性口径，统一走 protocolprobe。
@@ -1787,7 +1791,7 @@ func writeSubmissionError(c *gin.Context, err error) {
 
 // registerSupplierSubmissionRoutes 挂载供应商申报的正式接口。
 func registerSupplierSubmissionRoutes(protected *gin.RouterGroup, deps Deps, idempotent gin.HandlerFunc) {
-	handler := &supplierSubmissionHandler{svc: deps.SupplierSubmissions}
+	handler := &supplierSubmissionHandler{svc: deps.SupplierSubmissions, protocolCatalog: deps.ProtocolCatalog}
 	// 发起测试/重测是「每次点击都是一次新命令」：语义键必须带上客户端的幂等键，
 	// 否则 body 固定不变（categories 就那两个值），第二次点击之后全被当成重复请求回放，
 	// 页面上表现为「再点一次没反应」。见 middleware.ClientKeyBizKey。

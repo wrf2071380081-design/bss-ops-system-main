@@ -16,12 +16,13 @@ type EditableRow = SupplierSubmissionRowDTO & {
   apiKey?: string;
   resourceType?: string;
   configSaveAttempted?: boolean;
+  protocolsEdited?: boolean;
   savedConnectivityTarget?: string;
   needsAPIKeyReentry?: boolean;
 };
 type StashedRow = Pick<EditableRow, "id" | "localID" | "interface_model_id" | "standard_model_id" |
   "standard_model_name" | "official_id" | "coefficient" | "test_base_url" | "resourceType" | "configSaveAttempted" |
-  "needsAPIKeyReentry">;
+  "needsAPIKeyReentry" | "protocols" | "protocolsEdited">;
 interface StashedForm {
   revision: string;
   region: "CN" | "OVERSEAS";
@@ -134,6 +135,7 @@ const protocolLoaded = ref(false);
 const protocolLoadError = ref("");
 // id → 自定义路径。没有这个键 = 用默认路径（不是"未选"；选中与否看 key 是否存在）。
 const protocolDrafts = ref<Record<string, string>>({});
+const protocolRow = ref<EditableRow>();
 
 // 按 kind 分组的顺序与标题（对齐原型「接口协议」折叠区）。
 const PROTOCOL_GROUPS: { key: string; label: string; kinds: string[] }[] = [
@@ -160,7 +162,8 @@ const protocolGroups = computed(() => {
 const selectedProtocolCount = computed(() => Object.keys(protocolDrafts.value).length);
 // 测试进行中或表单只读时不许改协议：改了会让正在跑的那一轮结果立刻作废。
 const protocolEditLocked = computed(() =>
-  locked.value || batchBusy.value !== "" || Object.values(testBusy.value).some(Boolean));
+  locked.value || (!legacyGroups.value && hasRunningTest.value) ||
+  batchBusy.value !== "" || Object.values(testBusy.value).some(Boolean));
 function protocolOption(id: string) { return protocolCatalog.value.find(item => item.id === id); }
 function isProtocolSelected(id: string) { return Object.prototype.hasOwnProperty.call(protocolDrafts.value, id); }
 function defaultProtocolPath(id: string) { return protocolOption(id)?.path || ""; }
@@ -472,7 +475,12 @@ function isRowTesting(row: EditableRow) {
   return status === "QUEUED" || status === "RUNNING";
 }
 function connectivityTarget(row: SupplierSubmissionRowDTO, region: string) {
-  return JSON.stringify([row.standard_model_id, row.interface_model_id.trim(), row.test_base_url.trim(), region]);
+  return JSON.stringify([row.standard_model_id, row.interface_model_id.trim(), row.test_base_url.trim(), region,
+    protocolSignature(row.protocols)]);
+}
+
+function protocolSignature(protocols: SupplierSubmissionRowDTO["protocols"]) {
+  return (protocols ?? []).map(({ id, path }) => [id, path ?? ""]).sort(([a], [b]) => a.localeCompare(b));
 }
 
 function connState(row: EditableRow): "TESTING" | "PASS" | "FAIL" | "STALE" | "NONE" {
@@ -649,43 +657,22 @@ const deployRegion = ref<"CN" | "OVERSEAS">("CN");
 function addRow() { rows.value.push(blankRow()); }
 function rowKey(row: Pick<EditableRow, "localID" | "id">) { return row.localID || row.id; }
 function rowConfigBusy(row: EditableRow) { return savingRowConfigs.value.has(rowKey(row)); }
-async function detectRowProtocols(row: EditableRow) {
-  if (locked.value || hasRunningTest.value || rowConfigBusy(row)) return;
-  const key = rowKey(row);
-  error.value = "";
-  savingRowConfigs.value.add(key);
-  try {
-    const { protocols } = await supplierSubmissionsApi.saveRowConfig(key, {
-      standard_model_id: row.standard_model_id,
-      interface_model_id: row.interface_model_id.trim(),
-      base_url: row.test_base_url.trim(),
-      api_key: row.apiKey?.trim() || "",
-      coefficient: row.coefficient.trim(),
-      resource_type: row.resourceType?.trim() || "",
-      region: deployRegion.value,
-      use_protocol_fixture: true,
-      ...(row.id ? { submission_id: submissionID.value } : {}),
-    });
-    if (!protocols?.length) {
-      throw new Error("后端未返回协议，请确认正在运行新版后端后重试。");
-    }
-    if (JSON.stringify(row.protocols ?? []) !== JSON.stringify(protocols)) {
-      const stale = connState(row) !== "NONE";
-      row.connectivity_state = stale ? "STALE" : "NOT_TESTED";
-      row.connectivity_status = stale ? "STALE" : "";
-      row.connectivity_tested = false;
-      row.connectivity_passed = false;
-      row.connectivity_job = undefined;
-    }
+function openRowProtocols(row: EditableRow) {
+  if (protocolEditLocked.value || rowConfigBusy(row)) return;
+  protocolRow.value = row;
+  resetProtocolDrafts(row.protocols ?? []);
+  groupDialog.value = true;
+  void loadProtocolCatalog();
+}
+function confirmRowProtocols() {
+  const row = protocolRow.value;
+  if (!row || protocolEditLocked.value || !rows.value.includes(row)) return;
+  const protocols = protocolsForSubmit();
+  if (JSON.stringify(protocolSignature(protocols)) !== JSON.stringify(protocolSignature(row.protocols))) {
     row.protocols = protocols;
-    if (!row.id) row.test_api_key_configured = true;
-    row.configSaveAttempted = true;
-    ElMessage.success("已保存预设协议");
-  } catch (value) {
-    showError(value, "协议保存失败，请重试。");
-  } finally {
-    savingRowConfigs.value.delete(key);
+    row.protocolsEdited = true;
   }
+  groupDialog.value = false;
 }
 async function removeRow(row: EditableRow) {
   if (locked.value || savingRowConfigs.value.size || (!legacyGroups.value && hasRunningTest.value)) return;
@@ -760,6 +747,7 @@ function writePayload() {
       test_base_url: row.test_base_url.trim(),
       ...(row.apiKey?.trim() ? { test_api_key: row.apiKey.trim() } : {}),
       resource_type: row.resourceType?.trim() || "",
+      ...(row.protocolsEdited ? { protocols: row.protocols ?? [] } : {}),
     }),
   }));
   return { kind: "MODEL_NEW" as const, region: deployRegion.value, ...(submissionID.value ? { expected_revision: revision.value } : {}), reason: reason.value.trim(), rows: payloadRows };
@@ -781,6 +769,8 @@ function stashForm() {
       test_base_url: row.test_base_url,
       resourceType: row.resourceType,
       configSaveAttempted: row.configSaveAttempted,
+      protocols: row.protocols,
+      protocolsEdited: row.protocolsEdited,
       needsAPIKeyReentry: row.needsAPIKeyReentry || (!!row.test_api_key_configured && !!row.apiKey?.trim()),
     })),
   };
@@ -822,7 +812,7 @@ function restoreStashedForm() {
       ...(savedRows.get(row.id) ?? blankRow()),
       ...row,
       apiKey: "",
-      protocols: savedRows.get(row.id)?.protocols,
+      protocols: row.protocolsEdited ? row.protocols : savedRows.get(row.id)?.protocols ?? row.protocols,
     }));
     rows.value = restoredRows;
     deployRegion.value = form.region;
@@ -841,10 +831,10 @@ async function restoreRowConfig(row: EditableRow) {
     if (active && rows.value.includes(row) && !rowConfigBusy(row)) {
       row.test_api_key_configured = saved.test_api_key_configured;
       row.configSaveAttempted = true;
-      if (row.interface_model_id.trim() === saved.interface_model_id) row.protocols ??= saved.protocols;
+      if (!row.protocolsEdited && row.interface_model_id.trim() === saved.interface_model_id) row.protocols ??= saved.protocols;
     }
   } catch {
-    // 暂存仍可恢复；服务器没有这一行时显示「未获取」。
+    // 暂存仍可恢复；服务器没有这一行时保留本地协议选择。
   }
 }
 
@@ -1553,12 +1543,12 @@ onBeforeUnmount(() => { active = false; stopPolling(); optionRequest?.abort(); d
           <div class="row-protocols">
             <div class="row-actions">
               <el-button size="small" :loading="rowConfigBusy(row)" :disabled="locked || hasRunningTest || rowConfigBusy(row)"
-                @click="detectRowProtocols(row)">自动协议检测</el-button>
-              <el-tag v-if="row.protocols?.length" size="small" type="success">已获取 {{ row.protocols.length }} 项</el-tag>
-              <el-tag v-else size="small" type="info">未获取</el-tag>
+                @click="openRowProtocols(row)">选择协议</el-button>
+              <el-tag v-if="row.protocols?.length" size="small" type="success">已选 {{ row.protocols.length }} 项</el-tag>
+              <el-tag v-else size="small" type="info">未选择</el-tag>
             </div>
             <div v-if="row.protocols?.length" class="group-protocols">
-              <el-tag v-for="protocol in row.protocols" :key="protocol.id" size="small" effect="plain">{{ protocol.id }}</el-tag>
+              <el-tag v-for="protocol in row.protocols" :key="protocol.id" size="small" effect="plain">{{ protocol.id }}<template v-if="protocol.path"> · {{ protocol.path }}</template></el-tag>
             </div>
           </div>
         </template>
@@ -1627,26 +1617,28 @@ onBeforeUnmount(() => { active = false; stopPolling(); optionRequest?.abort(); d
         </el-button>
       </template>
     </el-dialog>
-    <!-- 新增/编辑配置组 -->
-    <el-dialog v-if="legacyGroups" v-model="groupDialog" :title="groupEditingID ? '编辑配置组' : '新增配置组'" width="680px" top="6vh">
+    <!-- 历史配置组和逐行申报使用同一套协议选择控件。 -->
+    <el-dialog v-model="groupDialog" :title="legacyGroups ? (groupEditingID ? '编辑配置组' : '新增配置组') : '选择协议'" width="680px" top="6vh" @closed="protocolRow = undefined">
       <!-- 错误必须落在弹窗里：页面顶部的 error 区域会被遮罩完全挡住。 -->
-      <el-alert v-if="groupError" :title="groupError" type="error" show-icon :closable="false" class="group-dialog-error" />
+      <el-alert v-if="legacyGroups && groupError" :title="groupError" type="error" show-icon :closable="false" class="group-dialog-error" />
       <!-- 协议区最多 12 项，弹窗内容会超过一屏；给表单加滚动，否则底部「保存」够不着。 -->
       <el-form label-width="110px" class="group-form-scroll">
-        <el-form-item label="组名" required>
-          <el-input v-model="groupForm.name" maxlength="64" placeholder="如：原单组配置 / 华东通道" :disabled="groupSaving" />
-        </el-form-item>
-        <el-form-item label="接口地址" required>
-          <el-input v-model="groupForm.base_url" placeholder="https://api.example.com/v1（填 demo 使用平台演示模型）" :disabled="groupSaving" />
-        </el-form-item>
-        <el-form-item :label="groupEditingID ? 'API Key（留空保留）' : 'API Key'" required>
-          <el-input v-model="groupForm.api_key" type="password" show-password autocomplete="new-password"
-                    :placeholder="groupEditingID ? '留空表示不修改已保存的 Key' : '该通道的 API Key'" :disabled="groupSaving" />
-          <!-- Key 加密存储、永不回显：打开编辑时必然是空的，这不是没保存成功。 -->
-          <p v-if="groupEditingID" class="muted" style="margin:6px 0 0;font-size:12px">
-            该组已保存过 Key（出于安全不回显）。留空 = 保持原 Key；要更换请直接填写新的。
-          </p>
-        </el-form-item>
+        <template v-if="legacyGroups">
+          <el-form-item label="组名" required>
+            <el-input v-model="groupForm.name" maxlength="64" placeholder="如：原单组配置 / 华东通道" :disabled="groupSaving" />
+          </el-form-item>
+          <el-form-item label="接口地址" required>
+            <el-input v-model="groupForm.base_url" placeholder="https://api.example.com/v1（填 demo 使用平台演示模型）" :disabled="groupSaving" />
+          </el-form-item>
+          <el-form-item :label="groupEditingID ? 'API Key（留空保留）' : 'API Key'" required>
+            <el-input v-model="groupForm.api_key" type="password" show-password autocomplete="new-password"
+                      :placeholder="groupEditingID ? '留空表示不修改已保存的 Key' : '该通道的 API Key'" :disabled="groupSaving" />
+            <!-- Key 加密存储、永不回显：打开编辑时必然是空的，这不是没保存成功。 -->
+            <p v-if="groupEditingID" class="muted" style="margin:6px 0 0;font-size:12px">
+              该组已保存过 Key（出于安全不回显）。留空 = 保持原 Key；要更换请直接填写新的。
+            </p>
+          </el-form-item>
+        </template>
         <el-form-item label="接口协议">
           <div class="protocol-block" v-loading="protocolLoading">
             <el-alert v-if="protocolLoadError" :title="protocolLoadError" type="error" :closable="false" show-icon class="protocol-alert" />
@@ -1689,7 +1681,8 @@ onBeforeUnmount(() => { active = false; stopPolling(); optionRequest?.abort(); d
       </el-form>
       <template #footer>
         <el-button @click="groupDialog = false">取消</el-button>
-        <el-button type="primary" :loading="groupSaving" @click="saveGroup">保存</el-button>
+        <el-button v-if="legacyGroups" type="primary" :loading="groupSaving" @click="saveGroup">保存</el-button>
+        <el-button v-else type="primary" :disabled="protocolEditLocked || protocolLoading || !!protocolLoadError" @click="confirmRowProtocols">确定</el-button>
       </template>
     </el-dialog>
 

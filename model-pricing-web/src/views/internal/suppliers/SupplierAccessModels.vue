@@ -1,6 +1,8 @@
 <script setup lang="ts">
-import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref, watch } from "vue";
+import { computed, h, nextTick, onBeforeUnmount, onMounted, reactive, ref, watch } from "vue";
 import { supplierResourceActionsApi } from "../../../api/supplierResourceActions";
+import { resourceOperationsApi } from "../../../api/resourceOperations";
+import { canAdmitResource } from "../../../api/resourceOperations.contract";
 import { ElMessage, ElMessageBox, type UploadFile } from "element-plus";
 import { useRoute, useRouter } from "vue-router";
 import { supplierEntitiesApi } from "../../../api/supplierEntities";
@@ -221,27 +223,37 @@ function rowStage(row: ResourceRow) { return String(row.state || "").toUpperCase
 function isPendingAdmit(row: ResourceRow) {
   return rowStage(row) === "PENDING_ACCESS";
 }
-/** 已配置（绑了正式配置）且还没接入：可以登记接入。 */
-function canRegisterAccess(row: ResourceRow) {
-  return isPendingAdmit(row) && !row.ever_admitted && Boolean(row.formal_config_id);
-}
-/** 同上的资源，也可以取消接入（原型里两者互斥显示，这里按业务保留入口）。 */
+/** 取消接入沿用待接入、已绑定正式配置的条件。 */
 function canCancelAccess(row: ResourceRow) {
   return isPendingAdmit(row) && !row.ever_admitted && Boolean(row.formal_config_id);
 }
 
 async function registerAccess(row: ResourceRow) {
   if (accessBusyID.value) return;
-  try {
-    await ElMessageBox.confirm(
-      `确认 ${row.model_name} 已在生产平台完成配置？确认后登记为已接入。`,
-      "登记接入",
-      { confirmButtonText: "确认登记", cancelButtonText: "取消", type: "warning" },
-    );
-  } catch { return; }
   accessBusyID.value = row.id;
   try {
-    const results = await supplierResourceActionsApi.apply(supplierID.value, {
+    const workflow = await resourceOperationsApi.workflow(row.id);
+    if (workflow.internal_connectivity_passed !== true) {
+      ElMessage.warning("该资源还没有通过的内部连通性测试，请在「测试与报告」完成后再登记接入。");
+      return;
+    }
+    const configs = await resourceOperationsApi.formalConfigs(row.supplier_id, row.region).catch(() => []);
+    const config = configs.find(item => item.id === row.formal_config_id && item.revision === row.formal_config_revision && item.region === row.region);
+    const fields = [
+      ["供应商", row.supplier_name], ["标准模型", row.model_name], ["资源 ID", `#${row.id}`],
+      ["接口模型 ID", row.supplier_model_id], ["平台", resourceRegionLabels[row.region] || row.region],
+      ["采购系数", coefficientText(row.coefficient)], ["生产 Base URL", config?.base_url || "未读取到"],
+    ];
+    const message = h("div", [
+      h("p", `确认 ${row.model_name} 已在生产平台完成配置？确认后登记为已接入。`),
+      h("dl", { style: { display: "grid", gridTemplateColumns: "max-content minmax(0, 1fr)", gap: "6px 16px", margin: "12px 0 0" } },
+        fields.flatMap(([label, value]) => [h("dt", label), h("dd", { style: { margin: 0, overflowWrap: "anywhere" } }, value || "—")]),
+      ),
+    ]);
+    try {
+      await ElMessageBox.confirm(message, "登记接入", { confirmButtonText: "确认登记", cancelButtonText: "取消", type: "warning" });
+    } catch { return; }
+    const results = await supplierResourceActionsApi.apply(row.supplier_id, {
       action: "CONFIRM",
       items: [{
         resource_id: row.id,
@@ -286,11 +298,6 @@ async function cancelAccess(row: ResourceRow) {
   } catch (value) {
     ElMessage.error(value instanceof Error ? value.message : "取消接入失败，请重试。");
   }
-}
-
-/** 把「接入模型」行转成接口配置面板要的资源：只读与否只看 state 是否真的已接入。 */
-function asAccessResource(row: any) {
-  return { ...row, ever_admitted: String(row?.state || "").toUpperCase() === "ADMITTED" };
 }
 
 function openInterfaceConfig(row: ResourceRow) { ifaceRow.value = row; ifaceOpen.value = true; }
@@ -798,6 +805,7 @@ async function load() {
       selectedID.value = selectedRow.id;
     }
     rows.value = result;
+    if (ifaceRow.value) ifaceRow.value = result.find(row => row.id === ifaceRow.value?.id) ?? ifaceRow.value;
     // 从工作台「供应资源接入」进来时带 ?highlight=<资源 ID>：落到对应行，省得再找。
     // 注意：参数缺省时不能拿空串去解析（standardModelVersion("") 会直接抛校验错）。
     const highlightRaw = queryString(route.query.highlight);
@@ -924,7 +932,7 @@ onBeforeUnmount(() => { active = false; stopMetricsPoll(); if (flashTimer) windo
             <el-table-column label="资源操作" width="196" fixed="right">
               <template #default="{ row }">
                 <el-button size="small" text type="primary" @click.stop="openInterfaceConfig(row)">接口配置</el-button>
-                <el-button v-if="canRegisterAccess(row)" size="small" text type="primary" :loading="accessBusyID === row.id" @click.stop="registerAccess(row)">登记接入</el-button>
+                <el-button v-if="canAdmitResource(row)" size="small" text type="primary" :loading="accessBusyID === row.id" @click.stop="registerAccess(row)">登记接入</el-button>
                 <el-button v-if="canCancelAccess(row)" size="small" text type="danger" @click.stop="cancelAccess(row)">取消接入</el-button>
               </template>
             </el-table-column>
@@ -1164,11 +1172,8 @@ onBeforeUnmount(() => { active = false; stopMetricsPoll(); if (flashTimer) windo
   </el-dialog>
 
     <!-- 原型「接口配置 · 模型名」：三个字段与登记动作都由下面的面板渲染，弹窗只负责标题与证据入口。 -->
-    <el-dialog v-if="ifaceRow" v-model="ifaceOpen" class="iface-dialog" :title="`接口配置 · ${ifaceRow.model_name}`" width="min(940px, 96vw)" top="6vh" append-to-body :close-on-click-modal="false">
-      <!-- 关键：是否只读由**这一行的真实状态**决定，不能指望上游字段。
-         ifaceRow 里没有可靠的 ever_admitted，导致待测试的行也被锁成只读（2026-11-20）。 -->
-      <!-- :key 强制每个模型一个全新实例：切模型必重新挂载，任何残留状态都不可能带过去 -->
-      <ResourceOperationsPanel :key="ifaceRow.id" :resource="asAccessResource(ifaceRow)" variant="plain" @updated="afterInterfaceChange" />
+    <el-dialog v-if="ifaceRow" v-model="ifaceOpen" class="iface-dialog" :title="`接口配置 · ${ifaceRow.model_name}`" width="min(940px, 96vw)" top="6vh" append-to-body destroy-on-close :close-on-click-modal="false">
+      <ResourceOperationsPanel :key="ifaceRow.id" :resource="ifaceRow" variant="plain" @updated="afterInterfaceChange" />
       <template #footer>
         <!-- 原型底部只有「关闭」+「完成当前模型技术登记」（后者在面板内），
              不再放「历史版本与证据」入口。 -->

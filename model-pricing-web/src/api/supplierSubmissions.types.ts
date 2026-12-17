@@ -121,6 +121,7 @@ export interface SupplierSubmissionWriteRow {
   client_row_id?: string;
   resource_type?: string;
   test_base_url?: string;
+  protocols?: SupplierSubmissionRowDTO["protocols"];
   /** 已关联的模型行不传 Key 时保留原值。 */
   test_api_key?: string;
 }

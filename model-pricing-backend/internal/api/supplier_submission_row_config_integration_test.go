@@ -559,6 +559,31 @@ func TestConfiguredSubmissionCRUD(t *testing.T) {
 	if err != nil || correct != 2 {
 		t.Fatalf("separate credentials: %v %d", err, correct)
 	}
+	data.ExpectedRevision = saved.Revision
+	a.Protocols = &[]protocolInput{{ID: "openai-chat", Path: "/custom/chat"}, {ID: "openai-responses"}}
+	b.TestAPIKey = ""
+	data.Rows = []submissionWriteRow{a, b}
+	if _, err = db.Exec("UPDATE submission_row_with_config SET connectivity_status='PASS' WHERE submission_id=$1", dto.ID); err != nil {
+		t.Fatal(err)
+	}
+	unsupported := a
+	unsupported.Protocols = &[]protocolInput{{ID: "unknown-protocol"}}
+	data.Rows[0] = unsupported
+	request("PUT", pathSub, data, 400)
+	data.Rows[0] = a
+	selected := request("PUT", pathSub, data, 200)
+	if len(selected.Rows[0].Protocols) != 2 || selected.Rows[0].Protocols[0].Path != "/custom/chat" ||
+		selected.Rows[0].ConnectivityState != "STALE" || selected.Rows[1].ConnectivityStatus != "PASS" {
+		t.Fatal("only the model row with edited protocols should become stale")
+	}
+	data.ExpectedRevision = selected.Revision
+	a.Protocols = &[]protocolInput{}
+	data.Rows[0] = a
+	cleared := request("PUT", pathSub, data, 200)
+	if len(cleared.Rows[0].Protocols) != 0 {
+		t.Fatal("explicitly clearing protocols must restore the platform defaults")
+	}
+	data.ExpectedRevision = cleared.Revision
 	c := a
 	c.ID = ""
 	c.ClientRowID = uuid.NewString()

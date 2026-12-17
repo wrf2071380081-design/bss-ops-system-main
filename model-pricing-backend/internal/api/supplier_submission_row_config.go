@@ -17,15 +17,13 @@ import (
 )
 
 type submissionRowConfigRequest struct {
-	StandardModelID    string `json:"standard_model_id"`
-	InterfaceModelID   string `json:"interface_model_id"`
-	BaseURL            string `json:"base_url"`
-	APIKey             string `json:"api_key"`
-	Coefficient        string `json:"coefficient"`
-	ResourceType       string `json:"resource_type"`
-	Region             string `json:"region"`
-	UseProtocolFixture bool   `json:"use_protocol_fixture"`
-	SubmissionID       string `json:"submission_id"`
+	StandardModelID  string `json:"standard_model_id"`
+	InterfaceModelID string `json:"interface_model_id"`
+	BaseURL          string `json:"base_url"`
+	APIKey           string `json:"api_key"`
+	Coefficient      string `json:"coefficient"`
+	ResourceType     string `json:"resource_type"`
+	Region           string `json:"region"`
 }
 
 func rowConfigInvalid(c *gin.Context, message string) {
@@ -47,39 +45,14 @@ func (h *supplierSubmissionHandler) saveRowConfig(c *gin.Context) {
 		rowConfigInvalid(c, "模型行配置格式无效")
 		return
 	}
-	var submissionID int64
-	if body.SubmissionID != "" {
-		submissionID, err = positiveID(body.SubmissionID)
-		if err != nil || !body.UseProtocolFixture {
-			rowConfigInvalid(c, "申报单标识无效")
-			return
-		}
-	}
-	row, issue := body.parse(submissionID != 0)
+	row, issue := body.parse(false)
 	if issue != "" {
 		rowConfigInvalid(c, issue)
 		return
 	}
 	row.ClientRowID = clientRowID.String()
-	if body.UseProtocolFixture {
-		// 临时验收数据。协议检测接口接通后替换这里的固定映射。
-		switch row.InterfaceModelID {
-		case "claude-fable-10.0":
-			row.Protocols = []tpdomain.Protocol{{ID: "anthropic-messages"}, {ID: "openai-chat"}}
-		case "gpt-6.1-sol", "gpt-6-astra":
-			row.Protocols = []tpdomain.Protocol{{ID: "openai-chat"}, {ID: "openai-responses"}}
-		default:
-			rowConfigInvalid(c, "临时协议检测仅支持 claude-fable-10.0、gpt-6.1-sol 和 gpt-6-astra")
-			return
-		}
-	}
 	accountID := middleware.OperatorFrom(c).AccountID
-	var id int64
-	if submissionID == 0 {
-		id, err = h.svc.store.SaveRowConfig(c.Request.Context(), supplierID, accountID, row)
-	} else {
-		id, err = h.svc.store.SaveAttachedRowProtocols(c.Request.Context(), supplierID, accountID, submissionID, row)
-	}
+	id, err := h.svc.store.SaveRowConfig(c.Request.Context(), supplierID, accountID, row)
 	if err != nil {
 		writeSubmissionError(c, err)
 		return
@@ -205,6 +178,7 @@ func (h *supplierSubmissionHandler) saveConfiguredDraft(c *gin.Context, supplier
 	rows := make([]supplypg.SubmissionRowConfigInput, 0, len(body.Rows))
 	seenKeys := map[string]bool{}
 	seenIDs := map[int64]bool{}
+	var protocolCatalog []tpdomain.Protocol
 	for i, item := range body.Rows {
 		invalid := func(reason string) { rowConfigInvalid(c, fmt.Sprintf("第 %d 行：%s", i+1, reason)) }
 		if item.TestConfigGroupID != "" {
@@ -235,6 +209,20 @@ func (h *supplierSubmissionHandler) saveConfiguredDraft(c *gin.Context, supplier
 		}
 		row.ID = rowID
 		row.ParticipateTest = item.ParticipateTest
+		if item.Protocols != nil {
+			if protocolCatalog == nil {
+				protocolCatalog = tpdomain.BuiltinProtocols()
+				if h.protocolCatalog != nil {
+					protocolCatalog, _ = h.protocolCatalog.List(c.Request.Context())
+				}
+			}
+			protocols := protocolInputsToDomain(*item.Protocols)
+			if err := tpdomain.ValidateProtocols(protocols, protocolCatalog); err != nil {
+				invalid(err.Error())
+				return
+			}
+			row.Protocols = tpdomain.NormalizeProtocols(protocols)
+		}
 		if item.ClientRowID != "" {
 			key, err := uuid.Parse(item.ClientRowID)
 			if err != nil || key == uuid.Nil {

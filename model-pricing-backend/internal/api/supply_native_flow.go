@@ -3,11 +3,13 @@ package api
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
 
 	"github.com/gin-gonic/gin"
 	"model_bss/internal/api/middleware"
 	"model_bss/internal/domain/supply"
+	tpdomain "model_bss/internal/domain/testplatform"
 	infra "model_bss/internal/infra/middleware"
 	"model_bss/internal/infra/supplypg"
 	"model_bss/pkg/apperr"
@@ -16,6 +18,13 @@ import (
 	"strings"
 	"time"
 )
+
+type nativeFlowSubmissionConfig struct {
+	BaseURL          string              `json:"test_base_url,omitempty"`
+	APIKeyConfigured bool                `json:"test_api_key_configured"`
+	ResourceType     string              `json:"resource_type,omitempty"`
+	Protocols        []tpdomain.Protocol `json:"protocols,omitempty"`
+}
 
 type nativeFlowRow struct {
 	ID             string `json:"id"`
@@ -44,14 +53,15 @@ type nativeFlowRow struct {
 	// 最近一次测试的两项结论与时间：审批页据此提示「压力测试未通过」，
 	// 否则四列有数值、结论却是未通过，审批人会以为只是没测。
 	// 用指针表达三态：true 通过 / false 不通过 / nil 该项还没测过。
-	ConnectionPassed  *bool   `json:"connection_passed"`
-	StressPassed      *bool   `json:"stress_passed"`
-	TestedAt          string  `json:"tested_at"`
-	ReportCount       int     `json:"report_count"`
-	TestReportID      *string `json:"test_report_id,omitempty"`
-	ConnectivityJobID *string `json:"connectivity_job_id,omitempty"`
-	StressJobID       *string `json:"stress_job_id,omitempty"`
-	ProbeStatus       *string `json:"probe_status,omitempty"`
+	ConnectionPassed  *bool                       `json:"connection_passed"`
+	StressPassed      *bool                       `json:"stress_passed"`
+	TestedAt          string                      `json:"tested_at"`
+	ReportCount       int                         `json:"report_count"`
+	TestReportID      *string                     `json:"test_report_id,omitempty"`
+	ConnectivityJobID *string                     `json:"connectivity_job_id,omitempty"`
+	StressJobID       *string                     `json:"stress_job_id,omitempty"`
+	ProbeStatus       *string                     `json:"probe_status,omitempty"`
+	SubmissionConfig  *nativeFlowSubmissionConfig `json:"submission_config,omitempty"`
 }
 type nativeFlowView struct {
 	Reason              string           `json:"reason,omitempty"`
@@ -193,7 +203,8 @@ func (r *SupplyChainRuntime) nativeFlowView(ctx context.Context, id, actor strin
 		 coalesce(tr.connection_ms::text,''),coalesce(tr.rps::text,''),coalesce(tr.tps::text,''),
 		 coalesce(tr.cache_hit_ratio::text,''),coalesce(tr.cache_available,false),
 		 tr.connection_passed,tr.stress_passed,
-		 coalesce(tr.tested_at::text,''),coalesce(tr.report_count,0), sr.test_report_id::text, sr.test_job_id::text, sr.stress_job_id::text, sr.connectivity_status
+		 coalesce(tr.tested_at::text,''),coalesce(tr.report_count,0), sr.test_report_id::text, sr.test_job_id::text, sr.stress_job_id::text, sr.connectivity_status,
+		 coalesce(sr.test_base_url,''),coalesce(sr.test_api_key_enc,'')<>'',coalesce(sr.resource_type,''),sr.protocols
 FROM public.submission_row_with_config sr
 JOIN public.standard_model m ON m.id=sr.standard_model_id
 ` + resourceJoin + `
@@ -246,10 +257,20 @@ WHERE sr.submission_id=$1 ORDER BY sr.id`
 	for rows.Next() {
 		var row nativeFlowRow
 		var connectionPassed, stressPassed sql.NullBool
+		var config nativeFlowSubmissionConfig
+		var protocols []byte
 		if err := rows.Scan(&row.ID, &row.ModelID, &row.ModelName, &row.InterfaceModel, &row.Coefficient, &row.CurrentCoefficient, &row.Status, &row.ResourceID, &row.Decision, &row.Company, &row.ModelType,
 			&row.TestStatus, &row.ConnectionMS, &row.RPS, &row.TPS, &row.CacheHitRate, &row.CacheAvailable,
-			&connectionPassed, &stressPassed, &row.TestedAt, &row.ReportCount, &row.TestReportID, &row.ConnectivityJobID, &row.StressJobID, &row.ProbeStatus); err != nil {
+			&connectionPassed, &stressPassed, &row.TestedAt, &row.ReportCount, &row.TestReportID, &row.ConnectivityJobID, &row.StressJobID, &row.ProbeStatus,
+			&config.BaseURL, &config.APIKeyConfigured, &config.ResourceType, &protocols); err != nil {
 			return nil, err
+		}
+		if v.Kind == "MODEL_NEW" {
+			// A malformed historical protocol snapshot should not block the approval detail.
+			if err := json.Unmarshal(protocols, &config.Protocols); err != nil {
+				config.Protocols = nil
+			}
+			row.SubmissionConfig = &config
 		}
 		// 只有价格变更才有「原系数」这一说：模型新增的 coefficient 就是申报值，
 		// 再回一份同样的数字放在「原系数」列上会读成"没变化"。

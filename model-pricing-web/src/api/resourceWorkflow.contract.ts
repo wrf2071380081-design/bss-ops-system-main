@@ -1,5 +1,5 @@
 export type ApprovedPriceOption = { source_row_id: string; source_revision: string; coefficient: string };
-export type ResourceWorkflowActions = { can_bind: boolean; can_admit: boolean; can_refresh_tests: boolean; approved_prices: ApprovedPriceOption[] };
+export type ResourceWorkflowActions = { can_bind: boolean; can_admit: boolean; can_refresh_tests: boolean; approved_prices: ApprovedPriceOption[]; internal_connectivity_passed?: boolean };
 const positive = (v: unknown): v is string => typeof v === 'string' && /^[1-9]\d*$/.test(v) && BigInt(v) <= 9223372036854775807n;
 const coefficient = (v: unknown): v is string => typeof v === 'string' && /^(?:0(?:\.\d{1,4})?|1(?:\.0{1,4})?)$/.test(v) && Number(v) > 0;
 export function parseResourceWorkflow(input: unknown): ResourceWorkflowActions {
@@ -11,7 +11,11 @@ export function parseResourceWorkflow(input: unknown): ResourceWorkflowActions {
   seen.add(p.source_row_id);return {source_row_id:p.source_row_id,source_revision:p.source_revision,coefficient:p.coefficient};
  });
  if (v.can_refresh_tests!==undefined&&typeof v.can_refresh_tests!=='boolean')throw new Error('测试同步权限格式不正确。');
- return {can_bind:v.can_bind,can_admit:v.can_admit,can_refresh_tests:v.can_refresh_tests===true,approved_prices:options};
+ if (v.internal_connectivity_passed !== undefined && typeof v.internal_connectivity_passed !== 'boolean') throw new Error('内部连通性检查结果格式不正确。');
+ return {
+  can_bind:v.can_bind,can_admit:v.can_admit,can_refresh_tests:v.can_refresh_tests===true,approved_prices:options,
+  ...(v.internal_connectivity_passed === undefined ? {} : { internal_connectivity_passed: v.internal_connectivity_passed }),
+ };
 }
 export function buildApprovedPrice(revision: string, source: ApprovedPriceOption, confirmed: boolean, note: string, reason: string) {
  if (!positive(revision) || BigInt(revision) >= 9223372036854775807n || !positive(source?.source_row_id) || !positive(source?.source_revision) || !coefficient(source?.coefficient)) throw new Error('请刷新资源及批准改价来源。');

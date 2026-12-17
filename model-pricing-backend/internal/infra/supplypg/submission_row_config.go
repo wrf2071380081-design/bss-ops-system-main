@@ -114,54 +114,6 @@ RETURNING saved.id`, supplierID, row.ClientRowID, row.StandardModelID, row.Inter
 	return id, err
 }
 
-// SaveAttachedRowProtocols updates the selected row under the same header lock used by draft editing.
-func (s *SubmissionStore) SaveAttachedRowProtocols(ctx context.Context, supplierID, accountID, submissionID int64, row SubmissionRowConfigInput) (int64, error) {
-	protocols, err := encodeTestConfigProtocols(row.Protocols)
-	if err != nil {
-		return 0, err
-	}
-	tx, err := s.db.BeginTx(ctx, nil)
-	if err != nil {
-		return 0, err
-	}
-	defer tx.Rollback()
-	var headerID int64
-	err = tx.QueryRowContext(ctx, `SELECT id FROM `+s.table("submission")+`
- WHERE id=$1 AND supplier_id=$2 AND kind='MODEL_NEW' AND status=ANY($3) FOR UPDATE`,
-		submissionID, supplierID, editableStatuses).Scan(&headerID)
-	if errors.Is(err, sql.ErrNoRows) {
-		return 0, supply.ErrNotFound
-	}
-	if err != nil {
-		return 0, err
-	}
-	table := s.table("submission_row_with_config")
-	running, err := s.runningTestRows(ctx, tx, table, submissionID)
-	if err != nil {
-		return 0, err
-	}
-	if running > 0 {
-		return 0, supply.ErrTestInProgress
-	}
-	var id int64
-	err = tx.QueryRowContext(ctx, `UPDATE `+table+` SET protocols=$1::jsonb, updated_at=now(), updated_by=NULLIF($2::bigint,0),
- connectivity_status=CASE WHEN protocols=$1::jsonb THEN connectivity_status
-                          WHEN test_job_id IS NOT NULL OR connectivity_status IN ('PASS','FAIL','STALE') THEN 'STALE' END,
- (test_job_id,stress_job_id,test_report_id,test_fingerprint,connectivity_fingerprint,stress_fingerprint,connectivity_note)=(
- SELECT test_job_id,stress_job_id,test_report_id,test_fingerprint,connectivity_fingerprint,stress_fingerprint,
-  connectivity_note WHERE protocols=$1::jsonb)
- WHERE supplier_id=$3 AND submission_id=$4 AND client_row_id=$5::uuid
- AND standard_model_id=$6 AND supplier_model_name=$7 RETURNING id`,
-		protocols, accountID, supplierID, submissionID, row.ClientRowID, row.StandardModelID, row.InterfaceModelID).Scan(&id)
-	if errors.Is(err, sql.ErrNoRows) {
-		return 0, supply.ErrRevisionConflict
-	}
-	if err != nil {
-		return 0, err
-	}
-	return id, tx.Commit()
-}
-
 func (s *SubmissionStore) DeleteRowConfig(ctx context.Context, supplierID int64, clientRowID string) error {
 	_, err := s.db.ExecContext(ctx, `DELETE FROM `+s.table("submission_row_with_config")+`
  WHERE supplier_id=$1 AND client_row_id=$2::uuid AND submission_id IS NULL`, supplierID, clientRowID)

@@ -3,7 +3,7 @@ import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from "vue"
 import { ElMessage, ElMessageBox } from "element-plus";
 import { ApiError } from "../../../domain/common";
 import { resourceOperationsApi } from "../../../api/resourceOperations";
-import { completeResourceAccess } from "../../../api/resourceAccess";
+import { canCompleteAccess, completeResourceAccess } from "../../../api/resourceAccess";
 import { canAdmitResource, canBindFormalConfig, type FormalConfigOption } from "../../../api/resourceOperations.contract";
 import { resourceRegionLabels } from "../../../api/resources.contract";
 import type { ResourceRow } from "../../../api/resources.types";
@@ -63,9 +63,6 @@ const foreignConfigs = computed(() => {
 });
 let active = true, configRequest: AbortController | undefined;
 
-// ---- 原型「接口配置」：接口模型 ID / Base URL / API Key 三个字段 + 一次「完成当前模型技术登记」----
-// 一个按钮内部依次完成「建或复用正式配置 → 关联 → 挂测试证据（尽力而为）→ 登记接入」，
-// 四步各自留审计；测试不是前置条件（申报阶段已跑过，这里只是把结果挂上）。
 const accessForm = reactive({ base_url: "", api_key: "" });
 /**
  * 供方准入来源（只读）。数据由后端从「资源 → 最新申报行 → 准入配置组」取；
@@ -83,27 +80,6 @@ async function loadAccessConfig() {
     if (active) accessConfig.value = { interface_model_id: "", base_url: "", key_set: false, protocols: [] };
   }
 }
-/**
- * 逐字段失焦保存「配置进度」（原型行为）。
- *
- * 只持久化 Base URL；API Key 明文不落 sessionStorage——原型也只放在内存里
- * （productionSecrets），刷新即失效，避免在浏览器里留明文凭据。
- */
-function draftKey() { return `access-progress:${props.resource.id}`; }
-function saveProgress() {
-  if (!accessForm.base_url.trim()) return;
-  try { sessionStorage.setItem(draftKey(), JSON.stringify({ base_url: accessForm.base_url })); } catch { /* 存储不可用不影响填写 */ }
-  ElMessage.info("配置进度已保存，尚未完成技术登记");
-}
-function restoreProgress() {
-  try {
-    const raw = sessionStorage.getItem(draftKey());
-    if (!raw) return;
-    const saved = JSON.parse(raw) as { base_url?: string };
-    if (saved?.base_url && !accessForm.base_url) accessForm.base_url = saved.base_url;
-  } catch { /* 忽略损坏的草稿 */ }
-}
-
 /**
  * 复制供方准入 Key。
  *
@@ -125,37 +101,20 @@ async function copyAccessKey() {
     accessKeyCopying.value = false;
   }
 }
-const accessBusy = ref(false), accessError = ref(""), accessDone = ref(false);
-// 登记成功后父组件可能还没来得及刷新，这里先记住刚绑定的配置，避免摘要显示「未登记」。
-const accessResult = ref<FormalConfigOption>();
-const boundConfig = computed(() => accessResult.value ?? configs.value.find(item => item.id === props.resource.formal_config_id));
-// 只有该资源的指定技术办理人（服务端下发 can_bind / can_admit）才给可编辑表单，其余账号只读。
-const canHandleAccess = computed(() => Boolean(workflow.value?.can_bind || workflow.value?.can_admit));
-// 只有"真的已接入 / 真的绑过配置"才给只读摘要。
-// 之前还加了一条 `workflow && !canHandleAccess`，结果未接入的模型也被判定成
-// "已有有效生产配置"并锁死表单（2026-11-20 反馈：v4.1 / GLM 无法配置）。
-// 只读摘要**只**用于「真的已经接入了」的资源。
-// 之前还看 formal_config_id：供应商接入模型页传进来的行不带这个字段，
-// 却因为别处给了个值而被判定"已有配置"，表单被锁死在只读态（2026-11-20 二次反馈）。
-// 已绑定正式配置就转只读摘要。
-//
-// 原来只看 ever_admitted：资源停在「待接入」（已配置、未接入）时仍然给出可编辑表单，
-// 于是每次刷新都以为「还没配」，重复提交配置、反复推进 revision，
-// 而登记接入要按 revision 匹配证据 → 一直 409（2026-12-04 反馈）。
-const showAccessSummary = computed(() =>
-  Boolean(props.resource.ever_admitted) || accessDone.value || Boolean(props.resource.formal_config_id));
-const showQuickAccess = computed(() => !showAccessSummary.value);
-// 该地址已有正式配置时可复用，API Key 可以留空（原型里同一供应商的配置也是复用的）。
-// 2026-11-23 业务裁决：每个模型单独配置。不再"看到同 URL 的配置就沿用 Key"——
-// 那会让同批其它模型看起来"自动填好了"，实际是复用了别人的凭据。
-const reuseConfig = computed(() => undefined);
-// 能用「接口配置」一步走完时，分步面板收起；不能时自动展开，避免功能被藏起来。
-// 只有当这条配置**确实绑在本资源上**才回填 URL。
-// 之前只要"能解析出某个配置"就回填，加上组件复用，就变成"配一个同批全填好"。
+const accessBusy = ref(false), accessError = ref("");
+const accessLifecycle = ref(crypto.randomUUID());
+// 父组件重新加载资源前，下一次保存继续使用刚返回的配置及资源修订号。
+const accessResult = ref<{ config: FormalConfigOption; revision: string; previousRevision: string }>();
+const savedAccess = computed(() => {
+  const saved = accessResult.value;
+  return saved && [saved.previousRevision, saved.revision].includes(props.resource.revision) ? saved : undefined;
+});
+const boundConfig = computed(() => savedAccess.value?.config ?? configs.value.find(item =>
+  item.id === props.resource.formal_config_id && item.region === props.resource.region));
+const showQuickAccess = computed(() => canCompleteAccess(props.resource));
+const showAccessSummary = computed(() => !showQuickAccess.value && Boolean(props.resource.ever_admitted || props.resource.formal_config_id));
 watch(boundConfig, (config) => {
-  if (config && props.resource.formal_config_id && config.id === props.resource.formal_config_id && !accessForm.base_url) {
-    accessForm.base_url = config.base_url;
-  }
+  if (config && !accessForm.base_url) accessForm.base_url = config.base_url;
 }, { immediate: true });
 
 async function copyField(value: string, label: string) {
@@ -172,12 +131,17 @@ async function completeAccess() {
   if (!baseURL) { accessError.value = "请填写 Base URL。"; return; }
   accessBusy.value = true;
   try {
-    const { config } = await completeResourceAccess(props.resource, { baseURL, apiKey });
-    accessDone.value = true;
-    accessResult.value = config;
+    const saved = savedAccess.value;
+    const resource = saved ? { ...props.resource, revision: saved.revision,
+      formal_config_id: saved.config.id, formal_config_revision: saved.config.revision } : props.resource;
+    const { config, revision } = await completeResourceAccess(resource, {
+      baseURL, apiKey, replaceConfiguration: true, lifecycle: accessLifecycle.value,
+    });
+    accessResult.value = { config, revision, previousRevision: props.resource.revision };
+    accessLifecycle.value = crypto.randomUUID();
+    accessForm.base_url = config.base_url;
     accessForm.api_key = "";
-    try { sessionStorage.removeItem(draftKey()); } catch { /* 忽略 */ }
-    ElMessage.success("当前模型技术登记已完成");
+    ElMessage.success(resource.formal_config_id ? "生产配置已更新" : "当前模型技术登记已完成");
     emit("updated");
   } catch (error) {
     accessError.value = error instanceof Error ? error.message : "接入失败，请重试。";
@@ -291,15 +255,15 @@ async function admit() {
 }
 
 // 配置列表始终加载：既用于「接口配置」预填/复用，也用于已接入资源的只读摘要。
-onMounted(() => { void loadWorkflow(); void loadConfigs(); void loadAccessConfig(); restoreProgress(); });
+onMounted(() => { void loadWorkflow(); void loadConfigs(); void loadAccessConfig(); });
 watch(() => props.resource.revision, () => { void loadWorkflow(); void loadConfigs(); });
 watch(() => props.resource.id, () => {
   // 弹窗切换模型时组件是复用的，不会重新挂载——必须手动清空上一个模型填过的
   // Base URL / API Key，否则下一个模型打开就是"已经填好了"（2026-11-23 反复踩）。
   accessForm.base_url = "";
   accessForm.api_key = "";
-  accessDone.value = false;
   accessResult.value = undefined;
+  accessLifecycle.value = crypto.randomUUID();
   accessError.value = "";
   void loadConfigGroup();
   void loadConfigs();
@@ -350,22 +314,21 @@ onBeforeUnmount(() => { active = false; configRequest?.abort(); workflowRequest?
 
       <!-- 下段：我方生产接入配置（可编辑）。 -->
       <h3 class="access-section-title">我方生产接入配置</h3>
-      <el-form label-position="top" @submit.prevent="completeAccess">
+      <el-form label-position="top" :disabled="accessBusy" @submit.prevent>
         <el-form-item label="接口模型 ID">
           <el-input :model-value="resource.supplier_model_id" readonly aria-label="接口模型 ID">
             <template #append><el-button @click="copyField(resource.supplier_model_id, '接口模型 ID')">复制</el-button></template>
           </el-input>
         </el-form-item>
         <el-form-item label="Base URL *">
-          <el-input v-model="accessForm.base_url" placeholder="未记录" maxlength="512" aria-label="Base URL" @blur="saveProgress">
+          <el-input v-model="accessForm.base_url" placeholder="未记录" maxlength="512" aria-label="Base URL">
             <template #append><el-button @click="copyField(accessForm.base_url, 'Base URL')">复制</el-button></template>
           </el-input>
         </el-form-item>
         <el-form-item label="API Key *">
           <el-input v-model="accessForm.api_key" type="password" show-password autocomplete="new-password"
-            :disabled="Boolean(reuseConfig)"
-            :placeholder="accessForm.api_key ? '' : '未记录'"
-            maxlength="512" aria-label="API Key" @blur="saveProgress">
+            :placeholder="boundConfig?.has_api_key && accessForm.base_url.trim() === boundConfig.base_url ? '已登记，填写后替换' : '请输入生产 API Key'"
+            maxlength="512" aria-label="API Key">
             <template #append><el-button @click="copyField(accessForm.api_key, 'API Key')">复制</el-button></template>
           </el-input>
         </el-form-item>
@@ -373,14 +336,14 @@ onBeforeUnmount(() => { active = false; configRequest?.abort(); workflowRequest?
       <h4 class="access-path-title">接口协议与路径</h4>
       <p class="muted">未记录</p>
       <el-alert v-if="accessError" type="error" :closable="false" :title="accessError" />
-      <el-button type="primary" :loading="accessBusy" :disabled="accessBusy || !accessForm.base_url.trim()" @click="completeAccess">完成当前模型技术登记</el-button>
+      <el-button type="primary" :loading="accessBusy" :disabled="accessBusy || Boolean(resource.formal_config_id && loadingConfigs) || !accessForm.base_url.trim()" @click="completeAccess">{{ boundConfig ? '保存生产配置' : '完成当前模型技术登记' }}</el-button>
     </section>
 
     <!-- 已登记或非本人办理：同一组字段只读展示 -->
     <section v-else-if="showAccessSummary" class="operation-card">
       <h3>接口配置</h3>
       <p class="muted">
-        <template v-if="resource.ever_admitted || accessDone || resource.formal_config_id">当前模型已有有效生产配置。</template>
+        <template v-if="resource.ever_admitted || resource.formal_config_id">当前模型已有有效生产配置。</template>
         <template v-else-if="configGroup?.config_group_id">
           当前模型属于「{{ configGroup.config_group_name || '未命名' }}」配置组：同组配置可复用，
           <template v-if="foreignConfigs.length">其他组的 {{ foreignConfigs.length }} 条配置不可直接选用（需为本组单独登记）。</template>

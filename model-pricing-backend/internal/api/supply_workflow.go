@@ -29,11 +29,15 @@ type ApprovedPriceOption struct {
 	Coefficient    string `json:"coefficient"`
 }
 type ResourceWorkflowActions struct {
-	CanRefreshTests bool                  `json:"can_refresh_tests"`
-	CanBind         bool                  `json:"can_bind"`
-	CanAdmit        bool                  `json:"can_admit"`
-	ApprovedPrices  []ApprovedPriceOption `json:"approved_prices"`
+	CanRefreshTests            bool                  `json:"can_refresh_tests"`
+	CanBind                    bool                  `json:"can_bind"`
+	CanAdmit                   bool                  `json:"can_admit"`
+	ApprovedPrices             []ApprovedPriceOption `json:"approved_prices"`
+	InternalConnectivityPassed *bool                 `json:"internal_connectivity_passed,omitempty"`
 }
+
+const internalConnectivityRequiredMessage = "该资源还没有通过的内部连通性测试，请在「测试与报告」完成后再登记接入。"
+
 type SupplyResourceWorkflowReader interface {
 	GetResourceWorkflow(context.Context, string, string) (*ResourceWorkflowActions, error)
 }

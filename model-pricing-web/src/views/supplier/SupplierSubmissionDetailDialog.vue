@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, ref, watch } from "vue";
 import { ElMessage } from "element-plus";
+import SubmissionConfigCard from "../../components/SubmissionConfigCard.vue";
 import { ApiError } from "../../domain/common";
 import { supplierSubmissionsApi } from "../../api/supplierSubmissions";
 import { supplierTestCredentialApi } from "../../api/supplierTestCredential";
@@ -40,26 +41,10 @@ function formatTime(value?: string | null) {
 /** 已有审批决定的行（PENDING 视为"还没决定"）。 */
 const decidedRows = computed(() => (detail.value?.rows || []).filter(row => row.decision && row.decision !== "PENDING"));
 
-/** 本次申报「配置组 → 模型」的关系（原型下方的表格）。 */
-const inlineConfig = computed(() => detail.value?.rows.some(row => row.client_row_id));
-const configGroups = computed(() => {
-  const map = new Map<string, { name: string; url: string; hasKey: boolean; enabled: boolean; models: string[] }>();
-  for (const row of detail.value?.rows || []) {
-    const id = row.client_row_id || row.test_config_group_id || "";
-    if (!map.has(id)) {
-      map.set(id, {
-        name: row.client_row_id ? row.interface_model_id : row.test_config_group_name || "未分组",
-        url: row.test_base_url || "",
-        hasKey: Boolean(row.test_api_key_configured),
-        enabled: !!row.client_row_id || row.test_config_group_enabled !== false,
-        models: [],
-      });
-    }
-    const label = row.standard_model_name || row.interface_model_id;
-    if (label) map.get(id)!.models.push(label);
-  }
-  return [...map.values()];
-});
+const resourceCards = computed(() => (detail.value?.rows || []).map(row => ({
+  row,
+  connectivity: connectivityTag(row),
+})));
 
 /** 供应商查看自己的测试报告：直接列出该行连通/压测的平台结论与报告编号。 */
 const reportOpen = ref(false), reportRow = ref<SupplierSubmissionRowDTO | null>(null);
@@ -223,7 +208,7 @@ watch(() => [props.modelValue, props.submissionId], ([open]) => {
 </script>
 
 <template>
-  <el-dialog v-model="visible" title="查看申报" width="880px" :close-on-click-modal="false">
+  <el-dialog v-model="visible" title="查看申报" width="min(880px, 94vw)" :close-on-click-modal="false">
     <div v-loading="loading">
       <el-alert v-if="error" :title="error" type="error" :closable="false" show-icon />
       <template v-if="detail">
@@ -294,22 +279,18 @@ watch(() => [props.modelValue, props.submissionId], ([open]) => {
             审批意见：{{ detail.reason || '—' }} · 审批人：{{ decidedRows[0]?.decided_by_name || '—' }} · 审批时间：{{ formatTime(decidedRows[0]?.decided_at) }}
           </p>
 
-          <!-- 本次申报配置与模型关系（原型同款） -->
           <h4 class="section-title">本次申报配置与模型关系</h4>
-          <el-table :data="configGroups" size="small" class="decision-table">
-            <el-table-column :label="inlineConfig ? '接口模型 ID' : '配置组'" min-width="160">
-              <template #default="{ row }">{{ row.name }}<span v-if="!row.enabled" class="muted">（已停用）</span></template>
-            </el-table-column>
-            <el-table-column label="准入 URL" min-width="220">
-              <template #default="{ row }"><span class="mono">{{ row.url || '未登记' }}</span></template>
-            </el-table-column>
-            <el-table-column label="API Key" width="110">
-              <template #default="{ row }">{{ row.hasKey ? '已配置（脱敏）' : '未配置' }}</template>
-            </el-table-column>
-            <el-table-column label="关联模型" min-width="220">
-              <template #default="{ row }">{{ row.models.join('、') }}</template>
-            </el-table-column>
-          </el-table>
+          <div v-if="resourceCards.length" class="resource-cards">
+            <SubmissionConfigCard
+              v-for="{ row, connectivity } in resourceCards"
+              :key="row.id"
+              :model-name="row.standard_model_name || row.standard_model_id"
+              :row="row"
+              :connectivity="connectivity"
+              @reports="openReportHint(row)"
+            />
+          </div>
+          <p v-else class="muted">暂无模型配置。</p>
         </div>
       </template>
     </div>
@@ -322,7 +303,7 @@ watch(() => [props.modelValue, props.submissionId], ([open]) => {
         <el-table-column label="结论" width="110">
           <template #default="{ row }">
             <el-tag size="small" :type="row.verdict === 'pass' ? 'success' : row.verdict ? 'danger' : 'info'">
-              {{ row.verdict === "pass" ? "通过" : row.verdict ? "未通过" : "已完成" }}
+              {{ row.verdict === "pass" ? "通过" : row.verdict ? "未通过" : row.report ? "已完成" : "—" }}
             </el-tag>
           </template>
         </el-table-column>
@@ -362,4 +343,5 @@ watch(() => [props.modelValue, props.submissionId], ([open]) => {
 .detail-body { margin-top: 14px; display: grid; gap: 6px; font-size: 13px; }
 .detail-body p { margin: 0; line-height: 1.7; }
 .muted { color: var(--app-text-muted); font-size: 12px; }
+.resource-cards { display: grid; gap: 10px; }
 </style>
