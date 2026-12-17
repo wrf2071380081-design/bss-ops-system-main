@@ -483,6 +483,7 @@ func registerPortal(api *gin.RouterGroup, portal string, deps Deps) {
 		)
 		// 资源口径报价：候选=供应域可报价资源，出单按「官方价项 × 采购系数」算 floor。
 		protected.GET("/customers/:id/quote-candidates", middleware.RequirePerm(perm.M9View), ch.ListResourceQuoteCandidates)
+		protected.GET("/agent/customers/:id/quote-candidates", middleware.RequirePerm(perm.M9View), newAgentCandidates(ch.svc, deps.SupplyRoutes))
 		protected.GET("/quote-candidates",
 			middleware.RequirePerm(perm.M9View),
 			ch.ListResourceQuoteCandidates,
@@ -532,6 +533,7 @@ func registerPortal(api *gin.RouterGroup, portal string, deps Deps) {
 		protected.GET("/quotes/pending", middleware.RequirePerm(perm.M4View), qh.ListPendingQuotes)
 		protected.POST("/quotes/activate-due", middleware.RequirePerm(perm.M4Edit), qh.ActivateDueQuotes)
 		protected.GET("/quotes/:id/diff", middleware.RequirePerm(perm.M4View), qh.GetQuoteDiff)
+		protected.GET("/agent/quotes/:id/assignment-requirements", middleware.RequirePerm(perm.M4View), middleware.RequirePerm(perm.M4Approve), qh.AgentAssignmentRequirements)
 		protected.POST("/quotes/:id/approve",
 			middleware.RequirePerm(perm.M4Approve),
 			middleware.Idempotency(deps.IdemStore, middleware.DefaultBizKey),
