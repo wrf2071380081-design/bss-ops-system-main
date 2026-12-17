@@ -431,6 +431,7 @@ func main() {
 
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
+	stopCapture := api.StartCaptureDispatcher(ctx, rawDB, &supplyRoutes, log)
 
 	select {
 	case err := <-errCh:
@@ -447,6 +448,7 @@ func main() {
 	if err := httpServer.Shutdown(shutdownCtx); err != nil {
 		log.Error("http server shutdown", zap.Error(err))
 	}
+	stopCapture()
 	sched.Stop()
 	log.Info("server stopped")
 }

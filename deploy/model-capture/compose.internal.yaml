@@ -1,0 +1,14 @@
+# Merge with the BSS stack on the same Docker host as its own Agent.
+services:
+  api:
+    environment:
+      MODEL_BSS_AGENT_WEB_ORIGIN: http://bss-agent-web-http:3080
+      MODEL_BSS_AGENT_EXECUTION_TOKEN: ${MODEL_BSS_AGENT_EXECUTION_TOKEN:?Set this BSS instance's execution token}
+    networks:
+      default: {}
+      bss-agent-link:
+        aliases: [api]
+networks:
+  bss-agent-link:
+    external: true
+    name: bss-agent-link

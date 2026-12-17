@@ -1,0 +1,7 @@
+# Developer's Docker BSS -> shared test Agent. Load deploy/model-capture/.env explicitly.
+# Merge last so existing API environment entries cannot keep the old origin or token.
+services:
+  api:
+    environment:
+      MODEL_BSS_AGENT_WEB_ORIGIN: ${MODEL_BSS_AGENT_WEB_ORIGIN:?Set the approved shared test HTTPS origin}
+      MODEL_BSS_AGENT_EXECUTION_TOKEN: ${MODEL_BSS_AGENT_EXECUTION_TOKEN:?Set this developer's test execution token}

@@ -71,11 +71,8 @@ migrate-drop:
 build:
 	go build -o $(BIN) ./cmd/server
 
-dev:
-	go run ./cmd/server
-
-run:
-	go run ./cmd/server
+dev run:
+	bash scripts/dev-server.sh
 
 lint:
 	golangci-lint run ./...
