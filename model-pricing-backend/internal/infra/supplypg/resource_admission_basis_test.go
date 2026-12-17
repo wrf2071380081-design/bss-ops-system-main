@@ -37,12 +37,12 @@ func TestRequireBusinessBasis(t *testing.T) {
 	}
 }
 
-// 授信口径钉子：credit_line 没有 supplier_id / status 两列，写错会静默失效。
+// 授信口径钉子：credit_line 没有 supplier_id 列；status 列是 000113 才加的（需求 10）。
 func TestValidCreditCountSQLUsesRealColumns(t *testing.T) {
 	sql := validCreditCountSQL("credit_line")
-	for _, forbidden := range []string{"c.supplier_id", "status='ACTIVE'", "c.status"} {
+	for _, forbidden := range []string{"c.supplier_id"} {
 		if strings.Contains(sql, forbidden) {
-			t.Fatalf("授信 SQL 不能引用不存在的列/条件 %q：%s", forbidden, sql)
+			t.Fatalf("授信 SQL 不能引用不存在的列 %q：%s", forbidden, sql)
 		}
 	}
 	// 必须按主体 + 方向 + 平台分链取 max(version)，否则历史版本会被当成有效授信。
@@ -50,6 +50,15 @@ func TestValidCreditCountSQLUsesRealColumns(t *testing.T) {
 		if !strings.Contains(sql, required) {
 			t.Fatalf("授信 SQL 缺少口径要素 %q：%s", required, sql)
 		}
+	}
+	// 需求 10：加 status 之后必须判「最新版是 ACTIVE」，否则已作废的授信仍被当有授信。
+	// 而且 status 只能出现在外层（先取 max(version) 再判状态），不能在子查询里筛。
+	if !strings.Contains(sql, "c.status='ACTIVE'") {
+		t.Fatalf("授信 SQL 必须判当前版本状态：%s", sql)
+	}
+	inner := sql[strings.Index(sql, "SELECT max(c2.version)"):]
+	if strings.Contains(inner, "status") {
+		t.Fatalf("status 不能进 max(version) 子查询（先筛状态会让已作废链的旧版本复活）：%s", inner)
 	}
 }
 

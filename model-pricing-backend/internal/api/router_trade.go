@@ -78,6 +78,12 @@ func registerTradeRoutes(g *gin.RouterGroup, protected *gin.RouterGroup, portal 
 			middleware.Idempotency(deps.IdemStore, middleware.DefaultBizKey),
 			crh.UpdateCustomerProfile,
 		)
+		// 税率独立维护（需求 10 §4.3）：留空与 0% 分别保存，带维护人/时间留痕。
+		protected.PUT("/customers/:id/tax-rate",
+			middleware.RequirePerm(perm.M8Edit),
+			middleware.Idempotency(deps.IdemStore, middleware.DefaultBizKey),
+			crh.UpdateCustomerTaxRate,
+		)
 	}
 
 	// 客户开通流程（G4-B2）：发起开通 / 读进度 / 完成节点。

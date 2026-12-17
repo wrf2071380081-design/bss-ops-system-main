@@ -19,6 +19,8 @@ type f12HTTPWriterFake struct {
 	command   supply.F12ContractWriteCommand
 	archive   supply.F12ContractArchiveCommand
 	credit    supply.F12CreditWriteCommand
+	// creditArchive 是授信作废的入参（需求 10），与合同归档分开存。
+	creditArchive        supply.F12CreditArchiveCommand
 	wrongCreditDirection bool
 	wrongCreditCurrency  bool
 	err       error
@@ -68,8 +70,17 @@ func (w *f12HTTPWriterFake) AddCreditVersion(_ context.Context, meta supply.Writ
 	return &supply.F12CreditVersion{ID: "801", SubjectType: strings.TrimSpace(input.SubjectType), SubjectID: strings.TrimSpace(input.SubjectID), Direction: strings.TrimSpace(direction), Amount: input.Amount, Currency: strings.TrimSpace(currency), DocumentName: strings.TrimSpace(input.DocumentName), DocumentNo: strings.TrimSpace(input.DocumentNo), FileID: strings.TrimSpace(input.FileID), CreatedBy: meta.ActorID, Version: expected + 1, CreatedAt: time.Date(2026, 10, 25, 0, 0, 0, 0, time.UTC)}, nil
 }
 
-func f12WriteRouter(writer SupplyF12Writer) *gin.Engine {
-	gin.SetMode(gin.TestMode)
+// ArchiveCreditVersion 模拟授信作废：只改状态、版本号不变（需求 10）。
+func (w *f12HTTPWriterFake) ArchiveCreditVersion(_ context.Context, meta supply.WriteMeta, id string, expected uint64, input supply.F12CreditArchiveCommand) (*supply.F12CreditVersion, error) {
+	w.credits++
+	w.actorID, w.expected, w.creditArchive = meta.ActorID, expected, input
+	if w.err != nil {
+		return nil, w.err
+	}
+	return &supply.F12CreditVersion{ID: id, SubjectType: "SUPPLIER", SubjectID: "10", Direction: "SUPPLIER_TO_US", Amount: "100.00", Currency: "CNY", Status: "ARCHIVED", CreatedBy: meta.ActorID, Version: expected, CreatedAt: time.Date(2026, 10, 25, 0, 0, 0, 0, time.UTC)}, nil
+}
+
+func f12WriteRouter(writer SupplyF12Writer) *gin.Engine {	gin.SetMode(gin.TestMode)
 	r := gin.New()
 	r.Use(infra.RequestID())
 	r.Use(func(c *gin.Context) { c.Set("auth.operator", supplyHTTPStaff()); c.Next() })
@@ -232,5 +243,45 @@ func TestF12WriteHTTPIsUnavailableWithoutWriterAndWithoutIdempotency(t *testing.
 	rec = supplyHTTPCall(f12WriteRouter(writer), "POST", "/api/internal/contracts", `{}`, "", "trace")
 	if rec.Code != 400 || writer.contracts != 0 {
 		t.Fatalf("missing idempotency key status=%d calls=%d", rec.Code, writer.contracts)
+	}
+}
+
+// TestF12CreditArchiveHTTPForwardsVersionAndMapsArchived 需求 10：
+// 作废接口只带 expected_latest_version + reason（不传币种/平台），
+// 重复作废必须回 409「该授信已作废」，而不是幂等成功。
+func TestF12CreditArchiveHTTPForwardsVersionAndMapsArchived(t *testing.T) {
+	writer := &f12HTTPWriterFake{}
+	r := f12WriteRouter(writer)
+	body := `{"expected_latest_version":"2","reason":"换新凭证"}`
+	rec := supplyHTTPCall(r, "POST", "/api/internal/credits/801/archive", body, "f12-credit-archive", "trace")
+	if rec.Code != 200 || writer.credits != 1 || writer.expected != 2 {
+		t.Fatalf("credit archive request failed: status=%d body=%s writer=%+v", rec.Code, rec.Body, writer)
+	}
+	if !strings.Contains(rec.Body.String(), `"status":"ARCHIVED"`) {
+		t.Fatalf("作废响应必须带 ARCHIVED：%s", rec.Body)
+	}
+
+	writer.err = supply.ErrCreditArchived
+	rec = supplyHTTPCall(r, "POST", "/api/internal/credits/801/archive", `{"expected_latest_version":"2","reason":"再作废一次"}`, "f12-credit-archive-again", "trace")
+	if rec.Code != 409 || !strings.Contains(rec.Body.String(), "该授信已作废") {
+		t.Fatalf("重复作废应回 409 + 已作废文案：status=%d body=%s", rec.Code, rec.Body)
+	}
+}
+
+// TestF12CreditArchiveHTTPRejectsMissingVersionOrReason 参数闸：
+// 缺版本号 / 缺原因 / 非正整数版本都必须在 handler 拦住，不进 writer。
+func TestF12CreditArchiveHTTPRejectsMissingVersionOrReason(t *testing.T) {
+	for _, tc := range []struct{ name, body string }{
+		{"缺版本号", `{"reason":"换新凭证"}`},
+		{"版本号非正整数", `{"expected_latest_version":"v2","reason":"换新凭证"}`},
+		{"缺原因", `{"expected_latest_version":"2"}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			writer := &f12HTTPWriterFake{}
+			rec := supplyHTTPCall(f12WriteRouter(writer), "POST", "/api/internal/credits/801/archive", tc.body, "f12-credit-archive-"+tc.name, "trace")
+			if rec.Code != 400 || writer.credits != 0 {
+				t.Fatalf("%s 未被拦住：status=%d body=%s calls=%d", tc.name, rec.Code, rec.Body, writer.credits)
+			}
+		})
 	}
 }

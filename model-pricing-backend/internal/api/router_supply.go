@@ -63,6 +63,8 @@ type SupplyF12Writer interface {
 	ReviseContract(context.Context, supply.WriteMeta, string, uint64, supply.F12ContractWriteCommand) (*supply.F12ContractVersion, error)
 	ArchiveContract(context.Context, supply.WriteMeta, string, uint64, supply.F12ContractArchiveCommand) (*supply.F12ContractVersion, error)
 	AddCreditVersion(context.Context, supply.WriteMeta, uint64, supply.F12CreditWriteCommand) (*supply.F12CreditVersion, error)
+	// ArchiveCreditVersion 作废当前最新版授信（需求 10）：只改状态，不追加版本。
+	ArchiveCreditVersion(context.Context, supply.WriteMeta, string, uint64, supply.F12CreditArchiveCommand) (*supply.F12CreditVersion, error)
 }
 type SupplyF12AttachmentService interface {
 	Upload(context.Context, supply.WriteMeta, supply.F12AttachmentUploadCommand) (*supply.F12AttachmentMetadata, error)
@@ -83,18 +85,18 @@ type SupplyDeps struct {
 	PlanExecutor     SupplyPlanExecutor
 	ResourceAdmitter SupplyResourceAdmitter
 	// ManualResources 允许给零货源模型手工登记一条资源（PENDING_TEST）。
-	ManualResources            *supplypg.ManualResourceStore
-	ResourceStages             SupplyResourceStages
-	ResourceConfigBinder       SupplyResourceConfigBinder
-	ApprovedPriceWriter        SupplyApprovedPriceWriter
-	ResourceWorkflow           SupplyResourceWorkflowReader
-	ResourceEvidence           SupplyResourceEvidenceWriter
-	ResourceReports            SupplyResourceReportReader
+	ManualResources      *supplypg.ManualResourceStore
+	ResourceStages       SupplyResourceStages
+	ResourceConfigBinder SupplyResourceConfigBinder
+	ApprovedPriceWriter  SupplyApprovedPriceWriter
+	ResourceWorkflow     SupplyResourceWorkflowReader
+	ResourceEvidence     SupplyResourceEvidenceWriter
+	ResourceReports      SupplyResourceReportReader
 	// PerformanceReports 取平台出具的「压测报告」原件（xlsx）。
 	// 与 ResourceReports 分开：前者返回我们自己的摘要，后者是平台原件。
 	PerformanceReports PerformanceReportReader
 	// TestPlatformBaseURL 是 llm-inspector 的对外地址，用于拼「查看平台任务」链接。
-	TestPlatformBaseURL string
+	TestPlatformBaseURL        string
 	FormalConfigs              SupplyFormalConfigWriter
 	FormalConfigReader         SupplyFormalConfigReader
 	F12Reader                  SupplyF12Reader
@@ -109,16 +111,16 @@ type SupplyDeps struct {
 	SupplierMergePreviewReader SupplySupplierMergePreviewReader
 	// AccessConfig 读取「供应商申报配置」（只读视图）。
 	AccessConfig SupplyAccessConfigReader
-	Reader                     *supply.ModelReader
-	Writer                     SupplyModelWriter
+	Reader       *supply.ModelReader
+	Writer       SupplyModelWriter
 	// ModelClues 记录「补充资料线索」（详情页运营补充官方链接/说明）。
-	ModelClues                 SupplyModelClueWriter
-	IdemStore                  middleware.IdempotencyStore
-	Resources                  *supply.ResourceReader
-	Notices                    *supply.NoticeReader
-	NoticeWriter               SupplyNoticeWriter
-	Plans                      *supply.PlanReader
-	SourceOperations           *supply.SourceOperationReader
+	ModelClues       SupplyModelClueWriter
+	IdemStore        middleware.IdempotencyStore
+	Resources        *supply.ResourceReader
+	Notices          *supply.NoticeReader
+	NoticeWriter     SupplyNoticeWriter
+	Plans            *supply.PlanReader
+	SourceOperations *supply.SourceOperationReader
 }
 type SupplyPlanWriter interface {
 	Create(context.Context, supply.WriteMeta, string, uint64, string, time.Time) (*supply.ResourcePlan, error)
@@ -252,6 +254,8 @@ func RegisterSupplyRoutes(internal *gin.RouterGroup, deps SupplyDeps) {
 	credits.Use(requireSupplyInternalStaff)
 	credits.GET("", f12h.credits)
 	credits.POST("", idem, f12w.addCreditVersion)
+	// 需求 10：作废当前最新版授信。注册在同组，复用现有 F12Writer 依赖，不新增接线。
+	credits.POST("/:id/archive", idem, f12w.archiveCredit)
 	f12 := internal.Group("/f12")
 	f12.Use(requireSupplyInternalStaff)
 	f12.GET("/readiness", (&supplyF12ReadinessHandler{reader: deps.F12Readiness}).get)

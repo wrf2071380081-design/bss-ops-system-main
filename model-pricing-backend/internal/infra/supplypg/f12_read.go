@@ -138,7 +138,7 @@ func (s *F12ReadStore) ListF12Contracts(ctx context.Context, q supply.F12Contrac
 			isLatest = `(c.contract_key IS NOT NULL AND c.version=(SELECT max(latest.version) FROM ` + s.table("contract") + ` latest WHERE latest.subject_type=c.subject_type AND latest.subject_id=c.subject_id AND latest.contract_key=c.contract_key))`
 		}
 		rows, err := tx.QueryContext(ctx, `SELECT c.id::text,`+contractKey+`,c.subject_type,c.subject_id::text,c.status,`+f12TextProjection(columns, "c", "document_name")+`,`+f12TextProjection(columns, "c", "document_no")+`,`+f12TextProjection(columns, "c", "file_id")+`,`+f12TextProjection(columns, "c", "source_flow_id")+`,`+f12TextProjection(columns, "c", "source_module_key")+`,`+f12RevisionProjection(columns, "c")+`,`+f12TextProjection(columns, "c", "reason")+`,`+f12TextProjection(columns, "c", "created_by")+`,`+f12TextProjection(columns, "c", "applies_to_platforms")+`,`+isLatest+`,c.version,
-`+attachment+`,c.signed_at,c.created_at,c.updated_at
+`+attachment+`,c.signed_at,c.created_at,c.updated_at,`+f12TextProjection(columns, "c", "settlement_currency")+`
 FROM `+s.table("contract")+` c WHERE `+where+fmt.Sprintf(` ORDER BY c.created_at DESC,c.id DESC LIMIT $%d OFFSET $%d`, len(args)+1, len(args)+2), queryArgs...)
 		if err != nil {
 			return err
@@ -151,7 +151,7 @@ FROM `+s.table("contract")+` c WHERE `+where+fmt.Sprintf(` ORDER BY c.created_at
 			var isLatest bool
 			var signed sql.NullTime
 			var platformsJSON string
-			if err := rows.Scan(&row.ID, &row.ContractKey, &row.SubjectType, &row.SubjectID, &row.Status, &row.DocumentName, &row.DocumentNo, &row.FileID, &row.SourceFlowID, &row.SourceModuleKey, &sourceFlowRevision, &row.Reason, &row.CreatedBy, &platformsJSON, &isLatest, &version, &row.HasAttachment, &signed, &row.CreatedAt, &row.UpdatedAt); err != nil {
+			if err := rows.Scan(&row.ID, &row.ContractKey, &row.SubjectType, &row.SubjectID, &row.Status, &row.DocumentName, &row.DocumentNo, &row.FileID, &row.SourceFlowID, &row.SourceModuleKey, &sourceFlowRevision, &row.Reason, &row.CreatedBy, &platformsJSON, &isLatest, &version, &row.HasAttachment, &signed, &row.CreatedAt, &row.UpdatedAt, &row.SettlementCurrency); err != nil {
 				return err
 			}
 			if platformsJSON != "" {
@@ -193,7 +193,12 @@ func f12ContractWhere(q supply.F12ContractQuery) (string, []any) {
 	return where, args
 }
 
-func f12CreditWhere(q supply.F12CreditQuery) (string, []any) {
+// f12CreditWhere 拼授信查询的公共谓词。
+//
+// 历史/分页查询会排除「币种空串」的行（includeUnrecorded=false）：
+// 授信读契约要求三字母币种（`^[A-Z]{3}$`），空币种行放进去会让整个列表报读契约错误。
+// 最新版查询则保留它们（includeUnrecorded=true），由域层归入 unrecorded_currency 单独展示。
+func f12CreditWhere(q supply.F12CreditQuery, includeUnrecorded bool) (string, []any) {
 	where := `c.subject_type=$1 AND c.subject_id=$2`
 	args := []any{q.SubjectType, q.SubjectID}
 	if q.Direction != "" {
@@ -208,7 +213,20 @@ func f12CreditWhere(q supply.F12CreditQuery) (string, []any) {
 		args = append(args, q.AsOf.UTC())
 		where += fmt.Sprintf(" AND c.created_at <= $%d", len(args))
 	}
+	if !includeUnrecorded {
+		// 放在最后：不加绑定参数，历史断言里的占位符序号不受影响。
+		where += ` AND btrim(c.currency) <> ''`
+	}
 	return where, args
+}
+
+// f12StatusProjection 投影版本状态。旧库没有 status 列时按 'ACTIVE' 兜底
+// （加列之前有效性只由版本链表达，等价于全部有效），保证读路径不因缺列报错。
+func f12StatusProjection(columns map[string]bool, alias string) string {
+	if !columns["status"] {
+		return `'ACTIVE'::text`
+	}
+	return `COALESCE(` + alias + `.status,'ACTIVE')`
 }
 
 func f12CreditProjection(columns map[string]bool) string {
@@ -216,16 +234,24 @@ func f12CreditProjection(columns map[string]bool) string {
 	if columns["file_id"] {
 		attachment = `(c.file_id IS NOT NULL AND btrim(c.file_id::text) <> '')`
 	}
-	return `,` + f12TextProjection(columns, "c", "platform") + `,` + f12TextProjection(columns, "c", "document_name") + `,` + f12TextProjection(columns, "c", "document_no") + `,` + f12TextProjection(columns, "c", "file_id") + `,` + f12TextProjection(columns, "c", "source_flow_id") + `,` + f12TextProjection(columns, "c", "source_module_key") + `,` + f12RevisionProjection(columns, "c") + `,` + attachment + `,` + f12TextProjection(columns, "c", "reason") + `,` + f12TextProjection(columns, "c", "created_by")
+	return `,` + f12TextProjection(columns, "c", "platform") + `,` + f12TextProjection(columns, "c", "document_name") + `,` + f12TextProjection(columns, "c", "document_no") + `,` + f12TextProjection(columns, "c", "file_id") + `,` + f12TextProjection(columns, "c", "source_flow_id") + `,` + f12TextProjection(columns, "c", "source_module_key") + `,` + f12RevisionProjection(columns, "c") + `,` + attachment + `,` + f12TextProjection(columns, "c", "reason") + `,` + f12TextProjection(columns, "c", "created_by") + `,` + f12StatusProjection(columns, "c")
 }
 
-func f12LatestCreditQuery(table, where string, args []any, metadata string) (string, []any) {
+// f12LatestCreditQuery 取「每条链的当前有效版本」。
+//
+// 顺序不能反（需求 10 §4.1）：子查询先按**完整链**取 MAX(version)（不带 status 过滤），
+// 外层再判那一版是不是 ACTIVE。
+//
+//	❌ WHERE status='ACTIVE' ... ORDER BY version DESC LIMIT 1
+//	   —— v2 已归档、v1 仍 ACTIVE 时，筛掉 v2 后 max 变 v1，作废的链会拿旧版本"复活"
+//	✅ 先 max(version) 再判 status —— 链的最新版归档后，该链就没有当前授信，不回退
+func f12LatestCreditQuery(table, where, outerWhere string, args []any, metadata string) (string, []any) {
 	query := `SELECT c.id::text,c.subject_type,c.subject_id::text,c.direction,c.amount::text,c.currency,c.version,c.effective_at,c.created_at` + metadata + `
 FROM ` + table + ` c JOIN (
  SELECT direction,currency,COALESCE(platform,'') AS platform,MAX(version) AS version FROM ` + table + ` c WHERE ` + where + ` GROUP BY direction,currency,COALESCE(platform,'')
 ) current ON current.direction=c.direction AND current.currency=c.currency
         AND COALESCE(c.platform,'')=current.platform AND current.version=c.version
-WHERE ` + where + ` ORDER BY c.direction,c.currency,COALESCE(c.platform,''),c.id`
+WHERE ` + outerWhere + ` ORDER BY c.direction,c.currency,COALESCE(c.platform,''),c.id`
 	// The same predicate and placeholders appear in both SELECT scopes, so one
 	// binding list serves both occurrences.
 	return query, append([]any(nil), args...)
@@ -235,7 +261,7 @@ func scanF12Credit(scanner interface{ Scan(...any) error }) (*supply.F12CreditRe
 	var row supply.F12CreditRecord
 	var version, sourceFlowRevision int64
 	var effective sql.NullTime
-	if err := scanner.Scan(&row.ID, &row.SubjectType, &row.SubjectID, &row.Direction, &row.Amount, &row.Currency, &version, &effective, &row.CreatedAt, &row.Platform, &row.DocumentName, &row.DocumentNo, &row.FileID, &row.SourceFlowID, &row.SourceModuleKey, &sourceFlowRevision, &row.HasAttachment, &row.Reason, &row.CreatedBy); err != nil {
+	if err := scanner.Scan(&row.ID, &row.SubjectType, &row.SubjectID, &row.Direction, &row.Amount, &row.Currency, &version, &effective, &row.CreatedAt, &row.Platform, &row.DocumentName, &row.DocumentNo, &row.FileID, &row.SourceFlowID, &row.SourceModuleKey, &sourceFlowRevision, &row.HasAttachment, &row.Reason, &row.CreatedBy, &row.Status); err != nil {
 		return nil, err
 	}
 	if version < 1 || sourceFlowRevision < 0 {
@@ -272,7 +298,15 @@ func (s *F12ReadStore) ListF12Credits(ctx context.Context, q supply.F12CreditQue
 		if err != nil {
 			return err
 		}
-		where, args := f12CreditWhere(q)
+		where, args := f12CreditWhere(q, false)
+		// 最新版查询单独拼谓词：需要保留「币种空串」的历史行，交给域层放进
+		// unrecorded_currency 单独展示，而不是被列表谓词整条丢掉。
+		latestWhere, latestArgs := f12CreditWhere(q, true)
+		outerWhere := latestWhere
+		if columns["status"] {
+			// 先取链最大版本（子查询不带 status），再判该版是否 ACTIVE。
+			outerWhere += ` AND c.status='ACTIVE'`
+		}
 		if err := tx.QueryRowContext(ctx, `SELECT count(*) FROM `+s.table("credit_line")+` c WHERE `+where, args...).Scan(&total); err != nil {
 			return err
 		}
@@ -298,7 +332,7 @@ FROM ` + s.table("credit_line") + ` c WHERE ` + where + fmt.Sprintf(` ORDER BY c
 		if err != nil {
 			return err
 		}
-		latestQuery, latestArgs := f12LatestCreditQuery(s.table("credit_line"), where, args, metadata)
+		latestQuery, latestArgs := f12LatestCreditQuery(s.table("credit_line"), latestWhere, outerWhere, latestArgs, metadata)
 		latestRows, err := tx.QueryContext(ctx, latestQuery, latestArgs...)
 		if err != nil {
 			return err
@@ -379,9 +413,11 @@ FROM `+s.table("contract")+` c WHERE c.subject_type=$1 AND c.subject_id=$2 AND c
 		if err := rows.Close(); err != nil {
 			return err
 		}
-		rows, err = tx.QueryContext(ctx, `SELECT c.id::text,c.subject_type,c.subject_id::text,c.direction,c.amount::text,c.currency,c.version,c.effective_at,c.created_at,COALESCE(c.document_name,''),COALESCE(c.document_no,''),COALESCE(c.file_id::text,''),COALESCE(c.source_flow_id::text,''),COALESCE(c.source_module_key,''),COALESCE(c.source_flow_revision,0)::bigint,(c.file_id IS NOT NULL AND btrim(c.file_id::text)<>''),COALESCE(c.reason,''),COALESCE(c.created_by::text,'')
+		rows, err = tx.QueryContext(ctx, `SELECT c.id::text,c.subject_type,c.subject_id::text,c.direction,c.amount::text,c.currency,c.version,c.effective_at,c.created_at,COALESCE(c.document_name,''),COALESCE(c.document_no,''),COALESCE(c.file_id::text,''),COALESCE(c.source_flow_id::text,''),COALESCE(c.source_module_key,''),COALESCE(c.source_flow_revision,0)::bigint,(c.file_id IS NOT NULL AND btrim(c.file_id::text)<>''),COALESCE(c.reason,''),COALESCE(c.created_by::text,''),
+COALESCE(c.status,'ACTIVE')
 FROM `+s.table("credit_line")+` c WHERE c.subject_type=$1 AND c.subject_id=$2 AND c.source_flow_id::text=$3 AND c.source_module_key=$4
-AND c.version=(SELECT max(latest.version) FROM `+s.table("credit_line")+` latest WHERE latest.subject_type=c.subject_type AND latest.subject_id=c.subject_id AND latest.direction=c.direction AND latest.currency=c.currency)
+AND c.version=(SELECT max(latest.version) FROM `+s.table("credit_line")+` latest WHERE latest.subject_type=c.subject_type AND latest.subject_id=c.subject_id AND latest.direction=c.direction AND latest.currency=c.currency AND latest.platform IS NOT DISTINCT FROM c.platform)
+AND c.status='ACTIVE'
 ORDER BY c.direction,c.currency`, request.SubjectType, request.SubjectID, request.FlowID, request.ModuleKey)
 		if err != nil {
 			return err
@@ -391,7 +427,7 @@ ORDER BY c.direction,c.currency`, request.SubjectType, request.SubjectID, reques
 			var row supply.F12CreditRecord
 			var version, flowRevision int64
 			var effective sql.NullTime
-			if err := rows.Scan(&row.ID, &row.SubjectType, &row.SubjectID, &row.Direction, &row.Amount, &row.Currency, &version, &effective, &row.CreatedAt, &row.DocumentName, &row.DocumentNo, &row.FileID, &row.SourceFlowID, &row.SourceModuleKey, &flowRevision, &row.HasAttachment, &row.Reason, &row.CreatedBy); err != nil {
+			if err := rows.Scan(&row.ID, &row.SubjectType, &row.SubjectID, &row.Direction, &row.Amount, &row.Currency, &version, &effective, &row.CreatedAt, &row.DocumentName, &row.DocumentNo, &row.FileID, &row.SourceFlowID, &row.SourceModuleKey, &flowRevision, &row.HasAttachment, &row.Reason, &row.CreatedBy, &row.Status); err != nil {
 				_ = rows.Close()
 				return err
 			}
