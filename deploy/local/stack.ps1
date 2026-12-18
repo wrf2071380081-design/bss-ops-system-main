@@ -84,6 +84,8 @@ function Invoke-LocalBssStack([string]$Instance,[switch]$Build,[switch]$Stop,[sw
         Write-Host "BSS http://$binding/"
         if ($Pairing -and $selected.Mode -eq 'local') {
             Write-Host 'The paired launcher will check the connection after Agent Web starts.'
+        } elseif ($selected.Mode -eq 'config') {
+            Write-Host 'Optional bss_agent settings loaded at API startup. No employee pairing required.'
         } elseif ($selected.Mode -ne 'disabled') {
             $api = docker compose @opts ps -q api
             if (!$api -or $LASTEXITCODE) { throw 'Missing BSS API container.' }

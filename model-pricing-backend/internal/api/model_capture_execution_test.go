@@ -7,39 +7,80 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/google/uuid"
+	"model_bss/internal/infra/config"
 )
 
 func TestCaptureExecutionCredential(t *testing.T) {
+	deps := &SupplyDeps{}
 	t.Setenv("MODEL_BSS_AGENT_WEB_ORIGIN", "https://agent.invalid")
 	legacy := strings.Repeat("a", 32)
 	t.Setenv("MODEL_BSS_AGENT_CATALOG_TOKEN", legacy)
 	for _, token := range []string{"", legacy, strings.Repeat("x", 31), strings.Repeat(" ", 32)} {
 		t.Setenv("MODEL_BSS_AGENT_EXECUTION_TOKEN", token)
-		if captureExecutionAgent() != nil {
+		if deps.captureExecutionAgent() != nil {
 			t.Fatal("accepted a missing, shared, or short credential")
 		}
 	}
 	t.Setenv("MODEL_BSS_AGENT_EXECUTION_TOKEN", strings.Repeat("x", 32))
-	if agent := captureExecutionAgent(); agent == nil || agent.token == legacy {
+	if agent := deps.captureExecutionAgent(); agent == nil || agent.token == legacy {
 		t.Fatal("missing dedicated credential")
 	}
 	for _, origin := range []string{"http://agent.invalid", "http://bss-agent-web-http.invalid", "https://user@agent.invalid", "http://127.0.0.1/path"} {
 		t.Setenv("MODEL_BSS_AGENT_WEB_ORIGIN", origin)
-		if captureExecutionAgent() != nil {
+		if deps.captureExecutionAgent() != nil {
 			t.Fatalf("accepted invalid origin %s", origin)
 		}
 	}
 	for _, origin := range []string{"http://127.0.0.1:3080", "http://[::1]", "http://bss-agent-web-http:3080"} {
 		t.Setenv("MODEL_BSS_AGENT_WEB_ORIGIN", origin)
-		if captureExecutionAgent() == nil {
+		if deps.captureExecutionAgent() == nil {
 			t.Fatalf("rejected local origin %s", origin)
 		}
+	}
+}
+
+func TestPreconfiguredAgent(t *testing.T) {
+	for _, name := range []string{"MODEL_BSS_AGENT_WEB_ORIGIN", "MODEL_BSS_AGENT_EXECUTION_TOKEN", "MODEL_BSS_AGENT_CATALOG_TOKEN"} {
+		t.Setenv(name, "")
+		if err := os.Unsetenv(name); err != nil {
+			t.Fatal(err)
+		}
+	}
+	token := strings.Repeat("a", 64)
+	deps := &SupplyDeps{BSSAgent: config.BSSAgent{Enable: true, BaseURL: "https://10.19.218.33:8443", ExecutionToken: token}}
+	a := deps.captureExecutionAgent()
+	if a == nil || a.token != token || a.client.Transport != sharedCaptureTransport() || len(sharedCaptureTransport().TLSClientConfig.RootCAs.Subjects()) != 1 {
+		t.Fatal("missing shared configuration or CA")
+	}
+	deps.BSSAgent.Enable = false
+	if deps.captureExecutionAgent() != nil {
+		t.Fatal("disabled profile active")
+	}
+	deps.BSSAgent.Enable = true
+	deps.BSSAgent.BaseURL = "http://127.0.0.1:3080"
+	if deps.captureExecutionAgent() != nil {
+		t.Fatal("insecure YAML profile")
+	}
+	deps.BSSAgent.BaseURL = "https://agent.invalid"
+	t.Setenv("MODEL_BSS_AGENT_WEB_ORIGIN", "http://bss-agent-web-http:3080")
+	if deps.captureExecutionAgent() != nil {
+		t.Fatal("mixed local address and shared token")
+	}
+	t.Setenv("MODEL_BSS_AGENT_EXECUTION_TOKEN", strings.Repeat("b", 64))
+	local := deps.captureExecutionAgent()
+	if local == nil || local.token == token || local.client.Transport != nil {
+		t.Fatal("local override failed")
+	}
+	t.Setenv("MODEL_BSS_AGENT_WEB_ORIGIN", "")
+	if deps.captureExecutionAgent() != nil {
+		t.Fatal("mixed shared address and local token")
 	}
 }
 

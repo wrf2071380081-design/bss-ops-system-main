@@ -8,6 +8,33 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+func TestBSSAgentProfile(t *testing.T) {
+	dir := t.TempDir()
+	base, override := filepath.Join(dir, "base.yaml"), filepath.Join(dir, "private.yaml")
+	t.Setenv("MODEL_BSS_CONFIG", base)
+	t.Setenv("MODEL_BSS_AGENT_CONFIG_FILE", "")
+	t.Setenv("MODEL_BSS_DB_HOST", "")
+	const profile = "bss_agent:\n  enable: true\n  base_url: https://agent.invalid\n  execution_token: abcdefghijklmnopqrstuvwxyz123456\n"
+	require.NoError(t, os.WriteFile(base, []byte("db:\n  host: local-db\n"+profile), 0600))
+	cfg, err := Load()
+	require.NoError(t, err)
+	require.True(t, cfg.BSSAgent.Enable)
+	require.Equal(t, "https://agent.invalid", cfg.BSSAgent.BaseURL)
+	require.Len(t, cfg.BSSAgent.ExecutionToken, 32)
+	t.Setenv("MODEL_BSS_AGENT_CONFIG_FILE", override)
+	for _, text := range []string{"", "bss_agent:\n  enable: false\n", "bss_agent: [", "bss_agent:\n  enable: invalid\n"} {
+		require.NoError(t, os.WriteFile(override, []byte(text), 0600))
+		cfg, err = Load()
+		require.NoError(t, err)
+		require.Empty(t, cfg.BSSAgent)
+	}
+	require.NoError(t, os.WriteFile(override, []byte("db:\n  host: remote-db\n"+profile), 0600))
+	cfg, err = Load()
+	require.NoError(t, err)
+	require.True(t, cfg.BSSAgent.Enable)
+	require.Equal(t, "local-db", cfg.Database.Host)
+}
+
 // TestLoad 验证 YAML 配置加载、默认值、以及 MODEL_BSS_ 前缀环境变量的覆盖语义。
 func TestLoad(t *testing.T) {
 	tmpDir := t.TempDir()

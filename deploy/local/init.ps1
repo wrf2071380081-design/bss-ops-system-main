@@ -6,7 +6,7 @@ param(
     [ValidateRange(1024,65535)][int]$DbPort = 5433,
     [switch]$Build,
     [switch]$Pairing,
-    [switch]$SkipSharedAgent
+    [switch]$SkipSharedAgent # Compatibility only. Startup no longer initiates enrollment.
 )
 $ErrorActionPreference = 'Stop'
 . "$PSScriptRoot/stack.ps1"
@@ -27,9 +27,5 @@ if (-not (Test-Path -LiteralPath $file)) {
         $encoded = [Text.Encoding]::ASCII.GetBytes($data)
         $stream.Write($encoded,0,$encoded.Length)
     } finally { $stream.Dispose() }
-}
-if (!$Pairing -and !$SkipSharedAgent -and !(Test-Path -LiteralPath "$PSScriptRoot/../model-capture/.env.local")) {
-    try { & "$PSScriptRoot/../model-capture/enroll-shared.ps1" }
-    catch { Write-Warning "Shared Agent not enrolled. Run init.ps1 again when ready. $($_.Exception.Message)" }
 }
 & "$PSScriptRoot/start.ps1" -Instance $Instance -Build:$Build -Pairing:$Pairing
