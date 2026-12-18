@@ -395,3 +395,89 @@ func TestCustomerResourceLinkStoreProjection(t *testing.T) {
 		}
 	}
 }
+
+// TestCustomerResourceLinkStoreConfigReady 锁住 config_ready 的口径：
+// **按模型行配置**（submission_row_with_config 的 base_url + key + enabled）判断，
+// 不看申报快照（submission_row.test_base_url），也不允许表为空时 panic。
+//
+// 为什么需要这条测试：
+//  1. 这段 SQL 在 ListCustomerModelServices 里是 30 来个 %s 的 Sprintf，
+//     改条件时很容易把参数顺序弄错——错了不会编译报错，而是 SQL 里出现 %!s(MISSING)；
+//  2. 生产库上 submission_row_with_config 可能整表为空（新库/清理过），
+//     这时必须稳定返回 false，而不是靠 COALESCE 之外的某处炸掉。
+func TestCustomerResourceLinkStoreConfigReady(t *testing.T) {
+	store, db := openLinkTestStore(t)
+	f := newLinkFixture(t, db)
+	ctx := context.Background()
+
+	// 一条 ACTIVE 绑定：让该模型出现在列表里（bound 分支）。
+	now := time.Now().UTC()
+	if _, err := store.CreateLink(ctx, customer.CreateLinkRecord{
+		CustomerProfileID: f.customerID, StandardModelID: f.modelID, ResourceID: f.cnResA,
+		State: customer.LinkStateActive, ActivationNote: "config_ready 用例", ActivatedAt: &now, CreatedBy: 1,
+	}); err != nil {
+		t.Fatalf("create link: %v", err)
+	}
+	t.Cleanup(func() {
+		if _, err := db.ExecContext(context.Background(),
+			`DELETE FROM public.submission_row_with_config WHERE resource_id = $1`, f.cnResA); err != nil {
+			t.Logf("cleanup submission_row_with_config failed: %v", err)
+		}
+	})
+
+	configReady := func() bool {
+		t.Helper()
+		rows, err := store.ListCustomerModelServices(ctx, f.customerID)
+		if err != nil {
+			t.Fatalf("list customer model services: %v", err)
+		}
+		for _, row := range rows {
+			if row.StandardModelID == f.modelID {
+				return row.ConfigReady
+			}
+		}
+		t.Fatalf("模型 %d 没出现在接入模型列表里", f.modelID)
+		return false
+	}
+
+	// ① 该资源没有任何模型行配置 → false，且不 panic（等价于整表为空的情形）。
+	if configReady() {
+		t.Fatal("没有 submission_row_with_config 行时 config_ready 必须是 false")
+	}
+
+	// ② 有地址 + 有 key + 启用 → true
+	insertConfig := func(baseURL, key string, enabled bool, groupID any) {
+		t.Helper()
+		if _, err := db.ExecContext(ctx, `
+-- 必填列按迁移里的 NOT NULL 现状补齐：supplier_id / name / region / client_row_id 都是 NOT NULL。
+INSERT INTO public.submission_row_with_config
+  (submission_id, standard_model_id, supplier_model_name, coefficient, test_base_url, test_api_key_enc,
+   resource_id, enabled, name, supplier_id, region, client_row_id)
+VALUES ((SELECT id FROM public.submission ORDER BY id LIMIT 1), $1, 'qa-config-ready', 0.5000, $2, $3,
+        $4, $5, 'QA 配置组', (SELECT supplier_id FROM public.resource WHERE id = $4), 'CN', gen_random_uuid())`,
+			f.modelID, baseURL, key, f.cnResA, enabled); err != nil {
+			t.Fatalf("insert submission_row_with_config: %v", err)
+		}
+	}
+	insertConfig("https://qa-config.invalid/v1", "sk-qa-key", true, nil)
+	if !configReady() {
+		t.Fatal("有地址 + 有 key + enabled=true 时 config_ready 必须是 true")
+	}
+
+	// ③ 行被停用 → 等于没配置
+	if _, err := db.ExecContext(ctx, `UPDATE public.submission_row_with_config SET enabled = FALSE WHERE resource_id = $1`, f.cnResA); err != nil {
+		t.Fatalf("disable config row: %v", err)
+	}
+	if configReady() {
+		t.Fatal("enabled=false 时 config_ready 必须是 false")
+	}
+
+	// ④ 有地址但没 key → 仍然算没配置
+	if _, err := db.ExecContext(ctx,
+		`UPDATE public.submission_row_with_config SET enabled = TRUE, test_api_key_enc = '' WHERE resource_id = $1`, f.cnResA); err != nil {
+		t.Fatalf("clear key: %v", err)
+	}
+	if configReady() {
+		t.Fatal("缺 key 时 config_ready 必须是 false")
+	}
+}

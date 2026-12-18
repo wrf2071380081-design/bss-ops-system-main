@@ -556,13 +556,19 @@ SELECT b.standard_model_id,
        b.detail_resource_id,
        -- 生产配置是否已登记：待开通行看它自己那条明细的资源；
        -- 已绑定行看主绑定的资源（用来解释「为什么这行不能再次确认」）。
+       --
+       -- 口径（需求 08 修订）：**按模型行配置**判断，不看申报快照。
+       --   submission_row 的 test_base_url 只是那一次申报的快照，
+       --   供应商后来换组/换 key、或运营在配置组里停用某一行，快照不会跟着变；
+       --   submission_row_with_config 才是"这个模型行当前用的地址+key+是否启用"。
+       -- 三个条件缺一不可：有地址、有 key、该行启用（enabled=false 等于没配置）。
        COALESCE((
          SELECT (r5.state = 'ADMITTED'
                  AND EXISTS (SELECT 1 FROM %s sr5
-                               JOIN %s h5 ON h5.id = sr5.submission_id AND h5.kind = 'MODEL_NEW'
                               WHERE sr5.resource_id = r5.id
                                 AND COALESCE(sr5.test_base_url, '') <> ''
-                                AND COALESCE(sr5.test_api_key_enc, '') <> ''))
+                                AND COALESCE(sr5.test_api_key_enc, '') <> ''
+                                AND sr5.enabled))
            FROM %s r5
           WHERE r5.id = COALESCE(b.detail_resource_id,
                                  (SELECT min(l5.resource_id) FROM %s l5
@@ -602,9 +608,13 @@ SELECT b.standard_model_id,
 		s.table("resource"),
 		s.table("customer_onboarding_model"), s.table("onboarding_flow"),
 		s.table("customer_quote_item"), s.table("customer_quote"), s.table("resource"),
-		// 需求 08 新增的 %s：config_ready 的 submission_row_with_config / submission / resource / link，
+		// 需求 08 新增的 %s：config_ready 的 submission_row_with_config / resource / link，
 		// 然后 manual_entry 的 link、config_assignee 的 onboarding_node。
-		s.table("submission_row_with_config"), s.table("submission"), s.table("resource"), s.table("customer_resource_link"),
+		//
+		// ⚠️ 这里**故意没有 submission**：config_ready 改为按模型行配置判断后，
+		// 不再需要 join submission 去过滤 kind='MODEL_NEW'——判定只看该行自己的
+		// base_url / key / enabled。删 %s 时必须同步删这个参数，否则 Sprintf 会错位。
+		s.table("submission_row_with_config"), s.table("resource"), s.table("customer_resource_link"),
 		s.table("customer_resource_link"),
 		s.table("onboarding_node"),
 		s.table("standard_model"))

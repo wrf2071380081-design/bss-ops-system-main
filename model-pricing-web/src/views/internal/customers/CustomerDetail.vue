@@ -1636,7 +1636,11 @@ function backToList() {
         </el-table-column>
         <el-table-column label="模型 / 官方 ID" min-width="210" sortable :sort-by="sortByName">
           <template #default="{ row }">
-            <div class="cell-main">{{ row.model_name || `标准模型 #${row.standard_model_id}` }}</div>
+            <div class="cell-main">
+              {{ row.model_name || `标准模型 #${row.standard_model_id}` }}
+              <!-- 需求 08：人工补录的绑定要能一眼看出来（它没走「技术办理 → 确认开通」这条链）。 -->
+              <el-tag v-if="row.manual_entry" size="small" type="warning" disable-transitions class="manual-entry-tag">手工补录</el-tag>
+            </div>
             <div class="cell-sub">{{ row.official_id || "官方 ID 待补齐" }}</div>
           </template>
         </el-table-column>
@@ -2383,4 +2387,7 @@ function backToList() {
 .opening-head h3 { margin: 0; font-size: 15px; }
 .opening-form { display: flex; flex-wrap: wrap; gap: 10px; align-items: center; margin-top: 10px; }
 .opening-form label { display: flex; align-items: center; gap: 6px; font-size: 13px; }
+
+/* 需求 08：「手工补录」角标——贴在模型名右侧，不换行挤掉官方 ID。 */
+.manual-entry-tag{margin-left:6px;vertical-align:middle}
 </style>
