@@ -164,7 +164,10 @@ type updateCustomerProfileBody struct {
 	// SubjectAttribute 已废弃（需求 10）：主体分类由注册地区派生，传了直接 400。
 	// 字段仍接收，是为了让老前端拿到明确的错误文案，而不是静默忽略。
 	SubjectAttribute string `json:"subject_attribute"`
-	Reason           string `json:"reason"`
+	// Region 注册地区（CN/OVERSEAS；空串=清空为未记录）。需求 11 起 region 可空，
+	// 这里补上"之后补填"的入口；*string 区分「不改」（nil）与「清空」（""）。
+	Region *string `json:"region"`
+	Reason string  `json:"reason"`
 }
 
 // updateCustomerTaxRateBody 税率独立维护请求体（需求 10 §4.3）。
@@ -218,6 +221,7 @@ func (h *CustomerRegistryHandler) UpdateCustomerProfile(c *gin.Context) {
 		GatewayUsername:  body.GatewayUsername,
 		Remark:           body.Remark,
 		SubjectAttribute: body.SubjectAttribute,
+		Region:           body.Region,
 		Reason:           body.Reason,
 	}, scopeOf(op), op.StaffID, requestIDOf(c))
 	if err != nil {
