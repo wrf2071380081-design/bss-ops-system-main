@@ -143,12 +143,13 @@ func (s *CustomerResourceLinkStore) CreateLink(ctx context.Context, in customer.
 func (s *CustomerResourceLinkStore) createLinkWith(ctx context.Context, q linkQueryer, in customer.CreateLinkRecord) (*customer.ResourceLink, error) {
 	query := fmt.Sprintf(`
 INSERT INTO %s (customer_profile_id, standard_model_id, resource_id, quote_id, state,
-                activation_note, activated_at, created_by, request_id)
-VALUES ($1, $2, $3, $4, $5, NULLIF($6, ''), $7, $8, NULLIF($9, ''))
+                activation_note, activated_at, created_by, request_id, manual_entry)
+VALUES ($1, $2, $3, $4, $5, NULLIF($6, ''), $7, $8, NULLIF($9, ''), $10)
 RETURNING %s`, s.table("customer_resource_link"), linkColumns)
 	row := q.QueryRowContext(ctx, query,
 		in.CustomerProfileID, in.StandardModelID, in.ResourceID, nullableLinkInt64(in.QuoteID),
 		in.State, in.ActivationNote, nullableLinkTime(in.ActivatedAt), in.CreatedBy, in.RequestID,
+		in.ManualEntry,
 	)
 	link, err := scanLink(row)
 	if err != nil {
@@ -317,12 +318,13 @@ RETURNING id, resource_id, state`, s.table("customer_resource_link"))
 
 	insertQuery := fmt.Sprintf(`
 INSERT INTO %s (customer_profile_id, standard_model_id, resource_id, quote_id, state,
-                activation_note, activated_at, created_by, request_id)
-VALUES ($1, $2, $3, $4, $5, NULLIF($6, ''), $7, $8, NULLIF($9, ''))
+                activation_note, activated_at, created_by, request_id, manual_entry)
+VALUES ($1, $2, $3, $4, $5, NULLIF($6, ''), $7, $8, NULLIF($9, ''), $10)
 RETURNING %s`, s.table("customer_resource_link"), linkColumns)
 	link, err := scanLink(tx.QueryRowContext(ctx, insertQuery,
 		in.Next.CustomerProfileID, in.Next.StandardModelID, in.Next.ResourceID, nullableLinkInt64(in.Next.QuoteID),
 		in.Next.State, in.Next.ActivationNote, nullableLinkTime(in.Next.ActivatedAt), in.Next.CreatedBy, in.Next.RequestID,
+		in.Next.ManualEntry,
 	))
 	if err != nil {
 		return nil, mapLinkStorageError(err)
@@ -430,11 +432,18 @@ pending_raw AS (
            COALESCE(r2.region, '')            AS region,
            COALESCE(r2.coefficient::text, '') AS coefficient,
            NULL::text                         AS quote_price_min,
-           NULL::text                         AS quote_price_max
+           NULL::text                         AS quote_price_max,
+           m.id                               AS onboarding_model_id,
+           m.flow_id                          AS flow_id,
+           m.resource_id                      AS detail_resource_id
       FROM %s m
       JOIN %s f ON f.id = m.flow_id
       LEFT JOIN %s r2 ON r2.id = m.resource_id
      WHERE f.kind = 'CUSTOMER' AND f.owner_id = $1 AND f.status = 'PROCESSING'
+       -- 需求 08（审核指出）：必须过滤明细状态。
+       -- 不加这一条，已 CANCELED 的明细只要没建 link 就仍会出现在"待配置"里，
+       -- 用户明明取消过、列表还显示待开通。
+       AND m.status = 'PENDING'
        -- 判据落到「资源」而不是「模型」：多通道下同模型可有第二条来源，
        -- 按模型判会把它当成"已经配过"，第二个通道就永远不出现在待配置列表里。
        AND NOT EXISTS (SELECT 1 FROM %s l2
@@ -448,7 +457,10 @@ pending_raw AS (
            COALESCE((SELECT cp.region FROM %s cp WHERE cp.id = $1), '') AS region,
            ''::text                          AS coefficient,
            min(qi.unit_price)::text          AS quote_price_min,
-           max(qi.unit_price)::text          AS quote_price_max
+           max(qi.unit_price)::text          AS quote_price_max,
+           NULL::bigint                      AS onboarding_model_id,
+           NULL::bigint                      AS flow_id,
+           NULL::bigint                      AS detail_resource_id
       FROM (SELECT DISTINCT ON (res.standard_model_id)
                    res.standard_model_id,
                    q.id AS quote_id
@@ -459,8 +471,10 @@ pending_raw AS (
                AND q.exported_at IS NOT NULL
                AND qi0.resource_id IS NOT NULL
                AND res.standard_model_id > 0
-             -- 同一模型多次报价，取最新那一版（version_no 最大，其次 id 最大）
-             ORDER BY res.standard_model_id, q.version_no DESC, q.id DESC) lq
+             -- 同一模型多次报价，取**最近导出**的那一单。
+             -- 需求 07 起报价单不再有版本概念（version_no 恒为 1），按它排序等于没排；
+             -- 语义本来也是「最近导出的报价」，exported_at 直接表达这个意思。
+             ORDER BY res.standard_model_id, q.exported_at DESC, q.id DESC) lq
       JOIN %s qi ON qi.customer_quote_id = lq.quote_id AND qi.resource_id IS NOT NULL
       JOIN %s res2 ON res2.id = qi.resource_id
      WHERE res2.standard_model_id = lq.standard_model_id
@@ -475,19 +489,26 @@ pending AS (
            max(region)              AS region,
            max(coefficient)         AS coefficient,
            min(quote_price_min)     AS quote_price_min,
-           max(quote_price_max)     AS quote_price_max
+           max(quote_price_max)     AS quote_price_max,
+           -- 同一模型可能有多条待开通明细（不同来源）；这里取最早那条作为
+           -- 「确认/取消」的定位点（前端一次只处理一行，勾选行也带自己的 id）。
+           min(onboarding_model_id) AS onboarding_model_id,
+           min(flow_id)             AS flow_id,
+           min(detail_resource_id)  AS detail_resource_id
       FROM pending_raw
      GROUP BY standard_model_id
 ),
 merged AS (
     SELECT standard_model_id, region, coefficient, primary_state,
            bound_count, active_count, disabled_count, offline_pending_count, FALSE AS pending_config,
-           NULL::text AS quote_price_min, NULL::text AS quote_price_max
+           NULL::text AS quote_price_min, NULL::text AS quote_price_max,
+           NULL::bigint AS onboarding_model_id, NULL::bigint AS flow_id, NULL::bigint AS detail_resource_id
       FROM bound
     UNION ALL
     SELECT standard_model_id, region, coefficient, NULL::text,
            0, 0, 0, 0, TRUE,
-           quote_price_min, quote_price_max
+           quote_price_min, quote_price_max,
+           onboarding_model_id, flow_id, detail_resource_id
       FROM pending
 )
 SELECT b.standard_model_id,
@@ -529,7 +550,38 @@ SELECT b.standard_model_id,
             AND r4.standard_model_id = b.standard_model_id
             AND qi.quotation_coefficient IS NOT NULL
           ORDER BY qi.id DESC
-          LIMIT 1), '') AS quote_coefficient
+          LIMIT 1), '') AS quote_coefficient,
+       b.onboarding_model_id,
+       b.flow_id,
+       b.detail_resource_id,
+       -- 生产配置是否已登记：待开通行看它自己那条明细的资源；
+       -- 已绑定行看主绑定的资源（用来解释「为什么这行不能再次确认」）。
+       COALESCE((
+         SELECT (r5.state = 'ADMITTED'
+                 AND EXISTS (SELECT 1 FROM %s sr5
+                               JOIN %s h5 ON h5.id = sr5.submission_id AND h5.kind = 'MODEL_NEW'
+                              WHERE sr5.resource_id = r5.id
+                                AND COALESCE(sr5.test_base_url, '') <> ''
+                                AND COALESCE(sr5.test_api_key_enc, '') <> ''))
+           FROM %s r5
+          WHERE r5.id = COALESCE(b.detail_resource_id,
+                                 (SELECT min(l5.resource_id) FROM %s l5
+                                   WHERE l5.customer_profile_id = $1
+                                     AND l5.standard_model_id = b.standard_model_id
+                                     AND l5.archived = FALSE))
+          LIMIT 1), FALSE) AS config_ready,
+       -- 手工补录标记：任一未归档绑定是人工补的，这行就标出来（运营要知道它没走流程）。
+       EXISTS (SELECT 1 FROM %s l6
+                WHERE l6.customer_profile_id = $1
+                  AND l6.standard_model_id = b.standard_model_id
+                  AND l6.archived = FALSE
+                  AND l6.manual_entry) AS manual_entry,
+       -- CONFIG 节点办理人：can_* 只对它为真（服务端判定，前端只读）。
+       COALESCE((
+         SELECT n6.assignee_id
+           FROM %s n6
+          WHERE n6.flow_id = b.flow_id AND n6.node_key = 'CONFIG' AND n6.enabled
+          LIMIT 1), 0) AS config_assignee_id
   FROM merged b
   -- 用 INNER JOIN：标准模型已删除的行（历史审批残留的"幽灵模型"）不再出现在接入模型页。
   -- 这些行只有 standard_model_id、没有名称/官方 ID，展示出来就是一片空白，
@@ -550,6 +602,11 @@ SELECT b.standard_model_id,
 		s.table("resource"),
 		s.table("customer_onboarding_model"), s.table("onboarding_flow"),
 		s.table("customer_quote_item"), s.table("customer_quote"), s.table("resource"),
+		// 需求 08 新增的 %s：config_ready 的 submission_row_with_config / submission / resource / link，
+		// 然后 manual_entry 的 link、config_assignee 的 onboarding_node。
+		s.table("submission_row_with_config"), s.table("submission"), s.table("resource"), s.table("customer_resource_link"),
+		s.table("customer_resource_link"),
+		s.table("onboarding_node"),
 		s.table("standard_model"))
 
 	rows, err := s.db.QueryContext(ctx, query, customerProfileID)
@@ -561,8 +618,11 @@ SELECT b.standard_model_id,
 	out := make([]customer.CustomerModelServiceRow, 0, 8)
 	for rows.Next() {
 		var (
-			row          customer.CustomerModelServiceRow
-			primaryState sql.NullString
+			row               customer.CustomerModelServiceRow
+			primaryState      sql.NullString
+			onboardingModelID sql.NullInt64
+			flowID            sql.NullInt64
+			detailResourceID  sql.NullInt64
 		)
 		if err := rows.Scan(
 			&row.StandardModelID, &row.ModelName, &row.OfficialID, &row.Company, &row.ModelType, &row.Region, &row.Coefficient, &primaryState,
@@ -571,10 +631,15 @@ SELECT b.standard_model_id,
 			&row.AvailableCount,
 			&row.QuotePriceMin, &row.QuotePriceMax,
 			&row.OnboardingStatus, &row.QuoteCoefficient,
+			&onboardingModelID, &flowID, &detailResourceID,
+			&row.ConfigReady, &row.ManualEntry, &row.ConfigAssigneeID,
 		); err != nil {
 			return nil, mapLinkStorageError(err)
 		}
 		row.PrimaryState = primaryState.String
+		row.OnboardingModelID = onboardingModelID.Int64
+		row.FlowID = flowID.Int64
+		row.DetailResourceID = detailResourceID.Int64
 		out = append(out, row)
 	}
 	if err := rows.Err(); err != nil {

@@ -80,6 +80,15 @@ func (s *cancelHandlerStore) QuoteAppliedModels(context.Context, int64, []int64)
 	panic("unexpected QuoteAppliedModels")
 }
 
+// 需求 08 新增的两个方法：本测试只覆盖旧取消接口，这里不需要它们，返回未实现即可。
+func (s *cancelHandlerStore) ConfirmOnboardingModel(context.Context, customer.ConfirmModelRecord) (int64, error) {
+	panic("unexpected ConfirmOnboardingModel")
+}
+
+func (s *cancelHandlerStore) CancelOnboardingModelDetail(context.Context, customer.CancelModelDetailRecord) error {
+	panic("unexpected CancelOnboardingModelDetail")
+}
+
 func (s *cancelHandlerStore) CustomerBusinessDocsReady(context.Context, int64) (bool, error) {
 	panic("unexpected CustomerBusinessDocsReady")
 }

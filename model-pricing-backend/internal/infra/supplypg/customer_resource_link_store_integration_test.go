@@ -356,7 +356,7 @@ func TestCustomerResourceLinkStoreProjection(t *testing.T) {
 		t.Fatalf("create: %v", err)
 	}
 
-	list, err := svc.ListCustomerModels(ctx, f.customerID)
+	list, err := svc.ListCustomerModels(ctx, f.customerID, 0)
 	if err != nil {
 		t.Fatalf("list: %v", err)
 	}
@@ -385,7 +385,7 @@ func TestCustomerResourceLinkStoreProjection(t *testing.T) {
 	if _, err := db.ExecContext(ctx, `UPDATE public.resource SET state = 'OFFLINE' WHERE id = $1`, f.cnResB); err != nil {
 		t.Fatalf("update resource: %v", err)
 	}
-	list, err = svc.ListCustomerModels(ctx, f.customerID)
+	list, err = svc.ListCustomerModels(ctx, f.customerID, 0)
 	if err != nil {
 		t.Fatalf("list again: %v", err)
 	}

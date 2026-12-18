@@ -270,6 +270,9 @@ type CreateLinkRecord struct {
 	ActivatedAt       *time.Time
 	CreatedBy         int64
 	RequestID         string
+	// ManualEntry 是否人工补录（需求 08）：只有 POST /resource-links 手工建的才是 true；
+	// 开通流程内部建绑定一律 false，列表据此打「手工补录」标记。
+	ManualEntry bool
 }
 
 type TransitionRecord struct {
@@ -327,6 +330,21 @@ type CustomerModelServiceRow struct {
 	OnboardingStatus string
 	// QuoteCoefficient 是客户报价系数（对外倍率 saleCoefficient），来自最近一条该模型的报价行。
 	QuoteCoefficient string
+
+	// 以下五个字段是需求 08 新增：按钮权限要由**服务端**算，前端只读。
+	//
+	// OnboardingModelID / FlowID / DetailResourceID 来自「待开通」那条明细
+	// （customer_onboarding_model）。有它们，确认/取消才能按明细定位——
+	// 同一流程里同一标准模型可以有多条明细（不同供货资源），按 (flow, model) 定位会误伤。
+	OnboardingModelID int64 `json:"onboarding_model_id,omitempty"`
+	FlowID            int64 `json:"flow_id,omitempty"`
+	DetailResourceID  int64 `json:"resource_id,omitempty"` // 仅展示：这条待开通会用哪个来源
+	// ConfigReady 表示该行所挂资源的生产配置已登记（能确认开通的前提）。
+	ConfigReady bool `json:"config_ready"`
+	// ManualEntry 表示这条绑定是人工补录（POST /resource-links）建的，不是走流程办的。
+	ManualEntry bool `json:"manual_entry"`
+	// ConfigAssigneeID 是该流程 CONFIG 节点的办理人。can_* 由它和当前操作人比出来。
+	ConfigAssigneeID int64 `json:"-"`
 }
 
 // CustomerModelService 是客户详情「接入模型」Tab 的投影行。
@@ -371,6 +389,19 @@ type CustomerModelService struct {
 	// 在没有流程时是空的 → 展开区会空。绑定明细必须只依赖绑定表本身。
 	// 无绑定时是空数组（不是 null），前端可直接 v-for。
 	Links []CustomerLinkDetail `json:"links"`
+
+	// 需求 08：单模型确认/取消要按**明细**定位（不是按模型），所以行上带明细 id。
+	OnboardingModelID int64 `json:"onboarding_model_id,omitempty"`
+	FlowID            int64 `json:"flow_id,omitempty"`
+	DetailResourceID  int64 `json:"resource_id,omitempty"`
+	// ConfigReady 生产配置是否已登记（决定能不能确认开通）。
+	ConfigReady bool `json:"config_ready"`
+	// ManualEntry 手工补录标记（前端打「手工补录」角标）。
+	ManualEntry bool `json:"manual_entry"`
+	// 三个 can_* 由服务端算好，前端不要自己按状态硬判（否则两处逻辑必然漂移）。
+	CanConfirm bool `json:"can_confirm"`
+	CanCancel  bool `json:"can_cancel"`
+	CanReprice bool `json:"can_reprice"`
 }
 
 // CustomerLinkDetail 是「接入模型」展开区的一行绑定明细。
@@ -427,21 +458,26 @@ func AllowedActions(state string) []string {
 // 确定的枚举值上；末尾还有一道空串断言，避免以后有人加分支时漏掉 default。
 func (r CustomerModelServiceRow) Project() CustomerModelService {
 	out := CustomerModelService{
-		StandardModelID:  r.StandardModelID,
-		ModelName:        r.ModelName,
-		OfficialID:       r.OfficialID,
-		Company:          r.Company,
-		ModelType:        r.ModelType,
-		Region:           r.Region, // 无绑定时为 ""（不是 null），见 CustomerModelService 注释
-		Coefficient:      r.Coefficient,
-		BoundCount:       r.BoundCount,
-		AvailableCount:   r.AvailableCount,
-		RiskFlags:        make([]string, 0, 3),
-		PendingConfig:    r.PendingConfig,
-		QuotePriceMin:    r.QuotePriceMin,
-		QuotePriceMax:    r.QuotePriceMax,
-		OnboardingStatus: r.OnboardingStatus,
-		QuoteCoefficient: r.QuoteCoefficient,
+		StandardModelID:   r.StandardModelID,
+		ModelName:         r.ModelName,
+		OfficialID:        r.OfficialID,
+		Company:           r.Company,
+		ModelType:         r.ModelType,
+		Region:            r.Region, // 无绑定时为 ""（不是 null），见 CustomerModelService 注释
+		Coefficient:       r.Coefficient,
+		BoundCount:        r.BoundCount,
+		AvailableCount:    r.AvailableCount,
+		RiskFlags:         make([]string, 0, 3),
+		PendingConfig:     r.PendingConfig,
+		QuotePriceMin:     r.QuotePriceMin,
+		QuotePriceMax:     r.QuotePriceMax,
+		OnboardingStatus:  r.OnboardingStatus,
+		QuoteCoefficient:  r.QuoteCoefficient,
+		OnboardingModelID: r.OnboardingModelID,
+		FlowID:            r.FlowID,
+		DetailResourceID:  r.DetailResourceID,
+		ConfigReady:       r.ConfigReady,
+		ManualEntry:       r.ManualEntry,
 	}
 	switch {
 	case r.PendingConfig:

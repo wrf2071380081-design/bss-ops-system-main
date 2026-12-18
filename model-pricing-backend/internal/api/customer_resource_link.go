@@ -87,8 +87,8 @@ func resourceLinkErrToAppErr(err error) apperr.Error {
 // @Failure 403 {object} api.APIResponse "code=10003 无 M8:V"
 // @Router /api/internal/customers/{id}/resource-links [get]
 func (h *CustomerResourceLinkHandler) ListCustomerResourceLinks(c *gin.Context) {
-	if middleware.OperatorFrom(c) == nil {
-		response.Error(c, apperr.ErrUnauthorized)
+	op := middleware.OperatorFrom(c)
+	if op == nil {
 		return
 	}
 	id, err := strconv.ParseInt(c.Param("id"), 10, 64)
@@ -96,7 +96,8 @@ func (h *CustomerResourceLinkHandler) ListCustomerResourceLinks(c *gin.Context) 
 		response.Error(c, apperr.New(apperr.ErrInvalidParams.Code, "customer id 非法", apperr.ErrInvalidParams.Status))
 		return
 	}
-	list, err := h.svc.ListCustomerModels(c.Request.Context(), id)
+	// operatorID 传下去算 can_*：能不能点确认/取消由服务端判，前端只读。
+	list, err := h.svc.ListCustomerModels(c.Request.Context(), id, op.OperatorID)
 	if err != nil {
 		response.Error(c, resourceLinkErrToAppErr(err))
 		return
