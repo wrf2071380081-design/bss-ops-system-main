@@ -690,7 +690,7 @@ func TestListCustomerModelsPassesThroughCounts(t *testing.T) {
 		PrimaryState: LinkStateActive, BoundCount: 2, ActiveCount: 1, AvailableCount: 5,
 	}}}
 	svc := NewResourceLinkService(store)
-	list, err := svc.ListCustomerModels(context.Background(), 7)
+	list, err := svc.ListCustomerModels(context.Background(), 7, 0)
 	if err != nil {
 		t.Fatalf("unexpected: %v", err)
 	}
@@ -704,7 +704,7 @@ func TestListCustomerModelsPassesThroughCounts(t *testing.T) {
 		t.Fatalf("state got %s", list[0].ServiceState)
 	}
 
-	if _, err := svc.ListCustomerModels(context.Background(), 0); !errors.Is(err, ErrLinkCustomerIDOutOfRange) {
+	if _, err := svc.ListCustomerModels(context.Background(), 0, 0); !errors.Is(err, ErrLinkCustomerIDOutOfRange) {
 		t.Fatalf("非法客户 ID 应被拒，got %v", err)
 	}
 }
@@ -712,7 +712,7 @@ func TestListCustomerModelsPassesThroughCounts(t *testing.T) {
 // TestServiceWithoutStoreFailsLoudly 没接仓储时必须显式报错，不能静默成功。
 func TestServiceWithoutStoreFailsLoudly(t *testing.T) {
 	var svc *ResourceLinkService
-	if _, err := svc.ListCustomerModels(context.Background(), 1); !errors.Is(err, ErrLinkStoreUnavailable) {
+	if _, err := svc.ListCustomerModels(context.Background(), 1, 0); !errors.Is(err, ErrLinkStoreUnavailable) {
 		t.Fatalf("got %v", err)
 	}
 	if _, err := NewResourceLinkService(nil).Create(context.Background(), CreateLinkInput{CustomerProfileID: 1, StandardModelID: 1, ResourceID: 1}, 1, ""); !errors.Is(err, ErrLinkStoreUnavailable) {

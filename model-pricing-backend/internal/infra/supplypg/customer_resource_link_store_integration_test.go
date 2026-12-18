@@ -52,6 +52,7 @@ func openLinkTestStore(t *testing.T) (*CustomerResourceLinkStore, *sql.DB) {
 // linkFixture 是测试用的最小数据集：1 个客户 + 自建模型 + 3 条资源（CN×2、OVERSEAS×1）。
 type linkFixture struct {
 	customerID int64
+	operatorID int64
 	modelID    int64
 	cnResA     int64 // 供应商甲 · CN · ADMITTED
 	cnResB     int64 // 供应商乙 · CN · ADMITTED
@@ -64,6 +65,12 @@ func newLinkFixture(t *testing.T, db *sql.DB) *linkFixture {
 	var f linkFixture
 	if err := db.QueryRowContext(ctx, `SELECT id FROM public.customer_profile ORDER BY id LIMIT 1`).Scan(&f.customerID); err != nil {
 		t.Skipf("database has no customer_profile: %v", err)
+	}
+	// 审核日志的 operator_id 外键指向 internal_staff。以前测试硬编码 1，
+	// 但员工表清库重建后 id 从 49 起（2026-12-18 实测），1 不存在 → 写审计就撞外键，
+	// 被兜底成「客户绑定引用的对象不存在」，指错了方向。这里改成取库里真实的第一条。
+	if err := db.QueryRowContext(ctx, `SELECT id FROM public.internal_staff ORDER BY id LIMIT 1`).Scan(&f.operatorID); err != nil {
+		t.Skipf("database has no internal_staff: %v", err)
 	}
 	rows, err := db.QueryContext(ctx, `SELECT id FROM public.supplier ORDER BY id LIMIT 2`)
 	if err != nil {
@@ -194,7 +201,7 @@ func TestCustomerResourceLinkStoreOfflineLinkage(t *testing.T) {
 
 	created, err := svc.Create(ctx, customer.CreateLinkInput{
 		CustomerProfileID: f.customerID, StandardModelID: f.modelID, ResourceID: f.cnResA,
-	}, 1, "it-offline")
+	}, f.operatorID, "it-offline")
 	if err != nil {
 		t.Fatalf("create: %v", err)
 	}
@@ -217,14 +224,14 @@ func TestCustomerResourceLinkStoreOfflineLinkage(t *testing.T) {
 	// 所以这一条实际放开了；这里断言的是「同资源重复」仍被挡）。
 	if _, err := svc.Create(ctx, customer.CreateLinkInput{
 		CustomerProfileID: f.customerID, StandardModelID: f.modelID, ResourceID: f.cnResA,
-	}, 1, "it-offline"); !errors.Is(err, customer.ErrLinkDuplicateResource) {
+	}, f.operatorID, "it-offline"); !errors.Is(err, customer.ErrLinkDuplicateResource) {
 		t.Fatalf("待处理期间同资源重复绑定应被拒，got %v", err)
 	}
 
 	// 人工确认停用 → SUPPLY_OFFLINE + archived。
 	archived, err := svc.Act(ctx, customer.LinkActionInput{
 		ID: pending.ID, Action: customer.LinkActionOfflineConfirm, Reason: "客户已迁移", ExpectedRevision: pending.Revision,
-	}, 1, "it-offline")
+	}, f.operatorID, "it-offline")
 	if err != nil {
 		t.Fatalf("offline confirm: %v", err)
 	}
@@ -235,7 +242,7 @@ func TestCustomerResourceLinkStoreOfflineLinkage(t *testing.T) {
 	// 归档释放 uk_crl_customer_resource：同客户同来源可以重新建。
 	recreated, err := svc.Create(ctx, customer.CreateLinkInput{
 		CustomerProfileID: f.customerID, StandardModelID: f.modelID, ResourceID: f.cnResA,
-	}, 1, "it-offline")
+	}, f.operatorID, "it-offline")
 	if err != nil {
 		t.Fatalf("归档后应能重建同来源绑定：%v", err)
 	}
@@ -253,13 +260,13 @@ func TestCustomerResourceLinkStoreRebind(t *testing.T) {
 
 	old, err := svc.Create(ctx, customer.CreateLinkInput{
 		CustomerProfileID: f.customerID, StandardModelID: f.modelID, ResourceID: f.cnResA,
-	}, 1, "it-rebind")
+	}, f.operatorID, "it-rebind")
 	if err != nil {
 		t.Fatalf("create: %v", err)
 	}
 	fresh, err := svc.Rebind(ctx, customer.RebindInput{
 		ID: old.ID, ExpectedRevision: old.Revision, ResourceID: f.cnResB, Note: "换更便宜的来源",
-	}, 1, "it-rebind")
+	}, f.operatorID, "it-rebind")
 	if err != nil {
 		t.Fatalf("rebind: %v", err)
 	}
@@ -352,11 +359,11 @@ func TestCustomerResourceLinkStoreProjection(t *testing.T) {
 
 	if _, err := svc.Create(ctx, customer.CreateLinkInput{
 		CustomerProfileID: f.customerID, StandardModelID: f.modelID, ResourceID: f.cnResA,
-	}, 1, "it-projection"); err != nil {
+	}, f.operatorID, "it-projection"); err != nil {
 		t.Fatalf("create: %v", err)
 	}
 
-	list, err := svc.ListCustomerModels(ctx, f.customerID)
+	list, err := svc.ListCustomerModels(ctx, f.customerID, 0)
 	if err != nil {
 		t.Fatalf("list: %v", err)
 	}
@@ -385,7 +392,7 @@ func TestCustomerResourceLinkStoreProjection(t *testing.T) {
 	if _, err := db.ExecContext(ctx, `UPDATE public.resource SET state = 'OFFLINE' WHERE id = $1`, f.cnResB); err != nil {
 		t.Fatalf("update resource: %v", err)
 	}
-	list, err = svc.ListCustomerModels(ctx, f.customerID)
+	list, err = svc.ListCustomerModels(ctx, f.customerID, 0)
 	if err != nil {
 		t.Fatalf("list again: %v", err)
 	}
@@ -393,5 +400,91 @@ func TestCustomerResourceLinkStoreProjection(t *testing.T) {
 		if item.StandardModelID == f.modelID && item.AvailableCount != 1 {
 			t.Fatalf("下架后 available_count 期望 1，got %d", item.AvailableCount)
 		}
+	}
+}
+
+// TestCustomerResourceLinkStoreConfigReady 锁住 config_ready 的口径：
+// **按模型行配置**（submission_row_with_config 的 base_url + key + enabled）判断，
+// 不看申报快照（submission_row.test_base_url），也不允许表为空时 panic。
+//
+// 为什么需要这条测试：
+//  1. 这段 SQL 在 ListCustomerModelServices 里是 30 来个 %s 的 Sprintf，
+//     改条件时很容易把参数顺序弄错——错了不会编译报错，而是 SQL 里出现 %!s(MISSING)；
+//  2. 生产库上 submission_row_with_config 可能整表为空（新库/清理过），
+//     这时必须稳定返回 false，而不是靠 COALESCE 之外的某处炸掉。
+func TestCustomerResourceLinkStoreConfigReady(t *testing.T) {
+	store, db := openLinkTestStore(t)
+	f := newLinkFixture(t, db)
+	ctx := context.Background()
+
+	// 一条 ACTIVE 绑定：让该模型出现在列表里（bound 分支）。
+	now := time.Now().UTC()
+	if _, err := store.CreateLink(ctx, customer.CreateLinkRecord{
+		CustomerProfileID: f.customerID, StandardModelID: f.modelID, ResourceID: f.cnResA,
+		State: customer.LinkStateActive, ActivationNote: "config_ready 用例", ActivatedAt: &now, CreatedBy: 1,
+	}); err != nil {
+		t.Fatalf("create link: %v", err)
+	}
+	t.Cleanup(func() {
+		if _, err := db.ExecContext(context.Background(),
+			`DELETE FROM public.submission_row_with_config WHERE resource_id = $1`, f.cnResA); err != nil {
+			t.Logf("cleanup submission_row_with_config failed: %v", err)
+		}
+	})
+
+	configReady := func() bool {
+		t.Helper()
+		rows, err := store.ListCustomerModelServices(ctx, f.customerID)
+		if err != nil {
+			t.Fatalf("list customer model services: %v", err)
+		}
+		for _, row := range rows {
+			if row.StandardModelID == f.modelID {
+				return row.ConfigReady
+			}
+		}
+		t.Fatalf("模型 %d 没出现在接入模型列表里", f.modelID)
+		return false
+	}
+
+	// ① 该资源没有任何模型行配置 → false，且不 panic（等价于整表为空的情形）。
+	if configReady() {
+		t.Fatal("没有 submission_row_with_config 行时 config_ready 必须是 false")
+	}
+
+	// ② 有地址 + 有 key + 启用 → true
+	insertConfig := func(baseURL, key string, enabled bool, groupID any) {
+		t.Helper()
+		if _, err := db.ExecContext(ctx, `
+-- 必填列按迁移里的 NOT NULL 现状补齐：supplier_id / name / region / client_row_id 都是 NOT NULL。
+INSERT INTO public.submission_row_with_config
+  (submission_id, standard_model_id, supplier_model_name, coefficient, test_base_url, test_api_key_enc,
+   resource_id, enabled, name, supplier_id, region, client_row_id)
+VALUES ((SELECT id FROM public.submission ORDER BY id LIMIT 1), $1, 'qa-config-ready', 0.5000, $2, $3,
+        $4, $5, 'QA 配置组', (SELECT supplier_id FROM public.resource WHERE id = $4), 'CN', gen_random_uuid())`,
+			f.modelID, baseURL, key, f.cnResA, enabled); err != nil {
+			t.Fatalf("insert submission_row_with_config: %v", err)
+		}
+	}
+	insertConfig("https://qa-config.invalid/v1", "sk-qa-key", true, nil)
+	if !configReady() {
+		t.Fatal("有地址 + 有 key + enabled=true 时 config_ready 必须是 true")
+	}
+
+	// ③ 行被停用 → 等于没配置
+	if _, err := db.ExecContext(ctx, `UPDATE public.submission_row_with_config SET enabled = FALSE WHERE resource_id = $1`, f.cnResA); err != nil {
+		t.Fatalf("disable config row: %v", err)
+	}
+	if configReady() {
+		t.Fatal("enabled=false 时 config_ready 必须是 false")
+	}
+
+	// ④ 有地址但没 key → 仍然算没配置
+	if _, err := db.ExecContext(ctx,
+		`UPDATE public.submission_row_with_config SET enabled = TRUE, test_api_key_enc = '' WHERE resource_id = $1`, f.cnResA); err != nil {
+		t.Fatalf("clear key: %v", err)
+	}
+	if configReady() {
+		t.Fatal("缺 key 时 config_ready 必须是 false")
 	}
 }

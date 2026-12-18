@@ -143,7 +143,25 @@ func Load() (*Config, error) {
 	if err := v.Unmarshal(&cfg); err != nil {
 		return nil, fmt.Errorf("unmarshal config: %w", err)
 	}
+	cfg.BSSAgent = loadBSSAgent(v)
 	return &cfg, nil
+}
+
+// Docker uses the example config for local DB, SMS and worker defaults. Only
+// read bss_agent from the optional private file, never merge the entire file.
+func loadBSSAgent(v *viper.Viper) BSSAgent {
+	if path := os.Getenv("MODEL_BSS_AGENT_CONFIG_FILE"); path != "" {
+		v = viper.New()
+		v.SetConfigFile(path)
+		if err := v.ReadInConfig(); err != nil {
+			return BSSAgent{}
+		}
+	}
+	var agent BSSAgent
+	if err := v.UnmarshalKey("bss_agent", &agent); err != nil || !agent.Enable {
+		return BSSAgent{}
+	}
+	return agent
 }
 
 // configPath 返回配置文件位置；MODEL_BSS_CONFIG 可覆盖，默认 configs/config.yaml。

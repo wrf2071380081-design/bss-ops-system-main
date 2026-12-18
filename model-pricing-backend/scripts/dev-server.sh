@@ -67,6 +67,6 @@ if [[ -e "$profile" || -L "$profile" ]]; then
   fi
   export MODEL_BSS_AGENT_WEB_ORIGIN MODEL_BSS_AGENT_EXECUTION_TOKEN
 else
-  echo "Model capture disabled. Configure deploy/model-capture/.env for the Agent on the test server." >&2
+  echo "Model capture uses optional bss_agent settings in the backend configuration."
 fi
 exec go run ./cmd/server

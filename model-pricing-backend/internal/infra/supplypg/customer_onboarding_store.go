@@ -972,3 +972,271 @@ SELECT %s FROM %s
 	_ = linkRows.Close()
 	return &flow, nil
 }
+
+// ------------------------------------------------------------------
+// 需求 08：单模型确认开通 / 按明细取消
+// ------------------------------------------------------------------
+
+// LoadModelDetailContext 读确认/取消前的明细上下文（只读，不加锁；真正判定在事务里做）。
+func (s *CustomerOnboardingStore) LoadModelDetailContext(ctx context.Context, onboardingModelID int64) (*customer.ModelDetailContext, error) {
+	var out customer.ModelDetailContext
+	err := s.db.QueryRowContext(ctx, fmt.Sprintf(`
+SELECT m.id, m.flow_id, f.owner_id, m.standard_model_id, COALESCE(m.resource_id, 0), m.status, f.status,
+       COALESCE(cp.region, ''), COALESCE(r.region, ''), COALESCE(r.standard_model_id, 0), COALESCE(r.state, ''),
+       COALESCE((SELECT n.assignee_id FROM %s n
+                  WHERE n.flow_id = f.id AND n.node_key = 'CONFIG' AND n.enabled LIMIT 1), 0)
+  FROM %s m
+  JOIN %s f ON f.id = m.flow_id
+  LEFT JOIN %s cp ON cp.id = f.owner_id
+  LEFT JOIN %s r ON r.id = m.resource_id
+ WHERE m.id = $1`, s.table("onboarding_node"), s.table("customer_onboarding_model"), s.table("onboarding_flow"),
+		s.table("customer_profile"), s.table("resource")), onboardingModelID).
+		Scan(&out.ID, &out.FlowID, &out.CustomerID, &out.StandardModelID, &out.ResourceID, &out.Status, &out.FlowStatus,
+			&out.CustomerRegion, &out.ResourceRegion, &out.ResourceModelID, &out.ResourceState, &out.ConfigAssignee)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, customer.ErrOnboardingModelNotFound
+	}
+	if err != nil {
+		return nil, mapOnboardingError(err)
+	}
+	return &out, nil
+}
+
+// ConfirmOnboardingModel 单事务确认一个明细（需求 08 §4.2）。
+//
+// 顺序不能改：锁流程 → 锁明细 → 逐条校验 → 写绑定 → 改明细（RowsAffected 必须=1）→ 审计。
+// 校验全部在**持锁之后**做，否则两个人同时点确认会都通过校验、只有一条能插进去，
+// 另一条拿到唯一索引冲突而不是可读的"已开通"。
+func (s *CustomerOnboardingStore) ConfirmOnboardingModel(ctx context.Context, in customer.ConfirmModelRecord) (int64, error) {
+	if in.OnboardingModelID <= 0 || in.OperatorID <= 0 {
+		return 0, customer.ErrOnboardingModelNotFound
+	}
+	at := in.At
+	if at.IsZero() {
+		at = time.Now().UTC()
+	}
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return 0, mapOnboardingError(err)
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	var flowID, customerID, modelID, resourceID int64
+	var flowStatus string
+	if err := tx.QueryRowContext(ctx, fmt.Sprintf(`
+SELECT flow_id, status FROM %s WHERE id = $1 FOR UPDATE`,
+		s.table("customer_onboarding_model")), in.OnboardingModelID).Scan(&flowID, &flowStatus); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return 0, customer.ErrOnboardingModelNotFound
+		}
+		return 0, mapOnboardingError(err)
+	}
+	var ownerID int64
+	var kind, flowRowStatus string
+	if err := tx.QueryRowContext(ctx, fmt.Sprintf(`
+SELECT owner_id, kind, status FROM %s WHERE id = $1 FOR UPDATE`,
+		s.table("onboarding_flow")), flowID).Scan(&ownerID, &kind, &flowRowStatus); err != nil {
+		return 0, mapOnboardingError(err)
+	}
+	if kind != "CUSTOMER" || flowRowStatus != customer.OnboardingFlowProcessing {
+		return 0, customer.ErrOnboardingConfigDone
+	}
+	customerID = ownerID
+
+	// 明细状态 + 资源事实一次取出（锁住明细行，避免并发改状态）。
+	var modelStatus string
+	var resID, resModelID int64
+	var resRegion, resState string
+	if err := tx.QueryRowContext(ctx, fmt.Sprintf(`
+SELECT m.status, COALESCE(m.standard_model_id, 0), COALESCE(m.resource_id, 0),
+       COALESCE(r.region, ''), COALESCE(r.standard_model_id, 0), COALESCE(r.state, '')
+  FROM %s m LEFT JOIN %s r ON r.id = m.resource_id
+ WHERE m.id = $1 FOR UPDATE OF m`,
+		s.table("customer_onboarding_model"), s.table("resource")), in.OnboardingModelID).
+		Scan(&modelStatus, &modelID, &resID, &resRegion, &resModelID, &resState); err != nil {
+		return 0, mapOnboardingError(err)
+	}
+	resourceID = resID
+	// ① 明细状态
+	switch modelStatus {
+	case customer.OnboardingModelOpened:
+		return 0, customer.ErrOnboardingModelAlreadyOpened
+	case customer.OnboardingModelCanceled:
+		return 0, customer.ErrOnboardingModelCanceled
+	case customer.OnboardingModelPending:
+	default:
+		return 0, customer.ErrOnboardingModelCanceled
+	}
+	// ② 办理人
+	var assignee int64
+	if err := tx.QueryRowContext(ctx, fmt.Sprintf(`
+SELECT COALESCE(assignee_id, 0) FROM %s WHERE flow_id = $1 AND node_key = 'CONFIG' AND enabled LIMIT 1`,
+		s.table("onboarding_node")), flowID).Scan(&assignee); err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return 0, mapOnboardingError(err)
+	}
+	if assignee > 0 && assignee != in.OperatorID {
+		return 0, customer.ErrNotAssignee
+	}
+	// ③ 资源与明细自洽 + 已准入
+	if resourceID <= 0 || resModelID != modelID {
+		return 0, customer.ErrOnboardingModelMismatch
+	}
+	if !strings.EqualFold(resState, "ADMITTED") {
+		return 0, customer.ErrOnboardingModelNotReady
+	}
+	// ④ 客户区域与资源区域一致（不一致是数据异常，不拿谁覆盖谁）
+	var customerRegion string
+	if err := tx.QueryRowContext(ctx, fmt.Sprintf(`
+SELECT COALESCE(region, '') FROM %s WHERE id = $1`, s.table("customer_profile")), customerID).Scan(&customerRegion); err != nil {
+		return 0, mapOnboardingError(err)
+	}
+	if customerRegion == "" || resRegion == "" || !strings.EqualFold(customerRegion, resRegion) {
+		return 0, customer.ErrOnboardingRegionMismatch
+	}
+	// ⑤ 该客户该模型不能已有生效绑定
+	var active int
+	if err := tx.QueryRowContext(ctx, fmt.Sprintf(`
+SELECT count(*) FROM %s WHERE customer_profile_id = $1 AND standard_model_id = $2 AND archived = FALSE AND state = 'ACTIVE'`,
+		s.table("customer_resource_link")), customerID, modelID).Scan(&active); err != nil {
+		return 0, mapOnboardingError(err)
+	}
+	if active > 0 {
+		return 0, customer.ErrOnboardingModelActive
+	}
+
+	// 写绑定：走同一套 createLinkWith（与完成节点一致的状态/字段口径）。
+	note := in.Note
+	if note == "" {
+		note = "确认开通（单模型办理登记）"
+	}
+	link, err := s.links.createLinkWith(ctx, tx, customer.CreateLinkRecord{
+		CustomerProfileID: customerID,
+		StandardModelID:   modelID,
+		ResourceID:        resourceID,
+		State:             customer.LinkStateActive,
+		ActivationNote:    note,
+		ActivatedAt:       &at,
+		CreatedBy:         in.OperatorID,
+		RequestID:         in.RequestID,
+	})
+	if err != nil {
+		return 0, err
+	}
+
+	// 改明细状态：**按明细主键**，RowsAffected 必须恰好 1。
+	// 只写 link 不改这里的话，列表仍会把这行当"待开通"，与事实矛盾。
+	res, err := tx.ExecContext(ctx, fmt.Sprintf(`
+UPDATE %s SET status = 'OPENED' WHERE id = $1 AND status = 'PENDING'`,
+		s.table("customer_onboarding_model")), in.OnboardingModelID)
+	if err != nil {
+		return 0, mapOnboardingError(err)
+	}
+	if affected, _ := res.RowsAffected(); affected != 1 {
+		// 0 = 被并发改过；>1 理论上不可能（主键更新）。两者都回滚，不猜。
+		return 0, customer.ErrOnboardingModelAlreadyOpened
+	}
+
+	if err := s.auditFlow(ctx, tx, flowID, in.OperatorID, "CONFIRM_MODEL",
+		map[string]any{"onboarding_model_id": in.OnboardingModelID, "status": modelStatus},
+		map[string]any{"onboarding_model_id": in.OnboardingModelID, "status": "OPENED", "link_id": link.ID},
+		note, in.RequestID); err != nil {
+		return 0, mapOnboardingError(err)
+	}
+	if err := tx.Commit(); err != nil {
+		return 0, mapOnboardingError(err)
+	}
+	return link.ID, nil
+}
+
+// CancelOnboardingModelDetail 按明细取消（需求 08 §4.3）。
+//
+// 与旧 CancelFlowModel 的两点不同：
+//  1. 定位按 **明细 id**（旧接口按 (flow, model)，多资源会误伤同行）；
+//  2. 收口判据是 PENDING+OPENED 都为 0（旧接口只看 PENDING，
+//     会把"还有已开通模型"的流程整条置 CANCELED）。
+func (s *CustomerOnboardingStore) CancelOnboardingModelDetail(ctx context.Context, in customer.CancelModelDetailRecord) error {
+	if in.OnboardingModelID <= 0 || in.OperatorID <= 0 {
+		return customer.ErrOnboardingModelNotFound
+	}
+	if !in.ProductionConfirmed {
+		return customer.ErrOnboardingProductionNotConfirmed
+	}
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return mapOnboardingError(err)
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	var flowID, modelID int64
+	var modelStatus string
+	if err := tx.QueryRowContext(ctx, fmt.Sprintf(`
+SELECT flow_id, standard_model_id, status FROM %s WHERE id = $1 FOR UPDATE`,
+		s.table("customer_onboarding_model")), in.OnboardingModelID).Scan(&flowID, &modelID, &modelStatus); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return customer.ErrOnboardingModelNotFound
+		}
+		return mapOnboardingError(err)
+	}
+	var flowStatus string
+	if err := tx.QueryRowContext(ctx, fmt.Sprintf(`
+SELECT status FROM %s WHERE id = $1 AND kind = 'CUSTOMER' FOR UPDATE`,
+		s.table("onboarding_flow")), flowID).Scan(&flowStatus); err != nil {
+		return mapOnboardingError(err)
+	}
+	if flowStatus != customer.OnboardingFlowProcessing {
+		return customer.ErrOnboardingConfigDone
+	}
+	switch modelStatus {
+	case customer.OnboardingModelCanceled:
+		return nil // 幂等：已取消的直接返回成功，不报错
+	case customer.OnboardingModelOpened:
+		return customer.ErrOnboardingModelAlreadyOpened
+	}
+	res, err := tx.ExecContext(ctx, fmt.Sprintf(`
+UPDATE %s SET status = 'CANCELED', cancel_reason = $2 WHERE id = $1 AND status = 'PENDING'`,
+		s.table("customer_onboarding_model")), in.OnboardingModelID, in.Reason)
+	if err != nil {
+		return mapOnboardingError(err)
+	}
+	if affected, _ := res.RowsAffected(); affected != 1 {
+		return customer.ErrOnboardingModelNotCancelable
+	}
+
+	// 全收口：PENDING 与 OPENED 都为 0 才把节点/流程置 CANCELED。
+	// 只查 PENDING 会在"还有已开通模型"时也把流程取消，状态就错乱了。
+	var remaining int
+	if err := tx.QueryRowContext(ctx, fmt.Sprintf(`
+SELECT count(*) FROM %s WHERE flow_id = $1 AND status IN ('PENDING','OPENED')`,
+		s.table("customer_onboarding_model")), flowID).Scan(&remaining); err != nil {
+		return mapOnboardingError(err)
+	}
+	after := map[string]any{
+		"onboarding_model_id": in.OnboardingModelID, "standard_model_id": modelID,
+		"status": "CANCELED", "cancel_reason": in.Reason,
+		"production_confirmed": in.ProductionConfirmed,
+	}
+	if remaining == 0 {
+		now := time.Now().UTC()
+		if _, err := tx.ExecContext(ctx, fmt.Sprintf(`
+UPDATE %s SET status = 'CANCELED', completed_at = $2, note = $3
+ WHERE flow_id = $1 AND node_key = 'CONFIG' AND enabled AND status <> 'COMPLETED'`,
+			s.table("onboarding_node")), flowID, now, in.Reason); err != nil {
+			return mapOnboardingError(err)
+		}
+		if _, err := tx.ExecContext(ctx, fmt.Sprintf(`
+UPDATE %s SET status = 'CANCELED', current_node = NULL, updated_at = $2 WHERE id = $1`,
+			s.table("onboarding_flow")), flowID, now); err != nil {
+			return mapOnboardingError(err)
+		}
+		after["flow_status"] = "CANCELED"
+	}
+	if err := s.auditFlow(ctx, tx, flowID, in.OperatorID, "CANCEL_MODEL",
+		map[string]any{"onboarding_model_id": in.OnboardingModelID, "status": modelStatus},
+		after, in.Reason, in.RequestID); err != nil {
+		return mapOnboardingError(err)
+	}
+	if err := tx.Commit(); err != nil {
+		return mapOnboardingError(err)
+	}
+	return nil
+}

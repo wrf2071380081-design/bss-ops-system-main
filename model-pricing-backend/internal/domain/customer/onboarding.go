@@ -253,6 +253,18 @@ type OnboardingNodeContext struct {
 }
 
 // OnboardingStore 是客户开通流程的持久化端口。
+// 开通明细状态（customer_onboarding_model.status，000091）。
+//
+// 需求 08 的「待开通列表」按 PENDING 取数、确认后置 OPENED、取消后置 CANCELED：
+//
+//	· 只改 link 不改这里 → 列表仍显示待开通（与事实矛盾）；
+//	· 所以确认/取消必须同事务改它，并且 RowsAffected 必须恰好 1。
+const (
+	OnboardingModelPending  = "PENDING"
+	OnboardingModelOpened   = "OPENED"
+	OnboardingModelCanceled = "CANCELED"
+)
+
 type OnboardingStore interface {
 	// CustomerRegion 读客户主体区域（校验开通资源必须同节点）。
 	CustomerRegion(ctx context.Context, customerProfileID int64) (string, error)
@@ -272,6 +284,13 @@ type OnboardingStore interface {
 	// CancelFlowModel 取消本次开通里某个「还没开通」的模型，并留原因。
 	// 只允许 PENDING → CANCELED；已开通（OPENED）不允许取消。
 	CancelFlowModel(ctx context.Context, customerProfileID, flowID, standardModelID int64, reason string, operatorID int64, requestID string) error
+	// ConfirmOnboardingModel 单事务确认**一个**明细：校验办理人/流程/明细/资源 →
+	// 写 customer_resource_link(ACTIVE) → 明细改 OPENED（RowsAffected 必须=1）→ 审计。
+	// 返回新建绑定的 id。需求 08。
+	ConfirmOnboardingModel(ctx context.Context, in ConfirmModelRecord) (int64, error)
+	// CancelOnboardingModelDetail 按**明细 id** 取消（多资源场景下按模型会误伤），
+	// 并在明细全为 OPENED/CANCELED 时把节点与流程一起收口。需求 08。
+	CancelOnboardingModelDetail(ctx context.Context, in CancelModelDetailRecord) error
 	// AutoConfigReady 判断本次申请的批准模型是否已全部配上来源。
 	// 配齐即自动完成 CONFIG（对齐原型「绑完即生效」），所以判据必须和「接入模型」页的
 	// 待配置行同口径，否则会出现「界面已经没有待配置行、节点却还挂着」。

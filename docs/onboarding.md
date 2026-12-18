@@ -62,7 +62,7 @@ sms:
 
 > `configs/config.yaml` **不在 git 里**（含密钥），需要找负责人要一份。
 
-模型采集按[联调场景](../deploy/model-capture/README.md)选择配置。所有组员都可以用 `deploy/model-capture/.env` 连接共享测试 Agent，或用同目录的 `.env.local` 联调本机 Agent。`make dev` 和 `make run` 优先读取 `.env.local`，Docker 需显式选择配置，直接执行 `go run ./cmd/server` 不加载这两个文件。
+模型采集与 Inspector 使用各自的服务令牌。负责人在同一份私有 `config.yaml` 中提供独立的 `bss_agent` 段。首次启动不需要配对码。使用 `make dev` 或本机 Docker 启动脚本时，`deploy/model-capture/.env.local` 优先，其次是旧的 `.env`，最后读取 YAML。详见[联调说明](../deploy/model-capture/README.md)。
 
 ---
 

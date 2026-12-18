@@ -123,6 +123,20 @@ export interface CustomerModelServiceRow {
    * 批量「配置资源」把它们指回开通流程的 CONFIG 节点，不参与禁用/启用。
    */
   pending_config?: boolean;
+  /** 需求 08：待开通明细 id（customer_onboarding_model.id）。确认/取消按它定位。 */
+  onboarding_model_id?: string;
+  /** 需求 08：明细所属流程 id（追溯用）。 */
+  flow_id?: string;
+  /** 需求 08：这条待开通会用哪个来源（仅展示；确认请求不传，服务端按明细反查）。 */
+  resource_id?: string;
+  /** 需求 08：生产配置是否已登记（决定能不能确认开通）。 */
+  config_ready?: boolean;
+  /** 需求 08：这条绑定是人工补录建的（POST /resource-links），列表打角标。 */
+  manual_entry?: boolean;
+  /** 需求 08：服务端算好的按钮权限，前端只读，不要自己按状态判。 */
+  can_confirm?: boolean;
+  can_cancel?: boolean;
+  can_reprice?: boolean;
   /**
    * 客户报价区间：只有「已批准、待配置」的行才有值（来源是审批通过时的价目快照）。
    * 原型这里显示「客户报价系数」，我们是按单价报价，所以给的是价格区间而不是编一个系数。
@@ -336,7 +350,7 @@ export const customerDetailApi = {
     apiRequest<CustomerProfileDTO>({ url: `${basePath}/${customerIdParam(customerId)}`, method: "GET" }),
 
   /** 主体资料维护（联系人 / 税率 / 网关用户名 / 备注）。税率可传 6 或 0.06，后端统一按比率存。 */
-  updateProfile: (customerId: string, body: { contact_name: string; tax_rate: string; gateway_username: string; remark: string; reason: string; subject_attribute?: "DOMESTIC" | "OVERSEAS" }, lifecycle: string) =>
+  updateProfile: (customerId: string, body: { contact_name: string; tax_rate: string; gateway_username: string; remark: string; reason: string; region?: "CN" | "OVERSEAS" | ""; subject_attribute?: "DOMESTIC" | "OVERSEAS" }, lifecycle: string) =>
     apiRequest<CustomerProfileDTO>({
       url: `${basePath}/${customerIdParam(customerId)}/profile`, method: "PUT", data: body,
       idempotency: { scope: `customer:profile:${customerId}`, payload: body, lifecycle },
@@ -441,6 +455,43 @@ export const customerDetailApi = {
       url: `${basePath}/${customerIdParam(customerId)}/onboarding/models/${idParam(standardModelId, "标准模型 ID ")}/cancel`,
       method: "POST", data: { reason },
       idempotency: { scope: `customer:onboarding:${customerId}:cancel:${standardModelId}`, payload: { reason } },
+    }),
+
+  /**
+   * 需求 08：确认开通**一个**明细（单模型确认）。
+   *
+   * 路径参数是明细 id（onboarding_model_id），不是标准模型 id：
+   * 同一流程里同一标准模型可以有多条明细（选了不同来源），按模型定位会误伤。
+   * 后端会校验办理人/流程/明细状态/资源自洽/区域一致，前端不需要再传资源。
+   */
+  confirmOnboardingModel: (onboardingModelId: string, note = "") =>
+    apiRequest<{ onboarding_model_id: string; link_id?: string }>({
+      url: `/internal/customer-onboarding/models/${idParam(onboardingModelId, "开通明细 ID ")}/confirm`,
+      method: "POST", data: note.trim() ? { note: note.trim() } : {},
+      idempotency: { scope: `customer:onboarding:confirm:${onboardingModelId}`, payload: { note: note.trim() } },
+    }),
+
+  /**
+   * 需求 08：按明细取消办理。
+   *
+   * `productionConfirmed` 是硬门槛：产品要求「取消前须确认生产平台相应停用或已清理」，
+   * 而 TOP 没有生产平台状态数据、系统校验不了，只能由人勾选。不勾后端直接 400。
+   */
+  cancelOnboardingModelByDetail: (onboardingModelId: string, reason: string, productionConfirmed: boolean) =>
+    apiRequest<{ onboarding_model_id: string }>({
+      url: `/internal/customer-onboarding/models/${idParam(onboardingModelId, "开通明细 ID ")}/cancel`,
+      method: "POST", data: { reason: reason.trim(), production_confirmed: productionConfirmed },
+      idempotency: { scope: `customer:onboarding:cancel:${onboardingModelId}`, payload: { reason: reason.trim(), production_confirmed: productionConfirmed } },
+    }),
+
+  /**
+   * 需求 08：批量确认开通。逐行独立事务，返回 succeeded / skipped（skipped 带可读原因）。
+   */
+  batchConfirmOnboardingModels: (onboardingModelIds: string[], note = "") =>
+    apiRequest<{ succeeded: Array<{ onboarding_model_id: string; link_id?: string }>; skipped: Array<{ onboarding_model_id: string; reason: string }> }>({
+      url: `/internal/customer-onboarding/batch-confirm`,
+      method: "POST", data: { onboarding_model_ids: onboardingModelIds.map(id => Number(id)), note: note.trim() || undefined },
+      idempotency: { scope: `customer:onboarding:batch-confirm`, payload: { ids: onboardingModelIds, note: note.trim() } },
     }),
 
   /**

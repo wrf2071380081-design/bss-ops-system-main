@@ -33,6 +33,7 @@ function Get-ModelCaptureProfile {
     $localFile = Join-Path $dir '.env.local'
     $sharedFile = Join-Path $dir '.env'
     $catalogFile = Join-Path $dir '.catalog-business.env'
+    $yaml = Join-Path $dir '../../model-pricing-backend/configs/config.yaml'
     $result = [pscustomobject]@{Mode='disabled'; EnvFile=$null; CatalogFile=$null; OverlayFile=$null}
     if (Test-Path -LiteralPath $localFile) {
         $local = Read-CaptureSettings $localFile local
@@ -51,6 +52,11 @@ function Get-ModelCaptureProfile {
         $result.Mode = 'shared'
         $result.EnvFile = $sharedFile
         $result.OverlayFile = Join-Path $dir 'compose.shared-test.yaml'
+    } elseif (Test-Path -LiteralPath $yaml -PathType Leaf) {
+        if ((Get-Item -LiteralPath $yaml -Force).LinkType) { throw 'Expected a regular private config.yaml.' }
+        # Let the API decode the optional YAML section. Keep it out of Compose interpolation.
+        $result.Mode = 'config'
+        $result.OverlayFile = Join-Path $dir 'compose.config.yaml'
     }
     return $result
 }

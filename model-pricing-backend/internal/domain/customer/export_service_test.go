@@ -74,15 +74,6 @@ func (f *fakeExportStore) LoadExportedSnapshot(_ context.Context, _ int64) ([]by
 	return f.snapshot, f.snapshotErr
 }
 
-// MarkQuoteExported 记录导出（原型「导出即定稿」）：fake 只记调用，供断言。
-func (f *fakeExportStore) MarkQuoteExported(_ context.Context, quoteID, operatorID int64, requestID string) error {
-	f.markCalls++
-	f.markQuoteID = quoteID
-	f.markOperatorID = operatorID
-	f.markRequestID = requestID
-	return f.markErr
-}
-
 func (f *fakeExportStore) CheckQuoteWritable(_ context.Context, quoteID int64, _ OwnerScope) (bool, bool, error) {
 	f.scopeCalls++
 	f.scopeLastQuoteID = quoteID
@@ -457,22 +448,3 @@ func TestExport_InScopeStillChecksScope(t *testing.T) {
 	}
 }
 
-// MarkExported 是「导出即定稿」的落点：文件生成成功后由 handler 调用。
-// 这里钉两件事——参数原样透传给仓储、仓储报错要能冒泡（不能静默当成功）。
-func TestExportMarkExported(t *testing.T) {
-	store := &fakeExportStore{}
-	svc := NewExportService(store, nil, nil)
-	if err := svc.MarkExported(context.Background(), 42, 7, "req-1"); err != nil {
-		t.Fatalf("unexpected: %v", err)
-	}
-	if store.markCalls != 1 || store.markQuoteID != 42 || store.markOperatorID != 7 || store.markRequestID != "req-1" {
-		t.Fatalf("参数未透传：%+v", store)
-	}
-	store.markErr = ErrQuoteForExportNotFound
-	if err := svc.MarkExported(context.Background(), 42, 7, "req-2"); !errors.Is(err, ErrQuoteForExportNotFound) {
-		t.Fatalf("仓储错误必须冒泡，got %v", err)
-	}
-	if err := (&ExportService{}).MarkExported(context.Background(), 42, 7, "req-3"); err == nil {
-		t.Fatal("没接仓储时必须报错")
-	}
-}

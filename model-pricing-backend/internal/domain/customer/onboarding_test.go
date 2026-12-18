@@ -109,6 +109,15 @@ func (f *fakeOnboardingStore) AutoConfigReady(context.Context, int64, int64) (bo
 	return f.autoReady, nil
 }
 
+// 需求 08：确认/取消按明细的落库方法，本文件的用例不覆盖它们。
+func (f *fakeOnboardingStore) ConfirmOnboardingModel(context.Context, ConfirmModelRecord) (int64, error) {
+	return 0, errors.New("not implemented")
+}
+
+func (f *fakeOnboardingStore) CancelOnboardingModelDetail(context.Context, CancelModelDetailRecord) error {
+	return errors.New("not implemented")
+}
+
 func (f *fakeOnboardingStore) CustomerBusinessDocsReady(_ context.Context, _ int64) (bool, error) {
 	if f.docsErr != nil {
 		return false, f.docsErr

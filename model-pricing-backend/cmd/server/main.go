@@ -69,6 +69,15 @@ func main() {
 		os.Exit(1)
 	}
 
+	if len(os.Args) == 2 && os.Args[1] == "--check-capture" {
+		if err := api.CheckCaptureConnection(context.Background(), cfg.BSSAgent); err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(1)
+		}
+		fmt.Println("Agent capture capabilities verified.")
+		return
+	}
+
 	log, err := infra_logger.New(cfg.Log)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "init logger: %v\n", err)
@@ -250,6 +259,7 @@ func main() {
 	if err != nil {
 		log.Fatal("initialize A supply routes", zap.Error(err))
 	}
+	supplyRoutes.BSSAgent = cfg.BSSAgent
 	supplyChain := api.NewSupplyChainRuntime(rawDB, nil, supplyRoutes.F12Readiness)
 	// 客户报价的资源口径端口：候选与成本口径来自供应域资源事实（依赖在 supplyRoutes 之后注入）。
 	customerSvc.WithResourceQuoteStore(api.NewSupplyResourceQuoteAdapter(supplyRoutes.Resources))

@@ -51,11 +51,17 @@ func customerOnboardingErrToAppErr(err error) apperr.Error {
 		// 已开通的模型不能取消（要走客户模型停用/下架）、已取消的不重复取消：
 		// 都是「换个对象或换个时间就能过」的状态冲突。
 		errors.Is(err, customer.ErrOnboardingModelNotCancelable),
+		// 需求 08：明细已开通 / 已取消 / 已有生效来源，都是「换个对象或换个时间」才行的状态冲突。
+		errors.Is(err, customer.ErrOnboardingModelAlreadyOpened),
+		errors.Is(err, customer.ErrOnboardingModelCanceled),
+		errors.Is(err, customer.ErrOnboardingModelActive),
 		errors.Is(err, customer.ErrOnboardingConfigDone):
 		return apperr.New(apperr.ErrConflict.Code, err.Error(), apperr.ErrConflict.Status) // 409
 	case errors.Is(err, customer.ErrNotAssignee):
 		// 权限问题不是参数问题：换个人/换个时间都不会过，用 403。
 		return apperr.New(apperr.ErrForbidden.Code, err.Error(), apperr.ErrForbidden.Status)
+	case errors.Is(err, customer.ErrOnboardingModelNotFound):
+		return apperr.New(apperr.ErrNotFound.Code, err.Error(), apperr.ErrNotFound.Status) // 404
 	case errors.Is(err, customer.ErrOnboardingFlowNotFound),
 		errors.Is(err, customer.ErrOnboardingNodeNotFound),
 		errors.Is(err, customer.ErrCustomerProfileNotFound),
@@ -72,6 +78,11 @@ func customerOnboardingErrToAppErr(err error) apperr.Error {
 		errors.Is(err, customer.ErrOnboardingContractAssignee),
 		errors.Is(err, customer.ErrOnboardingReasonRequired),
 		errors.Is(err, customer.ErrOnboardingOperationInvalid),
+		// 需求 08：取消必须勾「已确认生产平台停用或已清理」，没勾就是参数没给全。
+		errors.Is(err, customer.ErrOnboardingProductionNotConfirmed),
+		// 生产配置未登记 / 明细与资源不匹配 → 参数与环境不成立，400 让人去补配置。
+		errors.Is(err, customer.ErrOnboardingModelNotReady),
+		errors.Is(err, customer.ErrOnboardingModelMismatch),
 		errors.Is(err, customer.ErrLinkModelMismatch),
 		errors.Is(err, customer.ErrLinkResourceNotAdmitted):
 		return apperr.New(apperr.ErrInvalidParams.Code, err.Error(), apperr.ErrInvalidParams.Status) // 400
@@ -387,4 +398,141 @@ func (h *CustomerOnboardingHandler) EnsureOnboardingFlow(c *gin.Context) {
 	}
 	middleware.SetIdempotencyResult(c, flow)
 	response.Success(c, flow)
+}
+
+// ------------------------------------------------------------------
+// 需求 08：单模型确认 / 按明细取消 / 批量确认
+// ------------------------------------------------------------------
+
+// confirmModelBody 单模型确认的请求体。
+//
+// **只有 note**：客户、标准模型、流程、资源全部由服务端按 onboarding_model_id 反查。
+// 前端传了也不采信——否则可以造出"列表显示 A 资源、提交写了 B 资源"的错配。
+type confirmModelBody struct {
+	Note string `json:"note"`
+}
+
+// ConfirmOnboardingModel 确认开通一个模型（需求 08，M8:E + 幂等）。
+//
+// @Summary 确认开通单个模型（M8:E）
+// @Description 按开通明细 id 定位；校验办理人/流程/明细状态/资源自洽/区域一致后，
+// @Description 同一事务写 link(ACTIVE) + 明细改 OPENED + 审计。不动流程节点状态。
+// @Tags 客户报价
+// @Accept json
+// @Produce json
+// @Security BearerAuth
+// @Param onboardingModelId path int64 true "customer_onboarding_model.id（不是标准模型 id）"
+// @Param Idempotency-Key header string true "幂等键"
+// @Success 200 {object} api.APIResponse "code=0；data={onboarding_model_id,link_id}"
+// @Failure 403 {object} api.APIResponse "code=10003 不是该流程 CONFIG 节点办理人"
+// @Failure 404 {object} api.APIResponse "code=10004 明细不存在"
+// @Failure 409 {object} api.APIResponse "code=10005 已开通/已取消/已有生效来源/流程已结束"
+// @Failure 400 {object} api.APIResponse "code=10001 生产配置未登记 / 资源与明细不匹配 / 区域冲突"
+// @Router /api/internal/customer-onboarding/models/{onboardingModelId}/confirm [post]
+func (h *CustomerOnboardingHandler) ConfirmOnboardingModel(c *gin.Context) {
+	op := middleware.OperatorFrom(c)
+	if op == nil {
+		response.Error(c, apperr.ErrUnauthorized)
+		return
+	}
+	id, err := strconv.ParseInt(c.Param("onboardingModelId"), 10, 64)
+	if err != nil || id <= 0 {
+		response.Error(c, apperr.New(apperr.ErrInvalidParams.Code, "onboarding_model_id 非法", apperr.ErrInvalidParams.Status))
+		return
+	}
+	var body confirmModelBody
+	_ = c.ShouldBindJSON(&body)
+	result, err := h.svc.ConfirmModel(c.Request.Context(), id, body.Note, op.StaffID, requestIDOf(c))
+	if err != nil {
+		response.Error(c, customerOnboardingErrToAppErr(err))
+		return
+	}
+	middleware.SetIdempotencyResult(c, result)
+	response.Success(c, result)
+}
+
+// cancelModelBody 取消办理请求体。
+//
+// production_confirmed 是**硬门槛**：产品文档要求「已实际配置但尚未接入的资源，
+// 取消办理前须确认生产平台相应停用或清理」，而 TOP 没有生产平台状态数据、系统校验不了，
+// 所以只能由人明确勾选，不勾不许提交（不是提示语）。
+type cancelModelBody struct {
+	Reason              string `json:"reason"`
+	ProductionConfirmed bool   `json:"production_confirmed"`
+}
+
+// CancelOnboardingModelByDetail 按明细取消办理（需求 08，M8:E + 幂等）。
+//
+// @Summary 取消办理单个模型（按明细，M8:E）
+// @Description 必须勾选 production_confirmed=true（已确认生产平台停用或已清理）+ 原因必填。
+// @Description 按明细 id 定位（按模型定位会在多资源场景误伤同行）。取消 ≠ 停用，不进入 DISABLED。
+// @Tags 客户报价
+// @Accept json
+// @Produce json
+// @Security BearerAuth
+// @Param onboardingModelId path int64 true "customer_onboarding_model.id"
+// @Param Idempotency-Key header string true "幂等键"
+// @Success 200 {object} api.APIResponse "code=0"
+// @Failure 400 {object} api.APIResponse "code=10001 未勾选生产平台确认 / 原因必填"
+// @Failure 409 {object} api.APIResponse "code=10005 已开通 / 流程已结束"
+// @Router /api/internal/customer-onboarding/models/{onboardingModelId}/cancel [post]
+func (h *CustomerOnboardingHandler) CancelOnboardingModelByDetail(c *gin.Context) {
+	op := middleware.OperatorFrom(c)
+	if op == nil {
+		response.Error(c, apperr.ErrUnauthorized)
+		return
+	}
+	id, err := strconv.ParseInt(c.Param("onboardingModelId"), 10, 64)
+	if err != nil || id <= 0 {
+		response.Error(c, apperr.New(apperr.ErrInvalidParams.Code, "onboarding_model_id 非法", apperr.ErrInvalidParams.Status))
+		return
+	}
+	var body cancelModelBody
+	_ = c.ShouldBindJSON(&body)
+	if err := h.svc.CancelModelByDetail(c.Request.Context(), id, body.Reason, body.ProductionConfirmed, op.StaffID, requestIDOf(c)); err != nil {
+		response.Error(c, customerOnboardingErrToAppErr(err))
+		return
+	}
+	result := gin.H{"onboarding_model_id": strconv.FormatInt(id, 10)}
+	middleware.SetIdempotencyResult(c, result)
+	response.Success(c, result)
+}
+
+// batchConfirmBody 批量确认请求体（只传明细 id 列表）。
+type batchConfirmBody struct {
+	OnboardingModelIDs []int64 `json:"onboarding_model_ids"`
+	Note               string  `json:"note"`
+}
+
+// BatchConfirmOnboardingModels 批量确认开通（需求 08，M8:E + 幂等）。
+//
+// @Summary 批量确认开通（M8:E）
+// @Description 逐行调用**同一个**单模型确认实现；每行独立事务，部分成功允许，
+// @Description 返回 succeeded[] / skipped[]（skipped 带可读原因）。重复 id 计入 skipped。
+// @Description 不调用节点完成接口——节点仍由运营在流程页显式完成。
+// @Tags 客户报价
+// @Accept json
+// @Produce json
+// @Security BearerAuth
+// @Param Idempotency-Key header string true "幂等键"
+// @Success 200 {object} api.APIResponse "code=0；data={succeeded:[],skipped:[]}"
+// @Router /api/internal/customer-onboarding/batch-confirm [post]
+func (h *CustomerOnboardingHandler) BatchConfirmOnboardingModels(c *gin.Context) {
+	op := middleware.OperatorFrom(c)
+	if op == nil {
+		response.Error(c, apperr.ErrUnauthorized)
+		return
+	}
+	var body batchConfirmBody
+	if err := c.ShouldBindJSON(&body); err != nil {
+		response.Error(c, apperr.New(apperr.ErrInvalidParams.Code, "请求体解析失败", apperr.ErrInvalidParams.Status))
+		return
+	}
+	result, err := h.svc.BatchConfirm(c.Request.Context(), body.OnboardingModelIDs, body.Note, op.StaffID, requestIDOf(c))
+	if err != nil {
+		response.Error(c, customerOnboardingErrToAppErr(err))
+		return
+	}
+	middleware.SetIdempotencyResult(c, result)
+	response.Success(c, result)
 }

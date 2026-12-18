@@ -96,6 +96,9 @@ func (s *ResourceLinkService) Create(ctx context.Context, in CreateLinkInput, op
 		ActivatedAt:       &now,
 		CreatedBy:         operatorID,
 		RequestID:         requestID,
+		// 需求 08：这条路径就是**人工补录**——它不校验开通流程与办理人，
+		// 直接建一条 ACTIVE 绑定。必须打标，列表上要与"走流程办的"区分开。
+		ManualEntry: true,
 	})
 	if err != nil {
 		return nil, err
@@ -322,7 +325,11 @@ func (s *ResourceLinkService) Rebind(ctx context.Context, in RebindInput, operat
 // available_count 口径：同 standard_model_id + **同 region** + resource.state='ADMITTED'。
 // 不跨部署节点统计：国内与海外是两个独立的供货盘子，把它们相加会让「无可用来源」
 // 被另一地库存掩盖。region 取客户自己绑定的那条资源（ACTIVE 优先）。
-func (s *ResourceLinkService) ListCustomerModels(ctx context.Context, customerProfileID int64) ([]CustomerModelService, error) {
+// ListCustomerModels 读客户「接入模型」列表。
+//
+// operatorID 只用来算 can_*（按钮能不能点）——**权限判定在服务端**，
+// 前端只按 can_* 显示/禁用，不自己按状态硬判（两处逻辑必然漂移）。
+func (s *ResourceLinkService) ListCustomerModels(ctx context.Context, customerProfileID, operatorID int64) ([]CustomerModelService, error) {
 	if err := s.available(); err != nil {
 		return nil, err
 	}
@@ -347,6 +354,19 @@ func (s *ResourceLinkService) ListCustomerModels(ctx context.Context, customerPr
 	out := make([]CustomerModelService, 0, len(rows))
 	for _, row := range rows {
 		item := row.Project()
+		// 需求 08：单模型确认/取消的准入判定（服务端算，前端只读）。
+		//
+		// 「待开通」这一行必须同时满足：有明细 id（能按明细定位）、明细状态 PENDING、
+		// 生产配置已登记、且**当前操作人就是该流程 CONFIG 节点的办理人**。
+		// 少了最后一条，任何人只要看得到列表就能替别人开通——这正是提示词里
+		// 「非指定办理人看不到可点按钮」要挡的。
+		pendingRow := item.OnboardingStatus == OnboardingModelPending && item.OnboardingModelID > 0
+		isAssignee := operatorID > 0 && row.ConfigAssigneeID == operatorID
+		item.CanConfirm = pendingRow && item.ConfigReady && isAssignee
+		// 取消不要求配置已登记：配错了/配不下去了同样要能取消。
+		item.CanCancel = pendingRow && isAssignee
+		// 重新报价属于需求 09，本期按钮不放开（否则点了没反应）。
+		item.CanReprice = false
 		if links, ok := byModel[item.StandardModelID]; ok {
 			item.Links = links
 		} else {

@@ -1,0 +1,12 @@
+# Resolved relative to deploy/local/compose.yaml. Only bss_agent is decoded.
+services:
+  api:
+    environment:
+      MODEL_BSS_AGENT_CONFIG_FILE: /run/bss-private/config.yaml
+    volumes:
+      - type: bind
+        source: ../../model-pricing-backend/configs/config.yaml
+        target: /run/bss-private/config.yaml
+        read_only: true
+        bind:
+          create_host_path: false

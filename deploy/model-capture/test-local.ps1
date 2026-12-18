@@ -21,6 +21,15 @@ function Invoke-Pairing {
 
 try {
     $null = New-Item -ItemType Directory -Path $config, $deploy
+    # The default first launch must never start employee enrollment, even without a profile.
+    $launcher = New-Item -ItemType Directory -Path "$temp/deploy/local"
+    Copy-Item -LiteralPath "$PSScriptRoot/../local/init.ps1" -Destination $launcher
+    Set-Content -LiteralPath "$launcher/stack.ps1" -Value 'function Assert-LocalBssHost {}'
+    Set-Content -LiteralPath "$launcher/.env" -Value '# existing local DB'
+    Set-Content -LiteralPath "$config/enroll-shared.ps1" -Value 'Set-Content "$PSScriptRoot/unexpected-pair" yes'
+    Set-Content -LiteralPath "$launcher/start.ps1" -Value 'Set-Content "$PSScriptRoot/started" yes'
+    & "$launcher/init.ps1"
+    Assert-Result ((Test-Path "$launcher/started") -and !(Test-Path "$config/unexpected-pair")) 'Startup must not request pairing.'
     foreach ($name in 'profile.ps1','init-local.ps1','check-connection.ps1') {
         Copy-Item -LiteralPath (Join-Path $PSScriptRoot $name) -Destination $config
     }
@@ -35,6 +44,10 @@ try {
     $check = Join-Path $config 'check-connection.ps1'
     Assert-Result ((Get-ModelCaptureProfile).Mode -eq 'disabled') 'Missing profile should disable capture.'
     & $check
+    $yamlDir = New-Item -ItemType Directory -Path "$temp/model-pricing-backend/configs" -Force
+    Set-Content -LiteralPath "$yamlDir/config.yaml" -Value 'bss_agent: {enable: false}'
+    $yamlProfile = Get-ModelCaptureProfile
+    Assert-Result ($yamlProfile.Mode -eq 'config' -and !$yamlProfile.EnvFile -and $yamlProfile.OverlayFile.EndsWith('compose.config.yaml')) 'Private YAML must not be interpreted as an env file.'
     $testToken = 'x' * 48
     [IO.File]::WriteAllText($shared, "MODEL_BSS_AGENT_WEB_ORIGIN=https://agent.invalid:8443`nMODEL_BSS_AGENT_EXECUTION_TOKEN=$testToken")
     Assert-Result ((Get-ModelCaptureProfile).Mode -eq 'shared') 'Expected shared profile.'
@@ -51,11 +64,19 @@ try {
     Assert-Result ($before -ceq ((Get-FileHash -LiteralPath $files).Hash -join ',')) 'Re-running changed configuration.'
 
     # Simulate docker exec without ever contacting a Docker daemon.
+    $mockShellExit = 0
+    $mockAPIExit = 0
+    $mockCalls = @{ API = 0 }
     function docker {
         $scriptText = $input -join "`n"
-        Assert-Result (($args -join ' ') -like 'exec -i fake-api *') 'Unexpected docker invocation.'
         Assert-Result (!(($scriptText + $args) -match "$execToken|$catalogToken")) 'Credentials escaped the container.'
-        $global:LASTEXITCODE = 0
+        if (($args -join ' ') -eq 'exec fake-api /app/server --check-capture') {
+            $mockCalls.API++
+            $global:LASTEXITCODE = $mockAPIExit
+            return
+        }
+        Assert-Result (($args -join ' ') -like 'exec -i fake-api *') 'Unexpected docker invocation.'
+        $global:LASTEXITCODE = $mockShellExit
         $mockResponse
     }
     $mockResponse = @('{"protocol":"capture-execution-v1","supportsVendorSources":true,"vendors":[{"id":"demo"}]}', '200')
@@ -64,6 +85,16 @@ try {
     Assert-Refused { & $check -ContainerId fake-api } 'HTTP 401'
     $mockResponse = @('{}','200')
     Assert-Refused { & $check -ContainerId fake-api } 'capture-execution-v1'
+    $mockShellExit = 42
+    Assert-Refused { & $check -ContainerId fake-api } 'does not match'
+    Assert-Result ($mockCalls.API -eq 0) 'A mismatched profile must never call the API.'
+    $mockShellExit = 43
+    & $check -ContainerId fake-api
+    Assert-Result ($mockCalls.API -eq 1) 'Missing curl should use the built-in API check.'
+    $mockAPIExit = 1
+    Assert-Refused { & $check -ContainerId fake-api } 'capabilities check failed'
+    $mockShellExit = 0
+    $mockAPIExit = 0
 
     Remove-Item -LiteralPath $local,$catalog
     [IO.File]::WriteAllText($catalog, 'invalid')

@@ -40,8 +40,9 @@ func TestRouterCustomerResourceLinkPermissionMounts(t *testing.T) {
 
 	require.Equal(t, "M8View", mountOf("GET", "/customers/:id/resource-links"),
 		"客户接入模型投影必须挂客户查看权限（M8:V），不能借报价权限（M4:V）")
-	require.Equal(t, "M8Edit", mountOf("POST", "/resource-links"),
-		"建绑定必须挂客户编辑权限（M8:E）")
+	// 需求 08：补录入口收紧为审批权限（M8:A），不再对普通运营开放。
+	require.Equal(t, "M8Approve", mountOf("POST", "/resource-links"),
+		"补录建绑定必须挂审批权限（M8:A），普通运营不得直建")
 	require.Equal(t, "M8Edit", mountOf("POST", "/resource-links/:id/actions"),
 		"状态动作必须挂客户编辑权限（M8:E）")
 

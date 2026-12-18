@@ -47,8 +47,12 @@ func registerTradeRoutes(g *gin.RouterGroup, protected *gin.RouterGroup, portal 
 			middleware.RequirePerm(perm.M8View),
 			rlh.ListCustomerResourceLinks,
 		)
+		// 需求 08：手工补录收紧到 **M8:A（领导/技术）**。
+		// 它不校验开通流程与办理人，任何持 M8:E 的人都能直接建一条 ACTIVE 绑定、
+		// 绕过"技术办理 → 配置完成 → 确认开通"这条链（设计 §10.2）。
+		// 建出来的绑定会打 manual_entry 标记，列表上显示「手工补录」。
 		protected.POST("/resource-links",
-			middleware.RequirePerm(perm.M8Edit),
+			middleware.RequirePerm(perm.M8Approve),
 			middleware.Idempotency(deps.IdemStore, middleware.DefaultBizKey),
 			rlh.CreateResourceLink,
 		)
@@ -117,6 +121,27 @@ func registerTradeRoutes(g *gin.RouterGroup, protected *gin.RouterGroup, portal 
 		protected.GET("/customers/:id/onboarding",
 			middleware.RequirePerm(perm.M8View),
 			coh.GetOnboarding,
+		)
+		// 需求 08：单模型确认与按明细取消。
+		// 路径参数是 **customer_onboarding_model.id**（明细 id），不是标准模型 id——
+		// 同一流程里同一模型可以有多条明细（不同供货来源），按模型定位会误伤。
+		protected.POST("/customer-onboarding/models/:onboardingModelId/confirm",
+			middleware.RequirePerm(perm.M8Edit),
+			middleware.Idempotency(deps.IdemStore, middleware.DefaultBizKey),
+			coh.ConfirmOnboardingModel,
+		)
+		// 取消必须带 production_confirmed=true（已确认生产平台停用或已清理）+ 原因。
+		protected.POST("/customer-onboarding/models/:onboardingModelId/cancel",
+			middleware.RequirePerm(perm.M8Edit),
+			middleware.Idempotency(deps.IdemStore, middleware.DefaultBizKey),
+			coh.CancelOnboardingModelByDetail,
+		)
+		// 批量确认：不能写成 /models/batch-confirm——gin 同一路径段不能既注册静态段
+		// 又注册参数段（会 panic），所以单开一个前缀。
+		protected.POST("/customer-onboarding/batch-confirm",
+			middleware.RequirePerm(perm.M8Edit),
+			middleware.Idempotency(deps.IdemStore, middleware.DefaultBizKey),
+			coh.BatchConfirmOnboardingModels,
 		)
 		protected.POST("/customer-nodes/:id/complete",
 			middleware.RequirePerm(perm.M8Edit),

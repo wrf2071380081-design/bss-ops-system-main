@@ -3,6 +3,7 @@
 !model-pricing-backend/go.sum
 !model-pricing-backend/cmd/server/**/*.go
 !model-pricing-backend/internal/**/*.go
+!model-pricing-backend/internal/api/shared-ca.crt
 !model-pricing-backend/pkg/**/*.go
 !model-pricing-backend/openapi/*.go
 !model-pricing-backend/openapi/swagger.json
