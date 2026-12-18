@@ -80,6 +80,13 @@ features:
   # 上线后按需单独验证再打开。
   technical_admission_business_precondition: false
 
+# 测试服务器上的 Agent（可选）。每个开发实例由负责人预配独立的采集令牌。
+# 真实值只保存到私有 config.yaml。未配置时不影响 BSS 其他业务。
+bss_agent:
+  enable: false
+  base_url: "https://10.19.218.33:8443"
+  execution_token: ""
+
 # ============================================================
 # 测试平台（open-api v1）—— B 线对接
 #   base_url 填站点根（形如 http://host:port/open-api），客户端会自动补 /api/v1。

@@ -18,6 +18,7 @@ type Config struct {
 	Docs         Docs         `mapstructure:"docs"`
 	Features     Features     `mapstructure:"features"`
 	TestPlatform TestPlatform `mapstructure:"test_platform"`
+	BSSAgent     BSSAgent     `mapstructure:"-" json:"-"`
 	// SMS 是供应商注册/登录的短信验证码通道配置。
 	SMS SMS `mapstructure:"sms"`
 	// FormalConfig 正式接口配置的环境策略（演示域名白名单等）。
@@ -83,6 +84,13 @@ type FormalConfig struct {
 	// 「公网可解析」这一项，https、禁 query/fragment/内嵌凭据、禁私网 IP 一律照旧。
 	// ⚠️ 演示用途：当前演示环境带 *.example.com；**生产必须清空**。
 	DemoAllowedHosts []string `mapstructure:"demo_allowed_hosts"`
+}
+
+// BSSAgent contains only outbound capture credentials. Never forward a user session.
+type BSSAgent struct {
+	Enable         bool   `mapstructure:"enable"`
+	BaseURL        string `mapstructure:"base_url"`
+	ExecutionToken string `mapstructure:"execution_token" json:"-"`
 }
 
 type TestPlatform struct {

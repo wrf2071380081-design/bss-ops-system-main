@@ -19,7 +19,7 @@ import (
 // StartCaptureDispatcher runs only with a dedicated outbound credential.
 // Shutdown interrupts local work, leaving accepted tasks available to resume.
 func StartCaptureDispatcher(parent context.Context, db *sql.DB, deps *SupplyDeps, log *zap.Logger) func() {
-	agent := captureExecutionAgent()
+	agent := deps.captureExecutionAgent()
 	if agent == nil {
 		log.Warn("capture dispatch disabled: configure Agent origin and a separate execution token")
 		return func() {}

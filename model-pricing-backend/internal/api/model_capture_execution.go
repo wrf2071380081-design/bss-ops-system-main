@@ -14,12 +14,22 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"model_bss/internal/infra/config"
 )
 
 const captureExecutionProtocol = "capture-execution-v1"
 
-func captureExecutionConfig() (string, string) {
-	origin := os.Getenv("MODEL_BSS_AGENT_WEB_ORIGIN")
+func (deps *SupplyDeps) captureExecutionConfig() (string, string) {
+	origin, hasOrigin := os.LookupEnv("MODEL_BSS_AGENT_WEB_ORIGIN")
+	token, hasToken := os.LookupEnv("MODEL_BSS_AGENT_EXECUTION_TOKEN")
+	// An incomplete override must never send the YAML credential to another host.
+	if !hasOrigin && !hasToken && deps != nil && deps.BSSAgent.Enable {
+		origin, token = deps.BSSAgent.BaseURL, deps.BSSAgent.ExecutionToken
+		if !strings.HasPrefix(origin, "https://") {
+			return "", ""
+		}
+	}
 	target, err := url.Parse(origin)
 	if err != nil || target.Hostname() == "" || target.ForceQuery {
 		return "", ""
@@ -29,16 +39,27 @@ func captureExecutionConfig() (string, string) {
 	if target.Scheme == "http" && host != "localhost" && host != "bss-agent-web-http" && !net.ParseIP(host).IsLoopback() {
 		return "", ""
 	}
-	token := os.Getenv("MODEL_BSS_AGENT_EXECUTION_TOKEN")
-	if strings.ContainsAny(token, " \t\n\r") || token == os.Getenv("MODEL_BSS_AGENT_CATALOG_TOKEN") {
+	if len(token) > 480 || strings.IndexFunc(token, func(r rune) bool { return r < 33 || r > 126 }) >= 0 || token == os.Getenv("MODEL_BSS_AGENT_CATALOG_TOKEN") {
 		token = ""
 	}
 	return origin, token
 }
 
-func captureExecutionAgent() *captureAssistant {
-	origin, token := captureExecutionConfig()
+func (deps *SupplyDeps) captureExecutionAgent() *captureAssistant {
+	origin, token := deps.captureExecutionConfig()
 	return configuredCaptureAgent(origin, token, "/internal/bss/model-capture")
+}
+
+// CheckCaptureConnection verifies the same credentials and TLS as the dispatcher without opening the database.
+func CheckCaptureConnection(ctx context.Context, cfg config.BSSAgent) error {
+	agent := (&SupplyDeps{BSSAgent: cfg}).captureExecutionAgent()
+	if agent == nil {
+		return errors.New("Agent capture disabled or configuration incomplete")
+	}
+	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	_, err := agent.capabilities(ctx)
+	return err
 }
 
 type captureCapabilities struct {

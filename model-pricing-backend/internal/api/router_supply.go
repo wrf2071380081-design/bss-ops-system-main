@@ -5,6 +5,7 @@ import (
 	"github.com/gin-gonic/gin"
 	"model_bss/internal/api/middleware"
 	"model_bss/internal/domain/supply"
+	"model_bss/internal/infra/config"
 	"model_bss/internal/infra/supplypg"
 	"model_bss/pkg/apperr"
 	"model_bss/pkg/response"
@@ -82,6 +83,7 @@ type SupplySupplierWriter interface {
 	UpdateTaxRate(context.Context, supply.WriteMeta, string, uint64, *string) (*supply.SupplierTaxRateResult, error)
 }
 type SupplyDeps struct {
+	BSSAgent         config.BSSAgent
 	PlanWriter       SupplyPlanWriter
 	PricePlanWriter  SupplyPricePlanWriter
 	PlanExecutor     SupplyPlanExecutor

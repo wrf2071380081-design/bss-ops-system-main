@@ -11,6 +11,19 @@ if ($selected.Mode -eq 'disabled') {
     Write-Host 'No model capture profile configured. Connection check skipped.'
     return
 }
+if ($selected.Mode -eq 'config') {
+    if ($ContainerId) {
+        docker exec $ContainerId /app/server --check-capture
+        if ($LASTEXITCODE) { throw 'Check bss_agent in config.yaml, VPN and access token.' }
+    } else {
+        Push-Location -LiteralPath "$PSScriptRoot/../../model-pricing-backend"
+        try {
+            go run ./cmd/server --check-capture
+            if ($LASTEXITCODE) { throw 'Check bss_agent in config.yaml, VPN and access token.' }
+        } finally { Pop-Location }
+    }
+    return
+}
 $settings = Read-CaptureSettings $selected.EnvFile $selected.Mode
 $origin = $settings.MODEL_BSS_AGENT_WEB_ORIGIN
 $token = $settings.MODEL_BSS_AGENT_EXECUTION_TOKEN

@@ -21,6 +21,15 @@ function Invoke-Pairing {
 
 try {
     $null = New-Item -ItemType Directory -Path $config, $deploy
+    # The default first launch must never start employee enrollment, even without a profile.
+    $launcher = New-Item -ItemType Directory -Path "$temp/deploy/local"
+    Copy-Item -LiteralPath "$PSScriptRoot/../local/init.ps1" -Destination $launcher
+    Set-Content -LiteralPath "$launcher/stack.ps1" -Value 'function Assert-LocalBssHost {}'
+    Set-Content -LiteralPath "$launcher/.env" -Value '# existing local DB'
+    Set-Content -LiteralPath "$config/enroll-shared.ps1" -Value 'Set-Content "$PSScriptRoot/unexpected-pair" yes'
+    Set-Content -LiteralPath "$launcher/start.ps1" -Value 'Set-Content "$PSScriptRoot/started" yes'
+    & "$launcher/init.ps1"
+    Assert-Result ((Test-Path "$launcher/started") -and !(Test-Path "$config/unexpected-pair")) 'Startup must not request pairing.'
     foreach ($name in 'profile.ps1','init-local.ps1','check-connection.ps1') {
         Copy-Item -LiteralPath (Join-Path $PSScriptRoot $name) -Destination $config
     }
@@ -35,6 +44,10 @@ try {
     $check = Join-Path $config 'check-connection.ps1'
     Assert-Result ((Get-ModelCaptureProfile).Mode -eq 'disabled') 'Missing profile should disable capture.'
     & $check
+    $yamlDir = New-Item -ItemType Directory -Path "$temp/model-pricing-backend/configs" -Force
+    Set-Content -LiteralPath "$yamlDir/config.yaml" -Value 'bss_agent: {enable: false}'
+    $yamlProfile = Get-ModelCaptureProfile
+    Assert-Result ($yamlProfile.Mode -eq 'config' -and !$yamlProfile.EnvFile -and $yamlProfile.OverlayFile.EndsWith('compose.config.yaml')) 'Private YAML must not be interpreted as an env file.'
     $testToken = 'x' * 48
     [IO.File]::WriteAllText($shared, "MODEL_BSS_AGENT_WEB_ORIGIN=https://agent.invalid:8443`nMODEL_BSS_AGENT_EXECUTION_TOKEN=$testToken")
     Assert-Result ((Get-ModelCaptureProfile).Mode -eq 'shared') 'Expected shared profile.'

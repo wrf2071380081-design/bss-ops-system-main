@@ -102,7 +102,7 @@ func registerCaptureWorker(router *gin.Engine, catalog *CatalogBusinessStore, de
 	s := captureStore{db: catalog.db, deps: deps}
 	group := router.Group("/api/agent/model-capture")
 	group.Use(captureServiceAuth(secret))
-	enabled := captureExecutionAgent() != nil
+	enabled := deps.captureExecutionAgent() != nil
 	group.POST("/start", func(c *gin.Context) {
 		if !enabled {
 			captureError(c, errCaptureUnavailable, true)
@@ -146,7 +146,7 @@ func registerCaptureEmployee(group *gin.RouterGroup, catalog *CatalogBusinessSto
 		return
 	}
 	s := captureStore{db: catalog.db, deps: deps}
-	origin, token := captureExecutionConfig()
+	origin, token := deps.captureExecutionConfig()
 	assistant := configuredCaptureAssistant(origin, token)
 	prefill := configuredCaptureAgent(origin, token, "/internal/bss/model-capture/prefill")
 	g.GET("/queue", func(c *gin.Context) { s.httpQueue(c, assistant != nil) })
@@ -179,7 +179,7 @@ func registerCaptureEmployee(group *gin.RouterGroup, catalog *CatalogBusinessSto
 }
 
 func (s captureStore) httpStart(c *gin.Context) {
-	if captureExecutionAgent() == nil {
+	if s.deps.captureExecutionAgent() == nil {
 		captureError(c, errCaptureUnavailable, false)
 		return
 	}
@@ -258,7 +258,7 @@ func (s captureStore) httpQueue(c *gin.Context, assistantEnabled bool) {
 		return
 	}
 	canEdit := hasCatalogPerm(op.Perms, "M1:E")
-	out, err := s.queue(c.Request.Context(), page, size, status, source, batch, values.Get("vendor"), canEdit && captureExecutionAgent() != nil,
+	out, err := s.queue(c.Request.Context(), page, size, status, source, batch, values.Get("vendor"), canEdit && s.deps.captureExecutionAgent() != nil,
 		canEdit && s.deps != nil && s.deps.IdemStore != nil && s.deps.Writer != nil && captureFlag("MODEL_BSS_MODEL_CAPTURE_WRITE_ENABLED"))
 	if err != nil {
 		captureError(c, err, false)
@@ -278,7 +278,7 @@ func (s captureStore) httpDecide(c *gin.Context) {
 		captureError(c, errCatalogForbidden, false)
 		return
 	}
-	if input.Decision == "recollect" && captureExecutionAgent() == nil {
+	if input.Decision == "recollect" && s.deps.captureExecutionAgent() == nil {
 		captureError(c, errCaptureUnavailable, false)
 		return
 	}

@@ -71,8 +71,13 @@ func configuredCaptureAgent(origin, token, path string) *captureAssistant {
 		return nil
 	}
 	target.Path = path
+	var transport http.RoundTripper
+	if target.Scheme == "https" && target.Host == "10.19.218.33:8443" {
+		transport = sharedCaptureTransport()
+	}
 	return &captureAssistant{endpoint: target.String(), token: token, client: &http.Client{
-		Timeout: 24 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+		Transport: transport,
+		Timeout:   24 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
 	}}
 }
 
