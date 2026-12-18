@@ -673,10 +673,86 @@ function canConfirmOpenRow(row: CustomerModelServiceRow) {
     nodes: flow.value?.nodes,
   });
 }
-/** 行内入口：勾中这一行后走既有的「配置资源 → 完成节点」链路（补流程 + 弹窗 + 审计）。 */
-function confirmOpenRow(row: CustomerModelServiceRow) {
-  batchSelected.value = [row];
-  void prepareConfigAccess();
+/**
+ * 行内「确认开通」（需求 08）：按**明细**确认一个模型。
+ *
+ * 与「配置资源 → 完成节点」那条链路的分工：
+ *   · 节点完成是流程视角的整批操作，会把本次申请一次收口；
+ *   · 这里只作用这一行：写 link(ACTIVE) + 明细改 OPENED，节点状态不动。
+ * 所以不再借道 batchSelected + prepareConfigAccess（那会整批走）。
+ */
+async function confirmOpenRow(row: CustomerModelServiceRow) {
+  if (!row.onboarding_model_id) {
+    ElMessage.error("该行缺少开通明细 id，无法确认，请刷新后重试。");
+    return;
+  }
+  try {
+    await ElMessageBox.confirm(
+      `确认开通「${row.model_name || `标准模型 #${row.standard_model_id}`}」？\n只会把这一行置为已开通，不影响同批其它模型。`,
+      "确认开通", { confirmButtonText: "确认开通", cancelButtonText: "取消", type: "info" },
+    );
+  } catch { return; }
+  confirmRowBusy.value = String(row.onboarding_model_id);
+  try {
+    await customerDetailApi.confirmOnboardingModel(row.onboarding_model_id);
+    ElMessage.success("已确认开通该模型。");
+    modelLoaded.value = false;
+    void loadModels(true);
+    // 流程面板里的模型状态也跟着变了，标脏让它下次进入时重拉。
+    flowLoaded.value = false;
+    if (logLoaded.value) { logLoaded.value = false; void loadLogs(true); }
+  } catch (value) {
+    ElMessage.error(message(value));
+  } finally {
+    confirmRowBusy.value = "";
+  }
+}
+const confirmRowBusy = ref("");
+
+/**
+ * 批量确认开通（需求 08）。
+ *
+ * 只处理**明确勾选且服务端 can_confirm** 的行——勾了但不能确认的（配置未登记、
+ * 不是自己办理）不进请求，前端先说明，避免跑一趟拿到一堆 skipped。
+ * 逐行独立事务，所以结果可能是"部分成功"，这里把 skipped 的原因原样展示。
+ */
+const batchConfirmBusy = ref(false);
+async function batchConfirmOpen() {
+  const targets = batchSelected.value.filter(row => row.can_confirm && row.onboarding_model_id);
+  if (!targets.length) {
+    ElMessage.warning("请先勾选可以确认开通的模型（需要生产配置已登记，且你是该流程的办理人）");
+    return;
+  }
+  const names = targets.map(row => row.model_name || `标准模型 #${row.standard_model_id}`).join("、");
+  try {
+    await ElMessageBox.confirm(
+      `客户：${profile.value?.legal_name || customerId.value}\n将确认开通 ${targets.length} 个模型：${names}\n\n每个模型独立处理，失败的不会影响成功的。`,
+      "批量确认开通", { confirmButtonText: "确认开通", cancelButtonText: "取消", type: "info" },
+    );
+  } catch { return; }
+  batchConfirmBusy.value = true;
+  try {
+    const result = await customerDetailApi.batchConfirmOnboardingModels(
+      targets.map(row => row.onboarding_model_id as string),
+    );
+    const ok = result.succeeded.length;
+    const skipped = result.skipped.length;
+    if (!skipped) ElMessage.success(`已确认开通 ${ok} 个模型。`);
+    else {
+      const reason = result.skipped.map(item => {
+        const row = targets.find(candidate => candidate.onboarding_model_id === item.onboarding_model_id);
+        return `${row?.model_name || `#${item.onboarding_model_id}`}：${item.reason}`;
+      }).join("；");
+      ElMessage.warning(`成功 ${ok} 个，跳过 ${skipped} 个（${reason}）`);
+    }
+    modelLoaded.value = false;
+    void loadModels(true);
+    flowLoaded.value = false;
+  } catch (value) {
+    ElMessage.error(message(value));
+  } finally {
+    batchConfirmBusy.value = false;
+  }
 }
 
 /** 某行是否有可执行的服务动作（停用/恢复），判据与批量完全一致。 */
@@ -727,11 +803,22 @@ const cancelModelRow = ref<CustomerModelServiceRow>();
 const cancelModelReason = ref("");
 const cancelModelSubmitting = ref(false);
 const cancelModelError = ref("");
+/**
+ * 需求 08：取消办理前的生产平台确认。
+ *
+ * 产品文档：「已实际配置但尚未接入的资源，取消办理前须确认生产平台相应停用或清理」。
+ * 而产品文档同一段又说「TOP 记录确认结果，不将内部登记视为生产平台已执行」——
+ * 也就是 TOP 没有生产平台的状态数据、系统校验不了。所以只能把"须确认"做成**硬门槛**：
+ * 不勾不许提交（原型只做了填原因，这一条原型落后于文档）。
+ */
+const cancelModelProductionConfirmed = ref(false);
 
 function openCancelModel(row: CustomerModelServiceRow) {
-  if (!canEdit.value || row.onboarding_status !== "PENDING") return;
+  // 服务端下发的 can_cancel 是权威判据（它已经算了明细状态与办理人），前端不再自己判。
+  if (!canEdit.value || !row.can_cancel) return;
   cancelModelRow.value = row;
   cancelModelReason.value = "";
+  cancelModelProductionConfirmed.value = false;
   cancelModelError.value = "";
   cancelModelVisible.value = true;
 }
@@ -744,12 +831,20 @@ async function submitCancelModel() {
     cancelModelError.value = "请填写取消原因（会写入审计）。";
     return;
   }
+  // 硬门槛：不勾不给提交。后端也会再拦一次（400），前端这层只是让人少走一趟。
+  if (!cancelModelProductionConfirmed.value) {
+    cancelModelError.value = "请先勾选「已确认生产平台停用或已清理」——取消办理前必须确认这一点。";
+    return;
+  }
+  if (!row.onboarding_model_id) {
+    cancelModelError.value = "该行缺少开通明细 id，无法按明细取消，请刷新后重试。";
+    return;
+  }
   cancelModelSubmitting.value = true;
   cancelModelError.value = "";
   try {
-    flow.value = await customerDetailApi.cancelOnboardingModel(customerId.value, row.standard_model_id, reason);
-    flowMissing.value = false;
-    flowLoaded.value = true;
+    // 需求 08：按**明细**取消（按模型会在多资源场景误伤同一模型的其它来源）。
+    await customerDetailApi.cancelOnboardingModelByDetail(row.onboarding_model_id, reason, cancelModelProductionConfirmed.value);
     cancelModelVisible.value = false;
     ElMessage.success("已取消该模型的本次办理。");
     // 行状态是投影（onboarding_status 来自开通流程明细），必须整表重拉，不能只改这一行。
@@ -1437,8 +1532,17 @@ function backToList() {
           <el-button type="primary" :disabled="!openingPicked.length" @click="openOpeningApply">提交开通申请</el-button>
         </div>
       </section>
-      <!-- 原型接入模型页没有批量条：配置资源与停用/恢复都在行内操作。
-           批量入口保留在「客户模型服务」侧，这里不再重复。 -->
+      <!-- 需求 08：批量确认开通（只作用明确勾选的行）。
+           未勾选时禁用；勾了但 can_confirm=false 的行会被跳过并在结果里说明。 -->
+      <div class="batch-bar">
+        <span class="hint">已选 {{ batchSelected.length }} 个模型</span>
+        <el-button
+          type="primary"
+          :disabled="!batchSelected.some(row => row.can_confirm)"
+          :loading="batchConfirmBusy"
+          @click="batchConfirmOpen"
+        >批量确认开通</el-button>
+      </div>
       <el-table
         ref="modelTable"
         v-loading="modelLoading"
@@ -1536,26 +1640,17 @@ function backToList() {
             <div class="cell-sub">{{ row.official_id || "官方 ID 待补齐" }}</div>
           </template>
         </el-table-column>
-        <el-table-column label="上架平台" width="110" sortable :sort-by="sortByRegion">
-          <template #default="{ row }">{{ row.region === "OVERSEAS" ? "海外" : row.region === "CN" ? "国内" : "—" }}</template>
-        </el-table-column>
-        <!-- 模型状态：开通到哪一步（待开通/已开通/已取消）。服务开关是另一个维度，
-             混用会让「已取消」的模型仍显示「服务中」。 -->
-        <el-table-column label="模型状态" width="120">
-          <template #default="{ row }">
-            <el-tag size="small" :type="onboardingStatusType(row.onboarding_status)">
-              {{ onboardingStatusText(row.onboarding_status) }}
-            </el-tag>
-          </template>
-        </el-table-column>
         <el-table-column label="模型公司" width="130" sortable :sort-by="sortByCompany">
           <template #default="{ row }">{{ row.company || "待补齐" }}</template>
         </el-table-column>
         <el-table-column label="模型类型" width="100" sortable :sort-by="sortByType">
           <template #default="{ row }">{{ modelTypeLabels[row.model_type] || "待补齐" }}</template>
         </el-table-column>
-        <!-- 客户报价系数＝对外倍率（12-page §188：实际对外价＝官方价×系数，三位小数向上取整）。
-             采购系数是内部成本口径，不在这张客户视图里出现，避免「卖价买价混为一谈」。 -->
+        <el-table-column label="上架平台" width="110" sortable :sort-by="sortByRegion">
+          <template #default="{ row }">{{ row.region === "OVERSEAS" ? "海外" : row.region === "CN" ? "国内" : "—" }}</template>
+        </el-table-column>
+        <!-- 需求 08：报价系数列只放数字；「销售计费明细」独立成一列（原型把按钮嵌在系数格里，
+             点错就是去看明细，点对才是看数字，两个意图混一个格子）。 -->
         <el-table-column label="客户报价系数" width="130" sortable :sort-by="sortByCoefficient">
           <template #default="{ row }">
             <!-- 原型：系数可算显示数字，并在旁边给「销售计费明细」小按钮；算不出来显示「待核对」 -->
@@ -1566,6 +1661,24 @@ function backToList() {
             <span v-else class="hint">待核对</span>
           </template>
         </el-table-column>
+        <!-- 模型状态：开通到哪一步（待开通/已开通/已取消）。服务开关是另一个维度，
+             混用会让「已取消」的模型仍显示「服务中」。 -->
+        <el-table-column label="模型状态" width="120">
+          <template #default="{ row }">
+            <el-tag size="small" :type="onboardingStatusType(row.onboarding_status)">
+              {{ onboardingStatusText(row.onboarding_status) }}
+            </el-tag>
+          </template>
+        </el-table-column>
+        <el-table-column label="销售计费明细" width="120">
+          <template #default="{ row }">
+            <!-- 有系数才谈得上明细；算不出来时显示「待核对」而不是 0（原型口径）。 -->
+            <el-button v-if="row.quote_coefficient" link type="primary" size="small" @click="openSaleBasis(row)">明细</el-button>
+            <span v-else class="hint">待核对</span>
+          </template>
+        </el-table-column>
+        <!-- 客户报价系数＝对外倍率（12-page §188：实际对外价＝官方价×系数，三位小数向上取整）。
+             采购系数是内部成本口径，不在这张客户视图里出现，避免「卖价买价混为一谈」。 -->
         <el-table-column label="操作" width="200" fixed="right">
           <template #default="{ row }">
             <!-- 文案对齐原型：这一列对「待开通」的行叫「确认开通」。
@@ -1577,8 +1690,10 @@ function backToList() {
                    现在开通走审批：勾模型 → 提交开通申请 → 领导批准 → 技术配置完成即自动写绑定/置已开通。 -->
               <!-- 取消办理：只给「已确认开通、还没真正开通」的行（PENDING）。已开通要走停用/下架。 -->
               <!-- 确认开通：技术办理完成配置的入口（原型就在这一列）。销售看不到（判定在 domain）。 -->
-              <el-button v-if="canConfirmOpenRow(row)" link type="primary" @click="confirmOpenRow(row)">确认开通</el-button>
-              <el-button v-if="canEdit && row.onboarding_status === 'PENDING'" link type="danger" @click="openCancelModel(row)">取消办理</el-button>
+              <!-- 需求 08：两个按钮各自独立，判据用**服务端下发的 can_***（前端不按状态硬判）。
+                   确认开通只作用本行；取消办理 ≠ 停用，状态不进入 DISABLED。 -->
+              <el-button v-if="row.can_confirm" link type="primary" :loading="confirmRowBusy === row.onboarding_model_id" @click="confirmOpenRow(row)">确认开通</el-button>
+              <el-button v-if="row.can_cancel" link type="danger" @click="openCancelModel(row)">取消办理</el-button>
               <!-- 停用 / 恢复模型：原型 v0.2.3 就在这一列（b7Form）。
                    显示条件严格照原型：已接入 → 停用模型；已禁用且上游资源可用 → 恢复模型；
                    待开通 / 已取消 / 来源已下架待处理 都不给入口。
@@ -1885,6 +2000,15 @@ function backToList() {
             aria-label="取消原因"
             placeholder="例如：客户暂缓该模型 / 需求变更 / 报价未达成一致（会写入操作记录与审计）"
           />
+        </el-form-item>
+        <el-form-item>
+          <el-checkbox v-model="cancelModelProductionConfirmed" aria-label="已确认生产平台停用或已清理">
+            已确认生产平台停用或已清理
+          </el-checkbox>
+          <div class="hint">
+            取消办理不会改动生产平台。系统没有生产平台的状态数据，无法替你校验，
+            所以必须由人确认：该资源在生产平台已停用或已清理，否则会留下"内部已取消、外部还在跑"的账单风险。
+          </div>
         </el-form-item>
       </el-form>
       <el-alert v-if="cancelModelError" :title="cancelModelError" type="error" :closable="false" />
