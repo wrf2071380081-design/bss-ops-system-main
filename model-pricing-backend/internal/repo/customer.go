@@ -900,26 +900,20 @@ func modelCurrencyOfPlatform(region string) string {
 //  2. INSERT customer_quote_item（逐 SKU，uk_cqi(customer_quote_id, sku_id)）
 //  3. audit_log（action=CUSTOMER_QUOTE_GENERATE）
 //
-// 并发安全：uk_cq_ver(customer_id, version_no) 兜底；如果并发同 version_no 撞 23505，
-// 由调用方（幂等中间件）按 409 处理——本仓储不重试（重试会掩盖真并发 bug）。
+// 并发安全（需求 07 改动）：以前靠 uk_cq_ver(customer_id, version_no) 兜底，
+// 但新模型下 version_no **恒为 1**、且同客户可以有多张草稿/多张正式单，
+// 这个唯一约束已被删除。草稿本身不需要唯一性（重复生成两份草稿无害），
+// 真正的并发点搬到了「导出成单」——那里由 uk_cq_no 兜底（见 CreateExportedQuote）。
 func (r *CustomerRepo) GenerateQuoteTx(ctx context.Context, in customer.GenerateQuoteTxInput, operatorID int64, requestID string) (*customer.GeneratedQuote, error) {
 	now := time.Now().UTC()
 	var quoteID int64
 	var versionNo int
 
 	txErr := r.txOf(ctx).WithContext(ctx).Transaction(func(tx *gorm.DB) error {
-		// 1. 算 version_no = MAX+1（同 customer 内）。
-		var maxVer *int
-		if err := tx.Table("customer_quote").
-			Where("customer_id = ?", in.CustomerID).
-			Select("MAX(version_no)").
-			Scan(&maxVer).Error; err != nil {
-			return fmt.Errorf("query max version_no: %w", err)
-		}
+		// 1. version_no 固定为 1（需求 07）。
+		//    它不再表示"第几版"——每次正式导出都是一张独立的新单（带 quote_no），
+		//    草稿只是编辑中的容器，重复生成多份也无害。所以不查 MAX、不递增。
 		versionNo = 1
-		if maxVer != nil {
-			versionNo = *maxVer + 1
-		}
 
 		// 2. INSERT customer_quote（status=DRAFT——9a 不实现审批流，DRAFT 是默认状态）。
 		quote := customerQuoteRow{
@@ -1002,9 +996,11 @@ func (r *CustomerRepo) GenerateQuoteTx(ctx context.Context, in customer.Generate
 		return nil
 	})
 	if txErr != nil {
-		// uk_cq_ver 撞 23505 → 调用方按 409 处理（这里不上抛 sentinel，让错误带 SQLSTATE）。
+		// 需求 07：这里已没有唯一约束可撞（uk_cq_ver 已删）。
+		// 保留一条兜底判断只是为了在"库还没跑迁移"时给出可读文案——
+		// 那时仍会撞 uk_cq_ver，不能让它变成一个裸 500。
 		if strings.Contains(txErr.Error(), "uk_cq_ver") {
-			return nil, fmt.Errorf("并发版本冲突：%w", txErr)
+			return nil, fmt.Errorf("数据库尚未迁移到需求 07（uk_cq_ver 仍存在导致多草稿冲突）：%w", txErr)
 		}
 		return nil, txErr
 	}

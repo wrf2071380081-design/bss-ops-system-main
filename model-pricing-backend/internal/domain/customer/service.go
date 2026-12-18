@@ -51,9 +51,13 @@ const (
 
 // 客户报价状态（customer_quote.status，000005 DDL 注释 §73-89）。
 const (
-	QuoteStatusDraft     = "DRAFT"
-	QuoteStatusPending   = "PENDING"
-	QuoteStatusApproved  = "APPROVED"
+	QuoteStatusDraft = "DRAFT"
+	// QuoteStatusFormal：已正式导出、内容不可变（需求 07）。
+	// 之前代码只写 DRAFT（"导出"只打 exported_at 标记），需求 07 起
+	// 「导出」= 新建一行 FORMAL 单，所以要有这个状态。
+	QuoteStatusFormal   = "FORMAL"
+	QuoteStatusPending  = "PENDING"
+	QuoteStatusApproved = "APPROVED"
 	// QuoteStatusPartial：部分批准（000063）。原型里「批的模型先办、驳的可重报」，
 	// 所以报价单不能整体退回草稿，也不能假装全部批准。无 CHECK 约束，仅此常量约束。
 	QuoteStatusPartial   = "PARTIAL"
@@ -64,7 +68,7 @@ const (
 
 // 领域错误。
 var (
-	ErrCustomerNotFound         = errors.New("客户不存在")
+	ErrCustomerNotFound = errors.New("客户不存在")
 	// ErrCustomerOutOfScope 2026-12-11 起只由**写**路径产生（读侧全开）：
 	// 语义已从「不在数据域」变成「不在你的办理范围内」，文案也按这个口径给。
 	ErrCustomerOutOfScope       = errors.New("需主体责任人或当前办理人才能修改")

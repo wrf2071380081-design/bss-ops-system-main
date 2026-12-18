@@ -160,7 +160,12 @@ func (r *CustomerSpecialRepo) SubmitQuoteApprovalTx(ctx context.Context, quoteID
 			}
 			return fmt.Errorf("lock quote %d: %w", quoteID, err)
 		}
-		if strings.ToUpper(quote.Status) != customer.QuoteStatusDraft {
+		// 需求 07：审批引用的是**已定稿的正式单**（status=FORMAL）。
+		// 之前判 DRAFT 是因为"导出"只打 exported_at、状态仍是 DRAFT；
+		// 现在导出会生成独立 FORMAL 单，所以这里必须认 FORMAL。
+		// 兼容：迁移前导出的老单可能还是 DRAFT 但已有 exported_at，一并放行。
+		isFormal := strings.EqualFold(quote.Status, customer.QuoteStatusFormal)
+		if !isFormal && quote.ExportedAt == nil {
 			return customer.ErrQuoteApprovalQuoteStatus
 		}
 		var pending int64
@@ -202,11 +207,16 @@ func (r *CustomerSpecialRepo) SubmitQuoteApprovalTx(ctx context.Context, quoteID
 		// （onboarding_flow.customer_quote_id / todo_task.flow_id），
 		// 每张报价各自一条流程、一条待办，互不影响，不需要在提交时串行化。
 		now := time.Now()
-		note := fmt.Sprintf("报价单 #%d V%d 提交审批", quoteID, quote.VersionNo)
+		// 需求 07：审批引用"具体单号"，不再用「#id V2」这种版本说法。
+		label := fmt.Sprintf("#%d", quoteID)
+		if quote.QuoteNo != "" {
+			label = quote.QuoteNo
+		}
+		note := fmt.Sprintf("报价单 %s 提交审批", label)
 		var previous any
 		if previousApprovalID > 0 {
 			previous = previousApprovalID
-			note = fmt.Sprintf("报价单 #%d V%d 关联驳回模型重报（来源审批 #%d）", quoteID, quote.VersionNo, previousApprovalID)
+			note = fmt.Sprintf("报价单 %s 关联驳回模型重报（来源审批 #%d）", label, previousApprovalID)
 		}
 		if err := tx.Table("customer_quote_approval").Create(map[string]any{
 			"customer_quote_id":    quoteID,

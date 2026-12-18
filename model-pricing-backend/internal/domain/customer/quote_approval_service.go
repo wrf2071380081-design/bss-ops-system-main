@@ -40,11 +40,13 @@ const (
 
 // 领域错误。
 var (
-	ErrQuoteApprovalNotFound    = errors.New("报价单审批不存在")
-	ErrQuoteApprovalNotPending  = errors.New("该审批单已结束，不能重复处理")
-	ErrQuoteApprovalSelfReview  = errors.New("不能审批自己提交的报价单")
-	ErrQuoteApprovalNotOwner    = errors.New("只有提交人本人可以撤回")
-	ErrQuoteApprovalQuoteStatus = errors.New("只有草稿状态的报价单可以提交审批")
+	ErrQuoteApprovalNotFound   = errors.New("报价单审批不存在")
+	ErrQuoteApprovalNotPending = errors.New("该审批单已结束，不能重复处理")
+	ErrQuoteApprovalSelfReview = errors.New("不能审批自己提交的报价单")
+	ErrQuoteApprovalNotOwner   = errors.New("只有提交人本人可以撤回")
+	// ErrQuoteApprovalQuoteStatus 需求 07 起语义反过来了：审批引用的是**已正式导出**的单。
+	// 文案同步改——留着"只有草稿状态"会让用户以为规则没变、去导出的单上白点一次。
+	ErrQuoteApprovalQuoteStatus = errors.New("只有已正式导出的报价单可以提交审批（草稿请先导出成单）")
 	ErrQuoteApprovalNoModels    = errors.New("报价单还没有可审批的模型")
 	ErrQuoteApprovalRows        = errors.New("请逐模型给出结论（每个模型都要批准或驳回）")
 	ErrQuoteApprovalReason      = errors.New("驳回必须填写原因")

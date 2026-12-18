@@ -15,6 +15,7 @@ package customer
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"sort"
@@ -80,6 +81,44 @@ type ExportStore interface {
 	// MarkQuoteExported 记录「这份报价已对外导出」（原型：导出即定稿）。
 	// 客户「接入模型」的可开通候选、历史报价表的「最后导出时间」都读这个标记。
 	MarkQuoteExported(ctx context.Context, quoteID, operatorID int64, requestID string) error
+	// NextQuoteSeqForDay 取「同客户 + 同单号日期」已用的最大流水号（没有则 0）。
+	// 需求 07：单号 CQ-YYYYMMDD-NNNN 的 NNNN 由它 +1 得出。
+	// **不能用 count(*)+1**：删行会重号、并发会撞号（撞了由 uk_cq_no 兜底转 409）。
+	NextQuoteSeqForDay(ctx context.Context, customerID int64, day string) (int, error)
+	// CreateExportedQuote 按草稿复制出一张正式单（status=FORMAL、定稿快照、单号）。
+	// 单号撞 uk_cq_no 返回 ErrQuoteNoConflict（上层转 409，不自动重试）。
+	CreateExportedQuote(ctx context.Context, in CreateExportedQuoteInput) (*CreatedExportedQuote, error)
+	// LoadExportedSnapshot 读定稿快照；没有（0.3.3 之前的单）返回 nil。
+	LoadExportedSnapshot(ctx context.Context, quoteID int64) ([]byte, error)
+}
+
+// CreateExportedQuoteInput 是「把草稿复制成正式单」的落库参数。
+type CreateExportedQuoteInput struct {
+	SourceQuoteID int64 // 草稿单 id（复制它的明细）
+	CustomerID    int64
+	QuoteNo       string
+	Snapshot      []byte // exported_snapshot 的 JSON
+	OperatorID    int64
+	RequestID     string
+	// At 导出时刻：由领域层取一次，既写 exported_at 也写进快照，
+	// 保证「库里时间」与「文件里的时间」一致（两边各取 now() 会差几毫秒）。
+	At time.Time
+}
+
+// CreatedExportedQuote 是新建正式单的结果。
+type CreatedExportedQuote struct {
+	QuoteID    int64
+	QuoteNo    string
+	ExportedAt time.Time
+}
+
+// ExportedQuoteResult 是一次「正式导出」的结果：新单 + 渲染好的文件。
+type ExportedQuoteResult struct {
+	QuoteID    int64
+	QuoteNo    string
+	ExportedAt time.Time
+	Format     string
+	File       []byte
 }
 
 // MarkExported 把本次导出落成定稿标记。
@@ -321,4 +360,269 @@ func sheetOfRegion(region string) string {
 	default:
 		return ""
 	}
+}
+
+// ------------------------------------------------------------------
+// 需求 07：正式导出 = 成单（新行 + 单号 + 定稿快照）
+// ------------------------------------------------------------------
+
+// QuoteNo 读报价单号（响应文件名用）。读不到就返回空串，不报错——
+// 文件名退化成 id 也不影响下载，没必要因为读不到单号把整次下载打失败。
+func (s *ExportService) QuoteNo(ctx context.Context, quoteID int64) string {
+	if s == nil || s.store == nil {
+		return ""
+	}
+	quote, err := s.store.LoadQuote(ctx, quoteID)
+	if err != nil || quote == nil {
+		return ""
+	}
+	return quote.QuoteNo
+}
+
+// ExportNewQuote 把某张草稿正式导出成一张**独立的正式单**。
+//
+// 与旧 ExportQuote 的区别：旧的是「对同一行打导出标记」，这里是「复制出一行新的」。
+// 所以同一张草稿可以导出多次，得到 CQ-...-0001 / -0002 两张互不影响的单。
+//
+// 顺序有意为之：**先渲染再落库**。渲染失败（缺基准/过期/越权）就不该在库里留下半张单；
+// 渲染与快照用的是同一份 items，落库后文件与快照必然一致。
+func (s *ExportService) ExportNewQuote(ctx context.Context, scope OwnerScope, quoteID int64, format, requestedQuoteNo string, operatorID int64, requestID string) (*ExportedQuoteResult, error) {
+	if s == nil || s.store == nil {
+		return nil, ErrExportFormatUnsupported
+	}
+	if format != "xlsx" && format != "detail" {
+		return nil, ErrExportFormatUnsupported
+	}
+	quote, err := s.store.LoadQuote(ctx, quoteID)
+	if err != nil {
+		return nil, fmt.Errorf("load quote %d: %w", quoteID, err)
+	}
+	if quote == nil {
+		return nil, ErrQuoteForExportNotFound
+	}
+	if err := checkQuoteWritable(ctx, s.store, scope, quoteID, ErrQuoteForExportNotFound); err != nil {
+		return nil, err
+	}
+	// 已经定稿的单不能再导一次：内容不可变是需求 07 的核心约束。
+	if quote.Status == QuoteStatusFormal || (quote.QuoteNo != "" && quote.ExportedAt != nil) {
+		return nil, ErrQuoteAlreadyExported
+	}
+	if quote.QuoteType == QuoteTypeTemp && quote.ValidUntil != nil && s.now().After(*quote.ValidUntil) {
+		return nil, ErrQuoteExpired
+	}
+	items, err := s.store.LoadQuoteItemsDetail(ctx, quoteID)
+	if err != nil {
+		return nil, fmt.Errorf("load items: %w", err)
+	}
+	if len(items) == 0 {
+		// 空单导出没有意义，也会让定稿快照变成一张空表。
+		return nil, ErrQuoteHasNoLines
+	}
+	// 单号：用户手填优先（兼容公司既有编号），否则按「同客户当日流水 +1」生成。
+	day := QuoteNoDay(s.now(), s.loc)
+	quoteNo, err := s.resolveQuoteNo(ctx, requestedQuoteNo, quote.CustomerID, day)
+	if err != nil {
+		return nil, err
+	}
+	header, headerErr := s.store.LoadQuoteHeaderInfo(ctx, quote.CustomerID, quote.OwnerSalesID)
+	if headerErr != nil {
+		header = QuoteHeaderInfo{}
+	}
+	at := s.now().UTC().Truncate(time.Microsecond)
+	snapshot, err := buildExportedSnapshot(quote, quoteNo, at, operatorID, header, items)
+	if err != nil {
+		return nil, err
+	}
+	// 渲染与快照同源（同一份 items），保证「文件内容 = 定稿快照」。
+	var file []byte
+	if format == "detail" {
+		file, err = s.renderDetailXLSX(quote, header, items)
+	} else {
+		file, err = s.renderXLSX(items)
+	}
+	if err != nil {
+		return nil, err
+	}
+	created, err := s.store.CreateExportedQuote(ctx, CreateExportedQuoteInput{
+		SourceQuoteID: quoteID, CustomerID: quote.CustomerID, QuoteNo: quoteNo,
+		Snapshot: snapshot, OperatorID: operatorID, RequestID: requestID, At: at,
+	})
+	if err != nil {
+		return nil, err
+	}
+	return &ExportedQuoteResult{
+		QuoteID: created.QuoteID, QuoteNo: created.QuoteNo, ExportedAt: created.ExportedAt,
+		Format: format, File: file,
+	}, nil
+}
+
+// resolveQuoteNo 决定本次单号：手填优先，否则生成默认值。
+func (s *ExportService) resolveQuoteNo(ctx context.Context, requested string, customerID int64, day string) (string, error) {
+	if strings.TrimSpace(requested) != "" {
+		no, err := NormalizeQuoteNo(requested)
+		if err != nil {
+			return "", err
+		}
+		return no, nil
+	}
+	seq, err := s.store.NextQuoteSeqForDay(ctx, customerID, day)
+	if err != nil {
+		return "", fmt.Errorf("next quote seq: %w", err)
+	}
+	return FormatQuoteNo(day, seq+1), nil
+}
+
+// DownloadQuote 生成「下载」用的文件。
+//
+// 已定稿（有 exported_snapshot）的单**只读快照**：改客户名、改供应商价、改名都不影响它。
+// 没有快照的历史单退回读当前数据（0.3.3 之前导出的单本来就没有快照，不补造）。
+func (s *ExportService) DownloadQuote(ctx context.Context, scope OwnerScope, quoteID int64, format string) ([]byte, error) {
+	if format != "xlsx" && format != "detail" {
+		return nil, ErrExportFormatUnsupported
+	}
+	quote, err := s.store.LoadQuote(ctx, quoteID)
+	if err != nil {
+		return nil, fmt.Errorf("load quote %d: %w", quoteID, err)
+	}
+	if quote == nil {
+		return nil, ErrQuoteForExportNotFound
+	}
+	if err := checkQuoteWritable(ctx, s.store, scope, quoteID, ErrQuoteForExportNotFound); err != nil {
+		return nil, err
+	}
+	raw, err := s.store.LoadExportedSnapshot(ctx, quoteID)
+	if err != nil {
+		return nil, err
+	}
+	if len(raw) > 0 {
+		var snapshot ExportedSnapshot
+		if err := json.Unmarshal(raw, &snapshot); err != nil {
+			return nil, fmt.Errorf("parse exported snapshot: %w", err)
+		}
+		return s.renderSnapshot(snapshot, format)
+	}
+	// 历史单（无快照）：按当前数据渲染，与旧行为一致。
+	items, err := s.store.LoadQuoteItemsDetail(ctx, quoteID)
+	if err != nil {
+		return nil, fmt.Errorf("load items: %w", err)
+	}
+	if format == "detail" {
+		header, headerErr := s.store.LoadQuoteHeaderInfo(ctx, quote.CustomerID, quote.OwnerSalesID)
+		if headerErr != nil {
+			header = QuoteHeaderInfo{}
+		}
+		return s.renderDetailXLSX(quote, header, items)
+	}
+	return s.renderXLSX(items)
+}
+
+// buildExportedSnapshot 冻结导出内容。
+//
+// 存**名称与数值**而不是外键：这是「重下内容不变」的唯一保证。
+// 金额取各明细当时的 unit_price 与系数，不从官方价反算（官方价会变）。
+func buildExportedSnapshot(quote *QuoteRow, quoteNo string, at time.Time, operatorID int64, header QuoteHeaderInfo, items []QuoteItemDetail) ([]byte, error) {
+	snapshot := ExportedSnapshot{
+		QuoteNo:        quoteNo,
+		ExportedAt:     at.Local().Format(time.RFC3339),
+		ExportedBy:     operatorID,
+		ExportedByName: header.OwnerName,
+		CustomerID:     quote.CustomerID,
+		CustomerName:   header.LegalName,
+		OurCompany:     quote.OurCompany,
+		TaxRate:        header.TaxRate,
+		Lines:          make([]ExportedQuoteLine, 0, len(items)),
+	}
+	if len(items) > 0 {
+		snapshot.Currency = items[0].Currency
+	}
+	// 同一模型 + 同一来源归成一行，价项挂在行下（与文件里的「模型 / 系数」两列同源）。
+	index := make(map[string]int, len(items))
+	for _, item := range items {
+		key := fmt.Sprintf("%d|%d", item.StandardModelID, item.ResourceID)
+		position, ok := index[key]
+		if !ok {
+			position = len(snapshot.Lines)
+			index[key] = position
+			snapshot.Lines = append(snapshot.Lines, ExportedQuoteLine{
+				StandardModelID:      item.StandardModelID,
+				ModelName:            item.ModelName,
+				SupplierName:         item.SupplierName,
+				ResourceID:           item.ResourceID,
+				QuotationCoefficient: item.QuotationCoefficient,
+				Region:               item.Region,
+			})
+		}
+		line := &snapshot.Lines[position]
+		line.PriceItems = append(line.PriceItems, ExportedPriceItem{
+			PriceItemKey:         item.PriceItemKey,
+			Currency:             item.Currency,
+			UnitPrice:            item.UnitPrice.String(),
+			OfficialPrice:        item.OfficialAmount,
+			QuotationCoefficient: item.QuotationCoefficient,
+		})
+	}
+	return json.Marshal(snapshot)
+}
+
+// renderSnapshot 用定稿快照渲染文件（不再读任何当前数据）。
+func (s *ExportService) renderSnapshot(snapshot ExportedSnapshot, format string) ([]byte, error) {
+	if format == "xlsx" {
+		items := make([]QuoteItemDetail, 0, len(snapshot.Lines))
+		for _, line := range snapshot.Lines {
+			items = append(items, QuoteItemDetail{
+				ModelName: line.ModelName, ResourceID: line.ResourceID, Region: line.Region,
+				QuotationCoefficient: line.QuotationCoefficient, SupplierName: line.SupplierName,
+			})
+		}
+		return s.renderXLSX(items)
+	}
+	// 详单：逐价项还原。数值全部来自快照，不重算。
+	f := excelize.NewFile()
+	defer func() { _ = f.Close() }()
+	sheet := "报价详单"
+	if err := f.SetSheetName(f.GetSheetName(0), sheet); err != nil {
+		return nil, fmt.Errorf("rename sheet: %w", err)
+	}
+	headRows := [][2]string{
+		{"客户名称", snapshot.CustomerName},
+		{"报价单编号", snapshot.QuoteNo},
+		{"导出时间", snapshot.ExportedAt},
+		{"报价人", snapshot.ExportedByName},
+		{"税率", snapshot.TaxRate},
+		{"我方签约主体", snapshot.OurCompany},
+	}
+	for i, pair := range headRows {
+		_ = f.SetCellValue(sheet, fmt.Sprintf("A%d", i+1), pair[0])
+		_ = f.SetCellValue(sheet, fmt.Sprintf("B%d", i+1), pair[1])
+	}
+	headerRow := len(headRows) + 2
+	headers := []string{"模型", "供应商", "上架平台", "计费项", "币种", "单价", "报价系数", "官方价"}
+	for i, h := range headers {
+		cell, _ := excelize.CoordinatesToCellName(i+1, headerRow)
+		_ = f.SetCellValue(sheet, cell, h)
+		_ = f.SetColWidth(sheet, string(rune('A'+i)), string(rune('A'+i)), 18)
+	}
+	row := headerRow + 1
+	for _, line := range snapshot.Lines {
+		region := "国内"
+		if line.Region == "OVERSEAS" {
+			region = "海外"
+		}
+		for _, item := range line.PriceItems {
+			values := []string{
+				line.ModelName, line.SupplierName, region, priceItemLabelForKey(item.PriceItemKey),
+				item.Currency, item.UnitPrice, item.QuotationCoefficient, item.OfficialPrice,
+			}
+			for i, v := range values {
+				cell, _ := excelize.CoordinatesToCellName(i+1, row)
+				_ = f.SetCellValue(sheet, cell, v)
+			}
+			row++
+		}
+	}
+	var buf bytes.Buffer
+	if err := f.Write(&buf); err != nil {
+		return nil, fmt.Errorf("write xlsx: %w", err)
+	}
+	return buf.Bytes(), nil
 }

@@ -518,6 +518,16 @@ func registerPortal(api *gin.RouterGroup, portal string, deps Deps) {
 				middleware.Idempotency(deps.IdemStore, middleware.DefaultBizKey),
 				csh.RefreshQuote,
 			)
+			// 幂等语义用 ClientKeyBizKey（拼客户端 Idempotency-Key）而不是 DefaultBizKey：
+			// 导出是「每次点击都是一次新命令」——同一张草稿可以导出多次、每次出新单。
+			// 用 DefaultBizKey 时 body 都是 {}，第二次点击会被回放第一次的响应，
+			// 结果永远停在 CQ-...-0001（2026-12-18 实测踩到）。
+			// 换键再点 = 新命令；同键重试 = 仍然重放（幂等保护不丢）。
+			protected.POST("/customer-quotes/:id/export",
+				middleware.RequirePerm(perm.M9Edit),
+				middleware.Idempotency(deps.IdemStore, middleware.ClientKeyBizKey),
+				csh.ExportQuoteAsNewQuote,
+			)
 			protected.GET("/customer-quotes/:id/export",
 				middleware.RequirePerm(perm.M9View),
 				csh.ExportQuote,

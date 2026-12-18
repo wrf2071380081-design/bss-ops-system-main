@@ -16,10 +16,13 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/shopspring/decimal"
 	"gorm.io/gorm"
+
+	"gorm.io/gorm/clause"
 
 	"model_bss/internal/domain/customer"
 	"model_bss/internal/infra/db"
@@ -146,6 +149,10 @@ type quoteRowFull struct {
 	OwnerSalesID     int64      `gorm:"column:owner_sales_operator_id"`
 	OriginOwnerID    *int64     `gorm:"column:origin_owner_id"`
 	OurCompany       string     `gorm:"column:our_company"`
+	// QuoteNo 对外单号（需求 07）；草稿为空。
+	QuoteNo string `gorm:"column:quote_no"`
+	// ExportedSnapshotReady 这单有没有定稿快照（重下只读快照）。
+	ExportedSnapshotReady bool `gorm:"column:exported_snapshot_ready"`
 }
 
 func (quoteRowFull) TableName() string { return "customer_quote" }
@@ -156,7 +163,9 @@ func (r *CustomerSpecialRepo) LoadQuote(ctx context.Context, quoteID int64) (*cu
 	if err := r.txOf(ctx).Table("customer_quote").
 		Select("id", "customer_id", "version_no", "status", "quote_type",
 			"special_price_status", "valid_until", "exported_at", "price_book_version",
-			"owner_sales_operator_id", "origin_owner_id", "our_company").
+			"owner_sales_operator_id", "origin_owner_id", "our_company",
+			"COALESCE(quote_no, '') AS quote_no",
+			"(exported_snapshot IS NOT NULL) AS exported_snapshot_ready").
 		Where("id = ?", quoteID).
 		Take(&row).Error; err != nil {
 		if errors.Is(err, gorm.ErrRecordNotFound) {
@@ -165,33 +174,36 @@ func (r *CustomerSpecialRepo) LoadQuote(ctx context.Context, quoteID int64) (*cu
 		return nil, fmt.Errorf("load customer_quote %d: %w", quoteID, err)
 	}
 	return &customer.QuoteRow{
-		ID:                 row.ID,
-		CustomerID:         row.CustomerID,
-		VersionNo:          row.VersionNo,
-		Status:             row.Status,
-		QuoteType:          row.QuoteType,
-		SpecialPriceStatus: row.SpecialPriceStatus,
-		ValidUntil:         row.ValidUntil,
-		ExportedAt:         row.ExportedAt,
-		PriceBookVersion:   row.PriceBookVersion,
-		OwnerSalesID:       row.OwnerSalesID,
-		OurCompany:         row.OurCompany,
+		ID:                    row.ID,
+		CustomerID:            row.CustomerID,
+		VersionNo:             row.VersionNo,
+		Status:                row.Status,
+		QuoteType:             row.QuoteType,
+		SpecialPriceStatus:    row.SpecialPriceStatus,
+		ValidUntil:            row.ValidUntil,
+		ExportedAt:            row.ExportedAt,
+		PriceBookVersion:      row.PriceBookVersion,
+		OwnerSalesID:          row.OwnerSalesID,
+		OurCompany:            row.OurCompany,
+		QuoteNo:               row.QuoteNo,
+		ExportedSnapshotReady: row.ExportedSnapshotReady,
 	}, nil
 }
 
 // quoteItemDetailRow 是 customer_quote_item 的读侧。
 // sku_id 自迁移 000048 起可空（资源口径明细 sku_id 为 NULL），故用 *int64。
 type quoteItemDetailRow struct {
-	SKUID          *int64  `gorm:"column:sku_id"`
-	ResourceID     *int64  `gorm:"column:resource_id"`
-	PriceItemKey   *string `gorm:"column:price_item_key"`
-	Currency       string  `gorm:"column:currency"`
-	UnitPrice      string  `gorm:"column:unit_price"`
-	FloorPrice     string  `gorm:"column:floor_price"`
-	Region         string  `gorm:"column:region"`
-	ModelName      string  `gorm:"column:model_name"`
-	SupplierName   string  `gorm:"column:supplier_name"`
-	OfficialAmount string  `gorm:"column:official_amount"`
+	SKUID           *int64  `gorm:"column:sku_id"`
+	ResourceID      *int64  `gorm:"column:resource_id"`
+	PriceItemKey    *string `gorm:"column:price_item_key"`
+	StandardModelID int64   `gorm:"column:standard_model_id"`
+	Currency        string  `gorm:"column:currency"`
+	UnitPrice       string  `gorm:"column:unit_price"`
+	FloorPrice      string  `gorm:"column:floor_price"`
+	Region          string  `gorm:"column:region"`
+	ModelName       string  `gorm:"column:model_name"`
+	SupplierName    string  `gorm:"column:supplier_name"`
+	OfficialAmount  string  `gorm:"column:official_amount"`
 	// QuotationCoefficient 对外报价系数（000068 起落库）；历史单据为空串。
 	QuotationCoefficient string `gorm:"column:quotation_coefficient"`
 }
@@ -210,6 +222,7 @@ func (r *CustomerSpecialRepo) LoadQuoteItemsDetail(ctx context.Context, quoteID 
 SELECT cqi.sku_id,
        cqi.resource_id,
        cqi.price_item_key,
+       COALESCE(sm.id, r.standard_model_id, 0) AS standard_model_id,
        cqi.currency,
        cqi.unit_price::text  AS unit_price,
        cqi.floor_price::text AS floor_price,
@@ -246,13 +259,14 @@ ORDER BY COALESCE(r.region, ''), model_name, COALESCE(cqi.price_item_key, '')`
 			return nil, fmt.Errorf("parse floor_price %q quote=%d: %w", row.FloorPrice, quoteID, err)
 		}
 		item := customer.QuoteItemDetail{
-			Currency:       row.Currency,
-			UnitPrice:      up,
-			FloorPrice:     fp,
-			Region:         row.Region,
-			ModelName:      row.ModelName,
-			SupplierName:   row.SupplierName,
-			OfficialAmount: row.OfficialAmount,
+			StandardModelID: row.StandardModelID,
+			Currency:        row.Currency,
+			UnitPrice:       up,
+			FloorPrice:      fp,
+			Region:          row.Region,
+			ModelName:       row.ModelName,
+			SupplierName:    row.SupplierName,
+			OfficialAmount:  row.OfficialAmount,
 		}
 		// numeric(10,6) 直接 cast 成 text 会带尾零（0.700000），统一走 decimal 去尾零。
 		if row.QuotationCoefficient != "" {
@@ -683,4 +697,154 @@ func (r *CustomerSpecialRepo) RefreshTx(ctx context.Context, old customer.QuoteR
 		return nil, err
 	}
 	return result, nil
+}
+
+// ------------------------------------------------------------------
+// 需求 07：独立报价单（单号 / 定稿快照 / 成单）
+// ------------------------------------------------------------------
+
+// NextQuoteSeqForDay 取「同客户 + 同单号日期」已用的最大流水号。
+//
+// 单号形如 CQ-20261218-0001，流水部分用正则取出最大值。
+// 不用 count(*)+1：删过单之后会重号；也不用 MAX(quote_no) 直接字符串比：
+// 流水超过 4 位时（10000）字符串序会把 "9999" 排在 "10000" 之后。
+func (r *CustomerSpecialRepo) NextQuoteSeqForDay(ctx context.Context, customerID int64, day string) (int, error) {
+	var maxSeq *int
+	err := r.txOf(ctx).Raw(`
+SELECT MAX((regexp_match(quote_no, '^CQ-[0-9]{8}-([0-9]+)$'))[1]::int) AS seq
+  FROM customer_quote
+ WHERE customer_id = ? AND quote_no LIKE ?`, customerID, "CQ-"+day+"-%").Scan(&maxSeq).Error
+	if err != nil {
+		return 0, fmt.Errorf("max quote seq customer=%d day=%s: %w", customerID, day, err)
+	}
+	if maxSeq == nil {
+		return 0, nil
+	}
+	return *maxSeq, nil
+}
+
+// CreateExportedQuote 把草稿复制成一张正式单（单事务）。
+//
+// 为什么是「复制」而不是「改原行」：需求 07 要求每张正式单内容不可变，
+// 复制一份能让草稿继续被改、被再次导出，得到互不影响的 CQ-...-0001 / -0002。
+//
+// 并发：单号撞 uk_cq_no → 23505 → 翻译成 ErrQuoteNoConflict（上层 409），**不自动重试**。
+// 这与 GenerateQuoteTx 的既有口径一致：自动重试会掩盖真并发 bug。
+func (r *CustomerSpecialRepo) CreateExportedQuote(ctx context.Context, in customer.CreateExportedQuoteInput) (*customer.CreatedExportedQuote, error) {
+	if in.SourceQuoteID <= 0 || in.CustomerID <= 0 || in.QuoteNo == "" || in.OperatorID <= 0 {
+		return nil, customer.ErrQuoteForExportNotFound
+	}
+	at := in.At
+	if at.IsZero() {
+		at = time.Now().UTC()
+	}
+	var created *customer.CreatedExportedQuote
+	err := r.base.Transaction(func(tx *gorm.DB) error {
+		tx = tx.WithContext(ctx)
+		// 锁住源草稿：防同一个人双击导出时两次都读到 DRAFT 各自建单（那是允许的，
+		// 但要在同一把锁下串行，才能保证单号流水不互相插队）。
+		var source quoteRowFull
+		if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).
+			Where("id = ?", in.SourceQuoteID).Take(&source).Error; err != nil {
+			if errors.Is(err, gorm.ErrRecordNotFound) {
+				return customer.ErrQuoteForExportNotFound
+			}
+			return fmt.Errorf("lock source quote %d: %w", in.SourceQuoteID, err)
+		}
+		if strings.EqualFold(source.Status, customer.QuoteStatusFormal) {
+			return customer.ErrQuoteAlreadyExported
+		}
+		row := map[string]any{
+			"customer_id":             in.CustomerID,
+			"version_no":              1, // 需求 07：不再递增，历史字段
+			"status":                  customer.QuoteStatusFormal,
+			"need_refresh":            false,
+			"valid_until":             source.ValidUntil,
+			"price_book_version":      source.PriceBookVersion,
+			"owner_sales_operator_id": source.OwnerSalesID,
+			"origin_owner_id":         source.OriginOwnerID,
+			"created_by":              in.OperatorID,
+			"created_at":              at,
+			"updated_at":              at,
+			"updated_by":              in.OperatorID,
+			"quote_type":              source.QuoteType,
+			"our_company":             source.OurCompany,
+			"quote_no":                in.QuoteNo,
+			"exported_at":             at,
+			"exported_by":             in.OperatorID,
+			"exported_snapshot":       gorm.Expr("?::jsonb", string(in.Snapshot)),
+		}
+		if in.RequestID != "" {
+			row["request_id"] = in.RequestID
+		}
+		if err := tx.Table("customer_quote").Create(row).Error; err != nil {
+			// 单号撞唯一索引：23505。注意必须按**新索引名**识别（旧代码认的是 uk_cq_ver）。
+			if isQuoteNoConflict(err) {
+				return customer.ErrQuoteNoConflict
+			}
+			return fmt.Errorf("insert exported quote: %w", err)
+		}
+		var newID int64
+		if err := tx.Table("customer_quote").
+			Select("id").Where("quote_no = ?", in.QuoteNo).Order("id DESC").Limit(1).Scan(&newID).Error; err != nil || newID == 0 {
+			return fmt.Errorf("load exported quote id: %w", err)
+		}
+		// 复制明细：数值原样搬，不重算（单价/底价/系数都是报价时的口径）。
+		if err := tx.Exec(`
+INSERT INTO customer_quote_item (customer_quote_id, sku_id, resource_id, price_item_key, currency,
+                                 unit_price, floor_price, quotation_coefficient,
+                                 created_at, updated_at, request_id, created_by, updated_by)
+SELECT ?, sku_id, resource_id, price_item_key, currency,
+       unit_price, floor_price, quotation_coefficient,
+       ?, ?, NULLIF(?, ''), ?, ?
+  FROM customer_quote_item WHERE customer_quote_id = ?`,
+			newID, at, at, in.RequestID, in.OperatorID, in.OperatorID, in.SourceQuoteID).Error; err != nil {
+			return fmt.Errorf("copy quote items: %w", err)
+		}
+		if err := r.audit.Record(db.WithDB(ctx, tx), AuditEntry{
+			OperatorID: in.OperatorID, OperatorRole: "STAFF",
+			Action: "QUOTE_EXPORTED", TargetType: "CUSTOMER_QUOTE", TargetID: newID,
+			SourceType: "HUMAN", RequestID: in.RequestID,
+			AfterValue: map[string]any{
+				"quote_no": in.QuoteNo, "source_quote_id": in.SourceQuoteID,
+				"exported_at": at.Format(time.RFC3339),
+			},
+		}); err != nil {
+			return fmt.Errorf("audit quote export: %w", err)
+		}
+		created = &customer.CreatedExportedQuote{QuoteID: newID, QuoteNo: in.QuoteNo, ExportedAt: at}
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	return created, nil
+}
+
+// LoadExportedSnapshot 读定稿快照（没有则返回 nil，不报错）。
+func (r *CustomerSpecialRepo) LoadExportedSnapshot(ctx context.Context, quoteID int64) ([]byte, error) {
+	var raw []byte
+	err := r.txOf(ctx).Raw(`SELECT exported_snapshot FROM customer_quote WHERE id = ?`, quoteID).Row().Scan(&raw)
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil, nil
+		}
+		return nil, fmt.Errorf("load exported snapshot %d: %w", quoteID, err)
+	}
+	return raw, nil
+}
+
+// isQuoteNoConflict 判断是不是撞了 uk_cq_no（unique_violation on quote_no）。
+//
+// 按约束名判断而不是只认 23505：本表还有主键等其它唯一约束，
+// 一律当"单号重复"会把真正的 bug 说成"重试一下"。
+func isQuoteNoConflict(err error) bool {
+	if err == nil {
+		return false
+	}
+	msg := err.Error()
+	if !strings.Contains(msg, "23505") && !strings.Contains(msg, "duplicate key") {
+		return false
+	}
+	return strings.Contains(msg, "uk_cq_no") || strings.Contains(msg, "quote_no")
 }

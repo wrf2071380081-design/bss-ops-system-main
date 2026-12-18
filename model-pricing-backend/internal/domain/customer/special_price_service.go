@@ -120,6 +120,11 @@ type QuoteRow struct {
 	OwnerSalesID     int64
 	// OurCompany 我方签约主体（导出表头用；老单为空串）。
 	OurCompany string
+	// QuoteNo 对外单号（需求 07）：正式导出时分配，草稿为空。
+	QuoteNo string
+	// ExportedSnapshotReady 表示这单有定稿快照（exported_snapshot 非空）。
+	// 重下必须走快照，不能再查当前数据。
+	ExportedSnapshotReady bool
 }
 
 // QuoteItemDetail 是 customer_quote_item 的明细。
@@ -131,8 +136,11 @@ type QuoteItemDetail struct {
 	// ResourceID/PriceItemKey 是资源口径明细（与 SKUID 二选一，SKUID=0 表示资源口径）。
 	ResourceID   int64
 	PriceItemKey string
-	ModelName    string
-	SupplierName string
+	// StandardModelID 标准模型 id：定稿快照按「模型 + 来源」归行要用它。
+	// SKU 口径的老明细可能为 0（那时没有模型概念）。
+	StandardModelID int64
+	ModelName       string
+	SupplierName    string
 	// Region 部署区域：CN / OVERSEAS。SKU 口径（老明细）为空。
 	Region string
 	// OfficialAmount 标准模型官方价（standard_model.price_items 中与 price_item_key

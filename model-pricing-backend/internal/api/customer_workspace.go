@@ -84,7 +84,11 @@ type CustomerQuoteRow struct {
 	// ExportedAt 最后导出时间（原型：导出即定稿）。空串 = 还没导出过，
 	// 客户「接入模型」的可开通候选只认导出的单。
 	ExportedAt string `json:"exported_at"`
-	CreatedAt  string `json:"created_at"`
+	// QuoteNo 对外报价单号（需求 07）：正式导出时分配，草稿为空。
+	QuoteNo string `json:"quote_no"`
+	// ExportedByName 导出人姓名（需求 07 的列表要显示"谁出的单"）。
+	ExportedByName string `json:"exported_by_name"`
+	CreatedAt      string `json:"created_at"`
 }
 
 // CustomerApprovalRow 特价审批记录行。
@@ -263,6 +267,7 @@ func (rt *CustomerWorkspaceRuntime) ListQuotes(ctx context.Context, op *middlewa
 		  JOIN customer_profile cp ON cp.id = cq.customer_id
 		  JOIN legal_subject ls ON ls.id = cp.subject_id
 		  JOIN internal_staff st ON st.id = cq.owner_sales_operator_id
+		  LEFT JOIN internal_staff eb ON eb.id = cq.exported_by
 		 WHERE ` + cond
 
 	var total int
@@ -283,8 +288,12 @@ func (rt *CustomerWorkspaceRuntime) ListQuotes(ctx context.Context, op *middlewa
 		          FROM customer_quote_item i
 		          JOIN resource r ON r.id = i.resource_id
 		         WHERE i.customer_quote_id = cq.id),
-		       cq.our_company, cq.exported_at, cq.created_at`+from+`
-		 ORDER BY cq.created_at DESC, cq.id DESC
+		       cq.our_company, cq.exported_at, cq.created_at,
+		       COALESCE(cq.quote_no, ''),
+		       COALESCE(eb.name, '')`+from+`
+		 -- 需求 07：按单号平铺（不再有"版本"层）。正式单按导出时间倒序在前，
+		 -- 草稿没有单号，排在后面等编辑。
+		 ORDER BY (cq.quote_no IS NULL), cq.exported_at DESC NULLS LAST, cq.created_at DESC, cq.id DESC
 		 LIMIT $`+strconv.Itoa(len(args)-1)+` OFFSET $`+strconv.Itoa(len(args)),
 		args...)
 	if err != nil {
@@ -297,7 +306,8 @@ func (rt *CustomerWorkspaceRuntime) ListQuotes(ctx context.Context, op *middlewa
 		var row CustomerQuoteRow
 		var validUntil, exported, created sql.NullTime
 		if err := rows.Scan(&row.ID, &row.CustomerID, &row.CustomerName, &row.VersionNo, &row.QuoteType,
-			&row.Status, &row.PriceBookVersion, &validUntil, &row.OwnerName, &row.ItemCount, &row.OurCompany, &exported, &created); err != nil {
+			&row.Status, &row.PriceBookVersion, &validUntil, &row.OwnerName, &row.ItemCount, &row.OurCompany, &exported, &created,
+			&row.QuoteNo, &row.ExportedByName); err != nil {
 			return nil, 0, err
 		}
 		row.ValidUntil = timeText(validUntil)

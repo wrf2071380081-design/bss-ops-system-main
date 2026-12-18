@@ -13,6 +13,8 @@ import (
 	"fmt"
 	"net/http"
 	"strconv"
+	"strings"
+	"time"
 
 	"github.com/gin-gonic/gin"
 
@@ -45,14 +47,21 @@ func specialErrToAppErr(err error) apperr.Error {
 		errors.Is(err, customer.ErrQuoteAlreadyPending),
 		errors.Is(err, customer.ErrQuoteTerminal),
 		errors.Is(err, customer.ErrRefreshResourceQuoteUnsupported),
-		errors.Is(err, customer.ErrQuoteExpired):
+		errors.Is(err, customer.ErrQuoteExpired),
+		// 需求 07：单号撞唯一索引 = 并发导出同一流水，让用户重试（40003 语义）。
+		errors.Is(err, customer.ErrQuoteNoConflict),
+		// 已定稿的单不能再导出一次：内容不可变。
+		errors.Is(err, customer.ErrQuoteAlreadyExported):
 		return apperr.New(apperr.ErrIdempotency.Code, err.Error(), apperr.ErrIdempotency.Status) // 409 业务冲突
 	case errors.Is(err, customer.ErrCustomerOutOfScope):
 		// 行级数据域越界（红线 7 / 批次 2b）：不是系统错误，必须 403 而非默认 500。
 		return apperr.New(apperr.ErrForbidden.Code, err.Error(), apperr.ErrForbidden.Status) // 403
 	case errors.Is(err, customer.ErrReasonRequired),
 		errors.Is(err, customer.ErrExpectedMarginInvalid),
-		errors.Is(err, customer.ErrExportFormatUnsupported):
+		errors.Is(err, customer.ErrExportFormatUnsupported),
+		// 需求 07：单号格式不合法 / 空单导出。
+		errors.Is(err, customer.ErrQuoteNoInvalid),
+		errors.Is(err, customer.ErrQuoteHasNoLines):
 		return apperr.New(apperr.ErrInvalidParams.Code, err.Error(), apperr.ErrInvalidParams.Status) // 400
 	default:
 		return apperr.ErrSystem
@@ -194,19 +203,85 @@ func (h *CustomerSpecialHandler) ExportQuote(c *gin.Context) {
 	}
 	format := c.DefaultQuery("format", "xlsx")
 
-	data, err := h.export.GenerateXLSX(c.Request.Context(), scopeOf(op), id, format)
+	// 需求 07：GET 只做「下载」，不再顺便改成单——
+	// 已定稿的单读定稿快照，未定稿的历史单退回读当前数据（老行为）。
+	// 「正式导出并成单」是 POST，见 ExportQuoteAsNewQuote。
+	data, err := h.export.DownloadQuote(c.Request.Context(), scopeOf(op), id, format)
 	if err != nil {
 		response.Error(c, specialErrToAppErr(err))
 		return
 	}
-	// 原型「导出即定稿」：文件生成成功即视为这一版对外发出，落定稿标记。
-	// 标记失败必须报错——否则界面说"已导出"、客户接入页却没有候选。
-	if err := h.export.MarkExported(c.Request.Context(), id, op.OperatorID, requestIDOf(c)); err != nil {
-		response.Error(c, specialErrToAppErr(err))
-		return
+	fileName := fmt.Sprintf("customer_quote_%d.%s", id, format)
+	if quoteNo := h.export.QuoteNo(c.Request.Context(), id); quoteNo != "" {
+		fileName = fmt.Sprintf("%s.%s", quoteNo, format)
 	}
+	c.Header("Content-Disposition", fmt.Sprintf(`attachment; filename="%s"`, fileName))
 	c.Data(http.StatusOK,
 		"application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
 		data)
-	c.Header("Content-Disposition", fmt.Sprintf(`attachment; filename="customer_quote_%d.%s"`, id, format))
+}
+
+// exportNewQuoteBody 是「正式导出成单」的请求体。单号可不传：不传就系统生成。
+type exportNewQuoteBody struct {
+	QuoteNo string `json:"quote_no"`
+	Format  string `json:"format"`
+}
+
+// exportNewQuoteDTO 是导出成单的响应（设计 §4.1）。
+type exportNewQuoteDTO struct {
+	QuoteID    int64  `json:"quote_id,string"`
+	QuoteNo    string `json:"quote_no"`
+	ExportedAt string `json:"exported_at"`
+	FileURL    string `json:"file_url"`
+}
+
+// ExportQuoteAsNewQuote 正式导出并生成独立报价单（需求 07 核心）。
+//
+// @Summary 正式导出客户报价并成单（M9:E + 幂等）
+// @Description 复制草稿成一张 status=FORMAL 的新单，分配 quote_no，冻结 exported_snapshot。
+// @Description 同一张草稿可以导出多次，得到互不影响的 CQ-...-0001 / -0002。
+// @Description 并发导出同一流水 → 撞 uk_cq_no → 409（不自动重试）。
+// @Tags 客户报价
+// @Accept json
+// @Produce json
+// @Security BearerAuth
+// @Param id path int64 true "customer_quote.id（草稿）"
+// @Param Idempotency-Key header string true "幂等键"
+// @Success 200 {object} api.APIResponse{data=api.exportNewQuoteDTO}
+// @Failure 400 {object} api.APIResponse "code=10001 单号格式非法 / 空单 / format 不支持"
+// @Failure 403 {object} api.APIResponse "code=10003 报价不在数据域内"
+// @Failure 404 {object} api.APIResponse "code=10004 报价不存在"
+// @Failure 409 {object} api.APIResponse "code=10005 单号已存在（并发）/ 已定稿 / TEMP 过期"
+// @Router /api/internal/customer-quotes/{id}/export [post]
+func (h *CustomerSpecialHandler) ExportQuoteAsNewQuote(c *gin.Context) {
+	op := middleware.OperatorFrom(c)
+	if op == nil {
+		response.Error(c, apperr.ErrUnauthorized)
+		return
+	}
+	id, err := strconv.ParseInt(c.Param("id"), 10, 64)
+	if err != nil || id <= 0 {
+		response.Error(c, apperr.New(apperr.ErrInvalidParams.Code, "id 非法", apperr.ErrInvalidParams.Status))
+		return
+	}
+	var body exportNewQuoteBody
+	_ = c.ShouldBindJSON(&body)
+	format := strings.TrimSpace(body.Format)
+	if format == "" {
+		format = "xlsx"
+	}
+	result, err := h.export.ExportNewQuote(c.Request.Context(), scopeOf(op), id, format,
+		strings.TrimSpace(body.QuoteNo), op.OperatorID, requestIDOf(c))
+	if err != nil {
+		response.Error(c, specialErrToAppErr(err))
+		return
+	}
+	dto := exportNewQuoteDTO{
+		QuoteID:    result.QuoteID,
+		QuoteNo:    result.QuoteNo,
+		ExportedAt: result.ExportedAt.UTC().Format(time.RFC3339),
+		FileURL:    fmt.Sprintf("/api/internal/customer-quotes/%d/export?format=%s", result.QuoteID, format),
+	}
+	middleware.SetIdempotencyResult(c, dto)
+	response.Success(c, dto)
 }

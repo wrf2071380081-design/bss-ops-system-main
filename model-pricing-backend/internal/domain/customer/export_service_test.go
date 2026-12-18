@@ -36,6 +36,42 @@ type fakeExportStore struct {
 	scopeLastQuoteID int64
 	itemsCalls       int
 	legalNameCalls   int
+
+	// 需求 07：成单相关（单号流水、建单、定稿快照）。
+	quoteSeq     int
+	quoteSeqErr  error
+	createdInput *CreateExportedQuoteInput
+	createErr    error
+	createdID    int64
+	snapshot     []byte
+	snapshotErr  error
+}
+
+// NextQuoteSeqForDay 返回桩里的当日最大流水（默认 0 → 首次导出是 0001）。
+func (f *fakeExportStore) NextQuoteSeqForDay(_ context.Context, _ int64, _ string) (int, error) {
+	if f.quoteSeqErr != nil {
+		return 0, f.quoteSeqErr
+	}
+	return f.quoteSeq, nil
+}
+
+// CreateExportedQuote 记录落库参数并返回固定新单 id（默认 900）。
+func (f *fakeExportStore) CreateExportedQuote(_ context.Context, in CreateExportedQuoteInput) (*CreatedExportedQuote, error) {
+	if f.createErr != nil {
+		return nil, f.createErr
+	}
+	copied := in
+	f.createdInput = &copied
+	id := f.createdID
+	if id == 0 {
+		id = 900
+	}
+	return &CreatedExportedQuote{QuoteID: id, QuoteNo: in.QuoteNo, ExportedAt: in.At}, nil
+}
+
+// LoadExportedSnapshot 返回桩里的定稿快照（空 = 没有快照的历史单）。
+func (f *fakeExportStore) LoadExportedSnapshot(_ context.Context, _ int64) ([]byte, error) {
+	return f.snapshot, f.snapshotErr
 }
 
 // MarkQuoteExported 记录导出（原型「导出即定稿」）：fake 只记调用，供断言。
