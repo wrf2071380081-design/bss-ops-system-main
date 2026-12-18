@@ -77,6 +77,33 @@ export interface CustomerWorkspaceQuery {
   size?: number;
 }
 
+/**
+ * 重新报价上下文（需求 09，设计 §4.1）。字段名与后端一一对应，别改名。
+ *
+ * 它只**读**：拿到的是"编辑器该预填什么"，调用它不会创建报价单、审批或办理任务，
+ * 也不会改现价与服务状态。
+ */
+export interface RepriceContextDTO {
+  customer_id: string;
+  customer_name: string;
+  standard_model_id: string;
+  model_name: string;
+  /** 部署节点：CN / OVERSEAS。币种由它派生，编辑器里只读。 */
+  platform: string;
+  currency: string;
+  /** 当前生效系数（取报价时记录的值）。 */
+  current_coefficient: string;
+  current_quote_id?: string;
+  current_quote_no: string;
+  /**
+   * 上次用的供货来源，**只是建议**。
+   * 需求明确「仍需选择本次适用采购参考来源」，编辑器不能把它当成已选中。
+   */
+  suggested_resource_id?: string;
+  suggested_supplier_name: string;
+  has_pending_reprice: boolean;
+}
+
 export const customerWorkspaceApi = {
   customers: async (query: CustomerWorkspaceQuery = {}): Promise<{ list: CustomerWorkspaceRow[]; total: number }> => {
     const data = await apiRequest<{ list: CustomerWorkspaceRow[]; total: number }>({
@@ -105,6 +132,17 @@ export const customerWorkspaceApi = {
     });
     return { list: data.list, total: data.total };
   },
+
+  /**
+   * 重新报价上下文（需求 09）：按绑定 id 取客户/模型/平台/旧价参照。
+   *
+   * 409 = 该行状态不支持 / 已有进行中改价 / 无历史报价；403 = 不在你的数据域（改按责任）。
+   */
+  repriceContext: async (linkId: string): Promise<RepriceContextDTO> =>
+    apiRequest<RepriceContextDTO>({
+      url: `/internal/resource-links/${encodeURIComponent(linkId)}/reprice-context`,
+      method: "GET",
+    }),
 
   approvals: async (): Promise<CustomerApprovalRow[]> => {
     const data = await apiRequest<{ list: CustomerApprovalRow[] }>({

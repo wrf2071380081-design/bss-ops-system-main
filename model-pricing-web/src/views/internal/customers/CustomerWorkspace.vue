@@ -284,11 +284,81 @@ function onCustomerChange(customerId: string) {
 
 // 关联客户变化时不再重算基准价——资源口径的基准价来自候选资源的采购成本。
 
+/**
+ * 需求 09：重新报价上下文（从客户接入列表点「重新报价」进来时带的路由参数）。
+ *
+ * 只做三件事：预填客户 / 平台（币种跟着平台）/ 给一条提示条。
+ * **不预填报价系数**（预填会让人以为"不改也能提交"），
+ * **不预选采购参考来源**（需求明确要人自己选），也不往库里写任何东西。
+ */
+interface RepriceHint {
+  customerName: string;
+  modelName: string;
+  platform: string;
+  currentCoefficient: string;
+  currentQuoteNo: string;
+  suggestedSupplier: string;
+}
+const repriceHint = ref<RepriceHint | null>(null);
+
+/** 退出重新报价上下文：清掉路由参数，避免刷新/返回后又把预填带回来。 */
+function clearRepriceParams() {
+  repriceHint.value = null;
+  const { model_id: _m, platform: _p, reprice_link: _l, ...rest } = route.query;
+  if (_m === undefined && _p === undefined && _l === undefined) return;
+  void router.replace({ path: route.path, query: rest });
+}
+
+/**
+ * 按路由参数进入「重新报价」预填。
+ *
+ * 注意这里**不调用 startNewQuote**：它会按客户区域清空行、并把 form.region 重置成客户区域，
+ * 那样会把 reprice_link 带的平台覆盖掉（客户是海外、模型是国内的场景就会错）。
+ */
+function applyRepricePrefill(params: {
+  customerID: string; modelID: string; platform: string; linkID: string;
+}) {
+  activeTab.value = "quote";
+  quoteView.value = "edit";
+  editingQuote.value = null;
+  form.customerId = params.customerID;
+  const option = customerOptions.value.find(item => item.id === params.customerID);
+  form.customerName = option?.name || "";
+  // 平台以**来源行**为准（它决定币种），不拿客户区域覆盖。
+  form.region = params.platform || option?.region || "";
+  form.currency = currencyOfRegion(form.region);
+  form.ourCompany = "";
+  form.remark = "";
+  lines.value = [];
+  repriceHint.value = {
+    customerName: form.customerName,
+    modelName: "",
+    platform: regionText(form.region),
+    currentCoefficient: "",
+    currentQuoteNo: "",
+    suggestedSupplier: "",
+  };
+  // 上下文接口只用于把提示条写实（模型名/旧系数/旧单号）。拿不到就保留空提示，
+  // 不阻断编辑——预填三要素已经有了，人是来重新报价的，不是来看提示条的。
+  void customerWorkspaceApi.repriceContext(params.linkID).then(ctx => {
+    repriceHint.value = {
+      customerName: ctx.customer_name || form.customerName,
+      modelName: ctx.model_name,
+      platform: regionText(ctx.platform),
+      currentCoefficient: ctx.current_coefficient,
+      currentQuoteNo: ctx.current_quote_no,
+      suggestedSupplier: ctx.suggested_supplier_name,
+    };
+  }).catch(() => { /* 提示条降级，不影响编辑 */ });
+}
+
 function startNewQuote(row?: CustomerWorkspaceRow) {
   activeTab.value = "quote";
   quoteView.value = "edit";
   // 手动新建/继续编辑一律退出「关联重报」上下文，避免把上一张单的驳回范围带到新单上。
   editingQuote.value = null;
+  // 需求 09：同理，手动新建也要退出「重新报价」上下文（否则提示条会一直挂着）。
+  if (repriceHint.value) clearRepriceParams();
   form.customerId = row ? String(row.id) : "";
   form.customerName = "";
   form.region = row?.region || "";
@@ -827,6 +897,8 @@ async function saveDraft(exportAfter: boolean, exportFormat: "xlsx" | "detail" =
     }
     // 已经落成新版本，「正在编辑 #x」的提示到此为止，避免下次误以为还在改那张旧单。
     editingQuote.value = null;
+    // 需求 09：重新报价的上下文也用完了（这张单已经建出来），清参数免得下次进来还挂着提示。
+    if (repriceHint.value) clearRepriceParams();
     await loadQuotes();
   } catch (error) {
     ElMessage.error(message(error));
@@ -882,6 +954,9 @@ const quoteStatusType = (status: string) => status === "APPROVED" ? "success" : 
 const quoteTypeText = (type: string) => ({ APPLY: "套用价目表", CLONE: "克隆历史", TEMP: "临时报价", RESOURCE: "按资源报价", SPECIAL: "特价", CONTRACT: "合同" } as Record<string, string>)[type] || type;
 
 function switchQuoteView(view: "edit" | "records" | "logs") {
+  // 需求 09：离开编辑视图即退出「重新报价」上下文，避免提示条留在别的页签上、
+  // 也避免下次刷新又被预填。
+  if (view !== "edit" && repriceHint.value) clearRepriceParams();
   quoteView.value = view;
   if (view !== "edit" && !quoteRows.value.length) void loadQuotes();
 }
@@ -1014,6 +1089,14 @@ onMounted(async () => {
       const row = rows.value.find(item => String(item.id) === preset);
       startNewQuote(row);
     }
+    // 需求 09：客户接入列表「重新报价」带 model_id + platform + reprice_link 过来。
+    // 三者齐了才预填（缺一个都按普通新建处理，避免半截参数造出错单）。
+    const modelID = typeof route.query.model_id === "string" ? route.query.model_id : "";
+    const platform = typeof route.query.platform === "string" ? route.query.platform : "";
+    const linkID = typeof route.query.reprice_link === "string" ? route.query.reprice_link : "";
+    if (positiveId(preset) && positiveId(modelID) && linkID) {
+      applyRepricePrefill({ customerID: preset, modelID, platform, linkID });
+    }
     // 客户详情「继续编辑」带 ?quote= 过来：把那张单的模型与报价带进编辑器。
     const quoteID = Number(route.query.quote);
     if (Number.isSafeInteger(quoteID) && quoteID > 0) {
@@ -1144,6 +1227,30 @@ onMounted(async () => {
       </div>
 
       <template v-if="quoteView === 'edit'">
+        <!-- 需求 09：重新报价上下文提示条。
+             讲清三件事：给谁报、报哪个模型/平台、以及"打开不等于改价"（新价要重走导出+审批+执行登记）。 -->
+        <el-alert
+          v-if="repriceHint"
+          type="warning"
+          show-icon
+          class="block-gap"
+          title="正在重新报价（打开本页不会改动现价）"
+          @close="clearRepriceParams"
+        >
+          <template #default>
+            <div>
+              {{ repriceHint.customerName || "—" }} · {{ repriceHint.modelName || "待选模型" }} · {{ repriceHint.platform }}平台
+              <span v-if="repriceHint.currentCoefficient">
+                · 当前生效系数 {{ repriceHint.currentCoefficient }}
+                <span v-if="repriceHint.currentQuoteNo">（依据 {{ repriceHint.currentQuoteNo }}）</span>
+              </span>
+            </div>
+            <div class="hint">
+              本次是新报价：需要重新选择采购参考来源{{ repriceHint.suggestedSupplier ? `（上次用的是 ${repriceHint.suggestedSupplier}，仅供参考）` : "" }}，
+              报价系数要重新填；导出、客户确认、审批都走完之后才会生效。
+            </div>
+          </template>
+        </el-alert>
         <!-- 继续编辑：明确「改的是哪一张单」，并说明保存会生成新版本（既有版本语义） -->
         <el-alert
           v-if="editingQuote"

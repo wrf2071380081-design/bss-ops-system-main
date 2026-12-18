@@ -681,6 +681,45 @@ function canConfirmOpenRow(row: CustomerModelServiceRow) {
  *   · 这里只作用这一行：写 link(ACTIVE) + 明细改 OPENED，节点状态不动。
  * 所以不再借道 batchSelected + prepareConfigAccess（那会整批走）。
  */
+/**
+ * 重新报价（需求 09）：调上下文接口拿三要素，再跳到报价编辑器。
+ *
+ * 为什么先调接口而不是直接把行里的字段塞进路由：
+ *   · 币种由平台派生、当前系数与旧单号要追溯，这些行上没有；
+ *   · 服务端还有两道判定（行状态、进行中改价），跳过接口就绕过了它们。
+ * **不会写任何东西**——接口是只读的，跳转本身也不落库。
+ */
+const repriceBusyModel = ref<number | null>(null);
+async function startReprice(row: CustomerModelServiceRow) {
+  if (!row.can_reprice || repriceBusyModel.value !== null) return;
+  // 绑定 id 取该行第一个可报价状态的绑定（ACTIVE 优先）。
+  const link = row.links.find(item => item.state === "ACTIVE" || item.state === "DISABLED");
+  if (!link) {
+    ElMessage.error("这一行没有可用的来源绑定，无法重新报价。");
+    return;
+  }
+  repriceBusyModel.value = row.standard_model_id;
+  try {
+    const ctx = await customerWorkspaceApi.repriceContext(String(link.id));
+    void router.push({
+      path: "/internal/customers",
+      query: {
+        tab: "quote",
+        customer_id: ctx.customer_id,
+        // 需求 09 新增：预填模型与平台；reprice_link 只用于编辑器提示"从哪一行来的"。
+        model_id: ctx.standard_model_id,
+        platform: ctx.platform,
+        reprice_link: String(link.id),
+      },
+    });
+  } catch (value) {
+    // 409（进行中改价 / 状态不支持 / 无历史报价）与 403（不在数据域）都走这里。
+    ElMessage.error(message(value));
+  } finally {
+    repriceBusyModel.value = null;
+  }
+}
+
 async function confirmOpenRow(row: CustomerModelServiceRow) {
   if (!row.onboarding_model_id) {
     ElMessage.error("该行缺少开通明细 id，无法确认，请刷新后重试。");
@@ -1698,6 +1737,22 @@ function backToList() {
                    确认开通只作用本行；取消办理 ≠ 停用，状态不进入 DISABLED。 -->
               <el-button v-if="row.can_confirm" link type="primary" :loading="confirmRowBusy === row.onboarding_model_id" @click="confirmOpenRow(row)">确认开通</el-button>
               <el-button v-if="row.can_cancel" link type="danger" @click="openCancelModel(row)">取消办理</el-button>
+              <!-- 需求 09：已接入 / 已停用的行可重新报价（can_reprice 由服务端算）。
+                   有进行中改价时按钮置灰，悬停说明原因——直接隐藏会让人以为功能没了。 -->
+              <el-tooltip
+                v-if="row.can_reprice || row.has_pending_reprice"
+                :content="row.has_pending_reprice ? '该模型已有进行中的改价审批，完成后才能再次报价' : '带入客户/模型/平台到报价编辑器（来源仍需自己选）'"
+                placement="top"
+              >
+                <span>
+                  <el-button
+                    link type="primary"
+                    :disabled="!row.can_reprice"
+                    :loading="repriceBusyModel === row.standard_model_id"
+                    @click="startReprice(row)"
+                  >重新报价</el-button>
+                </span>
+              </el-tooltip>
               <!-- 停用 / 恢复模型：原型 v0.2.3 就在这一列（b7Form）。
                    显示条件严格照原型：已接入 → 停用模型；已禁用且上游资源可用 → 恢复模型；
                    待开通 / 已取消 / 来源已下架待处理 都不给入口。
