@@ -80,11 +80,11 @@ features:
   # 上线后按需单独验证再打开。
   technical_admission_business_precondition: false
 
-# 测试服务器上的 Agent（可选）。每个开发实例由负责人预配独立的采集令牌。
+# 测试服务器上的 Agent（可选）。使用共享开发令牌或单独登记的采集令牌。
 # 真实值只保存到私有 config.yaml。未配置时不影响 BSS 其他业务。
 bss_agent:
   enable: false
-  base_url: "https://10.19.218.33:8443"
+  base_url: "https://10.19.218.33"
   execution_token: ""
 
 # ============================================================

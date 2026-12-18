@@ -6,8 +6,8 @@
 
 只开发 BSS 时，克隆本仓库即可。普通业务可以直接启动。要用模型抓取或智能补全，先完成以下配置。
 
-1. 向负责人领取本机专属的开发配置，按[共享接入说明](../model-capture/README.md)将 `bss_agent` 段合并到 `model-pricing-backend/configs/config.yaml`，保留原有数据库和 Inspector 配置。
-2. 检查 `deploy/model-capture/` 目录。启动脚本优先读取 `.env.local`，其次是 `.env`，两者都没有才使用 YAML。切换前先等现有任务结束。
+1. 按[共享接入说明](../model-capture/README.md)将团队私下发放的 `development-shared.env` 保存为 `deploy/model-capture/.env`。文件包含统一地址 `https://10.19.218.33` 和开发专用采集令牌，不能提交到 Git。
+2. 启动脚本优先读取同目录的 `.env.local`，其次是 `.env`，最后才读取私有 YAML 配置。切换前先等现有任务结束。
 3. 连接公司 VPN，在仓库根目录运行下方的初始化命令。日常使用只需登录本机 BSS，后端自动携带服务令牌，无需员工配对。
 
 ```powershell
