@@ -298,12 +298,6 @@ func main() {
 		log.Warn("initialize supplier credential service", zap.Error(err))
 		credentialSvc = nil
 	}
-	// 供应商准入测试配置组（000052，原型对齐：一个主体多组 URL/Key）。
-	testConfigGroupSvc, err := newSupplierTestConfigGroupService(dbClient.DB, protocolCatalog(testPlatform))
-	if err != nil {
-		log.Warn("initialize supplier test config group service", zap.Error(err))
-		testConfigGroupSvc = nil
-	}
 	// G4 地基（000049）：客户「接入模型」绑定（状态机 + 投影 + 动作接口）。
 	customerResourceLinkSvc, err := newCustomerResourceLinkService(dbClient.DB)
 	if err != nil {
@@ -332,35 +326,34 @@ func main() {
 	api.SetBuildInfo(buildSHA, buildAt)
 	loadStressTemplate(cfg, log)
 	router := api.New(api.Deps{
-		OpsAlerts:                &api.OpsAlertStore{DB: dbClient.DB},
-		CatalogBusiness:          api.NewCatalogBusinessStore(rawDB),
-		Config:                   cfg,
-		Log:                      log,
-		Health:                   dbClient,
-		AuthService:              authService,
-		OTP:                      otpService,
-		Captcha:                  newCaptchaService(),
-		Objects:                  newObjectStore(log),
-		SessionReader:            authRepo,
-		IdemStore:                idemStore,
-		TestJobs:                 testJobStarter(testPlatform),
-		ManualTests:              api.NewManualTestStore(rawDB),
-		TestCallbacks:            testCallbackReceiver(testPlatform),
-		ResourceTestTargets:      testTargets(testPlatform),
-		ProtocolCatalog:          protocolCatalog(testPlatform),
-		SupplyRoutes:             &supplyRoutes,
-		SupplierSubmissions:      submissionSvc,
-		SupplierCredentials:      credentialSvc,
-		SupplierTestConfigGroups: testConfigGroupSvc,
-		SupplierModels:           supplierModelSvc,
-		SupplierAccount:          accountSvc,
-		UploadDir:                cfg.Uploads.Dir,
-		SupplyChain:              supplyChain,
-		CustomerWorkspace:        customerWorkspace,
-		CommercialBasis:          commercialBasis,
-		ModelSvc:                 modelSvc,
-		SupplierSvc:              supplier.NewService(repo.NewSupplierRepo(dbClient.DB)),
-		SupplierProfileSvc:       supplier.NewProfileService(repo.NewSupplierRepo(dbClient.DB)),
+		OpsAlerts:           &api.OpsAlertStore{DB: dbClient.DB},
+		CatalogBusiness:     api.NewCatalogBusinessStore(rawDB),
+		Config:              cfg,
+		Log:                 log,
+		Health:              dbClient,
+		AuthService:         authService,
+		OTP:                 otpService,
+		Captcha:             newCaptchaService(),
+		Objects:             newObjectStore(log),
+		SessionReader:       authRepo,
+		IdemStore:           idemStore,
+		TestJobs:            testJobStarter(testPlatform),
+		ManualTests:         api.NewManualTestStore(rawDB),
+		TestCallbacks:       testCallbackReceiver(testPlatform),
+		ResourceTestTargets: testTargets(testPlatform),
+		ProtocolCatalog:     protocolCatalog(testPlatform),
+		SupplyRoutes:        &supplyRoutes,
+		SupplierSubmissions: submissionSvc,
+		SupplierCredentials: credentialSvc,
+		SupplierModels:      supplierModelSvc,
+		SupplierAccount:     accountSvc,
+		UploadDir:           cfg.Uploads.Dir,
+		SupplyChain:         supplyChain,
+		CustomerWorkspace:   customerWorkspace,
+		CommercialBasis:     commercialBasis,
+		ModelSvc:            modelSvc,
+		SupplierSvc:         supplier.NewService(repo.NewSupplierRepo(dbClient.DB)),
+		SupplierProfileSvc:  supplier.NewProfileService(repo.NewSupplierRepo(dbClient.DB)),
 		// 批次 7a：供应商门户主体档案（只读 GET）。
 		SupplierPortalProfileSvc: supplier.NewPortalProfileService(repo.NewSupplierRepo(dbClient.DB)),
 		SupplierQuoteSvc:         quoteSvc,

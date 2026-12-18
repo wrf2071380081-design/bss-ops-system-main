@@ -172,9 +172,10 @@ func (s *ResourceReadStore) load(ctx context.Context, tx *sql.Tx, where string, 
 	// 办理人拿不到 revision 就无法完成接入 —— 死循环。
 	// 正确口径：要藏的是**草稿态**分配，不是「所有挂了申报行的资源」。
 	// 判据改为：没有申报行 / 已接入（有 REVISION 日志）/ 关联的申报已不是草稿。
-	where = "(" + where + ") AND (NOT EXISTS (SELECT 1 FROM " + s.table("submission_row") + " sr WHERE sr.resource_id=r.id)" +
+	where = "(" + where + ") AND ((NOT EXISTS (SELECT 1 FROM " + s.table("submission_row_with_config") + " sr WHERE sr.resource_id=r.id)" +
+		" AND NOT EXISTS (SELECT 1 FROM " + s.table("supplier_production_scope") + " p WHERE p.resource_id=r.id))" +
 		" OR EXISTS (SELECT 1 FROM " + s.table("operation_log") + " ctl WHERE ctl.entity_type='resource' AND ctl.entity_id=r.id AND ctl.action='RESOURCE_REVISION')" +
-		" OR EXISTS (SELECT 1 FROM " + s.table("submission_row") + " sr JOIN " + s.table("submission") + " sub ON sub.id=sr.submission_id WHERE sr.resource_id=r.id AND sub.status <> 'DRAFT'))"
+		" OR EXISTS (SELECT 1 FROM " + s.table("submission_row_with_config") + " sr JOIN " + s.table("submission") + " sub ON sub.id=sr.submission_id WHERE sr.resource_id=r.id AND sub.status <> 'DRAFT'))"
 	rows, err := tx.QueryContext(ctx, `SELECT r.id::text,r.supplier_id::text,r.standard_model_id::text,r.region,r.supplier_model_name,r.coefficient::text,r.buyer_id::text,r.state,r.ever_admitted,r.latest_test_report_id::text,r.created_at,r.updated_at,admission.admitted_at,s.id::text,s.name,s.region,s.status,m.name,m.official_id,m.company,m.model_type FROM `+s.table("resource")+` r LEFT JOIN LATERAL (SELECT min(l.created_at) AS admitted_at FROM `+s.table("operation_log")+` l WHERE l.entity_type='resource' AND l.entity_id=r.id AND l.action='RESOURCE_REVISION' AND l."after"->>'operation'='ADMIT') admission ON TRUE LEFT JOIN `+s.table("supplier")+` s ON s.id=r.supplier_id LEFT JOIN `+s.table("standard_model")+` m ON m.id=r.standard_model_id WHERE `+where+` ORDER BY r.id ASC`, args...)
 	if err != nil {
 		return nil, err
@@ -859,9 +860,10 @@ func (s *ResourceReadStore) ConfigGroupOf(ctx context.Context, resourceID string
 		var gid sql.NullInt64
 		var name, base, key sql.NullString
 		err := tx.QueryRowContext(ctx, `
-SELECT sr.test_config_group_id, g.name, g.base_url, g.api_key_enc
-FROM `+s.table("submission_row")+` sr
-LEFT JOIN `+s.table("supplier_test_config_group")+` g ON g.id = sr.test_config_group_id
+SELECT p.id, p.name, sr.test_base_url, sr.test_api_key_enc
+FROM `+s.table("submission_row_with_config")+` sr
+JOIN `+s.table("submission")+` h ON h.id=sr.submission_id AND h.kind='MODEL_NEW'
+LEFT JOIN `+s.table("supplier_production_scope")+` p ON p.id=sr.production_scope_id
 WHERE sr.resource_id = $1
 ORDER BY sr.id DESC LIMIT 1`, resourceID).Scan(&gid, &name, &base, &key)
 		if errors.Is(err, sql.ErrNoRows) {

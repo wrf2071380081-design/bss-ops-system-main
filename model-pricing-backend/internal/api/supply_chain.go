@@ -21,7 +21,7 @@ import (
 
 // SupplyChainRuntime 是 Stage 2 的最小"申报→审批→测试→接入"编排。
 // 它直接复用 A 的 ResourceCreation / TestEvidence / ResourceAdmission 服务，
-// 并在同一事务里补齐 B 侧 hook（submission_row / onboarding / test_report / outbox）。
+// 并在同一事务里补齐 B 侧 hook（submission_row_with_config / onboarding / test_report / outbox）。
 type SupplyChainRuntime struct {
 	raw          *sql.DB
 	urlPolicy    supply.FormalURLPolicy
@@ -146,7 +146,7 @@ VALUES ('submission', $1, 'REJECT', $2::jsonb, $3, $4, now(),$5,(SELECT name FRO
 
 func (r *SupplyChainRuntime) ListApprovals(ctx context.Context) ([]ApprovalRow, error) {
 	rows, err := r.raw.QueryContext(ctx, `SELECT s.id,s.supplier_id,sp.name,s.region,s.status,s.kind,
-       (SELECT count(*) FROM public.submission_row r WHERE r.submission_id=s.id),
+       (SELECT count(*) FROM public.submission_row_with_config r WHERE r.submission_id=s.id),
        NOT EXISTS (SELECT 1 FROM public.resource res WHERE res.supplier_id=s.supplier_id AND res.ever_admitted=true),
        to_char(s.submitted_at AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS"Z"'),
        COALESCE(NULLIF(sp.contact,''),sp.phone,'—'), s.revision
@@ -186,7 +186,7 @@ type ApprovalHistoryRow struct {
 
 func (r *SupplyChainRuntime) ListApprovalHistory(ctx context.Context) ([]ApprovalHistoryRow, error) {
 	rows, err := r.raw.QueryContext(ctx, `SELECT s.id,s.supplier_id,sp.name,s.kind,s.status,s.region,
-       (SELECT count(*) FROM public.submission_row r WHERE r.submission_id=s.id),
+       (SELECT count(*) FROM public.submission_row_with_config r WHERE r.submission_id=s.id),
        COALESCE((SELECT operator_name_snapshot FROM public.operation_log l
          WHERE l.entity_type='submission' AND l.entity_id=s.id AND l.action IN ('APPROVE','REJECT') ORDER BY l.id DESC LIMIT 1),''),
        COALESCE(to_char((SELECT created_at FROM public.operation_log l
@@ -525,7 +525,7 @@ func (r *SupplyChainRuntime) isApprover(ctx context.Context, staffID int64) (boo
 
 // Approve 领导通过申报并分配测试/合同办理人。
 //
-// decisions 是原型「逐模型决定」的落点：key=submission_row.id，true=通过、false=不通过。
+// decisions 是原型「逐模型决定」的落点：key=submission_row_with_config.id，true=通过、false=不通过。
 // 没有出现在 map 里的行按原型口径当作「不勾=不通过」；decisions 为 nil 时视为整单通过，
 // 兼容尚未升级的调用方（老接口/老测试）。
 func (r *SupplyChainRuntime) Approve(ctx context.Context, submissionID, actorID, testAssignee, contractAssignee int64, reason string, decisions map[int64]bool) error {
@@ -692,7 +692,7 @@ func (r *SupplyChainRuntime) approve(ctx context.Context, submissionID, expected
 				continue
 			}
 			var fingerprint string
-			if err := tx.QueryRowContext(ctx, `SELECT coalesce(test_fingerprint,'') FROM public.submission_row WHERE id=$1`, id).Scan(&fingerprint); err != nil {
+			if err := tx.QueryRowContext(ctx, `SELECT coalesce(test_fingerprint,'') FROM public.submission_row_with_config WHERE id=$1`, id).Scan(&fingerprint); err != nil {
 				return err
 			}
 			if fingerprint == "" {
@@ -710,13 +710,13 @@ func (r *SupplyChainRuntime) approve(ctx context.Context, submissionID, expected
 		// 只写 decision 会让被拒行永远停在 PENDING → 结果被推成「通过」，PARTIAL 成了死分支。
 		// 通过的行保持原状（PENDING → 后续 CONFIGURED → ADMITTED）。
 		if approved[id] {
-			if _, err := tx.ExecContext(ctx, `UPDATE public.submission_row
+			if _, err := tx.ExecContext(ctx, `UPDATE public.submission_row_with_config
 SET decision=$1, decided_at=now(), decided_by=$2 WHERE id=$3`, decision, actorID, id); err != nil {
 				return err
 			}
 			continue
 		}
-		if _, err := tx.ExecContext(ctx, `UPDATE public.submission_row
+		if _, err := tx.ExecContext(ctx, `UPDATE public.submission_row_with_config
 SET decision=$1, decided_at=now(), decided_by=$2, row_status='REJECTED' WHERE id=$3`, decision, actorID, id); err != nil {
 			return err
 		}
@@ -803,7 +803,7 @@ WHERE NOT EXISTS (SELECT 1 FROM public.assignment_log WHERE entity_type='supplie
 	// 这里补上 flow_id，之后「这个资源属于哪一批 / 该由谁办理」才有唯一答案，
 	// 不再靠「供应商最新一条流程」间接推断（多批次并行时会取错人）。
 	if _, err := tx.ExecContext(ctx, `UPDATE public.resource SET flow_id=$2
-WHERE id IN (SELECT resource_id FROM public.submission_row WHERE submission_id=$1 AND resource_id IS NOT NULL)`,
+WHERE id IN (SELECT resource_id FROM public.submission_row_with_config WHERE submission_id=$1 AND resource_id IS NOT NULL)`,
 		submissionID, flowID); err != nil {
 		return err
 	}
@@ -828,7 +828,7 @@ func (s *stageReportRefs) get(id string) *supplypg.ReportEvidenceRef {
 
 // submissionRowIDs 读出一张申报单下所有行的 id（升序），用于逐模型决策。
 func submissionRowIDs(ctx context.Context, tx *sql.Tx, submissionID int64) ([]int64, error) {
-	rows, err := tx.QueryContext(ctx, `SELECT id FROM public.submission_row WHERE submission_id=$1 ORDER BY id`, submissionID)
+	rows, err := tx.QueryContext(ctx, `SELECT id FROM public.submission_row_with_config WHERE submission_id=$1 ORDER BY id`, submissionID)
 	if err != nil {
 		return nil, err
 	}
@@ -849,7 +849,7 @@ func (r *SupplyChainRuntime) SimulateAndAdmit(ctx context.Context, submissionID,
 	var supplierID, rowID, modelID int64
 	var supplierModel, coefficient, rowStatus string
 	if err := r.raw.QueryRowContext(ctx, `SELECT s.supplier_id,r.id,r.standard_model_id,r.supplier_model_name,r.coefficient::text,r.row_status
-FROM public.submission s JOIN public.submission_row r ON r.submission_id=s.id
+FROM public.submission s JOIN public.submission_row_with_config r ON r.submission_id=s.id
 WHERE s.id=$1 ORDER BY r.id LIMIT 1`, submissionID).Scan(&supplierID, &rowID, &modelID, &supplierModel, &coefficient, &rowStatus); err != nil {
 		if err == sql.ErrNoRows {
 			return nil, supply.ErrNotFound
@@ -915,7 +915,7 @@ VALUES($1,$2,$3,$4,(SELECT name FROM public.internal_staff WHERE id=$4),$5::json
 		LockSource: func(ctx context.Context, t *sql.Tx, row string, version uint64) (*supply.ResourceCreationContext, error) {
 			var mid, vendor, coef string
 			if err := t.QueryRowContext(ctx, `SELECT standard_model_id::text,supplier_model_name,coefficient::text
-FROM public.submission_row WHERE id=$1 FOR UPDATE`, row).Scan(&mid, &vendor, &coef); err != nil {
+FROM public.submission_row_with_config WHERE id=$1 FOR UPDATE`, row).Scan(&mid, &vendor, &coef); err != nil {
 				return nil, err
 			}
 			return &supply.ResourceCreationContext{Proof: &supply.SubmissionResourceProof{
@@ -926,7 +926,7 @@ FROM public.submission_row WHERE id=$1 FOR UPDATE`, row).Scan(&mid, &vendor, &co
 			}}, nil
 		},
 		AttachRow: func(ctx context.Context, t *sql.Tx, e supply.ResourceCreationEffect) error {
-			res, err := t.ExecContext(ctx, `UPDATE public.submission_row SET resource_id=$1 WHERE id=$2`, e.Resource.ID, e.RowID)
+			res, err := t.ExecContext(ctx, `UPDATE public.submission_row_with_config SET resource_id=$1 WHERE id=$2`, e.Resource.ID, e.RowID)
 			if err != nil {
 				return err
 			}
@@ -1022,7 +1022,7 @@ WHERE n.id=$1 AND f.id=$2 FOR UPDATE OF n,f`, nodeIDStr, flowIDStr).Scan(&assign
 		Proof:  proof,
 		Report: readRef,
 		CompleteRow: func(ctx context.Context, t *sql.Tx, e supply.ResourceAdmissionEffect) error {
-			res, err := t.ExecContext(ctx, `UPDATE public.submission_row SET row_status='ADMITTED' WHERE id=$1 AND resource_id=$2`, e.After.OriginRowID, e.After.ID)
+			res, err := t.ExecContext(ctx, `UPDATE public.submission_row_with_config SET row_status='ADMITTED' WHERE id=$1 AND resource_id=$2`, e.After.OriginRowID, e.After.ID)
 			if err != nil {
 				return err
 			}
@@ -1276,7 +1276,7 @@ func connectivityFailedRows(ctx context.Context, tx *sql.Tx, rowIDs []int64) ([]
 		placeholders = append(placeholders, fmt.Sprintf("$%d", i+1))
 		args = append(args, id)
 	}
-	rows, err := tx.QueryContext(ctx, `SELECT id::text FROM public.submission_row
+	rows, err := tx.QueryContext(ctx, `SELECT id::text FROM public.submission_row_with_config
 WHERE id IN (`+strings.Join(placeholders, ",")+`) AND connectivity_status = 'FAIL'`, args...)
 	if err != nil {
 		return nil, err

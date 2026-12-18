@@ -6,7 +6,8 @@ export interface SubmissionFlowView {
   /** 该行供应资源最近一次测试（原型审批页四列指标）；无报告时 test_status=NOT_TESTED。 */
   test_status?:'NOT_TESTED'|'PASSED'|'FAILED'|'INCOMPLETE';connection_ms?:string;rps?:string;tps?:string;cache_hit_rate?:string;cache_available?:boolean;
   /** 最近一次测试的两项结论：四列有数值但结论未通过时，审批人要能看出来。 */
-  connection_passed?:boolean|null;stress_passed?:boolean|null;tested_at?:string;report_count?:number}>;
+  connection_passed?:boolean|null;stress_passed?:boolean|null;tested_at?:string;report_count?:number;probe_status?:string|null;
+  submission_config?:{test_base_url?:string;test_api_key_configured:boolean;resource_type?:string;protocols?:{id:string;path?:string}[]}}>;
  nodes:Array<{id:string;key:string;status:string;assignee_id:string;assignee_name:string}>;
  flow_id:string;flow_revision:string;selected_node_id:string;can_handle_contract:boolean;can_complete_contract:boolean;
  created_at:string;submitted_at:string|null;

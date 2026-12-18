@@ -85,7 +85,7 @@ func (w *ResourceStageWriter) Apply(ctx context.Context, meta supply.WriteMeta, 
 			return nil, err
 		}
 		r = change.Resource
-		if _, err = tx.ExecContext(ctx, `UPDATE `+w.state.table("submission_row")+` SET row_status='CONFIGURED' WHERE id=$1`, r.OriginRowID); err != nil {
+		if _, err = tx.ExecContext(ctx, `UPDATE `+w.state.table("submission_row_with_config")+` SET row_status='CONFIGURED' WHERE id=$1`, r.OriginRowID); err != nil {
 			return nil, err
 		}
 	} else if action == "CONFIRM" {

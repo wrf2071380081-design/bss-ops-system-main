@@ -46,6 +46,10 @@ type internalTargetProbe struct {
 	unavailable bool
 }
 
+func (*internalTargetProbe) AttachConnectivity(context.Context, string, int64, string) error {
+	return nil
+}
+
 func (p *internalTargetProbe) TestTarget(_ context.Context, actor, resource string) (*ResourceTestTarget, error) {
 	p.actor = actor
 	if actor != "7" {

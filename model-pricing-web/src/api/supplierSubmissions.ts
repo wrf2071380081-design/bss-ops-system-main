@@ -3,7 +3,7 @@ import { apiFileRequest, apiRequest } from "./http";
 import type {
   SupplierBatchTestResultDTO, SupplierImportPreviewDTO, SupplierModelOptionDTO,
   SupplierSubmissionDTO, SupplierSubmissionFilterOptionsDTO, SupplierSubmissionListParams,
-  SupplierSubmissionPageDTO, SupplierSubmissionTestDTO, SupplierSubmissionWrite,
+  SupplierSubmissionPageDTO, SupplierSubmissionRowDTO, SupplierSubmissionTestDTO, SupplierSubmissionWrite,
   SupplierTestCategory, SupplierTestJobDTO, SupplierTestProgressDTO,
 } from "./supplierSubmissions.types";
 
@@ -27,6 +27,22 @@ export const supplierSubmissionsApi = {
   },
   async get(id: string, signal?: AbortSignal) {
     return apiRequest<SupplierSubmissionDTO>({ url: `${base}/${submissionID(id)}`, signal });
+  },
+  getRowConfig(rowKey: string) {
+    return apiRequest<Pick<SupplierSubmissionRowDTO, "interface_model_id" | "protocols" | "test_api_key_configured">>({ url: `${base}/row-configs/${encodeURIComponent(rowKey)}` });
+  },
+  async getRowConfigAPIKey(rowKey: string) {
+    const result = await apiRequest<{ api_key: string }>({ url: `${base}/row-configs/${encodeURIComponent(rowKey)}/api-key` });
+    return result.api_key;
+  },
+  deleteRowConfig(rowKey: string) {
+    return apiRequest({ method: "DELETE", url: `${base}/row-configs/${encodeURIComponent(rowKey)}` });
+  },
+  deleteAttachedRowConfig(id: string, rowID: string, expectedRevision: string) {
+    return apiRequest<{ revision: string }>({
+      method: "DELETE", url: `${base}/${submissionID(id)}/rows/${submissionID(rowID)}`,
+      params: { expected_revision: expectedRevision },
+    });
   },
   async modelOptions(keyword: string, signal?: AbortSignal) {
     const response = await apiRequest<{ list: SupplierModelOptionDTO[] }>({ url: `${base}/model-options`, params: { keyword: keyword.trim(), page: 1, size: 20 }, signal });

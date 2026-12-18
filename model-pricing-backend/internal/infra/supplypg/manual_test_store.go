@@ -66,7 +66,7 @@ func (s *ManualTestStore) Record(ctx context.Context, in ManualTestInput) (int64
 	var resourceIDNull sql.NullInt64
 	var resourceID int64
 	var fingerprint sql.NullString
-	err = tx.QueryRowContext(ctx, `SELECT resource_id, test_fingerprint FROM `+s.table("submission_row")+` WHERE id = $1`, in.RowID).
+	err = tx.QueryRowContext(ctx, `SELECT resource_id, test_fingerprint FROM `+s.table("submission_row_with_config")+` WHERE id = $1`, in.RowID).
 		Scan(&resourceIDNull, &fingerprint)
 	if err != nil {
 		if err == sql.ErrNoRows {
@@ -92,14 +92,14 @@ func (s *ManualTestStore) Record(ctx context.Context, in ManualTestInput) (int64
 SELECT r.standard_model_id, s.supplier_id, r.supplier_model_name,
        (SELECT name FROM `+s.table("standard_model")+` WHERE id = r.standard_model_id),
        s.region, r.coefficient, 'PENDING_TEST', false, $2, $3, $3, $2, $2
-FROM `+s.table("submission_row")+` r
+FROM `+s.table("submission_row_with_config")+` r
 JOIN `+s.table("submission")+` s ON s.id = r.submission_id
 WHERE r.id = $1
 RETURNING id`, in.RowID, in.ActorID, now).Scan(&resourceID)
 		if err != nil {
 			return 0, fmt.Errorf("为该申报行分配资源失败: %w", err)
 		}
-		if _, err := tx.ExecContext(ctx, `UPDATE `+s.table("submission_row")+` SET resource_id = $1 WHERE id = $2`, resourceID, in.RowID); err != nil {
+		if _, err := tx.ExecContext(ctx, `UPDATE `+s.table("submission_row_with_config")+` SET resource_id = $1 WHERE id = $2`, resourceID, in.RowID); err != nil {
 			return 0, fmt.Errorf("回填申报行资源失败: %w", err)
 		}
 	}
@@ -110,7 +110,7 @@ RETURNING id`, in.RowID, in.ActorID, now).Scan(&resourceID)
 	targetFingerprint := strings.TrimSpace(fingerprint.String)
 	if targetFingerprint == "" {
 		targetFingerprint = fmt.Sprintf("manual:%d:%s", in.RowID, now.Format("20060102T150405Z"))
-		if _, err := tx.ExecContext(ctx, `UPDATE `+s.table("submission_row")+` SET test_fingerprint = $1 WHERE id = $2`, targetFingerprint, in.RowID); err != nil {
+		if _, err := tx.ExecContext(ctx, `UPDATE `+s.table("submission_row_with_config")+` SET test_fingerprint = $1 WHERE id = $2`, targetFingerprint, in.RowID); err != nil {
 			return 0, fmt.Errorf("写入测试指纹失败: %w", err)
 		}
 	}
@@ -161,10 +161,10 @@ RETURNING id`, jobID, resourceID, connectionMS, passed, passed, rps, tps, in.Ver
 		if category == "STRESS" {
 			column = "stress_job_id"
 		}
-		if _, err := tx.ExecContext(ctx, `UPDATE `+s.table("submission_row")+` SET `+column+` = $1 WHERE id = $2`, jobID, in.RowID); err != nil {
+		if _, err := tx.ExecContext(ctx, `UPDATE `+s.table("submission_row_with_config")+` SET `+column+` = $1 WHERE id = $2`, jobID, in.RowID); err != nil {
 			return 0, fmt.Errorf("attach test job: %w", err)
 		}
-		// UAT-002（任务 11）：提交门禁读的是 submission_row.connectivity_status，
+		// UAT-002（任务 11）：提交门禁读的是 submission_row_with_config.connectivity_status，
 		// 而这里原来只写 test_job_id → 手工登记的结论永远进不了门禁，
 		// 申报单会被"未通过连通性测试"永久拦住。连通性类别按 verdict 回写状态与报告 id。
 		if category == "CONNECTIVITY" {
@@ -172,7 +172,7 @@ RETURNING id`, jobID, resourceID, connectionMS, passed, passed, rps, tps, in.Ver
 			if passed {
 				status = "PASS"
 			}
-			if _, err := tx.ExecContext(ctx, `UPDATE `+s.table("submission_row")+` SET connectivity_status = $1, test_report_id = $2 WHERE id = $3`,
+			if _, err := tx.ExecContext(ctx, `UPDATE `+s.table("submission_row_with_config")+` SET connectivity_status = $1, test_report_id = $2 WHERE id = $3`,
 				status, lastReportID, in.RowID); err != nil {
 				return 0, fmt.Errorf("update connectivity status: %w", err)
 			}
@@ -204,7 +204,7 @@ VALUES ('submission_row', $1, 'MANUAL_TEST_RECORD', $2,
 //
 // 与 Record 的区别：Record 是内部手工登记，会落 operation_log 并把 ActorID 当内部员工
 // （两个外键都指向 internal_staff，供应商身份传进去会撞 FK）；这里只写
-// test_job + test_report + submission_row 三处，report.source 标 SIMULATED，
+// test_job + test_report + submission_row_with_config 三处，report.source 标 SIMULATED，
 // 供报告与页面区分「真跑 / 模拟」（规则 12 末段）。资源已由调用方 EnsureTestResource 备好。
 func (s *ManualTestStore) RecordSimulated(ctx context.Context, rowID, resourceID int64, verdict, note string) (int64, error) {
 	tx, err := s.db.BeginTx(ctx, nil)
@@ -233,7 +233,7 @@ VALUES ($1,$2,0,$3,$3,$4,$5,$5,'SIMULATED',false) RETURNING id`,
 	if passed {
 		status = "PASS"
 	}
-	if _, err := tx.ExecContext(ctx, `UPDATE `+s.table("submission_row")+`
+	if _, err := tx.ExecContext(ctx, `UPDATE `+s.table("submission_row_with_config")+`
 SET test_job_id = $1, test_report_id = $2, connectivity_status = $3 WHERE id = $4`,
 		jobID, reportID, status, rowID); err != nil {
 		return 0, fmt.Errorf("attach simulated evidence: %w", err)

@@ -119,7 +119,7 @@ WHERE p.id = $1
   )`
 	var jobID string
 	err := s.db.QueryRowContext(ctx, fmt.Sprintf(query,
-		s.table("test_report"), s.table("test_job"), s.table("submission_row"), s.table("submission")),
+		s.table("test_report"), s.table("test_job"), s.table("submission_row_with_config"), s.table("submission")),
 		reportID, supplierID, submissionID).Scan(&jobID)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, supply.ErrNotFound

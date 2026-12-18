@@ -1,0 +1,1 @@
+DROP TABLE submission_row_with_config;

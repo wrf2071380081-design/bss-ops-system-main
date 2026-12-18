@@ -7,11 +7,37 @@ import { supplierModelsApi } from "../../api/supplierModels";
 import { supplierTestConfigGroupsApi, type SupplierTestConfigGroupDTO, type SupplierTestProtocolOptionDTO } from "../../api/supplierTestConfigGroups";
 import { ApiError } from "../../domain/common";
 import { priceApplicationIssue } from "../../domain/supplierAppliedApplication";
+import { useSessionStore } from "../../stores/session";
+import { copyText } from "../../utils/clipboard";
 import type { SupplierImportPreviewDTO, SupplierModelOptionDTO, SupplierSubmissionDTO, SupplierSubmissionRowDTO, SupplierSubmissionTestDTO, SupplierSubmissionWriteRow, SupplierTestCategory, SupplierTestJobDTO, SupplierTestProgressRowDTO } from "../../api/supplierSubmissions.types";
 
-type EditableRow = SupplierSubmissionRowDTO;
+type EditableRow = SupplierSubmissionRowDTO & {
+  localID?: string;
+  apiKey?: string;
+  resourceType?: string;
+  configSaveAttempted?: boolean;
+  protocolsEdited?: boolean;
+  savedConnectivityTarget?: string;
+  needsAPIKeyReentry?: boolean;
+};
+type StashedRow = Pick<EditableRow, "id" | "localID" | "interface_model_id" | "standard_model_id" |
+  "standard_model_name" | "official_id" | "coefficient" | "test_base_url" | "resourceType" | "configSaveAttempted" |
+  "needsAPIKeyReentry" | "protocols" | "protocolsEdited">;
+interface StashedForm {
+  revision: string;
+  region: "CN" | "OVERSEAS";
+  reason: string;
+  rows: StashedRow[];
+}
+
 const route = useRoute();
 const router = useRouter();
+const session = useSessionStore();
+const openedSubmissionID = typeof route.query.id === "string" ? route.query.id : "";
+const stashKey = computed(() => session.user
+  ? `supplier:model-submission:stash:v1:${session.user.id}:${route.query.id || "new"}`
+  : "");
+const legacyGroups = ref(false);
 const kind = computed(() => route.query.kind === "PRICE_CHANGE" ? "价格变更" : "模型新增");
 const isPriceChange = computed(() => route.query.kind === "PRICE_CHANGE");
 const resourceID = computed(() => typeof route.query.resource_id === "string" ? route.query.resource_id : "");
@@ -64,6 +90,7 @@ const canEdit = ref(true);
 // 提交成功后不再暂存本地表单（避免下次进来带出已提交的内容）
 const submittedOnce = ref(false);
 const rows = ref<EditableRow[]>([]);
+const savingRowConfigs = ref(new Set<string>());
 const modelOptions = ref<SupplierModelOptionDTO[]>([]);
 const modelKeyword = ref("");
 const modelLoading = ref(false);
@@ -74,7 +101,7 @@ const savedBaseline = ref("");
 const draftConflict = ref(false), draftRefreshed = ref(false), latestDraftReason = ref("");
 let savedRowIDs: string[] = [];
 const dirty = computed(() => !!savedBaseline.value && savedBaseline.value !== snapshot());
-const locked = computed(() => !canEdit.value || saving.value || submitting.value || loadingDraft.value);
+const locked = computed(() => !canEdit.value || saving.value || submitting.value || loadingDraft.value || testing.value);
 const testCategories: SupplierTestCategory[] = ["CONNECTIVITY"];
 let active = true;
 let optionRequest: AbortController | undefined;
@@ -108,6 +135,7 @@ const protocolLoaded = ref(false);
 const protocolLoadError = ref("");
 // id → 自定义路径。没有这个键 = 用默认路径（不是"未选"；选中与否看 key 是否存在）。
 const protocolDrafts = ref<Record<string, string>>({});
+const protocolRow = ref<EditableRow>();
 
 // 按 kind 分组的顺序与标题（对齐原型「接口协议」折叠区）。
 const PROTOCOL_GROUPS: { key: string; label: string; kinds: string[] }[] = [
@@ -134,7 +162,8 @@ const protocolGroups = computed(() => {
 const selectedProtocolCount = computed(() => Object.keys(protocolDrafts.value).length);
 // 测试进行中或表单只读时不许改协议：改了会让正在跑的那一轮结果立刻作废。
 const protocolEditLocked = computed(() =>
-  locked.value || batchBusy.value !== "" || Object.values(testBusy.value).some(Boolean));
+  locked.value || (!legacyGroups.value && hasRunningTest.value) ||
+  batchBusy.value !== "" || Object.values(testBusy.value).some(Boolean));
 function protocolOption(id: string) { return protocolCatalog.value.find(item => item.id === id); }
 function isProtocolSelected(id: string) { return Object.prototype.hasOwnProperty.call(protocolDrafts.value, id); }
 function defaultProtocolPath(id: string) { return protocolOption(id)?.path || ""; }
@@ -417,7 +446,7 @@ const gateError = computed(() => {
   // 2026-11 口径：提交只校验"模型信息完整 + 每行挂了配置组"，
   // 连通性由服务端在提交时做**本地模拟检查**（不要求先跑真实测试，也没有压测门槛）。
   if (!rows.value.length) return "请至少添加一条模型。";
-  if (rowsWithoutGroup.value.length > 0) return `还有 ${rowsWithoutGroup.value.length} 个模型没有选择准入配置组。`;
+  if (legacyGroups.value && rowsWithoutGroup.value.length > 0) return `还有 ${rowsWithoutGroup.value.length} 个模型没有选择准入配置组。`;
   const incomplete = rows.value.find(row => !row.standard_model_id || !String(row.interface_model_id || "").trim());
   if (incomplete) return "每个模型都要选择标准模型并填写接口模型 ID。";
   // 2026-11-25 业务裁决：必须先跑连通性测试，全部通过才允许申报。
@@ -445,14 +474,22 @@ function isRowTesting(row: EditableRow) {
   const status = String(row.connectivity_job?.status || "").toUpperCase();
   return status === "QUEUED" || status === "RUNNING";
 }
-// 连通性结论的唯一读法：数据库字段优先；轮询只更新 job 时按 job.passed/verdict 兜底。
+function connectivityTarget(row: SupplierSubmissionRowDTO, region: string) {
+  return JSON.stringify([row.standard_model_id, row.interface_model_id.trim(), row.test_base_url.trim(), region,
+    protocolSignature(row.protocols)]);
+}
+
+function protocolSignature(protocols: SupplierSubmissionRowDTO["protocols"]) {
+  return (protocols ?? []).map(({ id, path }) => [id, path ?? ""]).sort(([a], [b]) => a.localeCompare(b));
+}
+
 function connState(row: EditableRow): "TESTING" | "PASS" | "FAIL" | "STALE" | "NONE" {
-  if (isRowTesting(row)) return "TESTING";
-  // 目标已变更（改了协议/地址/Key，或换了组）→ 旧结论不算数。
-  // 只认后端派生的 STALE，不在前端自己比指纹（两处口径迟早会分叉）。
-  // 复用既有 stale 文案：展示仍是「已失效」，不新造状态。
-  if (String(row.row_status || "").toUpperCase() === "STALE") return "STALE";
   const db = String(row.connectivity_status || "").toUpperCase();
+  if (db === "STALE" || row.row_status === "STALE") return "STALE";
+  const targetChanged = row.savedConnectivityTarget !== undefined &&
+    (row.savedConnectivityTarget !== connectivityTarget(row, deployRegion.value) || !!row.apiKey?.trim() || row.needsAPIKeyReentry);
+  if (targetChanged && (row.connectivity_job || db === "PASS" || db === "FAIL")) return "STALE";
+  if (isRowTesting(row)) return "TESTING";
   if (db === "PASS" || db === "FAIL") return db;
   const job = row.connectivity_job;
   if (!job) return "NONE";
@@ -484,40 +521,35 @@ const rowGroups = computed(() => {
  * 注意 runBatch()（已无模板引用）里那套同样的判断是历史遗留，别再往那边加逻辑。
  */
 async function ensureDraftSavedBeforeTest(): Promise<boolean> {
-  if (submissionID.value && !dirty.value) return true;
-  const saved = await ensureSubmission();
-  if (!saved || !submissionID.value) {
-    ElMessage.warning("请先补齐模型与准入配置组，再发起测试");
-    return false;
-  }
-  return true;
+  if (legacyGroups.value && submissionID.value && !dirty.value) return true;
+  return await ensureSubmission() && !!submissionID.value;
 }
 async function runConnectivity(groupID?: string) {
-  if (testing.value) return;
-  if (!(await ensureDraftSavedBeforeTest())) return;
-  // 2026-12-01：有组没选协议时**不拦**，但必须把后果说出来。
-  // 真实卡死：组未选协议 → 平台默认探含 Anthropic Messages → 上游 403 →
-  // 结论「无法判定」→ 该行永远不通过 → 提交被拦，供应商以为系统坏了。
-  const groupsWithoutProtocols = groups.value.filter(
-    (group) => group.enabled && !(group.protocols && group.protocols.length),
-  );
-  if (groupsWithoutProtocols.length) {
-    ElMessage.warning(
-      `第 ${groupsWithoutProtocols.map((group) => group.name).join("、")} 组还没选接口协议，` +
-      "本次会按平台默认探测（含 Anthropic Messages）；上游不支持时会判「无法判定」，提交会被拦",
-    );
-  }
-  const id = submissionID.value;
+  if (locked.value || savingRowConfigs.value.size || (!legacyGroups.value && hasRunningTest.value)) return;
   testing.value = true;
   try {
-    await supplierSubmissionsApi.batchTest(id, ["CONNECTIVITY"], crypto.randomUUID(), groupID);
-    ElMessage.success("已发起连通性测试，通常几秒出结果");
-    // 只把这一批行标成"测试中"（转圈），然后交给既有的进度轮询按字段更新，
-    // 不再整单重拉——之前每 2 秒 loadDraft 会让整张表闪。
-    for (const row of rows.value) {
-      if (groupID && String(row.test_config_group_id || "") !== String(groupID)) continue;
-      row.connectivity_job = { category: "CONNECTIVITY", status: "QUEUED" } as SupplierSubmissionTestDTO;
+    if (!(await ensureDraftSavedBeforeTest())) return;
+    const id = submissionID.value;
+    if (!legacyGroups.value && route.query.id !== id) {
+      await router.replace({ query: { ...route.query, id } });
     }
+    const groupsWithoutProtocols = groups.value.filter(group => group.enabled && !group.protocols?.length);
+    if (legacyGroups.value && groupsWithoutProtocols.length) {
+      ElMessage.warning(`配置组 ${groupsWithoutProtocols.map(group => group.name).join("、")} 将按测试平台默认协议检测。`);
+    }
+    const result = await supplierSubmissionsApi.batchTest(id, ["CONNECTIVITY"], crypto.randomUUID(), groupID);
+    const started = new Map(result.items.filter(item => item.action === "STARTED" || item.action === "RETRIED")
+      .map(item => [item.row_id, item.job_id]));
+    for (const row of rows.value) {
+      if (!started.has(row.id)) continue;
+      row.connectivity_status = undefined;
+      if (row.row_status === "STALE") row.row_status = "RUNNING";
+      row.connectivity_job = { category: "CONNECTIVITY", status: "QUEUED", job_id: started.get(row.id) } as SupplierSubmissionTestDTO;
+    }
+    if (result.failed) ElMessage.warning(result.items.find(item => item.reason)?.reason || `${result.failed} 行未能发起连通性检测`);
+    else if (started.size) ElMessage.success("已发起连通性检测");
+    else ElMessage.info("已有测试任务或有效结果");
+    lastRunning = runningKeySet();
     pollDelayMs.value = 1000;
     schedulePoll(0);
   } catch (error) {
@@ -530,8 +562,7 @@ async function runConnectivity(groupID?: string) {
 const untestedCount = computed(() => rows.value.filter(row => !row.connectivity_tested).length);
 
 function blankRow(): EditableRow {
-  // 新行默认挂第一个启用组：与原型一致（新建行不用每次手选）。
-  return { id: "", interface_model_id: "", standard_model_id: "", standard_model_name: "", official_id: "", coefficient: "1", test_base_url: "", test_api_key_configured: false, test_config_group_id: defaultGroupID.value, row_status: "DRAFT", connectivity_tested: false, connectivity_passed: false, stress_tested: false, stress_passed: false };
+  return { id: "", localID: crypto.randomUUID(), interface_model_id: "", standard_model_id: "", standard_model_name: "", official_id: "", coefficient: "1", test_base_url: "", apiKey: "", resourceType: "", test_api_key_configured: false, test_config_group_id: defaultGroupID.value, row_status: "DRAFT", connectivity_tested: false, connectivity_passed: false, stress_tested: false, stress_passed: false };
 }
 function snapshot() {
   // 凭据不参与脏检查：它是主体资源，改了也不影响「这份申报还没保存」的判断。
@@ -548,7 +579,11 @@ function normalizeSaved(dto: SupplierSubmissionDTO) {
   revision.value = dto.revision;
   canEdit.value = dto.permissions.can_edit;
   reason.value = dto.reason || reason.value;
-  rows.value = dto.rows;
+  legacyGroups.value = dto.kind === "MODEL_NEW" && dto.rows.length > 0 && !dto.rows.some(row => row.client_row_id);
+  rows.value = dto.rows.map(row => ({
+    ...row, localID: row.client_row_id, resourceType: row.resource_type ?? "",
+    savedConnectivityTarget: row.client_row_id ? connectivityTarget(row, dto.region === "OVERSEAS" ? "OVERSEAS" : "CN") : undefined,
+  }));
   rememberSaved();
 }
 function showError(value: unknown, fallback: string) { error.value = value instanceof Error ? value.message : fallback; }
@@ -563,7 +598,13 @@ function validateRows(): string {
     if (!row.interface_model_id.trim()) return `${line}请填写接口模型 ID。`;
     if (!row.standard_model_id) return `${line}请选择对应标准模型。`;
     if (!coefficientIsValid(row.coefficient)) return `${line}采购系数须大于 0 且不超过 1。`;
-    if (!row.test_config_group_id) return `${line}请选择准入配置组。`;
+    if (legacyGroups.value) {
+      if (!row.test_config_group_id) return `${line}请选择准入配置组。`;
+    } else {
+      if (!row.test_base_url.trim()) return `${line}请填写 Base URL。`;
+      if (row.needsAPIKeyReentry && !row.apiKey?.trim()) return `${line}请重新填写暂存前修改的 API Key。`;
+      if (!row.apiKey?.trim() && !(row.id && row.test_api_key_configured)) return `${line}请填写 API Key。`;
+    }
   }
   return "";
 }
@@ -597,12 +638,16 @@ async function loadDraft(id: string) {
     if (!active || request.signal.aborted) return;
     if (result.kind !== "MODEL_NEW") throw new Error("当前申报不是模型新增类型。请从申报记录重新打开。");
     normalizeSaved(result);
-    pruneUnknownGroups();
+    if (legacyGroups.value) void loadGroups();
     deployRegion.value = result.region === "OVERSEAS" ? "OVERSEAS" : "CN";
+    restoreStashedForm();
     // 重新打开一张还有任务在跑的申报单时接着盯，别让用户回来只看到「测试中」干等。
     if (hasRunningTest.value) watchTestProgress();
   } catch (value) {
-    if (active && !request.signal.aborted) error.value = value instanceof Error ? value.message : "申报详情暂时无法加载。";
+    if (active && !request.signal.aborted) {
+      canEdit.value = false;
+      showError(value, "申报详情暂时无法加载。");
+    }
   } finally { if (active && !request.signal.aborted) loadingDraft.value = false; }
 }
 // 2026-11：部署节点由本次申报决定（国内部署→国内平台，海外部署→海外平台），
@@ -610,7 +655,80 @@ async function loadDraft(id: string) {
 const deployRegion = ref<"CN" | "OVERSEAS">("CN");
 
 function addRow() { rows.value.push(blankRow()); }
-function removeRow(index: number) { rows.value.splice(index, 1); }
+function rowKey(row: Pick<EditableRow, "localID" | "id">) { return row.localID || row.id; }
+function rowConfigBusy(row: EditableRow) { return savingRowConfigs.value.has(rowKey(row)); }
+function openRowProtocols(row: EditableRow) {
+  if (protocolEditLocked.value || rowConfigBusy(row)) return;
+  protocolRow.value = row;
+  resetProtocolDrafts(row.protocols ?? []);
+  groupDialog.value = true;
+  void loadProtocolCatalog();
+}
+function confirmRowProtocols() {
+  const row = protocolRow.value;
+  if (!row || protocolEditLocked.value || !rows.value.includes(row)) return;
+  const protocols = protocolsForSubmit();
+  if (JSON.stringify(protocolSignature(protocols)) !== JSON.stringify(protocolSignature(row.protocols))) {
+    row.protocols = protocols;
+    row.protocolsEdited = true;
+  }
+  groupDialog.value = false;
+}
+async function removeRow(row: EditableRow) {
+  if (locked.value || savingRowConfigs.value.size || (!legacyGroups.value && hasRunningTest.value)) return;
+  const key = rowKey(row);
+  const previousRevision = revision.value;
+  error.value = "";
+  savingRowConfigs.value.add(key);
+  try {
+    if (!legacyGroups.value && row.id && submissionID.value) {
+      const result = await supplierSubmissionsApi.deleteAttachedRowConfig(submissionID.value, row.id, previousRevision);
+      revision.value = result.revision;
+      savedRowIDs = savedRowIDs.filter(id => id !== row.id);
+      lifecycle.value = crypto.randomUUID();
+    } else if (!row.id && row.configSaveAttempted) {
+      await supplierSubmissionsApi.deleteRowConfig(key);
+    }
+    rows.value = rows.value.filter(candidate => candidate !== row);
+    removeStashedRow(key, previousRevision);
+  } catch (value) {
+    showError(value, "未能删除模型配置，请重试。");
+  } finally {
+    savingRowConfigs.value.delete(key);
+  }
+}
+async function copyRowField(value: string | undefined, label: string) {
+  if (!value?.trim()) return;
+  try {
+    await copyText(value);
+    ElMessage.success(`${label}已复制`);
+  } catch {
+    ElMessage.error(`${label}复制失败`);
+  }
+}
+
+const copyingRowKeys = ref(new Set<string>());
+async function copyRowAPIKey(row: EditableRow) {
+  if (row.apiKey?.trim()) {
+    await copyRowField(row.apiKey, "Key");
+    return;
+  }
+  const key = rowKey(row);
+  if (!key || !row.test_api_key_configured || copyingRowKeys.value.has(key)) return;
+  const userID = session.user?.id;
+  copyingRowKeys.value.add(key);
+  try {
+    const savedKey = await supplierSubmissionsApi.getRowConfigAPIKey(key);
+    if (active && session.user?.id === userID && rows.value.includes(row)) {
+      await copyRowField(savedKey, "Key");
+    }
+  } catch {
+    ElMessage.error("无法读取已保存的 Key，请重试。");
+  } finally {
+    copyingRowKeys.value.delete(key);
+  }
+}
+
 function selectStandardModel(row: EditableRow, id: string | number) {
   const option = modelOptions.value.find(item => item.id === String(id));
   row.standard_model_id = String(id || "");
@@ -618,25 +736,108 @@ function selectStandardModel(row: EditableRow, id: string | number) {
   row.official_id = option?.official_id || "";
 }
 function writePayload() {
-  // 000052：行级 URL/Key 已废弃，改为「每行挂一个准入配置组」，URL/Key 由服务端按组回填。
   const payloadRows: SupplierSubmissionWriteRow[] = rows.value.map(row => ({
     ...(row.id ? { id: row.id } : {}),
     interface_model_id: row.interface_model_id.trim(),
     standard_model_id: row.standard_model_id,
     coefficient: row.coefficient.trim(),
     participate_test: !!row.participate_test,
-    test_config_group_id: row.test_config_group_id || "",
+    ...(legacyGroups.value ? { test_config_group_id: row.test_config_group_id || "" } : {
+      client_row_id: row.localID,
+      test_base_url: row.test_base_url.trim(),
+      ...(row.apiKey?.trim() ? { test_api_key: row.apiKey.trim() } : {}),
+      resource_type: row.resourceType?.trim() || "",
+      ...(row.protocolsEdited ? { protocols: row.protocols ?? [] } : {}),
+    }),
   }));
   return { kind: "MODEL_NEW" as const, region: deployRegion.value, ...(submissionID.value ? { expected_revision: revision.value } : {}), reason: reason.value.trim(), rows: payloadRows };
 }
-/**
- * 保证服务端有这张申报单的载体（新建或更新）。
- *
- * 2026-12-07 口径（01 §70）：供应商申报**没有草稿**概念——不提示、不落"草稿"字样、
- * 离开页面后前端不再恢复内容。但连通性测试结果必须挂在 submission_row 上（后端按行存
- * 测试任务与结论），所以发起测试/提交之前仍需一行载体；这一步因此是**静默**的：
- * 成功不打 toast，失败才提示，且文案里不出现"草稿"。
- */
+function stashForm() {
+  if (legacyGroups.value || locked.value || savingRowConfigs.value.size || !stashKey.value) return;
+  const form: StashedForm = {
+    revision: revision.value,
+    region: deployRegion.value,
+    reason: reason.value,
+    rows: rows.value.map(row => ({
+      id: row.id,
+      localID: row.localID,
+      interface_model_id: row.interface_model_id,
+      standard_model_id: row.standard_model_id,
+      standard_model_name: row.standard_model_name,
+      official_id: row.official_id,
+      coefficient: row.coefficient,
+      test_base_url: row.test_base_url,
+      resourceType: row.resourceType,
+      configSaveAttempted: row.configSaveAttempted,
+      protocols: row.protocols,
+      protocolsEdited: row.protocolsEdited,
+      needsAPIKeyReentry: row.needsAPIKeyReentry || (!!row.test_api_key_configured && !!row.apiKey?.trim()),
+    })),
+  };
+  try {
+    sessionStorage.setItem(stashKey.value, JSON.stringify(form));
+    ElMessage.success("已暂存到当前标签页");
+  } catch {
+    ElMessage.error("暂存失败，当前输入仍保留在页面上");
+  }
+}
+
+function removeStashedRow(key: string, previousRevision: string) {
+  if (legacyGroups.value || !stashKey.value) return;
+  try {
+    const stored = sessionStorage.getItem(stashKey.value);
+    if (!stored) return;
+    const form = JSON.parse(stored) as StashedForm;
+    const remaining = form.rows.filter(row => rowKey(row) !== key);
+    const nextRevision = form.revision === previousRevision ? revision.value : form.revision;
+    if (remaining.length === form.rows.length && nextRevision === form.revision) return;
+    sessionStorage.setItem(stashKey.value, JSON.stringify({ ...form, revision: nextRevision, rows: remaining }));
+  } catch {
+    ElMessage.warning("页面已删除该行，暂存内容更新失败");
+  }
+}
+
+function restoreStashedForm() {
+  if (legacyGroups.value || !canEdit.value || !stashKey.value) return;
+  try {
+    const stored = sessionStorage.getItem(stashKey.value);
+    if (!stored) return;
+    const form = JSON.parse(stored) as StashedForm;
+    if (form.revision !== revision.value) {
+      ElMessage.warning("服务端申报已更新，已显示最新版本");
+      return;
+    }
+    const savedRows = new Map(rows.value.filter(row => row.id).map(row => [row.id, row]));
+    const restoredRows = form.rows.map(row => ({
+      ...(savedRows.get(row.id) ?? blankRow()),
+      ...row,
+      apiKey: "",
+      protocols: row.protocolsEdited ? row.protocols : savedRows.get(row.id)?.protocols ?? row.protocols,
+    }));
+    rows.value = restoredRows;
+    deployRegion.value = form.region;
+    reason.value = form.reason;
+    for (const row of rows.value) {
+      if (!row.id) void restoreRowConfig(row);
+    }
+  } catch {
+    ElMessage.warning("暂存内容读取失败");
+  }
+}
+
+async function restoreRowConfig(row: EditableRow) {
+  try {
+    const saved = await supplierSubmissionsApi.getRowConfig(rowKey(row));
+    if (active && rows.value.includes(row) && !rowConfigBusy(row)) {
+      row.test_api_key_configured = saved.test_api_key_configured;
+      row.configSaveAttempted = true;
+      if (!row.protocolsEdited && row.interface_model_id.trim() === saved.interface_model_id) row.protocols ??= saved.protocols;
+    }
+  } catch {
+    // 暂存仍可恢复；服务器没有这一行时保留本地协议选择。
+  }
+}
+
 async function ensureSubmission(): Promise<boolean> {
   if (saving.value || submitting.value || loadingDraft.value || !canEdit.value || draftConflict.value) return false;
   const issue = validateRows();
@@ -650,7 +851,6 @@ async function ensureSubmission(): Promise<boolean> {
       : await supplierSubmissionsApi.create(payload, lifecycle.value);
     if (!active) return false;
     normalizeSaved(result);
-    // 不提示"已保存草稿"：申报页没有草稿这个概念（§70），存的是测试/提交用的载体。
     return true;
   } catch (value) {
     if (active) {
@@ -791,7 +991,7 @@ function applyProgress(items: SupplierTestProgressRowDTO[]) {
   const ids = [...new Set(done.map(key => key.split(":")[0]))];
   finishedRowIDs.value = ids;
   window.setTimeout(() => { finishedRowIDs.value = []; }, 5000);
-  ElMessage.success(ids.length === 1 ? "测试结果已出，可以核对后提交了。" : `${ids.length} 个模型的测试结果已出，可以核对后提交了。`);
+  ElMessage.success(ids.length === 1 ? "连通性检测已完成，可查看结果。" : `${ids.length} 个模型的连通性检测已完成。`);
 }
 
 function finishPolling() { stopPolling(); lastRunning = new Set(); }
@@ -951,28 +1151,7 @@ function applyImport() {
     return;
   }
   const accepted = preview.rows.filter(row => row.ok && row.standard_model_id);
-  // 「准入配置组」按**组名**匹配：模板里写的是人名友好的组名，不是 ID。
-  // 匹不上的行整批拦下来提示，不能静默丢掉——那是用户填了却"消失"的数据。
-  const unmatched: string[] = [];
-  const mapped: Array<{ item: typeof accepted[number]; groupID: string }> = [];
   for (const item of accepted) {
-    const groupName = (item.test_config_group_name || "").trim();
-    // 模板没写组名时落到第一个启用组（与新建行默认值一致）。
-    if (!groupName) {
-      if (!defaultGroupID.value) { unmatched.push(`第 ${item.line || "?"} 行：没有启用中的配置组`); continue; }
-      mapped.push({ item, groupID: defaultGroupID.value });
-      continue;
-    }
-    const group = groups.value.find(candidate => candidate.name === groupName);
-    if (!group) { unmatched.push(`第 ${item.line || "?"} 行：找不到配置组「${groupName}」`); continue; }
-    mapped.push({ item, groupID: group.id });
-  }
-  if (unmatched.length) {
-    error.value = `导入未生效：${unmatched.slice(0, 3).join("；")}${unmatched.length > 3 ? ` 等 ${unmatched.length} 处` : ""}。请先在模板里改成已存在的配置组名。`;
-    ElMessage.error(error.value);
-    return;
-  }
-  for (const { item, groupID } of mapped) {
     rows.value.push({
       ...blankRow(),
       interface_model_id: item.interface_model_id,
@@ -981,45 +1160,44 @@ function applyImport() {
       official_id: item.official_id || "",
       coefficient: item.coefficient,
       participate_test: item.participate_test,
-      test_config_group_id: groupID,
     });
   }
   importDialog.value = false;
   importPreview.value = null;
-  ElMessage.success(`已导入 ${mapped.length} 行，请核对后再提交申请。`);
+  ElMessage.success(`已导入 ${accepted.length} 行，请补充每行的 Base URL 和 API Key。`);
 }
 
 async function submitDraft() {
-  if (submitting.value || !canEdit.value) return;
+  if (locked.value || savingRowConfigs.value.size || hasRunningTest.value) return;
   if (!canSubmitBatch.value) { error.value = `还不能提交：${gateError.value}`; return; }
+  const issue = validateRows();
+  if (issue) { error.value = issue; return; }
   submitting.value = true;
   error.value = "";
   try {
-    // 提交前先对齐服务端版本号。
-    //
-    // 一键连通性测试会先落一张载体单、再异步回写测试结果，这期间页面上持有的 revision
-    // 可能已经落后；此时 update 直接 409「申报单已变化」，用户只能刷新页面，
-    // 而刷新会掉登录、供应商还要重新收短信（2026-12-03 反馈）。
-    // 这里只取版本号，不动本地录入的行，避免覆盖用户正在编辑的内容。
-    if (submissionID.value) {
-      try {
-        const latest = await supplierSubmissionsApi.get(submissionID.value);
-        if (latest?.revision) revision.value = latest.revision;
-      } catch { /* 取不到就按本地版本提交，让后端给出准确判断 */ }
-    }
-    // 提交时一次性「创建 + 提交」（没有草稿这一步）：
-    // 服务端先做本地模拟连通检查，不通过则整单不落库、也不产生待审记录。
     const payload = writePayload();
     const saved = submissionID.value
       ? await supplierSubmissionsApi.update(submissionID.value, payload, lifecycle.value)
       : await supplierSubmissionsApi.create(payload, lifecycle.value);
+    if (!active) return;
+    normalizeSaved(saved);
     await supplierSubmissionsApi.submit(saved.id, saved.revision, reason.value, lifecycle.value);
     if (!active) return;
     submittedOnce.value = true;
+    if (stashKey.value) {
+      try { sessionStorage.removeItem(stashKey.value); } catch { /* 提交已完成 */ }
+    }
     stopPolling();
     ElMessage.success("申报已提交，后续状态以办理进度为准。");
     await router.replace({ path: "/supplier/home", query: { tab: "history" } });
-  } catch (value) { if (active) showError(value, "申报未能提交，输入内容已保留在页面上。"); }
+  } catch (value) {
+    if (!active) return;
+    if (value instanceof ApiError && (value.details as { inactive_standard_models?: string[] } | undefined)?.inactive_standard_models?.length) {
+      await ElMessageBox.alert(value.message, "无法提交申报", { type: "warning", confirmButtonText: "知道了" }).catch(() => {});
+    } else {
+      showError(value, "申报未能提交，输入内容已保留在页面上。");
+    }
+  }
   finally { if (active) submitting.value = false; }
 }
 /**
@@ -1148,21 +1326,18 @@ async function loadPriceDraft(id: string) {
     if (active) loadingDraft.value = false;
   }
 }
-// 2026-12-07（01 §70）：申报没有草稿，也没有「未保存就离开」的拦截。
-// 页面内切换步骤靠组件状态保内容；**离开页面即为空白**，不再往 sessionStorage 里存恢复。
+// 新版表单仅恢复用户主动暂存的内容。
 onMounted(() => {
   void loadModelOptions();
-  void loadGroups();
-  const id = typeof route.query.id === "string" ? route.query.id : "";
   if (isPriceChange.value) {
     // 价格变更：?id= 续编草稿；否则按 resource_ids / resource_id 建行。
-    if (id) void loadPriceDraft(id);
+    if (openedSubmissionID) void loadPriceDraft(openedSubmissionID);
     else void loadPriceRows();
-  } else if (id) {
-    void loadDraft(id);
+  } else if (openedSubmissionID) {
+    void loadDraft(openedSubmissionID);
   } else {
-    // 模型新增：一律从空白开始（§70「放弃离开后为空白」），不回读任何本地缓存。
     rows.value = [blankRow()];
+    restoreStashedForm();
     savedBaseline.value = snapshot();
   }
 });
@@ -1216,7 +1391,7 @@ onBeforeUnmount(() => { active = false; stopPolling(); optionRequest?.abort(); d
     <el-alert v-if="modelError" :title="modelError" type="error" :closable="false" show-icon />
 
     <!-- 准入测试配置组（原型表单顶部：卡片式多组） -->
-    <div class="group-block" v-loading="groupsLoading">
+    <div v-if="legacyGroups" class="group-block" v-loading="groupsLoading">
       <div class="group-head">
         <div>
           <h3 class="group-title">准入测试配置</h3>
@@ -1265,19 +1440,26 @@ onBeforeUnmount(() => { active = false; stopPolling(); optionRequest?.abort(); d
     <div class="batch-actions">
       <span class="deploy-region">
         部署节点
-        <el-select v-model="deployRegion" size="small" style="width: 110px" :disabled="locked">
+        <el-select v-model="deployRegion" size="small" style="width: 110px" :disabled="locked || !!savingRowConfigs.size">
           <el-option label="国内" value="CN" />
           <el-option label="海外" value="OVERSEAS" />
         </el-select>
       </span>
-      <!-- 2026-11：门户不再提供 Excel 模板与导入 -->
-
+      <span v-if="!legacyGroups" class="deploy-region">
+        目标接入平台
+        <el-input :model-value="deployRegion === 'OVERSEAS' ? '海外平台' : '国内平台'" readonly />
+      </span>
     </div>
 
-    <el-table :data="rows" row-key="id" class="submission-table" :row-class-name="rowClassName" empty-text="还没有模型，点「添加模型」开始">
-      <el-table-column label="对应标准模型" min-width="260">
+    <div v-if="!legacyGroups" class="model-table-heading">
+      <h2>申报模型</h2>
+      <el-button :disabled="locked" @click="addRow">添加模型</el-button>
+    </div>
+    <el-table :data="rows" :row-key="rowKey" class="submission-table" :row-class-name="rowClassName" empty-text="还没有模型，点「添加模型」开始">
+      <el-table-column v-if="!legacyGroups" type="index" label="序号" width="62" />
+      <el-table-column :label="legacyGroups ? '对应标准模型' : '标准模型'" :min-width="legacyGroups ? 260 : 170">
         <template #default="{ row }">
-          <el-select v-model="row.standard_model_id" filterable clearable remote :remote-method="searchModelOptions" :loading="modelLoading" placeholder="选择对应标准模型" :disabled="locked" @change="selectStandardModel(row, $event)" @visible-change="ensureModelOptions">
+          <el-select v-model="row.standard_model_id" filterable clearable remote :remote-method="searchModelOptions" :loading="modelLoading" placeholder="选择对应标准模型" :disabled="locked || rowConfigBusy(row)" @change="selectStandardModel(row, $event)" @visible-change="ensureModelOptions">
             <!-- 远程搜索只加载了一部分选项：已选中的模型可能不在列表里，
                  el-select 找不到 option 时会直接把 value（一个整数 id）显示出来，
                 看起来就是「对应标准模型」里莫名出现 361。这里用行上的名称兜底。 -->
@@ -1290,10 +1472,10 @@ onBeforeUnmount(() => { active = false; stopPolling(); optionRequest?.abort(); d
           <small v-if="row.standard_model_name" class="muted">{{ row.standard_model_name }} · {{ row.official_id }}</small>
         </template>
       </el-table-column>
-      <el-table-column label="接口模型 ID" min-width="200">
-        <template #default="{ row }"><el-input v-model="row.interface_model_id" placeholder="供应商侧接口模型 ID" :disabled="locked" /></template>
+      <el-table-column label="接口模型 ID" :min-width="legacyGroups ? 200 : 160">
+        <template #default="{ row }"><el-input v-model="row.interface_model_id" placeholder="供应商侧接口模型 ID" maxlength="128" :disabled="locked || rowConfigBusy(row)" /></template>
       </el-table-column>
-      <el-table-column label="准入配置组" min-width="190">
+      <el-table-column v-if="legacyGroups" label="准入配置组" min-width="190">
         <template #default="{ row }">
           <!-- 只列启用中的组；行已挂在停用组上时，把当前组也补进选项，否则下拉会显示空。
                选项来源见 groupOptionsFor：必须容忍 groups 尚未加载（草稿恢复早于列表）。 -->
@@ -1307,9 +1489,36 @@ onBeforeUnmount(() => { active = false; stopPolling(); optionRequest?.abort(); d
           <small v-else-if="!groupByID(row.test_config_group_id)?.has_api_key" class="warn-text">该组尚未配置 Key</small>
         </template>
       </el-table-column>
-      <el-table-column label="连通性" width="110" align="center">
+      <el-table-column v-if="!legacyGroups" label="Base URL" min-width="205">
+        <template #default="{ row, $index }">
+          <div class="row-field">
+            <el-input v-model="row.test_base_url" type="url" aria-label="Base URL" :name="`base-url-${$index + 1}`"
+              placeholder="https://api.example.com" maxlength="512" :disabled="locked || rowConfigBusy(row)" />
+            <el-button size="small" :disabled="!row.test_base_url.trim()" @click="copyRowField(row.test_base_url, 'URL')">复制 URL</el-button>
+          </div>
+        </template>
+      </el-table-column>
+      <el-table-column v-if="!legacyGroups" label="API Key" min-width="205">
+        <template #default="{ row, $index }">
+          <div class="row-field">
+            <el-input v-model="row.apiKey" type="password" aria-label="API Key" :name="`api-key-${$index + 1}`"
+              :placeholder="row.needsAPIKeyReentry ? '请重新填写 API Key' : row.test_api_key_configured ? (row.id ? '已配置，留空保留' : '已保存，可复制后填入') : '填写 API Key'"
+              maxlength="512" autocomplete="new-password" :disabled="locked || rowConfigBusy(row)"
+              @input="row.needsAPIKeyReentry = false" />
+            <el-button size="small" :loading="copyingRowKeys.has(rowKey(row))"
+              :disabled="!row.apiKey?.trim() && !row.test_api_key_configured" @click="copyRowAPIKey(row)">复制 Key</el-button>
+          </div>
+        </template>
+      </el-table-column>
+      <el-table-column v-if="!legacyGroups" label="首次采购系数" width="108">
+        <template #default="{ row }"><el-input v-model="row.coefficient" inputmode="decimal" placeholder="0.6800" :disabled="locked || rowConfigBusy(row)" /></template>
+      </el-table-column>
+      <el-table-column v-if="!legacyGroups" label="资源类型" width="105">
+        <template #default="{ row }"><el-input v-model="row.resourceType" aria-label="资源类型" placeholder="选填" maxlength="64" :disabled="locked || rowConfigBusy(row)" /></template>
+      </el-table-column>
+      <el-table-column label="连通性" width="145" align="center">
         <template #default="{ row }">
-          <el-tag v-if="isRowTesting(row)" size="small" type="info">
+          <el-tag v-if="connState(row) === 'TESTING'" size="small" type="info">
             <el-icon class="is-loading" style="vertical-align:-2px;margin-right:4px">
               <svg viewBox="0 0 1024 1024" width="12" height="12" aria-hidden="true">
                 <path fill="currentColor" d="M512 64a448 448 0 1 1 0 896 448 448 0 0 1 0-896zm0 128a320 320 0 1 0 0 640 320 320 0 0 0 0-640z" opacity=".25" />
@@ -1318,25 +1527,45 @@ onBeforeUnmount(() => { active = false; stopPolling(); optionRequest?.abort(); d
             </el-icon>测试中
           </el-tag>
           <el-tag v-else-if="connState(row) === 'PASS'" size="small" type="success">通过</el-tag>
-          <el-tag v-else-if="connState(row) === 'STALE'" size="small" type="warning" title="目标已变更，需重测">已失效</el-tag>
+          <el-tag v-else-if="connState(row) === 'STALE'" size="small" type="warning">已失效，需重新检测</el-tag>
           <el-tag v-else-if="connState(row) === 'FAIL'" size="small" type="danger">未通过</el-tag>
           <el-tag v-else size="small" type="info">未测试</el-tag>
         </template>
       </el-table-column>
-      <el-table-column label="采购系数" width="130">
+      <el-table-column v-if="legacyGroups" label="采购系数" width="130">
         <template #default="{ row }"><el-input v-model="row.coefficient" inputmode="decimal" placeholder="0.6800" :disabled="locked" /></template>
       </el-table-column>
-      <!-- 2026-11：门户不再提供压力测试 -->
-      <!-- 2026-11：门户不再提供手动连通/压力测试，测试列移除 -->
-      <!-- 「状态」列已移除（2026-11-21）：保存/未保存对供应商没有决策价值 -->
-      <el-table-column label="操作" width="80" align="center">
-        <template #default="{ $index }"><el-button link type="danger" :disabled="locked" @click="removeRow($index)">删除</el-button></template>
+      <el-table-column v-if="!legacyGroups" label="性能报告" width="112">
+        <template #default><el-button size="small" disabled>上传报告（0）</el-button></template>
+      </el-table-column>
+      <el-table-column v-if="!legacyGroups" label="接口协议" min-width="210">
+        <template #default="{ row }">
+          <div class="row-protocols">
+            <div class="row-actions">
+              <el-button size="small" :loading="rowConfigBusy(row)" :disabled="locked || hasRunningTest || rowConfigBusy(row)"
+                @click="openRowProtocols(row)">选择协议</el-button>
+              <el-tag v-if="row.protocols?.length" size="small" type="success">已选 {{ row.protocols.length }} 项</el-tag>
+              <el-tag v-else size="small" type="info">未选择</el-tag>
+            </div>
+            <div v-if="row.protocols?.length" class="group-protocols">
+              <el-tag v-for="protocol in row.protocols" :key="protocol.id" size="small" effect="plain">{{ protocol.id }}<template v-if="protocol.path"> · {{ protocol.path }}</template></el-tag>
+            </div>
+          </div>
+        </template>
+      </el-table-column>
+      <el-table-column label="操作" :width="legacyGroups ? 80 : 124" :align="legacyGroups ? 'center' : 'left'">
+        <template #default="{ row }">
+          <div class="row-actions">
+            <el-button v-if="!legacyGroups" size="small" disabled>检测日志</el-button>
+            <el-button link type="danger" :disabled="locked || !!savingRowConfigs.size || (!legacyGroups && hasRunningTest)" @click="removeRow(row)">删除</el-button>
+          </div>
+        </template>
       </el-table-column>
     </el-table>
 
-    <p class="rule-note">先点「连通性测试」：可一键测全部配置组，也可只测某个组。**所有模型都通过后才允许提交申报**；专业压力测试由内部执行。</p>
+    <p v-if="legacyGroups" class="rule-note">先点「连通性测试」：可一键测全部配置组，也可只测某个组。**所有模型都通过后才允许提交申报**；专业压力测试由内部执行。</p>
 
-    <div class="form-actions form-actions--inline">
+    <div v-if="legacyGroups" class="form-actions form-actions--inline">
       <el-button :disabled="locked" @click="addRow">添加模型</el-button>
       <el-button :loading="testing" :disabled="locked || !rows.length" @click="runConnectivity()">一键连通性测试</el-button>
       <el-dropdown v-if="rowGroups.length > 1" trigger="click" :disabled="locked || testing" @command="runConnectivity">
@@ -1359,8 +1588,10 @@ onBeforeUnmount(() => { active = false; stopPolling(); optionRequest?.abort(); d
     <el-form-item label="申报说明">
       <el-input v-model="reason" type="textarea" :rows="3" maxlength="500" show-word-limit :disabled="locked" placeholder="选填：补充给办理方的信息" />
     </el-form-item>
-    <el-alert v-if="!canSubmitBatch" :title="`尚不能提交：${gateError}`" type="warning" :closable="false" show-icon />
-    <el-alert v-else title="全部模型连通性已通过，可以提交申报。" type="success" :closable="false" show-icon />
+    <template v-if="legacyGroups">
+      <el-alert v-if="!canSubmitBatch" :title="`尚不能提交：${gateError}`" type="warning" :closable="false" show-icon />
+      <el-alert v-else title="全部模型连通性已通过，可以提交申报。" type="success" :closable="false" show-icon />
+    </template>
 
     <el-dialog v-model="importDialog" title="导入预览" width="760px">
       <template v-if="importPreview">
@@ -1386,26 +1617,28 @@ onBeforeUnmount(() => { active = false; stopPolling(); optionRequest?.abort(); d
         </el-button>
       </template>
     </el-dialog>
-    <!-- 新增/编辑配置组 -->
-    <el-dialog v-model="groupDialog" :title="groupEditingID ? '编辑配置组' : '新增配置组'" width="680px" top="6vh">
+    <!-- 历史配置组和逐行申报使用同一套协议选择控件。 -->
+    <el-dialog v-model="groupDialog" :title="legacyGroups ? (groupEditingID ? '编辑配置组' : '新增配置组') : '选择协议'" width="680px" top="6vh" @closed="protocolRow = undefined">
       <!-- 错误必须落在弹窗里：页面顶部的 error 区域会被遮罩完全挡住。 -->
-      <el-alert v-if="groupError" :title="groupError" type="error" show-icon :closable="false" class="group-dialog-error" />
+      <el-alert v-if="legacyGroups && groupError" :title="groupError" type="error" show-icon :closable="false" class="group-dialog-error" />
       <!-- 协议区最多 12 项，弹窗内容会超过一屏；给表单加滚动，否则底部「保存」够不着。 -->
       <el-form label-width="110px" class="group-form-scroll">
-        <el-form-item label="组名" required>
-          <el-input v-model="groupForm.name" maxlength="64" placeholder="如：原单组配置 / 华东通道" :disabled="groupSaving" />
-        </el-form-item>
-        <el-form-item label="接口地址" required>
-          <el-input v-model="groupForm.base_url" placeholder="https://api.example.com/v1（填 demo 使用平台演示模型）" :disabled="groupSaving" />
-        </el-form-item>
-        <el-form-item :label="groupEditingID ? 'API Key（留空保留）' : 'API Key'" required>
-          <el-input v-model="groupForm.api_key" type="password" show-password autocomplete="new-password"
-                    :placeholder="groupEditingID ? '留空表示不修改已保存的 Key' : '该通道的 API Key'" :disabled="groupSaving" />
-          <!-- Key 加密存储、永不回显：打开编辑时必然是空的，这不是没保存成功。 -->
-          <p v-if="groupEditingID" class="muted" style="margin:6px 0 0;font-size:12px">
-            该组已保存过 Key（出于安全不回显）。留空 = 保持原 Key；要更换请直接填写新的。
-          </p>
-        </el-form-item>
+        <template v-if="legacyGroups">
+          <el-form-item label="组名" required>
+            <el-input v-model="groupForm.name" maxlength="64" placeholder="如：原单组配置 / 华东通道" :disabled="groupSaving" />
+          </el-form-item>
+          <el-form-item label="接口地址" required>
+            <el-input v-model="groupForm.base_url" placeholder="https://api.example.com/v1（填 demo 使用平台演示模型）" :disabled="groupSaving" />
+          </el-form-item>
+          <el-form-item :label="groupEditingID ? 'API Key（留空保留）' : 'API Key'" required>
+            <el-input v-model="groupForm.api_key" type="password" show-password autocomplete="new-password"
+                      :placeholder="groupEditingID ? '留空表示不修改已保存的 Key' : '该通道的 API Key'" :disabled="groupSaving" />
+            <!-- Key 加密存储、永不回显：打开编辑时必然是空的，这不是没保存成功。 -->
+            <p v-if="groupEditingID" class="muted" style="margin:6px 0 0;font-size:12px">
+              该组已保存过 Key（出于安全不回显）。留空 = 保持原 Key；要更换请直接填写新的。
+            </p>
+          </el-form-item>
+        </template>
         <el-form-item label="接口协议">
           <div class="protocol-block" v-loading="protocolLoading">
             <el-alert v-if="protocolLoadError" :title="protocolLoadError" type="error" :closable="false" show-icon class="protocol-alert" />
@@ -1448,14 +1681,21 @@ onBeforeUnmount(() => { active = false; stopPolling(); optionRequest?.abort(); d
       </el-form>
       <template #footer>
         <el-button @click="groupDialog = false">取消</el-button>
-        <el-button type="primary" :loading="groupSaving" @click="saveGroup">保存</el-button>
+        <el-button v-if="legacyGroups" type="primary" :loading="groupSaving" @click="saveGroup">保存</el-button>
+        <el-button v-else type="primary" :disabled="protocolEditLocked || protocolLoading || !!protocolLoadError" @click="confirmRowProtocols">确定</el-button>
       </template>
     </el-dialog>
 
     <div class="form-actions">
+      <span v-if="!legacyGroups" class="muted preview-status">暂存内容可在当前标签页刷新后恢复。已保存的 API Key 可复制，未保存的需重新输入。</span>
       <el-button @click="router.push('/supplier/home')">返回</el-button>
+      <el-button v-if="!legacyGroups" type="primary" :disabled="locked || !!savingRowConfigs.size" @click="stashForm">暂存</el-button>
+      <el-button v-if="!legacyGroups" :loading="testing" :disabled="locked || hasRunningTest || !!savingRowConfigs.size || !rows.length"
+        @click="runConnectivity()">一键连通性检测</el-button>
+      <el-button v-if="!legacyGroups" type="primary" :loading="submitting"
+        :disabled="locked || hasRunningTest || !!savingRowConfigs.size || !canSubmitBatch" @click="submitDraft">提交申报</el-button>
     </div>
-    <p class="muted security-note">每个模型按所选「准入配置组」的 URL／Key 发起测试并计算指纹；改某一组的 URL 或 Key 只会让**挂在该组上**的旧结果失效（其它组不受影响）。内部人员发起测试使用平台自己的凭据与额度，与供应商凭据分开。</p>
+    <p v-if="legacyGroups" class="muted security-note">每个模型按所选「准入配置组」的 URL／Key 发起测试并计算指纹；改某一组的 URL 或 Key 只会让**挂在该组上**的旧结果失效（其它组不受影响）。内部人员发起测试使用平台自己的凭据与额度，与供应商凭据分开。</p>
   </section>
 </template>
 
@@ -1464,7 +1704,7 @@ onBeforeUnmount(() => { active = false; stopPolling(); optionRequest?.abort(); d
 .supplier-portal-head .eyebrow { color: var(--app-text-muted); font-size: 11px; letter-spacing: .16em; }
 .supplier-portal-head h1 { margin: 8px 0 6px; font-size: 32px; letter-spacing: -.02em; }
 .supplier-portal-head p { margin: 0; color: var(--app-text-muted); font-size: 13px; }
-.submission-panel,.price-change-panel { display: grid; gap: 18px; padding: 22px; }
+.submission-panel,.price-change-panel { display: grid; grid-template-columns: minmax(0, 1fr); gap: 18px; padding: 22px; }
 .group-block { border: 1px solid var(--app-border); border-radius: 8px; padding: 16px 18px; display: grid; gap: 12px; }
 .group-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 12px; }
 .group-title { margin: 0; font-size: 14px; font-weight: 600; }
@@ -1481,6 +1721,15 @@ onBeforeUnmount(() => { active = false; stopPolling(); optionRequest?.abort(); d
 .warn-text { color: #b42318; font-size: 12px; display: block; margin-top: 2px; }
 .group-dialog-error { margin-bottom: 12px; }
 .batch-actions { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; }
+.deploy-region { display: inline-flex; align-items: center; gap: 8px; }
+.deploy-region :deep(.el-input) { width: 110px; }
+.model-table-heading { display: flex; justify-content: space-between; align-items: center; gap: 12px; }
+.model-table-heading h2 { margin: 0; font-size: 16px; }
+.row-field, .row-actions { display: flex; align-items: center; gap: 6px; }
+.row-field :deep(.el-input) { min-width: 0; }
+.row-field :deep(.el-button), .row-actions :deep(.el-button) { flex-shrink: 0; margin-left: 0; }
+.row-actions:has(> .el-button:only-child) { justify-content: center; }
+.preview-status { align-self: center; margin-right: auto; }
 .batch-hint { color: var(--app-text-muted); font-size: 12px; }
 .submission-table :deep(.el-select) { width: 100%; }
 .test-cell { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
@@ -1497,6 +1746,7 @@ onBeforeUnmount(() => { active = false; stopPolling(); optionRequest?.abort(); d
 
 /* ---- 接口协议（000087 / 任务 23）---- */
 .group-protocols { display: flex; flex-wrap: wrap; gap: 4px; font-size: 12px; }
+.row-protocols { display: grid; gap: 6px; }
 .protocol-block { display: grid; gap: 8px; width: 100%; }
 .protocol-alert { margin: 0; }
 .protocol-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; }

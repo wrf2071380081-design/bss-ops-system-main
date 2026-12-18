@@ -96,17 +96,26 @@ func (r resourceTestTargets) TestTarget(ctx context.Context, actorID, resourceID
 	if fingerprintModel == "" {
 		fingerprintModel = modelName
 	}
+	signature := testplatform.ProtocolSignature(target.Protocols)
+	fingerprint := testplatform.TargetFingerprint(modelID, fingerprintModel, baseURL, apiKey, signature)
+	if source == supplypg.TargetSourceRowSnapshot && target.Region != "" && target.RowFingerprint != fingerprint {
+		fingerprint = testplatform.TargetFingerprint(modelID, fingerprintModel, baseURL, apiKey, signature+":"+target.Region)
+	}
 	return &api.ResourceTestTarget{
 		Model: modelName, BaseURL: baseURL, SealedAPIKey: apiKey,
 		// 指纹入参与供应商侧（supplier_submission.go 的 startRowTest）逐字一致：
 		// (standard_model_id, 供应商接口模型名, base_url, api_key, 协议签名)。
 		// 差一个字符——包括协议签名少了一项——pair() 就判 invalid（任务 21 踩过一次）。
-		TargetFingerprint: testplatform.TargetFingerprint(modelID, fingerprintModel, baseURL, apiKey,
-			testplatform.ProtocolSignature(target.Protocols)),
-		SupplierID: target.SupplierID, SupplierName: target.SupplierName,
+		TargetFingerprint: fingerprint,
+		SupplierID:        target.SupplierID, SupplierName: target.SupplierName,
 		TargetSource: source,
+		OriginRowID:  target.OriginRowID,
 		Protocols:    target.Protocols,
 	}, nil
+}
+
+func (r resourceTestTargets) AttachConnectivity(ctx context.Context, resourceID string, rowID int64, jobID string) error {
+	return r.store.AttachInternalConnectivity(ctx, resourceID, rowID, jobID)
 }
 
 // Targets 返回内部复测用的目标加载器；未构造存储时返回 nil。

@@ -1,18 +1,21 @@
 package api
 
 import (
+	"database/sql"
 	"math"
 	"strings"
 
 	"github.com/gin-gonic/gin"
 	"model_bss/internal/api/middleware"
 	"model_bss/internal/domain/supply"
+	"model_bss/internal/infra/supplypg"
 	"model_bss/pkg/response"
 )
 
 type supplyFormalConfigHandler struct {
 	writer SupplyFormalConfigWriter
 	reader SupplyFormalConfigReader
+	binder SupplyResourceConfigBinder
 }
 
 type createFormalConfigRequest struct {
@@ -26,8 +29,10 @@ type createFormalConfigRequest struct {
 	// 前端绑定校验直接报「只能绑定同一供应商和区域」。
 	Region string `json:"region"`
 	// Note 是「说明」（任务 19 / D8-a），可选；只落 note 列，不参与任何校验。
-	Note   string `json:"note"`
-	Reason string `json:"reason"`
+	Note                     string `json:"note"`
+	Reason                   string `json:"reason"`
+	BindResourceID           string `json:"bind_resource_id"`
+	ExpectedResourceRevision string `json:"expected_resource_revision"`
 }
 
 type updateFormalConfigRequest struct {
@@ -111,16 +116,82 @@ func (h *supplyFormalConfigHandler) create(c *gin.Context) {
 		supplyHTTPError(c, err)
 		return
 	}
-	view, err := h.writer.Create(c.Request.Context(), meta, supplierID, supply.FormalConfigInput{
+	ctx := c.Request.Context()
+	var tx *sql.Tx
+	var expectedResourceRevision uint64
+	if req.BindResourceID != "" || req.ExpectedResourceRevision != "" {
+		if _, err := planPositiveID(req.BindResourceID); err != nil {
+			supplyHTTPError(c, supplyRequestError("bind_resource_id", "invalid resource ID"))
+			return
+		}
+		expectedResourceRevision, err = planPositiveID(req.ExpectedResourceRevision)
+		if err != nil || expectedResourceRevision >= math.MaxInt64 {
+			supplyHTTPError(c, supplyRequestError("expected_resource_revision", "invalid incrementable revision"))
+			return
+		}
+		if h.binder == nil {
+			supplyHTTPError(c, supply.ErrDependencyUnavailable)
+			return
+		}
+		tx, err = supplypg.GORMModelTxFromContext(ctx)
+		if err != nil {
+			supplyHTTPError(c, err)
+			return
+		}
+		var sameSupplier bool
+		if err = tx.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM public.resource WHERE id=$1 AND supplier_id=$2)`, req.BindResourceID, supplierID).Scan(&sameSupplier); err != nil {
+			supplyHTTPError(c, err)
+			return
+		}
+		if !sameSupplier {
+			supplyHTTPError(c, supply.ErrNotFound)
+			return
+		}
+		if _, err = tx.ExecContext(ctx, "SAVEPOINT create_and_bind_config"); err != nil {
+			supplyHTTPError(c, err)
+			return
+		}
+	}
+	view, err := h.writer.Create(ctx, meta, supplierID, supply.FormalConfigInput{
 		Scope: req.Scope, BaseURL: req.BaseURL, APIKey: req.APIKey, ExternalConfirmed: req.ExternalConfirmed,
 		ConfigGroupID: req.ConfigGroupID, Note: req.Note, Region: req.Region,
 	})
+	if err == nil && (!validFormalConfigView(view, supplierID) || view.Status != "ACTIVE" || view.Revision != 1 || view.ConfirmedRevision != 1 || view.CreatedBy != meta.ActorID || view.UpdatedBy != meta.ActorID || view.ConfirmedBy != meta.ActorID || !view.HasAPIKey) {
+		err = supply.ErrReadContract
+	}
+	if err == nil && tx != nil {
+		change, bindErr := h.binder.BindFormalConfig(ctx, meta, supply.ResourceConfigBindingCommand{
+			ResourceID: req.BindResourceID, ExpectedRevision: expectedResourceRevision,
+			ConfigID: view.ID, ExpectedConfigRevision: view.Revision,
+		})
+		err = bindErr
+		if err == nil && (change == nil || change.Resource == nil || !change.Changed ||
+			change.Resource.ID != req.BindResourceID || change.Resource.SupplierID != supplierID ||
+			change.Resource.Revision != expectedResourceRevision+1 || change.Resource.FormalConfigID != view.ID ||
+			change.Resource.FormalConfigRevision != view.Revision) {
+			err = supply.ErrReadContract
+		}
+	}
 	if err != nil {
+		if tx != nil {
+			if _, rollbackErr := tx.ExecContext(ctx, "ROLLBACK TO SAVEPOINT create_and_bind_config"); rollbackErr != nil {
+				err = rollbackErr
+			}
+		}
 		supplyHTTPError(c, err)
 		return
 	}
-	if !validFormalConfigView(view, supplierID) || view.Status != "ACTIVE" || view.Revision != 1 || view.ConfirmedRevision != 1 || view.CreatedBy != meta.ActorID || view.UpdatedBy != meta.ActorID || view.ConfirmedBy != meta.ActorID || !view.HasAPIKey {
-		supplyHTTPError(c, supply.ErrReadContract)
+	if tx != nil {
+		if _, err := tx.ExecContext(ctx, "RELEASE SAVEPOINT create_and_bind_config"); err != nil {
+			supplyHTTPError(c, err)
+			return
+		}
+		result := struct {
+			supply.FormalConfigView
+			ResourceRevision string `json:"resource_revision"`
+		}{*view, uintString(expectedResourceRevision + 1)}
+		middleware.SetIdempotencyResult(c, result)
+		response.Success(c, result)
 		return
 	}
 	h.result(c, view)

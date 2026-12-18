@@ -85,7 +85,7 @@ func (s *SupplierMergePreviewStore) referenceCounts(ctx context.Context, tx *sql
  (SELECT count(*) FROM ` + s.table("supplier_qualification") + ` WHERE supplier_id=$1),
  (SELECT count(*) FROM ` + s.table("customer_link") + ` cl JOIN ` + s.table("resource") + ` r ON r.id=cl.resource_id WHERE r.supplier_id=$1),
  ((SELECT count(*) FROM ` + s.table("resource") + ` WHERE supplier_id=$1 AND (test_base_url IS NOT NULL OR test_api_key_enc IS NOT NULL))+
-  (SELECT count(*) FROM ` + s.table("submission_row") + ` sr JOIN ` + s.table("submission") + ` ss ON ss.id=sr.submission_id WHERE ss.supplier_id=$1 AND (sr.test_base_url IS NOT NULL OR sr.test_api_key_enc IS NOT NULL))),
+  (SELECT count(*) FROM ` + s.table("submission_row_with_config") + ` sr JOIN ` + s.table("submission") + ` ss ON ss.id=sr.submission_id WHERE ss.supplier_id=$1 AND (sr.test_base_url IS NOT NULL OR sr.test_api_key_enc IS NOT NULL))),
  (SELECT EXISTS(SELECT 1 FROM ` + s.table("supplier") + ` WHERE id=$1 AND (COALESCE(website,'')<>'' OR COALESCE(account,'')<>'' OR COALESCE(password_enc,'')<>'')))`
 	if err := tx.QueryRowContext(ctx, query, supplierID).Scan(&r.Resources, &r.Submissions, &r.PendingSubmissions, &r.OnboardingFlows,
 		&r.Contracts, &r.CreditLines, &r.FormalConfigs, &r.Qualifications, &r.CustomerRelations, &r.TestCredentialRecords, &r.WebsiteAccountConfigured); err != nil {

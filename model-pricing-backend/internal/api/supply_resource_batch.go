@@ -99,6 +99,8 @@ func resourceBatchHandler(writer SupplyResourceStages) gin.HandlerFunc {
 				switch {
 				case errors.Is(applyErr, supply.ErrForbidden):
 					result.Status, result.Message = 403, "只有当前指定办理人可操作"
+				case errors.Is(applyErr, supply.ErrInternalConnectivityRequired):
+					result.Status, result.Message = 409, internalConnectivityRequiredMessage
 				case errors.Is(applyErr, supply.ErrRevisionConflict):
 					result.Status, result.Message = 409, "版本、办理阶段或接入前提已变化，请刷新核对"
 				case errors.Is(applyErr, supply.ErrNotFound):

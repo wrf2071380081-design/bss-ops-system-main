@@ -31,6 +31,9 @@ export interface SupplierSubmissionTestDTO {
 }
 
 export interface SupplierSubmissionRowDTO {
+  protocols?: { id: string; path?: string }[];
+  client_row_id?: string;
+  resource_type?: string;
   id: string;
   /** 该行指向的已接入资源（改价 / 上下架申请有值，模型新增审批前为空串）——续编草稿靠它对齐行。 */
   resource_id?: string;
@@ -60,8 +63,8 @@ export interface SupplierSubmissionRowDTO {
   /** 提交时的连通性探测结果：PASS / FAIL / 空串=未探测（000071） */
   probe_status?: string;
   /** 后端给出的唯一权威连通性结论：PASS / FAIL / TESTING / NOT_TESTED */
-  connectivity_state?: "PASS" | "FAIL" | "TESTING" | "NOT_TESTED";
-  /** 数据库列 submission_row.connectivity_status：PASS / FAIL / 空。最终权威 */
+  connectivity_state?: "PASS" | "FAIL" | "TESTING" | "STALE" | "NOT_TESTED";
+  /** 数据库连通性状态：PASS / FAIL / STALE / 空。 */
   connectivity_status?: string;
   probe_note?: string;
   /** 该行的审批决定：PENDING / APPROVED / REJECTED */
@@ -113,18 +116,18 @@ export interface SupplierSubmissionWriteRow {
   interface_model_id?: string;
   standard_model_id?: string;
   coefficient?: string;
-  /** 模型新增必填：该行使用的准入配置组（000052）。改价/上下架不需要。 */
+  /** 历史申报使用组 ID，新申报直接保存每行的配置。 */
   test_config_group_id?: string;
-  /**
-   * @deprecated 000052 起 URL/Key 由「准入配置组」带出（`/supplier/test-config-groups`），
-   * 行级 URL/Key 已废弃；服务端收到也会忽略，仅旧客户端兼容保留字段。
-   */
+  client_row_id?: string;
+  resource_type?: string;
   test_base_url?: string;
-  /** @deprecated 同上：Key 由配置组维护，不再随申报提交。 */
+  protocols?: SupplierSubmissionRowDTO["protocols"];
+  /** 已关联的模型行不传 Key 时保留原值。 */
   test_api_key?: string;
 }
 
 export interface SupplierSubmissionWrite {
+  region?: "CN" | "OVERSEAS";
   kind: SupplierSubmissionKind;
   expected_revision?: string;
   reason: string;

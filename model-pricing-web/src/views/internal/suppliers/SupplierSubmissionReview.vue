@@ -20,6 +20,7 @@ import { resourcesApi } from "../../../api/resources";
 import { resourceCacheDisplay, resourceMetricDisplay, resourceRegionLabels, resourceStateLabels } from "../../../api/resources.contract";
 import type { ResourceRow } from "../../../api/resources.types";
 import { formatDateTime } from "../../../domain/date";
+import SubmissionConfigCard from "../../../components/SubmissionConfigCard.vue";
 import ResourceReportsPanel from "../resources/ResourceReportsPanel.vue";
 
 const route = useRoute();
@@ -257,6 +258,17 @@ function openReports(row: SubmissionFlowView["rows"][number]) {
   reportsRow.value = row;
   reportsVisible.value = true;
 }
+
+function configConnectivity(row: SubmissionFlowView["rows"][number]) {
+  const status = row.probe_status?.toUpperCase();
+  if (status === "STALE") return { text: "已失效，需重新检测", type: "warning" as const };
+  const note = row.connection_ms ? `${row.connection_ms} ms` : "";
+  if (status === "PASS") return { text: "通过", type: "success" as const, note };
+  if (status === "FAIL") return { text: "未通过", type: "danger" as const, note };
+  if (row.connection_passed === true) return { text: "通过", type: "success" as const, note };
+  if (row.connection_passed === false) return { text: "未通过", type: "danger" as const, note };
+  return { text: "未测试", type: "info" as const };
+}
 // 原型「对比」：行内展开，列平台已接入的同标准模型来源（供应商 / 系数 / 指标），
 // 仅供参照，不改变本次申报——所以不跳页、也不提供任何操作。
 const compareTable = ref<{ toggleRowExpansion: (row: unknown, expanded?: boolean) => void }>();
@@ -483,6 +495,22 @@ onBeforeUnmount(() => { active = false; controller?.abort(); });
             <el-table-column label="进度" width="140"><template #default="{ row }">{{ nodeStates[row.status] || row.status }}</template></el-table-column>
           </el-table>
         </div>
+
+        <section v-if="view.kind === 'MODEL_NEW'" class="card">
+          <h2>本次申报配置与模型关系</h2>
+          <div v-if="view.rows.length" class="submission-config-cards">
+            <SubmissionConfigCard
+              v-for="row in view.rows"
+              :key="row.id"
+              :model-name="row.model_name || row.model_id"
+              :row="{ ...row, ...row.submission_config }"
+              :connectivity="configConnectivity(row)"
+              :reports-disabled="!row.resource_id"
+              @reports="openReports(row)"
+            />
+          </div>
+          <p v-else class="muted">暂无模型配置。</p>
+        </section>
       </template>
     </div>
 
@@ -545,6 +573,7 @@ onBeforeUnmount(() => { active = false; controller?.abort(); });
 
 <style scoped>
 .submission-review { padding: 18px 22px 32px; color: var(--app-text-primary); }
+.submission-config-cards { display: grid; gap: 10px; }
 .review-head { display: flex; flex-direction: column; align-items: flex-start; gap: 6px; margin-bottom: 12px; }
 .crumb { font-size: 12px; color: var(--app-text-muted); }
 .review-title { display: flex; align-items: flex-start; justify-content: space-between; gap: 12px; margin-bottom: 14px; }

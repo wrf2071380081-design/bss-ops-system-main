@@ -28,12 +28,12 @@ type ImportRow struct {
 	Coefficient      string   `json:"coefficient"`
 	ParticipateTest  bool     `json:"participate_test"`
 	// ConfigGroupName 是「准入配置组」列（000052）：填组名，由调用方换算成 group id。
-	ConfigGroupName  string   `json:"test_config_group_name"`
-	StandardModelID  int64    `json:"standard_model_id,omitempty"`
-	StandardModelName string  `json:"standard_model_name,omitempty"`
-	OfficialID       string   `json:"official_id,omitempty"`
-	Company          string   `json:"company,omitempty"`
-	ModelType        string   `json:"model_type,omitempty"`
+	ConfigGroupName   string `json:"test_config_group_name"`
+	StandardModelID   int64  `json:"standard_model_id,omitempty"`
+	StandardModelName string `json:"standard_model_name,omitempty"`
+	OfficialID        string `json:"official_id,omitempty"`
+	Company           string `json:"company,omitempty"`
+	ModelType         string `json:"model_type,omitempty"`
 }
 
 const (
@@ -49,6 +49,14 @@ var templateHeader = []string{"对应标准模型", "接口模型 ID", "采购�
 
 // BuildSubmissionTemplate 生成导入模板：数据表 + 标准模型目录 + 填写说明。
 func BuildSubmissionTemplate(models []ImportModel, groupNames []string) ([]byte, error) {
+	return buildSubmissionTemplate(models, groupNames, true)
+}
+
+func BuildRowConfigSubmissionTemplate(models []ImportModel) ([]byte, error) {
+	return buildSubmissionTemplate(models, nil, false)
+}
+
+func buildSubmissionTemplate(models []ImportModel, groupNames []string, withGroup bool) ([]byte, error) {
 	f := excelize.NewFile()
 	defer func() { _ = f.Close() }()
 
@@ -63,7 +71,11 @@ func BuildSubmissionTemplate(models []ImportModel, groupNames []string) ([]byte,
 		return nil, err
 	}
 
-	for i, title := range templateHeader {
+	headers := templateHeader
+	if !withGroup {
+		headers = templateHeader[:4]
+	}
+	for i, title := range headers {
 		cell, _ := excelize.CoordinatesToCellName(i+1, 1)
 		if err := f.SetCellValue(importSheetData, cell, title); err != nil {
 			return nil, err
@@ -76,7 +88,7 @@ func BuildSubmissionTemplate(models []ImportModel, groupNames []string) ([]byte,
 	if len(models) > 0 && strings.TrimSpace(models[0].OfficialID) != "" {
 		example[0] = models[0].OfficialID
 	}
-	for i, value := range example {
+	for i, value := range example[:len(headers)] {
 		cell, _ := excelize.CoordinatesToCellName(i+1, 2)
 		if err := f.SetCellValue(importSheetData, cell, value); err != nil {
 			return nil, err
@@ -129,6 +141,14 @@ func BuildSubmissionTemplate(models []ImportModel, groupNames []string) ([]byte,
 // ParseSubmissionSheet 解析导入文件并逐行校验。
 // 只解析不落库：前端拿预览结果确认后再走保存草稿。
 func ParseSubmissionSheet(data []byte, models []ImportModel, groupNames []string) ([]ImportRow, error) {
+	return parseSubmissionSheet(data, models, groupNames, true)
+}
+
+func ParseRowConfigSubmissionSheet(data []byte, models []ImportModel) ([]ImportRow, error) {
+	return parseSubmissionSheet(data, models, nil, false)
+}
+
+func parseSubmissionSheet(data []byte, models []ImportModel, groupNames []string, withGroup bool) ([]ImportRow, error) {
 	f, err := excelize.OpenReader(bytes.NewReader(data))
 	if err != nil {
 		return nil, fmt.Errorf("文件不是有效的 xlsx：%w", err)
@@ -175,7 +195,9 @@ func ParseSubmissionSheet(data []byte, models []ImportModel, groupNames []string
 		item.Coefficient = cellAt(raw, 2)
 		participate, participateErr := parseYesNo(cellAt(raw, 3))
 		// 「准入配置组」：必填，且必须是本主体已存在的组名（000052）。
-		item.ConfigGroupName = strings.TrimSpace(cellAt(raw, 4))
+		if withGroup {
+			item.ConfigGroupName = strings.TrimSpace(cellAt(raw, 4))
+		}
 
 		fail := func(msg string) {
 			item.OK = false
@@ -210,9 +232,9 @@ func ParseSubmissionSheet(data []byte, models []ImportModel, groupNames []string
 		if participateErr != nil {
 			fail("压力测试列只能填 是/否")
 		}
-		if item.ConfigGroupName == "" {
+		if withGroup && item.ConfigGroupName == "" {
 			fail("请填写准入配置组")
-		} else if !containsString(groupNames, item.ConfigGroupName) {
+		} else if withGroup && !containsString(groupNames, item.ConfigGroupName) {
 			fail(fmt.Sprintf("准入配置组「%s」不存在，请先在页面上新增该组", item.ConfigGroupName))
 		}
 		item.ParticipateTest = participate

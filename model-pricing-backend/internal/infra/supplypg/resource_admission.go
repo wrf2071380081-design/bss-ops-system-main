@@ -22,10 +22,11 @@ type AdmissionOutboxEntry struct {
 }
 type AdmissionOutboxWriter func(context.Context, *sql.Tx, AdmissionOutboxEntry) (string, error)
 type ResourceAdmissionHooks struct {
-	Proof       AdmissionProofLoader
-	Report      ResourceReportRefLoader
-	CompleteRow func(context.Context, *sql.Tx, supply.ResourceAdmissionEffect) error
-	Outbox      AdmissionOutboxWriter
+	Proof                      AdmissionProofLoader
+	Report                     ResourceReportRefLoader
+	CompleteRow                func(context.Context, *sql.Tx, supply.ResourceAdmissionEffect) error
+	Outbox                     AdmissionOutboxWriter
+	InternalConnectivityPassed func(context.Context, *sql.Tx, string) (bool, error)
 	// BusinessBasisGate 打开「完成技术办理前必须有现行合同或有效授信」（规则 14）。
 	// 默认 false：演示环境 0 条 ACTIVE 合同，默认打开会把整条接入链路卡死
 	// （见 config.Features.TechnicalAdmissionBusinessPrecondition 的说明）。
@@ -36,6 +37,17 @@ type ResourceAdmissionWork struct {
 	configs *FormalConfigStore
 	resolve ModelTxResolver
 	hooks   ResourceAdmissionHooks
+}
+
+func (s *ResourceStateStore) HasPassedInternalConnectivity(ctx context.Context, tx *sql.Tx, resourceID string) (bool, error) {
+	var passed bool
+	err := tx.QueryRowContext(ctx, `SELECT EXISTS (
+		SELECT 1 FROM `+s.table("test_report")+` report
+		JOIN `+s.table("test_job")+` job ON job.id=report.test_job_id AND job.resource_id=report.resource_id
+		WHERE report.resource_id=$1 AND report.source='INTERNAL' AND report.connection_passed IS TRUE
+		  AND job.status='SUCCEEDED' AND job.category IN ('baseline','comprehensive','protocolprobe')
+	)`, resourceID).Scan(&passed)
+	return passed, err
 }
 
 var _ supply.ResourceAdmissionUnitOfWork = (*ResourceAdmissionWork)(nil)
@@ -156,6 +168,15 @@ func (t *resourceAdmissionTransaction) AppendAdmissionEffect(ctx context.Context
 	}
 	if *before != *t.before || *after != *t.staged {
 		return supply.ErrReadContract
+	}
+	if check := t.work.hooks.InternalConnectivityPassed; check != nil {
+		passed, err := check(ctx, t.tx, before.ID)
+		if err != nil {
+			return err
+		}
+		if !passed {
+			return supply.ErrInternalConnectivityRequired
+		}
 	}
 	// D11-c / 规则 14：接入前必须有**有效**商务依据（现行合同 ACTIVE，或有可用授信）。
 	// 资料缺失/无效时不得自动接入，交给上层产出「必要商务事项 + 办理人」。

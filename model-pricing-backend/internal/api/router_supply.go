@@ -210,7 +210,7 @@ func RegisterSupplyRoutes(internal *gin.RouterGroup, deps SupplyDeps) {
 	suppliers := internal.Group("/suppliers")
 	suppliers.Use(requireSupplyInternalStaff)
 	suppliers.GET("/:id/operations", h.supplierOperations)
-	fch := &supplyFormalConfigHandler{writer: deps.FormalConfigs, reader: deps.FormalConfigReader}
+	fch := &supplyFormalConfigHandler{writer: deps.FormalConfigs, reader: deps.FormalConfigReader, binder: deps.ResourceConfigBinder}
 	suppliers.GET("/:id/formal-configs", fch.list)
 	suppliers.POST("/:id/formal-configs", idem, fch.create)
 	suppliers.PUT("/:id/formal-configs/:configId", idem, fch.update)

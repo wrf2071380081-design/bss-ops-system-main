@@ -124,7 +124,8 @@ SELECT j.id::text, j.status, r.verdict, j.category, j.created_at, j.finished_at,
        r.rps::text, r.tps::text, r.cache_hit_tokens, r.cache_input_tokens, r.scene, r.report_file,
        r.cache_hit_ratio::text, r.cache_ratio_available, r.tested_at,
        COALESCE(st.name,''), j.target_fingerprint,
-       (SELECT sr.test_fingerprint FROM %s.submission_row sr WHERE sr.resource_id=j.resource_id ORDER BY sr.id DESC LIMIT 1), COALESCE(j.request_payload->>'source',''),
+       (SELECT sr.test_fingerprint FROM %s.submission_row_with_config sr JOIN %s.submission h ON h.id=sr.submission_id AND h.kind='MODEL_NEW'
+        WHERE sr.resource_id=j.resource_id ORDER BY sr.id DESC LIMIT 1), COALESCE(j.request_payload->>'source',''),
        COALESCE(j.response_summary->>'pressure_passed',''), COALESCE(j.response_summary->>'data_complete',''),
        r.availability::text, r.sample_count,
        NULLIF(j.response_summary->>'target_rps',''), NULLIF(j.response_summary->>'steady_rps','')

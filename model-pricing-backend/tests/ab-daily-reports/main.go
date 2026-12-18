@@ -143,14 +143,15 @@ func main() {
 		m.Suppliers = append(m.Suppliers, supplier.ID)
 		var submission, row string
 		must(tx.QueryRowContext(ctx, `INSERT INTO submission(supplier_id,kind,region,status,reason,submitted_by,submitted_at) VALUES($1,'MODEL_NEW','CN','DRAFT',$2,$3,NULL) RETURNING id::text`, supplier.ID, run, actor).Scan(&submission))
-		must(tx.QueryRowContext(ctx, `INSERT INTO submission_row(submission_id,standard_model_id,supplier_model_name,coefficient,test_fingerprint) VALUES($1,$2,$3,0.5,$4) RETURNING id::text`, submission, model.ID, run, run+"-target").Scan(&row))
+		must(tx.QueryRowContext(ctx, `INSERT INTO submission_row_with_config(submission_id,standard_model_id,supplier_model_name,coefficient,test_fingerprint,supplier_id,client_row_id,name,region)
+VALUES($1,$2,$3::text,0.5,$4,$5,gen_random_uuid(),left($3,64),'CN') RETURNING id::text`, submission, model.ID, run, run+"-target", supplier.ID).Scan(&row))
 		m.Submissions = append(m.Submissions, submission)
 		id, err := state.NextID(ctx, tx)
 		must(err)
 		now := time.Now().UTC()
 		_, err = state.Insert(ctx, tx, &supply.Resource{ID: id, SupplierID: supplier.ID, StandardModelID: model.ID, Region: "CN", SupplierModelID: run, BuyerID: actor, Coefficient: "0.5", State: "PENDING_TEST", Revision: 1, OriginRowID: row, OriginRowVersion: 1, TargetVersion: 1, CreatedAt: now, UpdatedAt: now}, meta, "CREATE")
 		must(err)
-		_, err = tx.ExecContext(ctx, "update submission_row set resource_id=$1 where id=$2", id, row)
+		_, err = tx.ExecContext(ctx, "update submission_row_with_config set resource_id=$1 where id=$2", id, row)
 		must(err)
 		m.Resources = append(m.Resources, id)
 		if os.Args[1] == "setup-workbench" {

@@ -99,9 +99,6 @@ func (s *SupplierCredentialService) Save(ctx context.Context, supplierID int64, 
 	if err != nil {
 		return nil, err
 	}
-	if err := s.store.RefreshOpenRowSnapshots(ctx, supplierID); err != nil {
-		return nil, err
-	}
 	dto := buildCredentialDTO(record)
 	return &dto, nil
 }
