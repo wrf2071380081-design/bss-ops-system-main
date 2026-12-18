@@ -6,53 +6,36 @@
 
 ## 选择联调环境
 
-所有组员共用以下模板，按当前任务选择连接目标。后端配置位于 `model-pricing-backend/configs/`，独立环境文件位于 `deploy/model-capture/`。
+本机启动脚本按表中顺序选取第一份存在的配置。地址和令牌来自同一份配置，连接失败或鉴权失败时不会换一份令牌重试。
 
-| 场景 | 复制模板 | 本机文件 | 令牌由谁登记 |
-| --- | --- | --- | --- |
-| 只启动 BSS，连接测试服务器上的 Agent | [后端配置示例](../../model-pricing-backend/configs/config.example.yaml) | 后端 configs/config.yaml | 负责人预先登记本机独立令牌 |
-| 同时开发 BSS 和本机 Agent | [.env.local.example](.env.local.example) 和 [.catalog-business.env.example](.catalog-business.env.example) | `.env.local` 和 `.catalog-business.env` | 本机配对脚本生成并登记 |
+| 顺序 | 本机文件 | 使用场景 |
+| --- | --- | --- |
+| 1 | `deploy/model-capture/.env.local` | 本机双向联调。宿主机连接回环地址，Docker 连接 `http://bss-agent-web-http:3080` |
+| 2 | `deploy/model-capture/.env` | 本机 BSS 使用测试服务器上的 Agent，默认地址为 `https://10.19.218.33` |
+| 3 | `model-pricing-backend/configs/config.yaml` 中启用的 `bss_agent` | 已有私有 YAML 配置的开发机，可继续使用 |
+| 4 | 未配置 | 普通 BSS 业务仍可运行，采集停用 |
 
-可直接从本机联调开始，无需先配置测试环境。Git 只同步模板和启动配置。不同实例共用令牌会被 Agent 识别为同一调用方，无法隔离采集任务。
+## 只开发 BSS
 
-已有内网 HTTPS 地址能转发采集请求且 BSS 信任其证书时，直接把该地址的协议、主机和端口填到 `.env`。网关需将 `/internal/bss/model-capture/` 下的能力查询、任务提交、进度、结果、取消和补全路径转给 Agent Web，保留 Authorization 请求头。辅助分析按需开放。不要求独立域名、新端口或公网访问。仅能打开登录页面不代表采集路径已经可用。
+1. 连接公司 VPN。将团队通过私有渠道下发的 `development-shared.env` 存为 `deploy/model-capture/.env`。文件格式见 [.env.example](.env.example)。两个值已配套，无需填写员工密码、访问配对页或安装 Agent。Git 只提供模板，单独克隆仓库不会获得令牌。
+2. 确认没有正在执行的采集任务。若本机已有 `.env.local` 且需要改连共享环境，先将它移到仓库外妥善保管。保留该文件会继续选择本机 Agent。
+3. 在 BSS 仓库根目录运行 `.\deploy\local\init.ps1`。已有本地项目按原方式重建 API，使用本仓库脚本的项目执行 `.\deploy\local\start.ps1 -Build`。仅重启容器不会刷新环境变量。
+4. 登录本机 BSS。后端携带 Bearer 令牌发起抓取、补全或辅助分析，主动轮询进度并取回结果。候选进入本机审核队列。测试服务器上的对话和定时任务仍访问同机 BSS。
 
-手动抓取由本机 BSS 后端发起，Agent 通过响应返回任务状态和结果。排队或运行中通常每隔 2 秒查询一次，遇到可重试错误时最长间隔 20 秒。关闭浏览器不影响后端轮询。结果进入本机 BSS 的审核队列。测试服务器上的 Agent 发起对话操作和定时任务时，仍调用同一服务器上的 BSS。
+**共享范围**　使用 `development-shared` 的开发机共用任务身份。知道任务 ID 的同组调用方可以查询结果或取消该任务。需要隔离时请单独登记客户端。服务令牌不能代替员工、供应商会话或反向业务令牌。轮换后更新私有文件并重建 API。
 
-## 只克隆 BSS 时如何接入
+### 验证与排查
 
-1. 从负责人领取本机专属的开发配置。将下面的 `bss_agent` 段合并到 `model-pricing-backend/configs/config.yaml`，保留原有数据库、Inspector 等配置。令牌由负责人预填，每台开发机独立，禁止使用管理员密码、员工会话或测试服务器自身的令牌。
-2. 连接公司 VPN（允许来源为 `10.9.252.0/24`），运行 `.\deploy\local\init.ps1`。旧镜像先执行 `.\deploy\local\start.ps1 -Build`。首次部署和日常启动都不会申请配对码、登录远端或等待授权。没有配置也能启动 BSS。
-3. 只登录本机 BSS，有模型编辑权限的员工即可发起抓取和智能补全。任务由本机 BSS 轮询，候选保存在本机。定时任务和对话发起的业务仍使用测试服务器上的 BSS。
-
-```yaml
-bss_agent:
-  enable: true
-  base_url: "https://10.19.218.33:8443"
-  execution_token: ""  # 由负责人填入已登记的独立服务令牌
-```
-
-`config.yaml` 由 Git 忽略。固定服务令牌由负责人轮换或撤销，没有配对码的 30 天有效期限制。领取凭据时只通过团队批准的私密渠道传递，勿发到群聊或提交到仓库。
-
-### 配置优先级与检查
-
-启动脚本依次选择 `deploy/model-capture/.env.local`、`deploy/model-capture/.env`、后端 YAML 的 `bss_agent`。各来源的地址和凭据整组生效。已有旧配对令牌的 `.env` 仍会覆盖 YAML，迁移时先等任务结束，将旧文件移到仓库外安全保管，重启 BSS。配置无效、网络故障和令牌撤销均不会自动切换到另一环境。
-
-Docker 本地脚本仅在选择 YAML 时向 API 容器只读挂载该私有文件。程序只提取 `bss_agent`，其他设置沿用本地 Compose，须确保容器用户可读。配置改动后重启 API，替换挂载文件时应重建容器。使用原有 `.env` 的项目仍可继续运行。
-
-仅对 `https://10.19.218.33:8443` 使用随 BSS 编译的[公开 CA](../../model-pricing-backend/internal/api/shared-ca.crt)，核验地址、证书链和有效期，不修改操作系统信任库。更换 CA 时核对指纹、更新公开证书并重建 API。其他 HTTPS 地址沿用系统信任。
-
-可在 BSS 根目录执行只读检查，不创建抓取任务。
+以下命令只读查询采集能力，容器名称按实际项目替换。
 
 ```powershell
-# Docker 默认项目
 .\deploy\model-capture\check-connection.ps1 -ContainerId bss-local-main-api-1
-# 宿主机 Go
 .\deploy\model-capture\check-connection.ps1
 ```
 
-若返回 403，核对独立客户端登记和 VPN 来源。未配置或配置不完整时采集停用。旧版员工自助登记脚本仅保留兼容，默认流程不执行。
-
+- 403 时核对 VPN 来源、配置优先级和客户端登记。共享入口允许 `10.9.252.0/24` 和测试服务器本机。请勿打印环境变量或请求头。
+- 共享入口已合并到 HTTPS 443，使用仓库内的[公开 CA](../../model-pricing-backend/internal/api/shared-ca.crt)。新版 API 会将旧地址 `https://10.19.218.33:8443` 规范为 `https://10.19.218.33`，保留原令牌。旧镜像须先升级。其他服务器、端口和本机地址不变。
+- 若宿主机正常、容器报 TLS EOF 或超时，请检查 Docker Desktop 代理日志。将 `10.19.218.33` 作为单独条目加入公司内网的代理例外，确认容器能够直连 443。部分 Docker Desktop 版本不会识别 Windows 的 `10.*` 通配符。不要关闭证书验证。
 
 ## 本机配对和检查
 
@@ -116,6 +99,6 @@ docker compose -f compose.yaml --env-file deploy/model-capture/.env.local -f dep
 
 切换之前按现有流程运行 `bash scripts/check-migrations.sh`，核对没有漏跑迁移后再发布。此次协议切换不新增表。先停止新批次和计划触发，待旧任务和待交付结果处理完成，配套更新 Agent Web 和 BSS API，再恢复触发。
 
-Agent Web 的私有 `.capture-execution.env` 将稳定客户端 ID 映射到各自的令牌。每个 BSS 只持有自身令牌。DSH 发起对话采集和计划等反向业务请求时，BSS 用 `MODEL_BSS_AGENT_CATALOG_TOKEN` 校验 Agent 的 `BSS_AGENT_CATALOG_BUSINESS_TOKEN`。两种方向的令牌禁止复用。仅调用测试服务器上的 Agent 的开发机无需反向业务令牌。辅助分析还需在两端分别开启 `MODEL_BSS_MODEL_CAPTURE_ASSIST_ENABLED` 和 `BSS_AGENT_MODEL_CAPTURE_ASSIST_ENABLED`。
+Agent Web 的私有 `.capture-execution.env` 将客户端 ID 映射到令牌。只有开发机可以共用开发身份。DSH 发起对话采集和计划等反向业务请求时，BSS 用 `MODEL_BSS_AGENT_CATALOG_TOKEN` 校验 Agent 的 `BSS_AGENT_CATALOG_BUSINESS_TOKEN`。两种方向的令牌禁止复用。仅调用测试服务器上的 Agent 的开发机无需反向业务令牌。辅助分析还需在两端分别开启 `MODEL_BSS_MODEL_CAPTURE_ASSIST_ENABLED` 和 `BSS_AGENT_MODEL_CAPTURE_ASSIST_ENABLED`。
 
 在获准的测试环境检查厂商列表和单次小范围任务，确认候选只出现在发起任务的 BSS。更换为无效令牌时应明确失败。避免在日志、命令行或前端环境中暴露令牌，勿启用旧的领任务进程。

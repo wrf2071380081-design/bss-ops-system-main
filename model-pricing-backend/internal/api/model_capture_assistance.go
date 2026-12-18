@@ -72,7 +72,11 @@ func configuredCaptureAgent(origin, token, path string) *captureAssistant {
 	}
 	target.Path = path
 	var transport http.RoundTripper
-	if target.Scheme == "https" && target.Host == "10.19.218.33:8443" {
+	// The original test listener moved to 443. Never rewrite other hosts or ports.
+	if target.Scheme == "https" && target.Host == captureTestHost+":8443" {
+		target.Host = captureTestHost
+	}
+	if target.Scheme == "https" && (target.Host == captureTestHost || target.Host == captureTestHost+":443") {
 		transport = sharedCaptureTransport()
 	}
 	return &captureAssistant{endpoint: target.String(), token: token, client: &http.Client{
