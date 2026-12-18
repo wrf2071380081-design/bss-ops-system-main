@@ -44,12 +44,19 @@ if ($ContainerId) {
     $probe = @'
 actual=$(printf '%s\n' "$MODEL_BSS_AGENT_WEB_ORIGIN" "$MODEL_BSS_AGENT_EXECUTION_TOKEN" "$MODEL_BSS_AGENT_CATALOG_TOKEN" | sha256sum)
 [ "${actual%% *}" = EXPECTED ] || exit 42
+command -v curl >/dev/null 2>&1 || exit 43
 printf 'Authorization: Bearer %s\n' "$MODEL_BSS_AGENT_EXECUTION_TOKEN" |
   curl -q -s --max-time 10 --max-filesize 131072 --header @- --write-out '\n%{http_code}' "${MODEL_BSS_AGENT_WEB_ORIGIN}ENDPOINT"
 '@
     $probe = $probe.Replace('EXPECTED', $digest).Replace('ENDPOINT', $path)
     $reply = @($probe | docker exec -i $ContainerId sh -c "tr -d '\015' | sh -e" 2>$null)
     if ($LASTEXITCODE -eq 42) { throw 'The running API does not match the selected profile. Recreate it before checking.' }
+    if ($LASTEXITCODE -eq 43) {
+        # Older local base images only ship wget. Keep the token inside the API.
+        docker exec $ContainerId /app/server --check-capture
+        if ($LASTEXITCODE) { throw 'Agent capabilities check failed in the API. Check the image version, network and execution token.' }
+        return
+    }
     if ($LASTEXITCODE -ne 0 -or $reply.Count -lt 2) { throw 'Agent request failed inside the API container. Check Docker networking, TLS and curl.' }
     $status = $reply[-1]
     $body = $reply[0..($reply.Count-2)] -join "`n"

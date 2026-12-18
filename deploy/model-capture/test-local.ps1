@@ -64,11 +64,19 @@ try {
     Assert-Result ($before -ceq ((Get-FileHash -LiteralPath $files).Hash -join ',')) 'Re-running changed configuration.'
 
     # Simulate docker exec without ever contacting a Docker daemon.
+    $mockShellExit = 0
+    $mockAPIExit = 0
+    $mockCalls = @{ API = 0 }
     function docker {
         $scriptText = $input -join "`n"
-        Assert-Result (($args -join ' ') -like 'exec -i fake-api *') 'Unexpected docker invocation.'
         Assert-Result (!(($scriptText + $args) -match "$execToken|$catalogToken")) 'Credentials escaped the container.'
-        $global:LASTEXITCODE = 0
+        if (($args -join ' ') -eq 'exec fake-api /app/server --check-capture') {
+            $mockCalls.API++
+            $global:LASTEXITCODE = $mockAPIExit
+            return
+        }
+        Assert-Result (($args -join ' ') -like 'exec -i fake-api *') 'Unexpected docker invocation.'
+        $global:LASTEXITCODE = $mockShellExit
         $mockResponse
     }
     $mockResponse = @('{"protocol":"capture-execution-v1","supportsVendorSources":true,"vendors":[{"id":"demo"}]}', '200')
@@ -77,6 +85,16 @@ try {
     Assert-Refused { & $check -ContainerId fake-api } 'HTTP 401'
     $mockResponse = @('{}','200')
     Assert-Refused { & $check -ContainerId fake-api } 'capture-execution-v1'
+    $mockShellExit = 42
+    Assert-Refused { & $check -ContainerId fake-api } 'does not match'
+    Assert-Result ($mockCalls.API -eq 0) 'A mismatched profile must never call the API.'
+    $mockShellExit = 43
+    & $check -ContainerId fake-api
+    Assert-Result ($mockCalls.API -eq 1) 'Missing curl should use the built-in API check.'
+    $mockAPIExit = 1
+    Assert-Refused { & $check -ContainerId fake-api } 'capabilities check failed'
+    $mockShellExit = 0
+    $mockAPIExit = 0
 
     Remove-Item -LiteralPath $local,$catalog
     [IO.File]::WriteAllText($catalog, 'invalid')
