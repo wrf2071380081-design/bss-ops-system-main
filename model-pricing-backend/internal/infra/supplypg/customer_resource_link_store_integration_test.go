@@ -52,6 +52,7 @@ func openLinkTestStore(t *testing.T) (*CustomerResourceLinkStore, *sql.DB) {
 // linkFixture 是测试用的最小数据集：1 个客户 + 自建模型 + 3 条资源（CN×2、OVERSEAS×1）。
 type linkFixture struct {
 	customerID int64
+	operatorID int64
 	modelID    int64
 	cnResA     int64 // 供应商甲 · CN · ADMITTED
 	cnResB     int64 // 供应商乙 · CN · ADMITTED
@@ -64,6 +65,12 @@ func newLinkFixture(t *testing.T, db *sql.DB) *linkFixture {
 	var f linkFixture
 	if err := db.QueryRowContext(ctx, `SELECT id FROM public.customer_profile ORDER BY id LIMIT 1`).Scan(&f.customerID); err != nil {
 		t.Skipf("database has no customer_profile: %v", err)
+	}
+	// 审核日志的 operator_id 外键指向 internal_staff。以前测试硬编码 1，
+	// 但员工表清库重建后 id 从 49 起（2026-12-18 实测），1 不存在 → 写审计就撞外键，
+	// 被兜底成「客户绑定引用的对象不存在」，指错了方向。这里改成取库里真实的第一条。
+	if err := db.QueryRowContext(ctx, `SELECT id FROM public.internal_staff ORDER BY id LIMIT 1`).Scan(&f.operatorID); err != nil {
+		t.Skipf("database has no internal_staff: %v", err)
 	}
 	rows, err := db.QueryContext(ctx, `SELECT id FROM public.supplier ORDER BY id LIMIT 2`)
 	if err != nil {
@@ -194,7 +201,7 @@ func TestCustomerResourceLinkStoreOfflineLinkage(t *testing.T) {
 
 	created, err := svc.Create(ctx, customer.CreateLinkInput{
 		CustomerProfileID: f.customerID, StandardModelID: f.modelID, ResourceID: f.cnResA,
-	}, 1, "it-offline")
+	}, f.operatorID, "it-offline")
 	if err != nil {
 		t.Fatalf("create: %v", err)
 	}
@@ -217,14 +224,14 @@ func TestCustomerResourceLinkStoreOfflineLinkage(t *testing.T) {
 	// 所以这一条实际放开了；这里断言的是「同资源重复」仍被挡）。
 	if _, err := svc.Create(ctx, customer.CreateLinkInput{
 		CustomerProfileID: f.customerID, StandardModelID: f.modelID, ResourceID: f.cnResA,
-	}, 1, "it-offline"); !errors.Is(err, customer.ErrLinkDuplicateResource) {
+	}, f.operatorID, "it-offline"); !errors.Is(err, customer.ErrLinkDuplicateResource) {
 		t.Fatalf("待处理期间同资源重复绑定应被拒，got %v", err)
 	}
 
 	// 人工确认停用 → SUPPLY_OFFLINE + archived。
 	archived, err := svc.Act(ctx, customer.LinkActionInput{
 		ID: pending.ID, Action: customer.LinkActionOfflineConfirm, Reason: "客户已迁移", ExpectedRevision: pending.Revision,
-	}, 1, "it-offline")
+	}, f.operatorID, "it-offline")
 	if err != nil {
 		t.Fatalf("offline confirm: %v", err)
 	}
@@ -235,7 +242,7 @@ func TestCustomerResourceLinkStoreOfflineLinkage(t *testing.T) {
 	// 归档释放 uk_crl_customer_resource：同客户同来源可以重新建。
 	recreated, err := svc.Create(ctx, customer.CreateLinkInput{
 		CustomerProfileID: f.customerID, StandardModelID: f.modelID, ResourceID: f.cnResA,
-	}, 1, "it-offline")
+	}, f.operatorID, "it-offline")
 	if err != nil {
 		t.Fatalf("归档后应能重建同来源绑定：%v", err)
 	}
@@ -253,13 +260,13 @@ func TestCustomerResourceLinkStoreRebind(t *testing.T) {
 
 	old, err := svc.Create(ctx, customer.CreateLinkInput{
 		CustomerProfileID: f.customerID, StandardModelID: f.modelID, ResourceID: f.cnResA,
-	}, 1, "it-rebind")
+	}, f.operatorID, "it-rebind")
 	if err != nil {
 		t.Fatalf("create: %v", err)
 	}
 	fresh, err := svc.Rebind(ctx, customer.RebindInput{
 		ID: old.ID, ExpectedRevision: old.Revision, ResourceID: f.cnResB, Note: "换更便宜的来源",
-	}, 1, "it-rebind")
+	}, f.operatorID, "it-rebind")
 	if err != nil {
 		t.Fatalf("rebind: %v", err)
 	}
@@ -352,7 +359,7 @@ func TestCustomerResourceLinkStoreProjection(t *testing.T) {
 
 	if _, err := svc.Create(ctx, customer.CreateLinkInput{
 		CustomerProfileID: f.customerID, StandardModelID: f.modelID, ResourceID: f.cnResA,
-	}, 1, "it-projection"); err != nil {
+	}, f.operatorID, "it-projection"); err != nil {
 		t.Fatalf("create: %v", err)
 	}
 
