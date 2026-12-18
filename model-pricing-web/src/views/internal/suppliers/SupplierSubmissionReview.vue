@@ -22,6 +22,8 @@ import type { ResourceRow } from "../../../api/resources.types";
 import { formatDateTime } from "../../../domain/date";
 import SubmissionConfigCard from "../../../components/SubmissionConfigCard.vue";
 import ResourceReportsPanel from "../resources/ResourceReportsPanel.vue";
+import SupplierPerformanceReports from "../../../components/SupplierPerformanceReports.vue";
+import { submissionReportPath } from "../../../api/supplierPerformanceReports";
 
 const route = useRoute();
 const router = useRouter();
@@ -344,6 +346,7 @@ onBeforeUnmount(() => { active = false; controller?.abort(); });
             <span>申请编号：{{ view.id }}</span>
             <span>提交人：{{ view.submitter || "未记录" }}</span>
             <span>提交时间：{{ view.submitted_at ? formatDateTime(view.submitted_at) : "未记录" }}</span>
+            <SupplierPerformanceReports v-if="view.kind === 'MODEL_NEW' && view.submitted_at" history :endpoint="submissionReportPath('internal', view.id)" />
             <span v-if="view.needs_contract ?? view.first_model">需同时办理测试与资源配置、合同与授信</span>
             <span v-else>该供应商已有合同与授信，本次只需办理测试与资源配置</span>
           </div>
@@ -430,6 +433,9 @@ onBeforeUnmount(() => { active = false; controller?.abort(); });
             </el-table-column>
             <el-table-column label="对比" width="90">
               <template #default="{ row }"><el-button link type="primary" @click="toggleCompare(row)">{{ compareRowID === row.id ? "收起对比" : "对比" }}</el-button></template>
+            </el-table-column>
+            <el-table-column v-if="view.kind === 'MODEL_NEW' && view.submitted_at" label="供应商性能报告" width="130">
+              <template #default="{ row }"><SupplierPerformanceReports :endpoint="submissionReportPath('internal', view.id, row.id)" /></template>
             </el-table-column>
             <!-- 待审批时这列不出现（原型只有到「测试与报告 / 对比」为止）；
                  已审批的单子才给「去办理 / 查看资源」入口。 -->

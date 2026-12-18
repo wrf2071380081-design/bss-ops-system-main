@@ -85,3 +85,30 @@ func TestResourceReadQueriesBindValuesAndKeepDecimalOrdering(t *testing.T) {
 		t.Fatal("NULL ties must keep ascending numeric IDs")
 	}
 }
+
+func TestResourceFlatCompareUsesRequestedLatestLatency(t *testing.T) {
+	zero, low, high := "0.00", "10.00", "125.00"
+	first := resourceReadEntry{view: &supply.ResourceSnapshot{
+		ID:                 "1",
+		Test:               supply.ResourceTestView{Metrics: supply.ResourceReportMetrics{ConnectionMS: &high}},
+		LatestConnectivity: &supply.ResourceConnectivityResult{ConnectionMS: &zero},
+	}}
+	second := resourceReadEntry{view: &supply.ResourceSnapshot{
+		ID:                 "2",
+		Test:               supply.ResourceTestView{Metrics: supply.ResourceReportMetrics{ConnectionMS: &low}},
+		LatestConnectivity: &supply.ResourceConnectivityResult{ConnectionMS: &high},
+	}}
+	query := supply.ResourceListQuery{SortBy: "connection_ms", Order: "asc"}
+	if resourceFlatCompare(first, second, query) <= 0 {
+		t.Fatal("the default sort should compare the report latencies")
+	}
+	query.IncludeLatestConnectivity = true
+	if resourceFlatCompare(first, second, query) >= 0 {
+		t.Fatal("a recent latency of zero should sort ahead of a higher latency")
+	}
+	second.view.LatestConnectivity = nil
+	query.Order = "desc"
+	if resourceFlatCompare(first, second, query) >= 0 {
+		t.Fatal("missing latest latency should remain last in descending order")
+	}
+}

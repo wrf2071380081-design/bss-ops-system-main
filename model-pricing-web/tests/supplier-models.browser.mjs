@@ -6,7 +6,7 @@ import { createServer } from "vite";
  * 供应商「模型管理」页 · 原型第二版契约（2026-10-28）。
  *
  * 盯住原型里那几条硬要求：
- *   1. 7 列：对应标准模型 / 接口模型 ID / 模型公司 / 模型类型 / 当前供货报价系数 / 接入状态 / 操作；
+ *   1. 核对需求 05 展示列、列序和供货报价系数的位置；
  *      没有「调用量」「错误数」「统计时间」这些旧版元素；
  *   2. 接入状态只显示「待接入 / 已接入 / 已下架」，不再带「测试待完成」小字；
  *   3. 系数去尾零（0.6000 → 0.6）；
@@ -43,9 +43,14 @@ const row = (id, model, supplierModel, company, type, coefficient, state, extra 
   ...extra,
 });
 const fixtures = [
-  row("31", "DeepSeek-V3", "DeepSeek-V3", "DeepSeek", "TEXT", "0.7500", "ADMITTED"),
-  row("32", "GPT-4.1", "GPT-4.1", "OpenAI", "TEXT", "0.8000", "ADMITTED"),
-  row("33", "图片能力模型 03", "fast/demo17-model-2", "示例多模态研究院", "IMAGE", "0.4300", "OFFLINE"),
+  row("31", "DeepSeek-V3", "DeepSeek-V3", "DeepSeek", "TEXT", "0.7500", "ADMITTED", {
+    resource_type: "专属资源",
+    admission_connectivity: { passed: false, connection_ms: "0.00" },
+  }),
+  row("32", "GPT-4.1", "GPT-4.1", "OpenAI", "TEXT", "0.8000", "ADMITTED", {
+    admission_connectivity: { passed: true, connection_ms: null },
+  }),
+  row("33", "图片能力模型 03", "fast/demo17-model-2", "示例多模态研究院", "IMAGE", "0.4300", "OFFLINE", { ever_admitted: true }),
 ];
 
 let server, browser;
@@ -76,16 +81,60 @@ try {
   await page.getByText("DeepSeek-V3").first().waitFor();
 
   // 1. 列定义
-  const headers = (await page.locator(".el-table__header th").allInnerTexts()).map(text => text.replace(/\s+/g, ""));
-  for (const expected of ["对应标准模型", "接口模型ID", "模型公司", "模型类型", "当前供货报价系数", "接入状态", "操作"]) {
-    assert.ok(headers.some(text => text.startsWith(expected)), `缺少列：${expected}`);
-  }
+  const headers = (await page.locator(".model-table .el-table__header th").allInnerTexts()).map(text => text.replace(/\s+/g, "")).filter(Boolean);
+  assert.deepEqual(headers, ["对应标准模型", "模型公司", "模型类型", "接口模型ID", "上架平台", "资源类型",
+    "连通结论", "连通耗时（ms）", "评级", "接入状态", "当前供货报价系数", "操作"]);
+  const tested = page.locator(".el-table__body tr").filter({ hasText: "DeepSeek-V3" });
+  await tested.getByRole("cell", { name: "未通过", exact: true }).waitFor();
+  await tested.getByRole("cell", { name: "0.00", exact: true }).waitFor();
+  await tested.getByRole("cell", { name: "专属资源", exact: true }).waitFor();
+  await tested.getByRole("cell", { name: "未评级", exact: true }).waitFor();
+  const untested = page.locator(".el-table__body tr").filter({ hasText: "fast/demo17-model-2" });
+  await untested.getByRole("cell", { name: "未填写", exact: true }).waitFor();
+  assert.equal(await untested.getByRole("cell", { name: "未测试", exact: true }).count(), 2);
   assert.ok(!headers.some(text => text.includes("调用量")), "不应再有「调用量」列");
   assert.ok(!headers.some(text => text.includes("错误数")), "不应再有「错误数」列");
   assert.equal(await page.getByText("统计时间").count(), 0, "不应再有「统计时间」控件");
 
+  // The rightmost columns stay clickable on the left and meet their natural table edge on the right.
+  const table = page.locator(".model-table");
+  const scrollArea = table.locator(".el-table__body-wrapper .el-scrollbar__wrap");
+  await scrollArea.evaluate(element => { element.scrollLeft = 0; });
+  const positions = () => scrollArea.evaluate(element => {
+    const table = element.querySelector("table");
+    const [price, operations] = [...table.tBodies[0].rows[0].cells].slice(-2);
+    return {
+      viewportRight: element.getBoundingClientRect().left + element.clientWidth,
+      tableRight: table.getBoundingClientRect().right,
+      priceRight: price.getBoundingClientRect().right,
+      operationsLeft: operations.getBoundingClientRect().left,
+      operationsRight: operations.getBoundingClientRect().right,
+      scrollLeft: element.scrollLeft,
+    };
+  });
+  const left = await positions();
+  assert.equal(left.scrollLeft, 0);
+  assert.ok(left.tableRight > left.viewportRight + 1, "the fixture must overflow horizontally");
+  assert.ok(Math.abs(left.operationsRight - left.viewportRight) <= 1, "operations should stick to the visible right edge");
+  assert.ok(Math.abs(left.priceRight - left.operationsLeft) <= 1, "the price column should stick beside operations");
+  // Playwright's locator.click scrolls the enclosing table even for a visible sticky cell.
+  await page.locator(".supplier-model-panel .el-loading-mask:visible").first().waitFor({ state: "hidden" });
+  const removeButton = await tested.getByRole("button", { name: "申请下架", exact: true }).boundingBox();
+  assert.ok(removeButton);
+  await page.mouse.click(removeButton.x + removeButton.width / 2, removeButton.y + removeButton.height / 2);
+  const removeDialog = page.getByRole("dialog", { name: "申请下架" });
+  await removeDialog.waitFor();
+  assert.equal((await positions()).scrollLeft, 0, "the row action should be reachable without scrolling");
+  await removeDialog.getByRole("button", { name: "取消", exact: true }).click();
+  await scrollArea.evaluate(element => { element.scrollLeft = element.scrollWidth; });
+  const right = await positions();
+  assert.ok(right.scrollLeft > 0);
+  assert.ok(Math.abs(right.operationsRight - right.tableRight) <= 1, "operations should meet their natural position at the end");
+  assert.ok(Math.abs(right.priceRight - right.operationsLeft) <= 1, "the last two columns should remain adjacent");
+  await scrollArea.evaluate(element => { element.scrollLeft = 0; });
+
   // 2. 系数去尾零 + 模型类型中文 + 状态话术
-  const bodyText = await page.locator(".el-table__body").innerText();
+  const bodyText = await page.locator(".model-table .el-table__body").innerText();
   assert.ok(bodyText.includes("0.75") && !bodyText.includes("0.7500"), "系数应去尾零展示");
   assert.ok(bodyText.includes("文本") && bodyText.includes("图片"), "模型类型应显示中文");
   assert.equal(await page.getByText("测试待完成").count(), 0, "状态不应再带「测试待完成」小字");
@@ -123,7 +172,7 @@ try {
   await typeMenu.locator(".el-checkbox__label").filter({ hasText: "图片" }).click();
   await closeMenu(0, typeMenu);
   await page.waitForTimeout(300);
-  assert.equal(await page.locator(".el-table__body tr").count(), 1, "选「图片」后应只剩 1 行");
+  assert.equal(await table.locator(".el-table__body tr").count(), 1, "选「图片」后应只剩 1 行");
 
   // 5. 筛选无结果 → 空态文案
   await page.locator(".search input").fill("不存在的模型");
@@ -133,16 +182,24 @@ try {
   // 6. 重置 + 排序
   await page.getByRole("button", { name: "重置" }).click();
   await page.waitForTimeout(300);
-  assert.equal(await page.locator(".el-table__body tr").count(), 3, "重置后应恢复 3 行");
-  await page.locator(".el-table__header th").filter({ hasText: "当前供货报价系数" }).click();
+  assert.equal(await table.locator(".el-table__body tr").count(), 3, "重置后应恢复 3 行");
+  await table.locator(".el-table__header th").filter({ hasText: "当前供货报价系数" }).click();
   await page.waitForTimeout(300);
-  const firstRow = await page.locator(".el-table__body tr").first().innerText();
+  const firstRow = await table.locator(".el-table__body tr").first().innerText();
   assert.ok(firstRow.includes("图片能力模型 03"), `按系数升序首个应是 0.43 那条，实际：${firstRow}`);
 
-  // 7. 操作列只有「价格变更」
-  assert.equal(await page.getByRole("button", { name: "价格变更" }).count(), 3, "每行应有「价格变更」按钮");
+  const priceCell = tested.getByRole("cell").nth(headers.indexOf("当前供货报价系数") + 1);
+  await priceCell.getByRole("button", { name: "计费明细", exact: true }).waitFor();
+  await priceCell.getByRole("button", { name: "申请改价", exact: true }).waitFor();
+  await tested.getByRole("button", { name: "申请下架", exact: true }).click();
+  await page.getByRole("dialog", { name: "申请下架" }).getByRole("button", { name: "取消", exact: true }).click();
+  await untested.getByRole("button", { name: "申请上架", exact: true }).click();
+  await page.getByRole("dialog", { name: "申请上架" }).getByRole("button", { name: "取消", exact: true }).click();
+  await untested.locator(".el-checkbox__inner").click();
+  await page.getByRole("button", { name: "批量上架", exact: true }).click();
+  await page.getByRole("dialog", { name: "申请上架" }).waitFor();
 
-  console.log("PASS: 模型管理页 7 列、系数去尾零、已下架置灰、勾选筛选/搜索/排序/空态均符合原型第二版。");
+  console.log("PASS: 模型管理展示列、价格操作、筛选排序及上下架申请入口通过验证。");
 } finally {
   await browser?.close();
   await server?.close();

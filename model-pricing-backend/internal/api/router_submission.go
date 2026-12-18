@@ -140,6 +140,15 @@ func registerSubmissionRoutes(g *gin.RouterGroup, protected *gin.RouterGroup, po
 	}
 	// 一期只开放内部触发：供应商侧自助发起要等申报多行（M3）。
 	if portal == "internal" {
+		if deps.SupplierSubmissions != nil {
+			reports := newSubmissionReportsHandler(&supplierSubmissionHandler{svc: deps.SupplierSubmissions}, deps)
+			protected.GET("/submissions/:id/performance-attachments", requireSupplyInternalStaff, reports.read(false, false))
+			protected.GET("/submissions/:id/performance-attachments/:attachmentId", requireSupplyInternalStaff, reports.read(false, false))
+			protected.GET("/submissions/:id/rows/:rowId/performance-attachments", requireSupplyInternalStaff, reports.read(false, false))
+			protected.GET("/submissions/:id/rows/:rowId/performance-attachments/:attachmentId", requireSupplyInternalStaff, reports.read(false, false))
+			protected.GET("/resources/:id/supplier-performance-attachments", requireSupplyInternalStaff, reports.read(false, true))
+			protected.GET("/resources/:id/supplier-performance-attachments/:attachmentId", requireSupplyInternalStaff, reports.read(false, true))
+		}
 		// 供应商「申请下架 / 申请上架」的办理登记：审批指定的办理人在这里把申请落成
 		// plan 并当场执行（复用计划域的写入/执行端口），随后收口申报行与流程。
 		// 依赖缺一就不挂载（同既有纪律：没接能力就不暴露）。
@@ -172,6 +181,7 @@ func registerSubmissionRoutes(g *gin.RouterGroup, protected *gin.RouterGroup, po
 		// 同一资源第二次点连通性，返回的仍是几十分钟前那条 external_job_id）。
 		// 改用 ClientKeyBizKey：同键重试仍重放，换键即视为新命令。
 		protected.POST("/resources/:id/tests",
+			handler.syncLinkedTestAfterCommit,
 			middleware.Idempotency(deps.IdemStore, middleware.ClientKeyBizKey),
 			handler.start,
 		)
@@ -189,6 +199,19 @@ type startTestRequest struct {
 type submissionTestHandler struct {
 	starter TestJobStarter
 	targets ResourceTestTargetLoader
+}
+
+const linkedConnectivityJobKey = "resource-linked-connectivity-job"
+
+func (h *submissionTestHandler) syncLinkedTestAfterCommit(c *gin.Context) {
+	c.Next()
+	job := c.GetString(linkedConnectivityJobKey)
+	syncer, ok := h.targets.(interface {
+		SyncCompletedTestEvidence(context.Context, string, string)
+	})
+	if job != "" && ok {
+		syncer.SyncCompletedTestEvidence(c.Request.Context(), c.Param("id"), job)
+	}
 }
 
 func (h *submissionTestHandler) start(c *gin.Context) {
@@ -284,6 +307,7 @@ func (h *submissionTestHandler) start(c *gin.Context) {
 			response.Error(c, apperr.New(apperr.ErrSystem.Code, "测试已受理，但未能关联申报行，请到资源报告查看任务。", 500))
 			return
 		}
+		c.Set(linkedConnectivityJobKey, result.LocalJobID)
 	}
 	response.Success(c, gin.H{
 		"job_id":          result.LocalJobID,

@@ -7,6 +7,7 @@ import { customerDetailApi } from "../../../api/customerDetail";
 import { workbenchApi, type WorkbenchPersonDTO } from "../../../modules/workbench/api/workbench";
 import { customerQuotesApi, type QuoteForEditLineDTO } from "../../../api/customerQuotes";
 import { quoteCandidatesApi, type ResourceQuoteCandidate } from "../../../api/quoteCandidates";
+import { resourceConnectivityConclusion, resourceConnectivityLatency } from "../../../api/resources.contract";
 import { ApiError } from "../../../domain/common";
 import { formatDateTime } from "../../../domain/date";
 import { isDecimalAmount } from "../../../domain/money";
@@ -1201,18 +1202,13 @@ onMounted(async () => {
               <template #default="{ row: line }">
                 <div class="source-compare">
                   <el-table :data="sourcesOf(line.modelKey)" size="small">
-                    <el-table-column label="供应商名称" min-width="170">
-                      <template #default="{ row: source }">
-                        <div>{{ source.supplier_name }}</div>
-                        <div class="cell-sub">{{ source.supplier_model_id }}</div>
-                      </template>
-                    </el-table-column>
-                    <el-table-column label="部署节点" width="90"><template #default="{ row: source }">{{ regionText(source.region) }}</template></el-table-column>
-                    <el-table-column label="采购系数" width="100" align="right"><template #default="{ row: source }"><span class="mono">{{ source.coefficient }}</span></template></el-table-column>
-                    <el-table-column label="连通耗时 · ms" width="120" align="right"><template #default="{ row: source }"><span class="mono">{{ source.test_connection_ms || "未测试" }}</span></template></el-table-column>
-                    <el-table-column label="压力 · RPS" width="110" align="right"><template #default="{ row: source }"><span class="mono">{{ source.test_rps || "未测试" }}</span></template></el-table-column>
-                    <el-table-column label="压力 · TPS" width="110" align="right"><template #default="{ row: source }"><span class="mono">{{ source.test_tps || "未测试" }}</span></template></el-table-column>
-                    <el-table-column label="输入缓存命中率" min-width="140" align="right"><template #default="{ row: source }"><span class="mono">{{ source.test_cache_hit_rate ? source.test_cache_hit_rate + "%" : "未提供" }}</span></template></el-table-column>
+                    <el-table-column prop="supplier_name" label="供应商名称" min-width="140" show-overflow-tooltip />
+                    <el-table-column prop="supplier_model_id" label="接口模型 ID" min-width="200" show-overflow-tooltip />
+                    <el-table-column label="部署节点" min-width="90" align="center"><template #default="{ row: source }">{{ regionText(source.region) }}</template></el-table-column>
+                    <el-table-column label="采购系数" min-width="100" align="center"><template #default="{ row: source }"><span class="mono">{{ source.coefficient }}</span></template></el-table-column>
+                    <el-table-column label="连通结论" min-width="100" align="center"><template #default="{ row: source }">{{ resourceConnectivityConclusion(source.connectivity) }}</template></el-table-column>
+                    <el-table-column label="连通耗时 · ms" min-width="125" align="center"><template #default="{ row: source }"><span class="mono">{{ resourceConnectivityLatency(source.connectivity) }}</span></template></el-table-column>
+                    <el-table-column label="评级" min-width="90" align="center"><template #default>未评级</template></el-table-column>
                     <!-- 2026-11-19：删掉「报价系数」「提示」「毛利率 %」三列。
                          报价系数全表同值（就是本行填的那个），占一列但没有比较价值；
                          「提示」只对当前来源有意义，非当前来源恒显示"非当前来源"，
@@ -1220,7 +1216,7 @@ onMounted(async () => {
                          「毛利率 %」按当前报价系数反算，属于推导值，来源表只留客观指标
                          （采购系数 / 测试数据），要看收益直接切过去看主表格那一行。
                          对应函数 sourceMargin 已一并删除。 -->
-                    <el-table-column label="操作" width="80">
+                    <el-table-column label="操作" width="80" align="center">
                       <template #default="{ row: source }">
                         <el-button link type="primary" :disabled="String(source.resource_id) === lineByKey(line.modelKey).resourceId" @click="onSupplierChange(lineByKey(line.modelKey), String(source.resource_id))">
                           {{ String(source.resource_id) === lineByKey(line.modelKey).resourceId ? "当前" : "选用" }}

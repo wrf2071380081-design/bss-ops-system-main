@@ -118,6 +118,10 @@ func (r resourceTestTargets) AttachConnectivity(ctx context.Context, resourceID 
 	return r.store.AttachInternalConnectivity(ctx, resourceID, rowID, jobID)
 }
 
+func (r resourceTestTargets) SyncCompletedTestEvidence(ctx context.Context, resourceID, jobID string) {
+	r.store.SyncCompletedTestEvidence(ctx, resourceID, jobID)
+}
+
 // Targets 返回内部复测用的目标加载器；未构造存储时返回 nil。
 func (r *testPlatformRuntime) Targets() api.ResourceTestTargetLoader {
 	if r == nil || r.Store == nil {

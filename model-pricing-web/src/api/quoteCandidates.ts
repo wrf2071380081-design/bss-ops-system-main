@@ -1,4 +1,5 @@
 import { apiRequest } from "./http";
+import type { ResourceRow } from "./resources.types";
 
 // 客户报价的资源口径：候选来自供应域已接入且可报价的资源。
 // 成本口径 = 官方价项金额 × 采购系数；服务端据此算 floor，低于 floor 会被拒（409）。
@@ -31,6 +32,7 @@ export interface ResourceQuoteCandidate {
   test_tps?: string;
   test_cache_hit_rate?: string;
   test_cache_status?: string;
+  connectivity?: ResourceRow["latest_connectivity"];
   blocked_reasons?: string[];
   price_items: ResourceQuotePriceItem[];
 }
@@ -81,6 +83,9 @@ function num(value: unknown): number {
 function validateCandidate(value: unknown): ResourceQuoteCandidate {
   const row = (value ?? {}) as Record<string, unknown>;
   const items = Array.isArray(row.price_items) ? row.price_items : [];
+  const connectivity = row.connectivity && typeof row.connectivity === "object"
+    ? row.connectivity as Record<string, unknown>
+    : undefined;
   return {
     resource_id: num(row.resource_id),
     model_name: String(row.model_name ?? ""),
@@ -99,6 +104,10 @@ function validateCandidate(value: unknown): ResourceQuoteCandidate {
     test_tps: optionalText(row.test_tps),
     test_cache_hit_rate: optionalText(row.test_cache_hit_rate),
     test_cache_status: optionalText(row.test_cache_status),
+    connectivity: connectivity ? {
+      passed: typeof connectivity.passed === "boolean" ? connectivity.passed : null,
+      connection_ms: optionalText(connectivity.connection_ms) ?? null,
+    } : undefined,
     blocked_reasons: Array.isArray(row.blocked_reasons) ? row.blocked_reasons.map(String) : [],
     price_items: items.map(item => {
       const price = (item ?? {}) as Record<string, unknown>;

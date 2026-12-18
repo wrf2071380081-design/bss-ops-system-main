@@ -77,6 +77,15 @@ type ResourceRecord struct {
 	// DisplayReport 只在 Report 为空时补位，让「测过但还没正式化」的资源
 	// 也能在列表里显示指标。它**绝不参与** QuoteReadiness 判定。
 	DisplayReport *ResourceReportSummary
+
+	LatestConnectivity *ResourceConnectivityResult
+	ResourceType       string
+}
+
+// ResourceConnectivityResult carries the two display values from one recorded connectivity test.
+type ResourceConnectivityResult struct {
+	Passed       *bool   `json:"passed"`
+	ConnectionMS *string `json:"connection_ms"`
 }
 type ResourceTestView struct {
 	ReportID           string                `json:"report_id,omitempty"`
@@ -88,8 +97,8 @@ type ResourceTestView struct {
 	Metrics            ResourceReportMetrics `json:"metrics"`
 }
 type ResourceQuoteReadiness struct {
-	Eligible             bool     `json:"eligible"`
-	BlockedReasons       []string `json:"blocked_reasons"`
+	Eligible       bool     `json:"eligible"`
+	BlockedReasons []string `json:"blocked_reasons"`
 	// Warnings 是"不阻断可报价、但要提示"的问题（2026-11-25：标准模型资料不全改为提示，
 	// 让接入+商务办完的资源能立刻进入客户报价）。
 	Warnings             []string `json:"warnings"`
@@ -122,11 +131,26 @@ type ResourceSnapshot struct {
 	CreatedAt            time.Time              `json:"created_at"`
 	UpdatedAt            time.Time              `json:"updated_at"`
 	AdmittedAt           *time.Time             `json:"admitted_at"`
+
+	LatestConnectivity *ResourceConnectivityResult `json:"latest_connectivity,omitempty"`
+
+	ResourceType string `json:"resource_type,omitempty"`
+}
+
+func (row *ResourceSnapshot) ConnectivityLatency(useLatest bool) *string {
+	if !useLatest {
+		return row.Test.Metrics.ConnectionMS
+	}
+	if row.LatestConnectivity == nil {
+		return nil
+	}
+	return row.LatestConnectivity.ConnectionMS
 }
 
 func resourceStateKnown(state string) bool {
 	return state == "PENDING_TEST" || state == "PENDING_ACCESS" || state == "ADMITTED" || state == "OFFLINE"
 }
+
 // resourceCoefficient 校验并归一采购系数（0 < 系数 ≤ 1，最多四位小数）。
 // 失败时返回带原因的 ResourceDataError，供模型广场按行展示「系数不合法」。
 func resourceCoefficient(value string) (decimal.Decimal, error) {

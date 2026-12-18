@@ -4,6 +4,8 @@ export interface ResourceQuery {
   coefficient_min?: string; coefficient_max?: string; connection_min?: string; connection_max?: string; rps_min?: string; rps_max?: string; tps_min?: string; tps_max?: string;
   view: string; page: number; size: number; sort_by: string; order: string;
   keyword?: string; company?: string; model_type?: string; supplier_id?: string; standard_model_id?: string; region?: string; state?: string;
+  include_latest_connectivity?: boolean;
+  include_resource_type?: boolean;
 }
 export interface RegionCoefficient { region: string; min: string; max: string }
 // 模型行上的「这条资源为什么读不出来」：不计入统计，但必须显示给用户，避免货源凭空消失。
@@ -22,6 +24,8 @@ export interface ResourceRow {
   region: string; supplier_model_id: string; coefficient: string; buyer_id: string; state: string; ever_admitted: boolean;
   revision: string; formal_config_id?: string; formal_config_revision: string;
   test: { report_id?: string; status: string; connectivity_passed: boolean; pressure_passed: boolean; valid: boolean; cache_stats: ResourceCache; metrics: { connection_ms: string | null; rps: string | null; tps: string | null } };
+  latest_connectivity?: { passed: boolean | null; connection_ms: string | null };
+  resource_type?: string;
   quote_readiness: { eligible: boolean; blocked_reasons: string[]; warnings?: string[]; resource_revision: string; model_version_no: string; formal_config_revision: string; test_evidence_ref?: string };
   official_price_items: StandardPrice[]; permissions: { can_edit: boolean }; created_at: string; updated_at: string; admitted_at?: string | null;
 }

@@ -71,17 +71,9 @@ func pairReference(r *supply.Resource, p NativePair, valid bool) *ReportEvidence
 // SelectedReport returns the persisted exact pair, invalidating it immediately
 // when B replaces a designated job/target. It remains readable after completion.
 func (n *NativeHandling) SelectedReport(ctx context.Context, tx *sql.Tx, r *supply.Resource) (*ReportEvidenceRef, error) {
-	var raw []byte
-	err := tx.QueryRowContext(ctx, `SELECT "after" FROM `+n.State.table("operation_log")+` WHERE entity_type='resource' AND entity_id=$1 AND action='SELECT_REPORT_PAIR' AND "after"->>'report_id'=$2 ORDER BY id DESC LIMIT 1`, r.ID, r.LatestReportID).Scan(&raw)
-	if errors.Is(err, sql.ErrNoRows) {
-		return nil, nil
-	}
-	if err != nil {
+	p, found, err := n.selectedPair(ctx, tx, r)
+	if err != nil || !found {
 		return nil, err
-	}
-	var p NativePair
-	if json.Unmarshal(raw, &p) != nil || p.Contract != "supply.native_report_pair" || p.ResourceID != r.ID {
-		return nil, supply.ErrReadContract
 	}
 	valid, err := n.State.SelectedReportValid(ctx, tx, r)
 	if err != nil {
@@ -91,11 +83,23 @@ func (n *NativeHandling) SelectedReport(ctx context.Context, tx *sql.Tx, r *supp
 	if currentErr != nil && !errors.Is(currentErr, supply.ErrForbidden) && !errors.Is(currentErr, supply.ErrRevisionConflict) && !errors.Is(currentErr, supply.ErrTestEvidenceRequired) {
 		return nil, currentErr
 	}
-	if currentErr != nil || current != p {
-		valid = false
+	return pairReference(r, p, valid && currentErr == nil && current == p && currentValid), nil
+}
+
+func (n *NativeHandling) selectedPair(ctx context.Context, tx *sql.Tx, r *supply.Resource) (NativePair, bool, error) {
+	var p NativePair
+	var raw []byte
+	err := tx.QueryRowContext(ctx, `SELECT "after" FROM `+n.State.table("operation_log")+` WHERE entity_type='resource' AND entity_id=$1 AND action='SELECT_REPORT_PAIR' AND "after"->>'report_id'=$2 ORDER BY id DESC LIMIT 1`, r.ID, r.LatestReportID).Scan(&raw)
+	if errors.Is(err, sql.ErrNoRows) {
+		return p, false, nil
 	}
-	valid = valid && currentValid
-	return pairReference(r, p, valid), nil
+	if err != nil {
+		return p, false, err
+	}
+	if json.Unmarshal(raw, &p) != nil || p.Contract != "supply.native_report_pair" || p.ResourceID != r.ID {
+		return p, false, supply.ErrReadContract
+	}
+	return p, true, nil
 }
 
 // RefreshEvidence is a real handling action. SQL row locks and the authenticated
@@ -142,6 +146,61 @@ func (n *NativeHandling) RefreshEvidence(ctx context.Context, meta supply.WriteM
 	if err != nil {
 		return nil, err
 	}
+	return n.savePair(ctx, tx, meta, r, p, report, action)
+}
+
+// syncAvailableEvidence is used after an internal test completes or by the authorized
+// admission stage. The caller holds the supplier and resource locks.
+func (n *NativeHandling) syncAvailableEvidence(ctx context.Context, tx *sql.Tx, meta supply.WriteMeta, r *supply.Resource, completedJob string) (*supply.Resource, error) {
+	if r.FormalConfigID == "" {
+		return r, nil
+	}
+	p, valid, err := n.pair(ctx, tx, r)
+	if errors.Is(err, supply.ErrTestEvidenceRequired) || errors.Is(err, supply.ErrForbidden) || errors.Is(err, supply.ErrRevisionConflict) {
+		return r, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	if !valid || (completedJob != "" && completedJob != p.BaselineJob && completedJob != p.StressJob) {
+		return r, nil
+	}
+	ref := pairReference(r, p, valid)
+	if ref.Sequence < r.LatestReportSequence {
+		return r, nil
+	}
+	var internalPass bool
+	if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM `+n.State.table("test_report")+`
+WHERE id=$1 AND resource_id=$2 AND source='INTERNAL' AND connection_passed IS TRUE)`, p.BaselineReport, r.ID).Scan(&internalPass); err != nil {
+		return nil, err
+	}
+	if !internalPass {
+		return r, nil
+	}
+	if p.ReportID == r.LatestReportID {
+		selected, found, err := n.selectedPair(ctx, tx, r)
+		if err != nil {
+			return nil, err
+		}
+		if found && selected == p {
+			return r, nil
+		}
+	}
+	report, err := ReadSelectedReport(ctx, tx, n.State.schema, *ref)
+	if err != nil {
+		return nil, err
+	}
+	if !report.Valid || !report.ConnectivityPassed {
+		return r, nil
+	}
+	action := "ATTACH_TEST_EVIDENCE"
+	if r.EverAdmitted {
+		action = "ATTACH_TEST_EVIDENCE_POST_ADMISSION"
+	}
+	return n.savePair(ctx, tx, meta, r, p, report, action)
+}
+
+func (n *NativeHandling) savePair(ctx context.Context, tx *sql.Tx, meta supply.WriteMeta, r *supply.Resource, p NativePair, report *supply.ResourceReportSummary, action string) (*supply.Resource, error) {
 	change, err := supply.ProposeTestEvidence(r, report, time.Now().UTC().Truncate(time.Microsecond))
 	if err != nil {
 		return nil, err

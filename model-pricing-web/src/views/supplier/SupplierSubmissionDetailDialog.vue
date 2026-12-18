@@ -2,6 +2,8 @@
 import { computed, ref, watch } from "vue";
 import { ElMessage } from "element-plus";
 import SubmissionConfigCard from "../../components/SubmissionConfigCard.vue";
+import SupplierPerformanceReports from "../../components/SupplierPerformanceReports.vue";
+import { submissionReportPath } from "../../api/supplierPerformanceReports";
 import { ApiError } from "../../domain/common";
 import { supplierSubmissionsApi } from "../../api/supplierSubmissions";
 import { supplierTestCredentialApi } from "../../api/supplierTestCredential";
@@ -248,6 +250,11 @@ watch(() => [props.modelValue, props.submissionId], ([open]) => {
                 测试与报告
               </el-button>
               <small v-else class="muted">{{ reportText(row.stress_job || row.connectivity_job) }}</small>
+            </template>
+          </el-table-column>
+          <el-table-column v-if="detail.kind === 'MODEL_NEW' && detail.submitted_at" label="供应商性能报告" min-width="126">
+            <template #default="{ row }">
+              <SupplierPerformanceReports :endpoint="submissionReportPath('supplier', detail.id, row.id)" />
             </template>
           </el-table-column>
         </el-table>

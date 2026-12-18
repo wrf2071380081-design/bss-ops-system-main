@@ -3,6 +3,8 @@ import { computed, onBeforeUnmount, onMounted, ref } from "vue";
 import { onBeforeRouteLeave, useRoute, useRouter } from "vue-router";
 import { ElMessage, ElMessageBox } from "element-plus";
 import { supplierSubmissionsApi } from "../../api/supplierSubmissions";
+import { supplierPerformanceReportsApi } from "../../api/supplierPerformanceReports";
+import { canPreviewReport, downloadReportFile, reportExtensions, reportPreviewURL, reportSelectionError, reportStash, type StashedReportFiles } from "../../utils/submissionReportFiles";
 import { supplierModelsApi } from "../../api/supplierModels";
 import { supplierTestConfigGroupsApi, type SupplierTestConfigGroupDTO, type SupplierTestProtocolOptionDTO } from "../../api/supplierTestConfigGroups";
 import { ApiError } from "../../domain/common";
@@ -28,6 +30,7 @@ interface StashedForm {
   region: "CN" | "OVERSEAS";
   reason: string;
   rows: StashedRow[];
+  reportSnapshot?: string;
 }
 
 const route = useRoute();
@@ -38,6 +41,13 @@ const stashKey = computed(() => session.user
   ? `supplier:model-submission:stash:v1:${session.user.id}:${route.query.id || "new"}`
   : "");
 const legacyGroups = ref(false);
+const reportFiles = ref<StashedReportFiles>({});
+const reportRowKey = ref("");
+const reportDialog = ref(false);
+const reportFileError = ref("");
+const reportPreview = ref("");
+const reportStashBusy = ref(false);
+const selectedReports = computed(() => reportFiles.value[reportRowKey.value] ?? []);
 const kind = computed(() => route.query.kind === "PRICE_CHANGE" ? "价格变更" : "模型新增");
 const isPriceChange = computed(() => route.query.kind === "PRICE_CHANGE");
 const resourceID = computed(() => typeof route.query.resource_id === "string" ? route.query.resource_id : "");
@@ -656,6 +666,35 @@ const deployRegion = ref<"CN" | "OVERSEAS">("CN");
 
 function addRow() { rows.value.push(blankRow()); }
 function rowKey(row: Pick<EditableRow, "localID" | "id">) { return row.localID || row.id; }
+
+function clearReportPreview() {
+  if (reportPreview.value) URL.revokeObjectURL(reportPreview.value);
+  reportPreview.value = "";
+}
+function openReportFiles(row: EditableRow) {
+  clearReportPreview();
+  reportFileError.value = "";
+  reportRowKey.value = rowKey(row);
+  reportDialog.value = true;
+}
+function addReportFiles(event: Event) {
+  const input = event.target as HTMLInputElement;
+  const selected = Array.from(input.files ?? []);
+  input.value = "";
+  if (locked.value || reportStashBusy.value || !selected.length) return;
+  reportFileError.value = reportSelectionError(selected, selectedReports.value.length);
+  if (reportFileError.value) return;
+  reportFiles.value[reportRowKey.value] = [...selectedReports.value, ...selected];
+}
+function removeReportFile(index: number) {
+  clearReportPreview();
+  reportFileError.value = "";
+  reportFiles.value[reportRowKey.value] = selectedReports.value.filter((_, i) => i !== index);
+}
+function previewReportFile(file: File) {
+  clearReportPreview();
+  reportPreview.value = reportPreviewURL(file, file.name);
+}
 function rowConfigBusy(row: EditableRow) { return savingRowConfigs.value.has(rowKey(row)); }
 function openRowProtocols(row: EditableRow) {
   if (protocolEditLocked.value || rowConfigBusy(row)) return;
@@ -675,7 +714,7 @@ function confirmRowProtocols() {
   groupDialog.value = false;
 }
 async function removeRow(row: EditableRow) {
-  if (locked.value || savingRowConfigs.value.size || (!legacyGroups.value && hasRunningTest.value)) return;
+  if (locked.value || reportStashBusy.value || savingRowConfigs.value.size || (!legacyGroups.value && hasRunningTest.value)) return;
   const key = rowKey(row);
   const previousRevision = revision.value;
   error.value = "";
@@ -690,6 +729,7 @@ async function removeRow(row: EditableRow) {
       await supplierSubmissionsApi.deleteRowConfig(key);
     }
     rows.value = rows.value.filter(candidate => candidate !== row);
+    delete reportFiles.value[key];
     removeStashedRow(key, previousRevision);
   } catch (value) {
     showError(value, "未能删除模型配置，请重试。");
@@ -752,8 +792,9 @@ function writePayload() {
   }));
   return { kind: "MODEL_NEW" as const, region: deployRegion.value, ...(submissionID.value ? { expected_revision: revision.value } : {}), reason: reason.value.trim(), rows: payloadRows };
 }
-function stashForm() {
-  if (legacyGroups.value || locked.value || savingRowConfigs.value.size || !stashKey.value) return;
+async function stashForm() {
+  if (legacyGroups.value || locked.value || reportStashBusy.value || savingRowConfigs.value.size || !stashKey.value) return;
+  const storageKey = stashKey.value;
   const form: StashedForm = {
     revision: revision.value,
     region: deployRegion.value,
@@ -774,12 +815,30 @@ function stashForm() {
       needsAPIKeyReentry: row.needsAPIKeyReentry || (!!row.test_api_key_configured && !!row.apiKey?.trim()),
     })),
   };
+  const files: StashedReportFiles = {};
+  for (const row of form.rows) {
+    const key = rowKey(row);
+    if (reportFiles.value[key]?.length) files[key] = [...reportFiles.value[key]];
+  }
   try {
-    sessionStorage.setItem(stashKey.value, JSON.stringify(form));
+    reportStashBusy.value = true;
+    const previous = sessionStorage.getItem(storageKey);
+    const previousSnapshot = previous ? (JSON.parse(previous) as StashedForm).reportSnapshot : undefined;
+    if (Object.keys(files).length) {
+      form.reportSnapshot = crypto.randomUUID();
+      await reportStash.put(form.reportSnapshot, files);
+    }
+    if (!active || storageKey !== stashKey.value) {
+      if (form.reportSnapshot) await reportStash.remove(form.reportSnapshot);
+      return;
+    }
+    sessionStorage.setItem(storageKey, JSON.stringify(form));
+    if (previousSnapshot) void reportStash.remove(previousSnapshot).catch(() => {});
     ElMessage.success("已暂存到当前标签页");
   } catch {
+    if (form.reportSnapshot) void reportStash.remove(form.reportSnapshot).catch(() => {});
     ElMessage.error("暂存失败，当前输入仍保留在页面上");
-  }
+  } finally { reportStashBusy.value = false; }
 }
 
 function removeStashedRow(key: string, previousRevision: string) {
@@ -792,6 +851,7 @@ function removeStashedRow(key: string, previousRevision: string) {
     const nextRevision = form.revision === previousRevision ? revision.value : form.revision;
     if (remaining.length === form.rows.length && nextRevision === form.revision) return;
     sessionStorage.setItem(stashKey.value, JSON.stringify({ ...form, revision: nextRevision, rows: remaining }));
+    if (form.reportSnapshot) void reportStash.removeRow(form.reportSnapshot, key).catch(() => {});
   } catch {
     ElMessage.warning("页面已删除该行，暂存内容更新失败");
   }
@@ -817,12 +877,37 @@ function restoreStashedForm() {
     rows.value = restoredRows;
     deployRegion.value = form.region;
     reason.value = form.reason;
+    if (form.reportSnapshot) {
+      const storageKey = stashKey.value;
+      reportStashBusy.value = true;
+      void reportStash.get(form.reportSnapshot).then(files => {
+        if (!active || stashKey.value !== storageKey) return;
+        if (!files) throw new Error("暂存报告不存在");
+        reportFiles.value = Object.fromEntries(rows.value.map(row => rowKey(row))
+          .filter(key => files[key]?.length).map(key => [key, files[key]]));
+      }).catch(() => {
+        if (active) ElMessage.warning("暂存的性能报告无法恢复，请重新选择附件。");
+      }).finally(() => { reportStashBusy.value = false; });
+    }
     for (const row of rows.value) {
       if (!row.id) void restoreRowConfig(row);
     }
   } catch {
     ElMessage.warning("暂存内容读取失败");
   }
+}
+
+function advanceReportStash(saved: SupplierSubmissionDTO, previousRevision: string) {
+  try {
+    const stored = sessionStorage.getItem(stashKey.value);
+    if (!stored) return;
+    const form = JSON.parse(stored) as StashedForm;
+    if (!form.reportSnapshot || form.revision !== previousRevision) return;
+    const ids = new Map(saved.rows.map(row => [row.client_row_id, row.id]));
+    form.rows = form.rows.map(row => ({ ...row, id: ids.get(rowKey(row)) || row.id }));
+    form.revision = saved.revision;
+    sessionStorage.setItem(stashKey.value, JSON.stringify(form));
+  } catch { /* The active form and files remain available for retry. */ }
 }
 
 async function restoreRowConfig(row: EditableRow) {
@@ -1168,24 +1253,40 @@ function applyImport() {
 }
 
 async function submitDraft() {
-  if (locked.value || savingRowConfigs.value.size || hasRunningTest.value) return;
+  if (locked.value || reportStashBusy.value || savingRowConfigs.value.size || hasRunningTest.value) return;
   if (!canSubmitBatch.value) { error.value = `还不能提交：${gateError.value}`; return; }
   const issue = validateRows();
   if (issue) { error.value = issue; return; }
   submitting.value = true;
   error.value = "";
   try {
+    const previousRevision = revision.value;
+    const batch = rows.value.map(row => ({ key: rowKey(row), files: reportFiles.value[rowKey(row)] || [] }))
+      .filter(row => row.files.length > 0);
     const payload = writePayload();
     const saved = submissionID.value
       ? await supplierSubmissionsApi.update(submissionID.value, payload, lifecycle.value)
       : await supplierSubmissionsApi.create(payload, lifecycle.value);
     if (!active) return;
     normalizeSaved(saved);
-    await supplierSubmissionsApi.submit(saved.id, saved.revision, reason.value, lifecycle.value);
+    if (batch.length) {
+      const serverRows = new Map(saved.rows.map(row => [row.client_row_id || row.id, row.id]));
+      const attachments = batch.map(row => ({ id: serverRows.get(row.key) || "", files: row.files }));
+      if (attachments.some(row => !row.id)) throw new Error("无法确认报告对应的模型行，请重新加载申报。");
+      advanceReportStash(saved, previousRevision);
+      await supplierPerformanceReportsApi.submit(saved.id, saved.revision, attachments);
+    } else {
+      await supplierSubmissionsApi.submit(saved.id, saved.revision, reason.value, lifecycle.value);
+    }
     if (!active) return;
     submittedOnce.value = true;
     if (stashKey.value) {
-      try { sessionStorage.removeItem(stashKey.value); } catch { /* 提交已完成 */ }
+      try {
+        const stored = sessionStorage.getItem(stashKey.value);
+        sessionStorage.removeItem(stashKey.value);
+        const snapshot = stored ? (JSON.parse(stored) as StashedForm).reportSnapshot : undefined;
+        if (snapshot) void reportStash.remove(snapshot).catch(() => {});
+      } catch { /* 提交已完成 */ }
     }
     stopPolling();
     ElMessage.success("申报已提交，后续状态以办理进度为准。");
@@ -1341,7 +1442,7 @@ onMounted(() => {
     savedBaseline.value = snapshot();
   }
 });
-onBeforeUnmount(() => { active = false; stopPolling(); optionRequest?.abort(); draftRequest?.abort(); });
+onBeforeUnmount(() => { active = false; clearReportPreview(); stopPolling(); optionRequest?.abort(); draftRequest?.abort(); });
 </script>
 
 <template>
@@ -1536,7 +1637,9 @@ onBeforeUnmount(() => { active = false; stopPolling(); optionRequest?.abort(); d
         <template #default="{ row }"><el-input v-model="row.coefficient" inputmode="decimal" placeholder="0.6800" :disabled="locked" /></template>
       </el-table-column>
       <el-table-column v-if="!legacyGroups" label="性能报告" width="112">
-        <template #default><el-button size="small" disabled>上传报告（0）</el-button></template>
+        <template #default="{ row }">
+          <el-button size="small" :disabled="locked || reportStashBusy" @click="openReportFiles(row)">上传报告（{{ reportFiles[rowKey(row)]?.length ?? 0 }}）</el-button>
+        </template>
       </el-table-column>
       <el-table-column v-if="!legacyGroups" label="接口协议" min-width="210">
         <template #default="{ row }">
@@ -1557,7 +1660,7 @@ onBeforeUnmount(() => { active = false; stopPolling(); optionRequest?.abort(); d
         <template #default="{ row }">
           <div class="row-actions">
             <el-button v-if="!legacyGroups" size="small" disabled>检测日志</el-button>
-            <el-button link type="danger" :disabled="locked || !!savingRowConfigs.size || (!legacyGroups && hasRunningTest)" @click="removeRow(row)">删除</el-button>
+            <el-button link type="danger" :disabled="locked || reportStashBusy || !!savingRowConfigs.size || (!legacyGroups && hasRunningTest)" @click="removeRow(row)">删除</el-button>
           </div>
         </template>
       </el-table-column>
@@ -1686,14 +1789,28 @@ onBeforeUnmount(() => { active = false; stopPolling(); optionRequest?.abort(); d
       </template>
     </el-dialog>
 
+    <el-dialog v-model="reportDialog" title="性能报告" width="min(680px, 94vw)" append-to-body @close="clearReportPreview">
+      <p>每个模型最多 5 份，每份不超过 5 MB。附件随申报暂存，提交时上传原件。</p>
+      <input type="file" multiple :accept="reportExtensions" :disabled="locked || reportStashBusy" aria-label="选择性能报告" @change="addReportFiles">
+      <el-alert v-if="reportFileError" :title="reportFileError" type="error" :closable="false" />
+      <ul v-if="selectedReports.length">
+        <li v-for="(file, index) in selectedReports" :key="index">
+          {{ file.name }}
+          <el-button v-if="canPreviewReport(file.name)" link type="primary" @click="previewReportFile(file)">预览</el-button>
+          <el-button link type="primary" @click="downloadReportFile(file, file.name)">下载</el-button>
+          <el-button link type="danger" :disabled="locked || reportStashBusy" @click="removeReportFile(index)">删除</el-button>
+        </li>
+      </ul>
+      <iframe v-if="reportPreview" :src="reportPreview" title="性能报告预览" sandbox="" style="width: 100%; height: 350px; border: 1px solid var(--el-border-color)" />
+    </el-dialog>
     <div class="form-actions">
       <span v-if="!legacyGroups" class="muted preview-status">暂存内容可在当前标签页刷新后恢复。已保存的 API Key 可复制，未保存的需重新输入。</span>
       <el-button @click="router.push('/supplier/home')">返回</el-button>
-      <el-button v-if="!legacyGroups" type="primary" :disabled="locked || !!savingRowConfigs.size" @click="stashForm">暂存</el-button>
+      <el-button v-if="!legacyGroups" type="primary" :loading="reportStashBusy" :disabled="locked || !!savingRowConfigs.size" @click="stashForm">暂存</el-button>
       <el-button v-if="!legacyGroups" :loading="testing" :disabled="locked || hasRunningTest || !!savingRowConfigs.size || !rows.length"
         @click="runConnectivity()">一键连通性检测</el-button>
       <el-button v-if="!legacyGroups" type="primary" :loading="submitting"
-        :disabled="locked || hasRunningTest || !!savingRowConfigs.size || !canSubmitBatch" @click="submitDraft">提交申报</el-button>
+        :disabled="locked || reportStashBusy || hasRunningTest || !!savingRowConfigs.size || !canSubmitBatch" @click="submitDraft">提交申报</el-button>
     </div>
     <p v-if="legacyGroups" class="muted security-note">每个模型按所选「准入配置组」的 URL／Key 发起测试并计算指纹；改某一组的 URL 或 Key 只会让**挂在该组上**的旧结果失效（其它组不受影响）。内部人员发起测试使用平台自己的凭据与额度，与供应商凭据分开。</p>
   </section>

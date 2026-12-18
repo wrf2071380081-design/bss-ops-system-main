@@ -638,16 +638,7 @@ func (h *supplierSubmissionHandler) submit(c *gin.Context) {
 		return
 	}
 	if header.Kind == submissionKindModelNew {
-		blocked, err := h.svc.store.RowsNotPassedConnectivity(ctx, supplierID, submissionID)
-		if err != nil {
-			response.Error(c, apperr.New(apperr.ErrSystem.Code,
-				"无法校验连通性结果，请稍后重试", apperr.ErrSystem.Status))
-			return
-		}
-		if len(blocked) > 0 {
-			response.Error(c, apperr.New(apperr.ErrIdempotency.Code,
-				fmt.Sprintf("还有 %d 个模型未通过连通性测试（%s），请先完成连通性测试再提交",
-					len(blocked), strings.Join(blocked, "、")), 409))
+		if !h.passedSubmissionConnectivity(c, supplierID, submissionID) {
 			return
 		}
 	}
@@ -655,6 +646,20 @@ func (h *supplierSubmissionHandler) submit(c *gin.Context) {
 	// 原型：提交即「待审批」。PENDING_TEST 只留给改造前的历史数据。
 	h.transition(c, []string{submissionDraft, submissionRejected, submissionWithdrawn, submissionPendingTest},
 		submissionPending, true, submitter)
+}
+
+func (h *supplierSubmissionHandler) passedSubmissionConnectivity(c *gin.Context, supplierID, submissionID int64) bool {
+	blocked, err := h.svc.store.RowsNotPassedConnectivity(c.Request.Context(), supplierID, submissionID)
+	if err != nil {
+		response.Error(c, apperr.New(apperr.ErrSystem.Code, "无法校验连通性结果，请稍后重试", apperr.ErrSystem.Status))
+		return false
+	}
+	if len(blocked) > 0 {
+		response.Error(c, apperr.New(apperr.ErrIdempotency.Code,
+			fmt.Sprintf("还有 %d 个模型未通过连通性测试（%s），请先完成连通性测试再提交", len(blocked), strings.Join(blocked, "、")), 409))
+		return false
+	}
+	return true
 }
 
 func (h *supplierSubmissionHandler) withdraw(c *gin.Context) {
@@ -1823,6 +1828,14 @@ func registerSupplierSubmissionRoutes(protected *gin.RouterGroup, deps Deps, ide
 	group.PUT("/:id", idempotent, handler.update)
 	group.POST("/:id/tests", perClick, handler.batchTests)
 	group.POST("/:id/submit", idempotent, handler.submit)
+	reports := newSubmissionReportsHandler(handler, deps)
+	// The required expected revision is consumed in the same transaction as the
+	// attachments. It serializes retries without buffering multipart in JSON idempotency.
+	group.POST("/:id/submit-with-reports", reports.submit)
+	group.GET("/:id/performance-attachments", reports.read(true, false))
+	group.GET("/:id/performance-attachments/:attachmentId", reports.read(true, false))
+	group.GET("/:id/rows/:rowId/performance-attachments", reports.read(true, false))
+	group.GET("/:id/rows/:rowId/performance-attachments/:attachmentId", reports.read(true, false))
 	group.POST("/:id/withdraw", idempotent, handler.withdraw)
 	// 压测报告原件（平台 performance-report.xlsx）。
 	// 供应商没有平台凭据，只能由我们代理取回；归属校验按「报告 → 测试任务 → 申报行 → 供应商」。
