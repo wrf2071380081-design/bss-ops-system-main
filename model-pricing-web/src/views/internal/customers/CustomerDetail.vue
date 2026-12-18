@@ -1660,11 +1660,8 @@ function backToList() {
              点错就是去看明细，点对才是看数字，两个意图混一个格子）。 -->
         <el-table-column label="客户报价系数" width="130" sortable :sort-by="sortByCoefficient">
           <template #default="{ row }">
-            <!-- 原型：系数可算显示数字，并在旁边给「销售计费明细」小按钮；算不出来显示「待核对」 -->
-            <template v-if="row.quote_coefficient">
-              <span class="mono">{{ quoteCoefficientText(row.quote_coefficient) }}</span>
-              <el-button link type="primary" size="small" class="sale-basis-btn" @click="openSaleBasis(row)">销售计费明细</el-button>
-            </template>
+            <!-- 需求 08：系数列**只放数字**（计费明细已独立成列，不再在这里放按钮）。 -->
+            <span v-if="row.quote_coefficient" class="mono">{{ quoteCoefficientText(row.quote_coefficient) }}</span>
             <span v-else class="hint">待核对</span>
           </template>
         </el-table-column>
