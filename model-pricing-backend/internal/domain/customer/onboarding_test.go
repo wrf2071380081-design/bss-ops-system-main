@@ -169,6 +169,15 @@ func (f *fakeOnboardingStore) GetFlow(_ context.Context, _ int64) (*OnboardingFl
 	return f.flow, nil
 }
 
+// 需求 09 新增的两个方法：本文件的用例不覆盖重新报价，未实现即可。
+func (*fakeResourceFacts) LoadRepriceFacts(context.Context, int64, int64) (*RepriceFacts, error) {
+	panic("unexpected LoadRepriceFacts")
+}
+
+func (*fakeResourceFacts) PendingRepriceModelIDs(context.Context, int64) ([]int64, error) {
+	panic("unexpected PendingRepriceModelIDs")
+}
+
 // fakeResourceFacts 只实现 LoadResourceFacts，其余方法不会被调用。
 type fakeResourceFacts struct {
 	facts map[int64]*ResourceFacts

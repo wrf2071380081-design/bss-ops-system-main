@@ -96,6 +96,15 @@ func (s *cancelHandlerStore) CustomerBusinessDocsReady(context.Context, int64) (
 // cancelHandlerLinks 是 ResourceLinkStore 的空实现：取消办理不碰绑定，任何调用都算越界。
 type cancelHandlerLinks struct{}
 
+// 需求 09 新增的两个方法：本测试不覆盖重新报价，返回未实现即可。
+func (cancelHandlerLinks) LoadRepriceFacts(context.Context, int64, int64) (*customer.RepriceFacts, error) {
+	panic("unexpected LoadRepriceFacts")
+}
+
+func (cancelHandlerLinks) PendingRepriceModelIDs(context.Context, int64) ([]int64, error) {
+	panic("unexpected PendingRepriceModelIDs")
+}
+
 func (cancelHandlerLinks) CreateLink(context.Context, customer.CreateLinkRecord) (*customer.ResourceLink, error) {
 	panic("unexpected CreateLink")
 }

@@ -56,6 +56,11 @@ func registerTradeRoutes(g *gin.RouterGroup, protected *gin.RouterGroup, portal 
 			middleware.Idempotency(deps.IdemStore, middleware.DefaultBizKey),
 			rlh.CreateResourceLink,
 		)
+		// 需求 09：重新报价上下文（只读）。挂 M8:V，数据域按「改按责任」判（越域 403）。
+		protected.GET("/resource-links/:linkId/reprice-context",
+			middleware.RequirePerm(perm.M8View),
+			rlh.RepriceContext,
+		)
 		protected.POST("/resource-links/:id/actions",
 			middleware.RequirePerm(perm.M8Edit),
 			middleware.Idempotency(deps.IdemStore, middleware.DefaultBizKey),
