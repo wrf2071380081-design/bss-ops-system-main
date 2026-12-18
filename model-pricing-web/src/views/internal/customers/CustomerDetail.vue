@@ -1087,7 +1087,7 @@ const nodeKeyText = (key: string) => ({ CONTRACT: "合同与授信", CONFIG: "�
 // 原型「档案与办理 → 主体资料」的维护表单。
 const profileFormOpen = ref(false), profileSaving = ref(false), profileFormError = ref("");
 // 需求 10：主体分类由注册地区派生，不再作为可编辑字段（后端会 400 拒绝属性写入）。
-const profileForm = reactive({ contact: "", taxRate: "", gateway: "", remark: "", reason: "" });
+const profileForm = reactive<{ contact: string; taxRate: string; gateway: string; remark: string; region: "" | "CN" | "OVERSEAS"; reason: string }>({ contact: "", taxRate: "", gateway: "", remark: "", region: "", reason: "" });
 function openProfileForm() {
   profileFormOpen.value = true;
   profileFormError.value = "";
@@ -1095,6 +1095,7 @@ function openProfileForm() {
   profileForm.taxRate = profile.value?.tax_rate ? String(Number(profile.value.tax_rate) * 100) : "";
   profileForm.gateway = profile.value?.gateway_username || "";
   profileForm.remark = profile.value?.remark || "";
+  profileForm.region = (profile.value?.region === "CN" || profile.value?.region === "OVERSEAS") ? profile.value.region : "";
   profileForm.reason = "";
 }
 async function saveProfile() {
@@ -1107,6 +1108,8 @@ async function saveProfile() {
       tax_rate: profileForm.taxRate.trim(),
       gateway_username: profileForm.gateway.trim(),
       remark: profileForm.remark.trim(),
+      // 需求 11 修补：注册地区可在这里补填（建档只填名称时为未记录）。
+      region: profileForm.region,
       // 需求 10：不再上送 subject_attribute（属性改由注册地区派生，传了会被 400 拒绝）。
       reason: profileForm.reason.trim(),
     }, crypto.randomUUID());
@@ -1438,7 +1441,7 @@ function backToList() {
           <el-tag v-if="profile" size="small" class="head-tag">{{ profile.status }}</el-tag>
         </div>
         <div class="head-sub" v-if="profile">
-          销售 {{ profile.owner_sales_name }} · {{ profile.region === "OVERSEAS" ? "海外" : "国内" }} ·
+          销售 {{ profile.owner_sales_name }} · {{ profile.region === "OVERSEAS" ? "海外" : profile.region === "CN" ? "国内" : "未记录" }} ·
           税率 {{ formatSupplierTaxRate(profile.tax_rate) }} · 合同 {{ profile.contract_status }}
         </div>
         <div class="head-sub" v-else-if="profileLoading">加载中…</div>
@@ -2068,6 +2071,15 @@ function backToList() {
     <el-dialog v-model="profileFormOpen" title="维护主体资料" width="min(620px, 94vw)" :close-on-click-modal="false">
       <el-form label-position="top" :disabled="profileSaving">
         <el-form-item label="联系人"><el-input v-model="profileForm.contact" maxlength="64" aria-label="联系人" placeholder="客户侧对接人" /></el-form-item>
+        <el-form-item label="注册地区">
+          <!-- 需求 11 修补：建档只填名称时 region 为空，这里给出补填入口（否则报价会因区域为空失败）。 -->
+          <el-select v-model="profileForm.region" aria-label="注册地区" style="width:100%">
+            <el-option value="" label="未记录" />
+            <el-option value="CN" label="国内" />
+            <el-option value="OVERSEAS" label="海外" />
+          </el-select>
+          <div class="hint">国内/海外决定主体属性与结算币种；未记录时不能报价。</div>
+        </el-form-item>
         <el-form-item label="商务主体属性">
           <!-- 需求 10：分类由注册地区派生，这里只读；要改分类请改注册地区（客户档案由后端按 region 回填）。 -->
           <el-input :model-value="profile?.subject_attribute === 'OVERSEAS' ? '海外主体' : profile?.subject_attribute === 'DOMESTIC' ? '国内主体' : '未知'" disabled aria-label="商务主体属性" />

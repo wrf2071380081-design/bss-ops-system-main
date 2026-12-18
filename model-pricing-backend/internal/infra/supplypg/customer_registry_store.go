@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strings"
 
 	"github.com/jackc/pgx/v5/pgconn"
 
@@ -275,19 +276,46 @@ func (s *CustomerRegistryStore) UpdateCustomerProfile(ctx context.Context, in cu
 	if in.CustomerID <= 0 {
 		return customer.ErrCustomerProfileNotFound
 	}
-	query := fmt.Sprintf(`UPDATE %s
+	// 需求 11 修补：主体资料支持补填注册地区。Region 为 nil 时走原 UPDATE（不动 region）；
+	// 非 nil 时同时按 region 派生主体分类与结算币种（需求 10 的唯一权威口径）。
+	// 空串表示清空 → region 落 NULL、分类落 NULL、币种落空串（与建档口径一致）。
+	var query string
+	var args []any
+	if in.Region == nil {
+		query = fmt.Sprintf(`UPDATE %s
    SET contact_name=$2, tax_rate=$3::numeric, gateway_username=$4, remark=$5,
        updated_at=now(), updated_by=$6, request_id=$7
  WHERE id=$1`, s.table("customer_profile"))
-	result, err := s.db.ExecContext(ctx, query, in.CustomerID, in.ContactName, in.TaxRate, in.GatewayUsername, in.Remark, in.OperatorID, in.RequestID)
+		args = []any{in.CustomerID, in.ContactName, in.TaxRate, in.GatewayUsername, in.Remark, in.OperatorID, in.RequestID}
+	} else {
+		var regionPtr, attrPtr, currencyPtr *string
+		if strings.TrimSpace(*in.Region) != "" {
+			r := strings.TrimSpace(*in.Region)
+			regionPtr = &r
+			a := customer.SubjectAttributeOf(r)
+			attrPtr = &a
+			c := customer.SettlementCurrencyOf(r)
+			currencyPtr = &c
+		} else {
+			empty := ""
+			currencyPtr = &empty // settlement_currency NOT NULL，空串表示未记录
+		}
+		query = fmt.Sprintf(`UPDATE %s
+   SET contact_name=$2, tax_rate=$3::numeric, gateway_username=$4, remark=$5,
+       region=$8, subject_attribute=$9, settlement_currency=$10,
+       updated_at=now(), updated_by=$6, request_id=$7
+ WHERE id=$1`, s.table("customer_profile"))
+		args = []any{in.CustomerID, in.ContactName, in.TaxRate, in.GatewayUsername, in.Remark, in.OperatorID, in.RequestID, regionPtr, attrPtr, currencyPtr}
+	}
+	result, err := s.db.ExecContext(ctx, query, args...)
 	if err != nil {
 		return mapCustomerRegistryError(err)
 	}
 	if affected, err := result.RowsAffected(); err == nil && affected == 0 {
 		return customer.ErrCustomerProfileNotFound
 	}
-	after := fmt.Sprintf(`{"contact_name":%s,"gateway_username":%s,"remark":%s,"tax_rate":%s}`,
-		jsonText(in.ContactName), jsonText(in.GatewayUsername), jsonText(in.Remark), jsonText(in.TaxRate))
+	after := fmt.Sprintf(`{"contact_name":%s,"gateway_username":%s,"remark":%s,"tax_rate":%s,"region":%s}`,
+		jsonText(in.ContactName), jsonText(in.GatewayUsername), jsonText(in.Remark), jsonText(in.TaxRate), jsonText(in.Region))
 	logQuery := fmt.Sprintf(`INSERT INTO %s (entity_type, entity_id, action, operator_id, operator_name_snapshot, reason, after, request_id)
 SELECT 'customer_profile', $1, 'UPDATE', $2, COALESCE(st.name, ''), $3, $4::jsonb, $5
   FROM (SELECT 1) seed LEFT JOIN %s st ON st.id = $2`, s.table("operation_log"), s.table("internal_staff"))

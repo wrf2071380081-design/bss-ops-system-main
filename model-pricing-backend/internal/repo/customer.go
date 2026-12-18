@@ -401,7 +401,11 @@ func (r *CustomerRepo) LoadCustomerLevel(ctx context.Context, customerID int64) 
 
 // LoadCustomerRegion 实现 customer.Store.LoadCustomerRegion。
 func (r *CustomerRepo) LoadCustomerRegion(ctx context.Context, customerID int64) (string, error) {
-	var region string
+	// region 自需求 11 起可为空（只填名称建档的商机没有地区）。
+	// 以前 var region string 直接 Take：NULL 扫进 string 报
+	// “converting NULL to string is unsupported”，报价接口因此 500。
+	// 用 sql.NullString 接住 NULL，空串表示未记录（上层按 ErrResourceRegionMismatch 处理）。
+	var region sql.NullString
 	err := r.txOf(ctx).Table("customer_profile").
 		Where("id = ?", customerID).
 		Select("region").
@@ -412,7 +416,7 @@ func (r *CustomerRepo) LoadCustomerRegion(ctx context.Context, customerID int64)
 		}
 		return "", fmt.Errorf("load customer region %d: %w", customerID, err)
 	}
-	return strings.TrimSpace(region), nil
+	return strings.TrimSpace(region.String), nil
 }
 
 // TransferCustomerTx 实现 customer.Store.TransferCustomerTx。

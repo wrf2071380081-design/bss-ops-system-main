@@ -238,7 +238,11 @@ type UpdateCustomerProfileInput struct {
 	// SubjectAttribute 只有内部员工能改（本接口本身就挂在内部门户 + M8:E）。
 	// 空串 = 本次不改；一旦改动，结算币种与 region 由后端同步派生。
 	SubjectAttribute string `json:"subject_attribute"`
-	Reason           string `json:"reason"`
+	// Region 注册地区（CN/OVERSEAS；空串=清空为未记录）。
+	// 需求 11 起 region 可空，但之前没有"之后补填"的入口 → 商机报价时 LoadCustomerRegion
+	// 扫 NULL 直接 500。本字段用 *string 区分「不改」（nil）与「清空」（""）。
+	Region *string `json:"region"`
+	Reason string  `json:"reason"`
 }
 
 // UpdateCustomerProfileRecord 是校验后的落库参数。
@@ -250,6 +254,8 @@ type UpdateCustomerProfileRecord struct {
 	Remark          *string
 	// SubjectAttribute nil = 本次不改属性；非 nil 时库同时重算 settlement_currency / region。
 	SubjectAttribute *string
+	// Region 非 nil 时才更新注册地区（nil=不改）；同时按它派生分类与币种。
+	Region *string
 	OperatorID       int64
 	RequestID        string
 	Reason           string
@@ -433,6 +439,20 @@ func normalizeProfileUpdate(customerID int64, in UpdateCustomerProfileInput, ope
 	if strings.TrimSpace(in.SubjectAttribute) != "" {
 		return nil, ErrCustomerSubjectAttributeDerived
 	}
+	var regionPtr *string
+	if in.Region != nil {
+		r := strings.ToUpper(strings.TrimSpace(*in.Region))
+		if r == "" {
+			// 明确清空 → 落 NULL（未记录）
+			empty := ""
+			regionPtr = &empty
+		} else {
+			if !customerRegions[r] {
+				return nil, ErrCustomerRegionInvalid
+			}
+			regionPtr = &r
+		}
+	}
 	return &UpdateCustomerProfileRecord{
 		CustomerID:       customerID,
 		ContactName:      emptyToNil(contact),
@@ -440,6 +460,7 @@ func normalizeProfileUpdate(customerID int64, in UpdateCustomerProfileInput, ope
 		Remark:           emptyToNil(remark),
 		TaxRate:          taxRate,
 		SubjectAttribute: nil,
+		Region:           regionPtr,
 		OperatorID:       operatorID,
 		RequestID:        requestID,
 		Reason:           strings.TrimSpace(in.Reason),

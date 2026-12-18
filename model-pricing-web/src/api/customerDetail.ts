@@ -350,7 +350,7 @@ export const customerDetailApi = {
     apiRequest<CustomerProfileDTO>({ url: `${basePath}/${customerIdParam(customerId)}`, method: "GET" }),
 
   /** 主体资料维护（联系人 / 税率 / 网关用户名 / 备注）。税率可传 6 或 0.06，后端统一按比率存。 */
-  updateProfile: (customerId: string, body: { contact_name: string; tax_rate: string; gateway_username: string; remark: string; reason: string; subject_attribute?: "DOMESTIC" | "OVERSEAS" }, lifecycle: string) =>
+  updateProfile: (customerId: string, body: { contact_name: string; tax_rate: string; gateway_username: string; remark: string; reason: string; region?: "CN" | "OVERSEAS" | ""; subject_attribute?: "DOMESTIC" | "OVERSEAS" }, lifecycle: string) =>
     apiRequest<CustomerProfileDTO>({
       url: `${basePath}/${customerIdParam(customerId)}/profile`, method: "PUT", data: body,
       idempotency: { scope: `customer:profile:${customerId}`, payload: body, lifecycle },
