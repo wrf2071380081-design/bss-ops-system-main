@@ -83,7 +83,8 @@ try {
   const sourceRow = page.locator("tbody tr").filter({ hasText: "供应商甲" });
   await sourceRow.getByText("vendor-model-a", { exact: true }).waitFor();
   assert.equal(await page.locator(".detail-panel tbody tr").count(), 1);
-  await sourceRow.getByText("2026/10/21 12:00", { exact: true }).waitFor();
+  // 需求 11 · 019：formatDateTime 输出改成 YYYY-MM-DD HH:mm（横杠），断言随之更新。
+  await sourceRow.getByText("2026-10-21 12:00", { exact: true }).waitFor();
   await sourceRow.getByRole("button", { name: "详情", exact: true }).click();
   await page.waitForURL(url => url.pathname === "/internal/suppliers/21/models");
   const url = new URL(page.url());
