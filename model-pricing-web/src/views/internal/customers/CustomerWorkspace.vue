@@ -810,18 +810,18 @@ async function saveDraft(exportAfter: boolean, exportFormat: "xlsx" | "detail" =
     })));
     const result = await customerQuotesApi.generateResource({ customerId, validTo, ourCompany: form.ourCompany.trim(), items });
     if (exportAfter) {
-      // 原型「导出即定稿」：导出这一刻这份报价就成为对外版本（后端落 exported_at），
-      // 客户「接入模型」的可开通候选就是从这里来的，不需要任何审批。
-      const blob = await customerQuotesApi.exportXlsx(result.id, exportFormat);
+      // 需求 07：导出 = **生成一张独立的正式单**（不再覆盖/续版同一张）。
+      // 先 POST 成单拿到单号与新 id，再按新 id 下载——下载读的是定稿快照，
+      // 之后改价改名都不会动这张单的内容。
+      const created = await customerQuotesApi.exportAsNewQuote(result.id, { format: exportFormat }, crypto.randomUUID());
+      const blob = await customerQuotesApi.exportXlsx(created.quote_id, exportFormat);
       const url = URL.createObjectURL(blob);
       const link = document.createElement("a");
       link.href = url;
-      link.download = exportFormat === "detail"
-        ? `customer_quote_${result.id}_detail.xlsx`
-        : `customer_quote_${result.id}.xlsx`;
+      link.download = `${created.quote_no}${exportFormat === "detail" ? "_detail" : ""}.xlsx`;
       link.click();
       URL.revokeObjectURL(url);
-      ElMessage.success(`报价单 #${result.id} 已导出并保存本次历史版本。`);
+      ElMessage.success(`已生成正式报价单 ${created.quote_no}。`);
     } else {
       ElMessage.success(`报价草稿 #${result.id} 已保存。`);
     }
@@ -887,21 +887,35 @@ function switchQuoteView(view: "edit" | "records" | "logs") {
 }
 
 /** 已生效/过期的报价单是只读的：跳到该客户详情的「该客户报价」看明细。 */
+/** 下载一张已定稿的报价单（需求 07）：后端读定稿快照，内容与首次导出完全一致。 */
+async function downloadQuote(row: CustomerQuoteRow) {
+  if (downloadingQuoteId.value) return;
+  downloadingQuoteId.value = String(row.id);
+  try {
+    const blob = await customerQuotesApi.exportXlsx(String(row.id), "xlsx");
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement("a");
+    link.href = url;
+    link.download = `${row.quote_no || `quote_${row.id}`}.xlsx`;
+    link.click();
+    URL.revokeObjectURL(url);
+  } catch (error) {
+    ElMessage.error(message(error));
+  } finally {
+    downloadingQuoteId.value = "";
+  }
+}
+const downloadingQuoteId = ref("");
+
 function openQuoteRecord(row: CustomerQuoteRow) {
   void router.push({ path: `/internal/customers/${row.customer_id}`, query: { tab: "quotes" } });
 }
 
-/** 历次版本（原型）：同一客户的全部报价单，按版本倒序；可继续编辑任一版本。 */
-const versionsVisible = ref(false);
-const versionsCustomerID = ref<number>(0);
-function openVersions(row: CustomerQuoteRow) {
-  versionsCustomerID.value = Number(row.customer_id);
-  versionsVisible.value = true;
-}
-const versionsRows = computed(() =>
-  quoteRows.value
-    .filter(item => Number(item.customer_id) === versionsCustomerID.value)
-    .sort((a, b) => b.version_no - a.version_no));
+/*
+ * 需求 07：`openVersions` / `versionsRows` 与「历次版本」弹窗整个删除。
+ * 报价单不再有"同一张单的 v1/v2/v3"，每张正式单就是一行、有独立单号，
+ * 列表本身就是全部单据（按单号平铺），不需要再点开看"这张单的历史版本"。
+ */
 
 /**
  * 回填后补「来源池」：行内的「换供应商 / 对比来源」读的是它。
@@ -1289,9 +1303,12 @@ onMounted(async () => {
           <el-table-column label="报价经办人" width="130"><template #default="{ row }">{{ row.owner_name || "—" }}</template></el-table-column>
           <el-table-column label="记录时间" width="180"><template #default="{ row }">{{ formatDateTime(row.created_at, "—", false) }}</template></el-table-column>
           <el-table-column label="模型数" width="90" align="right"><template #default="{ row }"><span class="mono">{{ row.item_count }}</span></template></el-table-column>
-          <!-- 原型「导出即定稿」：不再有审批状态，只显示版本号与最后导出时间 -->
-          <el-table-column label="版本" width="90">
-            <template #default="{ row }">V{{ row.version_no }}</template>
+          <!-- 需求 07：列从「版本」换成「报价单号」。草稿还没有单号，显示「草稿 · 未导出」。 -->
+          <el-table-column label="报价单号" width="170">
+            <template #default="{ row }">
+              <span v-if="row.quote_no" class="mono">{{ row.quote_no }}</span>
+              <span v-else class="hint">草稿</span>
+            </template>
           </el-table-column>
           <el-table-column label="最后导出时间" width="190">
             <template #default="{ row }">
@@ -1299,10 +1316,11 @@ onMounted(async () => {
               <span v-else class="hint">未导出</span>
             </template>
           </el-table-column>
-          <el-table-column label="操作" width="180">
+          <!-- 需求 07：「历次版本」删除。草稿可继续编辑；已定稿的单只能下载（内容不可变）。 -->
+          <el-table-column label="操作" width="170">
             <template #default="{ row }">
-              <el-button link type="primary" @click="openRowQuote(row)">继续编辑</el-button>
-              <el-button link type="primary" @click="openVersions(row)">历次版本</el-button>
+              <el-button v-if="!row.quote_no" link type="primary" @click="openRowQuote(row)">继续编辑</el-button>
+              <el-button v-else link type="primary" @click="downloadQuote(row)">下载</el-button>
             </template>
           </el-table-column>
           <template #empty><el-empty description="暂无报价记录" :image-size="64" /></template>
@@ -1419,26 +1437,6 @@ onMounted(async () => {
         </el-table>
       </template>
       <template #footer><el-button @click="itemDetailLine = undefined">关闭</el-button></template>
-    </el-dialog>
-
-    <!-- 历次版本（原型）：同一客户按版本倒序，可继续编辑任一版本 -->
-    <el-dialog v-model="versionsVisible" title="历次版本" width="min(760px, 94vw)" append-to-body>
-      <el-table :data="versionsRows" size="small" row-key="id" empty-text="该客户还没有报价">
-        <el-table-column label="版本" width="80"><template #default="{ row }">V{{ row.version_no }}</template></el-table-column>
-        <el-table-column label="报价单 ID" width="110"><template #default="{ row }">#{{ row.id }}</template></el-table-column>
-        <el-table-column label="最后导出时间" width="190">
-          <template #default="{ row }">
-            <span v-if="row.exported_at">{{ formatDateTime(row.exported_at, "—", false) }}</span>
-            <span v-else class="hint">未导出</span>
-          </template>
-        </el-table-column>
-        <el-table-column label="记录时间" min-width="180"><template #default="{ row }">{{ formatDateTime(row.created_at, "—", false) }}</template></el-table-column>
-        <el-table-column label="操作" width="110">
-          <template #default="{ row }">
-            <el-button link type="primary" @click="versionsVisible = false; openRowQuote(row)">继续编辑</el-button>
-          </template>
-        </el-table-column>
-      </el-table>
     </el-dialog>
 
     <!-- 严重报价提示：毛利率 < 3% 时先让销售明确知悉，点「已知悉」才继续提交（对齐原型） -->

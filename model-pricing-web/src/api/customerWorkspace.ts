@@ -55,6 +55,10 @@ export interface CustomerQuoteRow {
   /** 最后导出时间（原型「导出即定稿」）：空串 = 还没导出过。 */
   exported_at?: string;
   created_at: string;
+  /** 对外报价单号（需求 07）：草稿为空，正式导出后形如 CQ-20261218-0001。 */
+  quote_no?: string;
+  /** 导出人姓名（需求 07：列表要显示"谁出的单"）。 */
+  exported_by_name?: string;
 }
 
 export interface CustomerApprovalRow {

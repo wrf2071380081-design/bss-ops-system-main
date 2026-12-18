@@ -190,4 +190,19 @@ export const customerQuotesApi = {
   },
   exportXlsx: (id: string, format: "xlsx" | "detail" = "xlsx") =>
     apiFileRequest({ url: `${basePath}/${requestId(id)}/export`, method: "GET", params: { format } }),
+
+  /**
+   * 正式导出并成单（需求 07）：把草稿复制成一张独立正式单，返回单号与新单 id。
+   *
+   * 同一张草稿可以导出多次 → 得到 CQ-...-0001 / -0002 两张互不影响的单。
+   * quoteNo 留空由后端按「同客户当日流水 +1」生成；并发撞号回 409。
+   */
+  exportAsNewQuote: (id: string, input: { quoteNo?: string; format?: "xlsx" | "detail" } = {}, lifecycle?: string) => {
+    const url = `${basePath}/${requestId(id)}/export`;
+    const data = { ...(input.quoteNo?.trim() ? { quote_no: input.quoteNo.trim() } : {}), ...(input.format ? { format: input.format } : {}) };
+    return apiRequest<{ quote_id: string; quote_no: string; exported_at: string; file_url: string }>({
+      method: "POST", url, data,
+      idempotency: { scope: url, payload: data, ...(lifecycle ? { lifecycle } : {}) },
+    });
+  },
 };
