@@ -11,6 +11,7 @@ import { ApiError } from "../../../domain/common";
 import { formatDateTime } from "../../../domain/date";
 import { isDecimalAmount } from "../../../domain/money";
 import { formatSupplierTaxRate } from "../../../domain/supplierTax";
+import { formatAmount, isZeroAmount } from "../../../utils/format";
 import Decimal from "decimal.js";
 import { PERMISSIONS } from "../../../domain/permissions";
 import { usePermissionStore } from "../../../stores/permission";
@@ -74,22 +75,16 @@ function toggleComboSort(key: "region" | "subject") {
   else { comboSort.key = key; comboSort.order = "asc"; }
 }
 const currencyText = (currency: string) => currency === "USD" ? "美元 USD" : "人民币 CNY";
-const currencySymbol = (currency: string) => currency === "USD" ? "$" : "¥";
 /**
- * 授信额度展示：**0 不等于「没有授信」**，而是「还没登记」——原型对未登记客户显示「待记录」。
- * 这里把 0/空串都归到「待记录」，避免把"未登记"读成"额度为零"。
+ * 授信额度展示（需求 11 · 017）。
+ *
+ * 这一列**沿用业务语义**：credit_limit 的 0 表示「还没登记额度」，不是「额度为零」，
+ * 所以 0/空都显示「未记录」（文案统一成「未记录」，原先叫「待记录」）。
+ * 金额本身的格式化交给 formatAmount：千分位 + 保留后端给的精度，不经 float。
  */
 function creditText(currency: string, amount: string) {
-  const value = Number(amount || 0);
-  if (!Number.isFinite(value) || value <= 0) return "待记录";
-  // 有小数才保留两位（去掉尾零），整数与原型一致显示 ¥50,000 而不是 ¥50,000.00。
-  const text = value.toLocaleString("en-US", { minimumFractionDigits: 0, maximumFractionDigits: 2 });
-  return `${currencySymbol(currency)}${text}`;
-}
-function amountText(currency: string, amount: string) {
-  const value = Number(amount || 0);
-  if (!Number.isFinite(value)) return amount;
-  return `${currencySymbol(currency)}${value.toLocaleString("en-US", { minimumFractionDigits: 0, maximumFractionDigits: 0 })}`;
+  if (isZeroAmount(amount)) return "未记录";
+  return formatAmount(amount, currency) || "未记录";
 }
 
 // ---------------- 客户列表 ----------------

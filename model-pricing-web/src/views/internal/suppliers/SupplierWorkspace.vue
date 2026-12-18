@@ -4,6 +4,7 @@ import { useRoute, useRouter } from "vue-router";
 import { ElMessage } from "element-plus";
 import { supplyChainApi, type SupplierWorkspaceRow } from "../../../api/supplyChain";
 import { formatSupplierTaxRate } from "../../../domain/supplierTax";
+import { formatAmount, isZeroAmount } from "../../../utils/format";
 import { PERMISSIONS } from "../../../domain/permissions";
 import { usePermissionStore } from "../../../stores/permission";
 import SupplierQuoteWorkspace from "./SupplierQuoteWorkspace.vue";
@@ -64,14 +65,14 @@ const subjectAttributeText = (value?: string) => value === "DOMESTIC" ? "国内�
 const contractStatusPlain = (status: string) => status === "未登记";
 const currencyAmount = (row: SupplierWorkspaceRow) => {
   // 需求 10：多币种授信不合并展示（币种之间不相加），交给详情页按币种看。
+  // 真要在列表里分行显示，需要后端按币种返回明细（credit_line 有，列表接口没给），属后端改动。
   if (row.credit_status === "MULTI_CURRENCY") return "多币种，见详情";
   if (row.credit_status === "AMBIGUOUS_VERSION") return "版本冲突，待核对";
   if (row.credit_status === "INVALID_LEGACY_AMOUNT") return "额度异常，待核对";
-  if (!row.credit_amount) return "待记录";
-  // 金额符号看授信自己的币种（credit_currency），不再拿主体 settlement_currency 猜。
-  const symbol = (row.credit_currency || row.settlement_currency) === "USD" ? "$" : "¥";
-  const amount = Number(row.credit_amount);
-  return Number.isFinite(amount) ? `${symbol}${amount.toLocaleString()}` : row.credit_amount;
+  // 未登记（空 / 0）统一显示「未记录」；金额符号看授信自己的币种，不再拿主体币种猜。
+  if (isZeroAmount(row.credit_amount)) return "未记录";
+  const currency = row.credit_currency || row.settlement_currency;
+  return formatAmount(row.credit_amount, currency) || "未记录";
 };
 
 // 供应商名称下拉：选项取已加载的名称（随翻页累积）。
@@ -229,7 +230,7 @@ onBeforeUnmount(() => { supplierLoadRevision += 1; });
               </div>
             </template>
           </el-table-column>
-          <el-table-column label="授信额度" width="130">
+          <el-table-column label="授信额度" width="130" align="right">
             <template #default="{ row }"><strong>{{ currencyAmount(row) }}</strong></template>
           </el-table-column>
           <el-table-column prop="contract_status" label="合同状态" width="110" sortable="custom">

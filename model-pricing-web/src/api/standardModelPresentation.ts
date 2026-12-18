@@ -1,4 +1,5 @@
 import Decimal from "decimal.js";
+import { formatInteger, formatPrice } from "../utils/format.ts";
 import { dimensionLabels, standardModelVersion, unitLabels } from "./standardModels.contract.ts";
 import { copyStandardModel, validateStandardModel } from "./standardModels.contract.ts";
 import type { StandardModelData, StandardPrice } from "./standardModels.types.ts";
@@ -19,7 +20,8 @@ export const modelParameterLabel = (key: string) => parameterLabels[key] || key.
 const semanticsLabels:Record<string,string>={SHARED_WINDOW:'输入输出共享窗口',SEPARATE_INPUT_OUTPUT:'输入输出分别计限',INPUT_ONLY:'仅公布输入上限'};
 export function modelFactText(fact: import('./standardModels.types.ts').StandardFact):string {
   if(fact.disclosure!=='DISCLOSED')return fact.disclosure==='UNDISCLOSED'?'未披露':'待核实';
-  const value=/^\d+$/.test(fact.value)?Number(fact.value).toLocaleString('en-US'):fact.value;
+  // 整数形事实（上下文长度、并发数…）走 formatInteger：千分位但不带小数，也不经 float。
+  const value=/^\d+$/.test(fact.value)?formatInteger(fact.value):fact.value;
   const scopes:Record<string,string>={API:'当前 API',WEIGHTS:'开放权重',NATIVE:'原生窗口',EXTENDED:'扩展窗口'};
   return [[value,fact.unit?unitLabels[fact.unit]??fact.unit:''].filter(Boolean).join(' '),semanticsLabels[fact.semantics??''],scopes[fact.scope??'']??fact.scope,fact.condition].filter(Boolean).join(' · ');
 }
@@ -35,8 +37,9 @@ export function modelPriceGroups(prices: StandardPrice[]): ModelPriceGroup[] {
       if (["TOKEN", "TOKEN_HOUR"].includes(price.unit_code) && quantity === "1000000") unit = `1M tokens${price.unit_code === "TOKEN_HOUR" ? "·小时" : ""}`;
       groups.set(key, { key, lines: [], unit: `${price.currency} / ${unit}`, condition: price.condition, dimensions: dimensions.map(([key, value]) => `${dimensionLabels[key] || key}：${value}`) });
     }
-    const symbol = price.currency === "USD" ? "$" : price.currency === "CNY" ? "¥" : `${price.currency} `;
-    groups.get(key)!.lines.push(`${price.label} ${symbol}${new Decimal(price.amount).toFixed()}`);
+    // 需求 11 · 017：金额统一走共享实现（千分位 + 保留精度，不经 float）。
+    // 价格用 formatPrice：尾零全去（$16 而不是 $16.00），极小单价（$0.0000002）完整保留。
+    groups.get(key)!.lines.push(`${price.label} ${formatPrice(price.amount, price.currency)}`);
   }
   return [...groups.values()];
 }

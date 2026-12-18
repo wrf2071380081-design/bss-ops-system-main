@@ -11,6 +11,7 @@ import SupplierMergePreviewDialog from "./SupplierMergePreviewDialog.vue";
 import F12SubjectPanel from "../subjects/F12SubjectPanel.vue";
 import SubjectDuplicateDialog from "../../../components/SubjectDuplicateDialog.vue";
 import { subjectConflictsFrom, type SubjectConflict } from "../../../domain/subjectConflict";
+import { formatDateTime } from "../../../domain/date";
 import { useSessionStore } from "../../../stores/session";
 import { workbenchApi, type WorkbenchPersonDTO } from "../../../modules/workbench/api/workbench";
 
@@ -30,22 +31,20 @@ const page = ref(1), size = ref(20), total = ref(0);
 /**
  * 表格列宽预算（v2 任务 07 收尾）。
  *
- * 九列最小宽度合计 1400（操作列已收到 200、主体状态 130、归属采购人 150），
- * 但实际容器宽 = 视口 − 350（侧边栏 + 页面留白）：1600→1250、1440→1090、1280→930。
- * 硬塞不可能，因此按视口隐藏「扫一眼就够、档案详情里仍有」的列，
- * 而不是牺牲「归属采购人 / 主体状态 / 税率」这些决定要不要动手的关键列：
+ * 列宽预算：容器宽 = 视口 − 350（侧边栏 + 页面留白）：1600→1250、1440→1090、1280→930。
  *
- *   ≥1750（容器 ≥1400）：九列全显
- *   <1750：隐藏「联系人」「更新时间」      → 1070，够 1600(1250) / 1440(1090)
- *   <1400：再隐藏「税率 / 结算币种」       → 900，够 1280(930)
+ * 需求 11 · 020 改了这个取舍：**关键列不再按视口隐藏**。
+ * 「税率」决定要不要动手，窄屏藏掉等于让人以为没有这个字段；表格本来就支持横向滚动，
+ * 少滚动一次换不来什么。所以只留一条隐藏规则：
  *
- * 三个断点的实测 scrollWidth / clientWidth 见交付报告。
+ *   ≥1750：全显
+ *   <1750：隐藏「联系人」「更新时间」（档案详情里有，且不参与决策）
+ *   其余情况靠横向滚动，末列（操作，fixed="right"）始终可达。
  */
 const viewport = ref(typeof window === "undefined" ? 1600 : window.innerWidth);
 const showContact = computed(() => viewport.value >= 1750);
-const showTax = computed(() => viewport.value >= 1400);
 // 列增减必须让 el-table 重建，否则 Element Plus 的列注册不会跟着变（只挂 v-if 会失效）。
-const tableKey = computed(() => `cols-${showContact.value ? 1 : 0}${showTax.value ? 1 : 0}`);
+const tableKey = computed(() => `cols-${showContact.value ? 1 : 0}`);
 function syncViewport() { viewport.value = window.innerWidth; }
 const dialogOpen = ref(false), saving = ref(false), reloadingConflict = ref(false), saveError = ref(""), saveConflict = ref(false), profileReloadKey = ref(0), current = ref<SupplierEntityDTO>();
 const mergePreviewOpen = ref(false), mergePreviewSource = ref<SupplierEntityDTO>();
@@ -246,7 +245,8 @@ function formatTax(rate: string | null) { return rate === null ? "未填写" : `
 function regionLabel(value: SupplierEntityDTO["region"]) { return regionLabels[value]; }
 /** 主体属性缺失（历史档案未登记）返回空串，模板据此显示灰色「待核对」，不阻断其它操作。 */
 function subjectAttributeLabel(value: SupplierEntityDTO["subject_attribute"]) { return value ? subjectAttributeLabels[value] : ""; }
-function formatDate(value: string) { return new Date(value).toLocaleString("zh-CN", { hour12: false }); }
+// 需求 11 · 019：日期统一走 domain/date 的 formatDateTime（zh-CN + Asia/Shanghai）。
+// 原来这里用 toLocaleString 且没指定时区 → 按浏览器本地时区渲染，和别的页面差 8 小时。
 function changePage(value: number) { page.value = value; void load(); }
 function openF12(profile: SupplierEntityDTO) { f12Supplier.value = profile; f12Open.value = true; }
 onMounted(async () => {
@@ -301,8 +301,9 @@ onBeforeUnmount(() => { active = false; listRequest?.abort(); window.removeEvent
             </div>
           </template>
         </el-table-column>
-        <!-- 需求 10：结算币种不再进列表（它已不是业务依据），这一列只留税率。 -->
-        <el-table-column v-if="showTax" label="税率" min-width="110"><template #default="{ row }">{{ formatTax(row.tax_rate) }}</template></el-table-column>
+        <!-- 需求 10：结算币种不再进列表（它已不是业务依据），这一列只留税率。
+             需求 11 · 020：不再按视口隐藏——税率是"要不要动手"的关键列，窄屏靠横向滚动。 -->
+        <el-table-column label="税率" width="110" align="right"><template #default="{ row }">{{ formatTax(row.tax_rate) }}</template></el-table-column>
         <el-table-column v-if="showContact" label="联系人" min-width="170"><template #default="{ row }">{{ row.contact || "未填写" }}<div class="muted">{{ row.phone || "未填写电话" }}</div></template></el-table-column>
         <el-table-column label="主体状态" width="130"><template #default="{ row }"><el-tag :type="row.status === 'FROZEN' ? 'danger' : 'success'">{{ row.status === 'FROZEN' ? '已冻结' : '正常' }}</el-tag><div class="muted entity-state">{{ row.established ? "已完成首次接入" : "尚未完成首次接入" }}</div></template></el-table-column>
         <el-table-column label="归属采购人" min-width="150"><template #default="{ row }">
@@ -312,7 +313,7 @@ onBeforeUnmount(() => { active = false; listRequest?.abort(); window.removeEvent
 
           <div class="muted">{{ row.can_edit ? "当前账号可维护" : "只读" }}</div>
         </template></el-table-column>
-        <el-table-column v-if="showContact" label="更新时间" min-width="160"><template #default="{ row }">{{ formatDate(row.updated_at) }}</template></el-table-column>
+        <el-table-column v-if="showContact" label="更新时间" min-width="160"><template #default="{ row }">{{ formatDateTime(row.updated_at) }}</template></el-table-column>
         <!-- 操作列收口（v2 任务 07）：高频入口留成文字按钮，低频收进 ⋯。
              上个版本 4 个按钮要 330px，整表超出容器、必须横向滚动才看得见。 -->
         <el-table-column label="操作" width="200"><template #default="{ row }">
