@@ -106,6 +106,41 @@ func (f *cwFixture) createCustomer(t *testing.T, store *supplypg.CustomerRegistr
 	return profile
 }
 
+// archiveContractAndCredit 给客户补一份已归档合同 + 一条授信（额度 > 0）。
+//
+// 为什么需要：10/11 之后「完成合同节点」要求合同归档 + 授信登记齐备，
+// 老夹具不造这两样，一走到 CompleteNode(CONTRACT) 就报「合同与授信资料未齐」。
+// 这是**按当前业务规则补齐前置**，不是把校验关掉。
+//
+// 单独一个方法而不是塞进 createCustomer：合同状态会影响客户列表的 contract_status 投影
+// （有归档合同就变「已归档」），别的用例断言的是「暂无」，混在一起会互相干扰。
+func (f *cwFixture) archiveContractAndCredit(t *testing.T, db *sql.DB, customerID int64) {
+	t.Helper()
+	ctx := context.Background()
+	documentNo := fmt.Sprintf("QA-CONTRACT-%d", time.Now().UnixNano())
+	// file_id 形状被 ck_contract_f12_record 卡着：contracts/YYYY/MM/<32 位小写 hex>
+	fileID := fmt.Sprintf("contracts/%d/%02d/%032x", time.Now().Year(), int(time.Now().Month()), time.Now().UnixNano())
+	if _, err := db.ExecContext(ctx, `
+INSERT INTO public.contract (subject_type, subject_id, status, version, created_at, updated_at,
+                             document_name, document_no, file_id)
+VALUES ('CUSTOMER', $1, 'ARCHIVED', 1, now(), now(), 'QA 合同', $2, $3)`,
+		customerID, documentNo, fileID); err != nil {
+		t.Fatalf("insert contract: %v", err)
+	}
+	// 授信那条 CHECK 在 document_name 非空时没有短路分支，reason / created_by 也要给。
+	if _, err := db.ExecContext(ctx, `
+INSERT INTO public.credit_line (subject_type, subject_id, direction, amount, currency, version,
+                                status, created_at, document_name, document_no, file_id, reason, created_by)
+VALUES ('CUSTOMER', $1, 'US_TO_CUSTOMER', 10000, 'CNY', 1, 'ACTIVE', now(), 'QA 授信', $2, $3, 'QA 夹具', $4)`,
+		customerID, documentNo, fileID, f.ownerID); err != nil {
+		t.Fatalf("insert credit_line: %v", err)
+	}
+	t.Cleanup(func() {
+		_, _ = db.ExecContext(context.Background(), `DELETE FROM public.contract WHERE subject_type='CUSTOMER' AND subject_id=$1`, customerID)
+		_, _ = db.ExecContext(context.Background(), `DELETE FROM public.credit_line WHERE subject_type='CUSTOMER' AND subject_id=$1`, customerID)
+	})
+}
+
 func (f *cwFixture) link(t *testing.T, store *supplypg.CustomerResourceLinkStore, profile *customer.CustomerProfile, resourceID int64, state string) {
 	t.Helper()
 	now := time.Now().UTC()
@@ -171,7 +206,12 @@ func TestCustomerWorkspaceOpenedModelCount(t *testing.T) {
 			t.Fatalf("%s：opened_model_count 期望 %d，got %d", label, want, row.OpenedModelCount)
 		}
 		// 顺手做原字段回归：新增列不能把既有列挤错位。
-		if row.Name == "" || row.Region != "CN" || row.Status != "ACTIVE" || row.ContractStatus != "待记录" {
+		//
+		// contract_status 的**口径已变**：客户列表现在按 CONTRACT 节点的办理状态推导
+		// （customer_workspace.go 里明确写了"不再读 cp.contract_status"），
+		// 没有合同办理记录时是「暂无」，不是档案列上的旧值「待记录」。
+		// 这里断言新口径，别把旧列的默认值当规格。
+		if row.Name == "" || row.Region != "CN" || row.Status != "ACTIVE" || row.ContractStatus != "暂无" {
 			t.Fatalf("%s：原有字段被挤错位或丢失：%+v", label, row)
 		}
 		if !strings.HasPrefix(row.Name, f.prefix) {

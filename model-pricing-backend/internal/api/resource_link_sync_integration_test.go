@@ -189,29 +189,34 @@ ON CONFLICT (config_key) DO UPDATE SET config_value=''`); err != nil {
 func insertTestEvent(t *testing.T, db *sql.DB, eventType string, resourceID int64) int64 {
 	t.Helper()
 	payload, err := json.Marshal(map[string]any{
-		"contract":           "supply.resource_state_changed",
-		"schema_version":     1,
-		"plan_id":            "1",
-		"plan_revision":      "1",
-		"resource_id":        strconv.FormatInt(resourceID, 10), // ← 字符串，与生产方一致
-		"resource_revision":  "2",
-		"region":             "CN",
-		"state":              map[string]string{"RESOURCE_OFFLINED": "OFFLINE", "RESOURCE_ONLINED": "ADMITTED"}[eventType],
-		"previous_state":     map[string]string{"RESOURCE_OFFLINED": "ADMITTED", "RESOURCE_ONLINED": "OFFLINE"}[eventType],
-		"actor_id":           "3",
-		"reason":             "集成测试：模拟供应域事件",
-		"completion_note":    "集成测试",
-		"request_id":         "qa-link-sync-request",
-		"affected_status":    "PENDING",
-		"occurred_at":        time.Now().UTC().Format(time.RFC3339Nano),
+		"contract":          "supply.resource_state_changed",
+		"schema_version":    1,
+		"plan_id":           "1",
+		"plan_revision":     "1",
+		"resource_id":       strconv.FormatInt(resourceID, 10), // ← 字符串，与生产方一致
+		"resource_revision": "2",
+		"region":            "CN",
+		"state":             map[string]string{"RESOURCE_OFFLINED": "OFFLINE", "RESOURCE_ONLINED": "ADMITTED"}[eventType],
+		"previous_state":    map[string]string{"RESOURCE_OFFLINED": "ADMITTED", "RESOURCE_ONLINED": "OFFLINE"}[eventType],
+		"actor_id":          "3",
+		"reason":            "集成测试：模拟供应域事件",
+		"completion_note":   "集成测试",
+		"request_id":        "qa-link-sync-request",
+		"affected_status":   "PENDING",
+		"occurred_at":       time.Now().UTC().Format(time.RFC3339Nano),
 	})
 	if err != nil {
 		t.Fatalf("marshal event payload: %v", err)
 	}
 	var id int64
 	if err := db.QueryRowContext(context.Background(), `
+-- next_run_at 必须**明确早于"现在"**：投递 job 用 Go 侧的 time.Now().UTC() 做 due 判定，
+-- 而 Claim 还要求 COALESCE(next_run_at, created_at) <= 那个时刻。
+-- 写成 now() 时，库时钟哪怕只快几毫秒（或 job 先取 now 再插入），Claim 就会 RowsAffected=0
+-- 直接跳过 —— 表现为"事件是 PENDING、link 却还是 ACTIVE"，而日志里一行都看不到
+-- （Nop logger）。这是本用例间歇性红/绿的真正原因，不是业务问题。
 INSERT INTO public.event_outbox (event_type, payload, status, next_run_at, created_at, updated_at, request_id)
-VALUES ($1, $2::jsonb, 'PENDING', now(), now(), now(), $3) RETURNING id`,
+VALUES ($1, $2::jsonb, 'PENDING', now() - interval '1 minute', now() - interval '1 minute', now(), $3) RETURNING id`,
 		eventType, string(payload), "qa-link-sync-"+eventType).Scan(&id); err != nil {
 		t.Fatalf("insert event: %v", err)
 	}

@@ -12,6 +12,7 @@ import (
 
 	_ "github.com/jackc/pgx/v5/stdlib"
 	"model_bss/internal/domain/customer"
+	"model_bss/internal/domain/subject"
 )
 
 // 客户创建与基础档案的仓储集成校验（opt-in）：只在显式给了测试库 DSN 时跑。
@@ -201,9 +202,12 @@ SELECT count(*) FILTER (WHERE action = 'CREATE'), max(action), max(request_id), 
 	if err != nil || !found || !inScope {
 		t.Fatalf("归属人应可见：err=%v found=%v inScope=%v", err, found, inScope)
 	}
+	// 2026-12-11 产品决定：客户**可见性对所有内部角色放开**（"看全开、改按责任"），
+	// data_scope 已退役。这条断言原来期望"非归属人不可见"，是旧口径；
+	// 现在要守的是「非归属人也能读，但写要用 CheckCustomerWritable 拦」。
 	_, found, inScope, err = store.GetCustomerProfile(ctx, profile.ID, customer.OwnerScope{StaffID: f.ownerID + 999999})
-	if err != nil || !found || inScope {
-		t.Fatalf("非归属人应不可见：err=%v found=%v inScope=%v", err, found, inScope)
+	if err != nil || !found || !inScope {
+		t.Fatalf("非归属人也应可见（看全开）：err=%v found=%v inScope=%v", err, found, inScope)
 	}
 
 	// 不存在的客户：found=false。
@@ -224,8 +228,20 @@ func TestCustomerRegistryStoreDuplicateName(t *testing.T) {
 		t.Fatalf("首次创建失败：%v", err)
 	}
 	// 大小写 + 首尾空格变化后仍应判为同一个名字。
-	if _, err := store.CreateCustomer(ctx, f.record("  "+strings.ToLower(name)+"  ")); !errors.Is(err, customer.ErrCustomerNameDuplicate) {
-		t.Fatalf("同名应返回 ErrCustomerNameDuplicate，got %v", err)
+	//
+	// 口径变更（去重流程上线后）：仓储不再返回 customer.ErrCustomerNameDuplicate，
+	// 而是 *subject.DedupError（带 By=Candidates，API 翻成 400 + 「选择已有档案」候选）。
+	// 这里断言**类型与命中维度**，比断言文案更强：文案改了不影响，判错维度会红。
+	_, err := store.CreateCustomer(ctx, f.record("  "+strings.ToLower(name)+"  "))
+	dedup := &subject.DedupError{}
+	if !errors.As(err, &dedup) {
+		t.Fatalf("同名应返回 *subject.DedupError，got %T %v", err, err)
+	}
+	if dedup.By != subject.ByName && dedup.By != subject.ByBoth {
+		t.Fatalf("应命中名称维度（ByName/ByBoth），got %s", dedup.By)
+	}
+	if len(dedup.Candidates) == 0 {
+		t.Fatal("去重错误应带候选档案（前端要用它展示「选择已有档案」）")
 	}
 	if got := countSubjects(t, db, name); got != 1 {
 		t.Fatalf("重名被拦下后不应新增主体，期望 1 行，got %d", got)
@@ -282,8 +298,14 @@ func TestCustomerRegistryStoreDuplicateUSCC(t *testing.T) {
 	secondName := f.name("uscc-b")
 	second := f.record(secondName)
 	second.USCC = &uscc
-	if _, err := store.CreateCustomer(ctx, second); !errors.Is(err, customer.ErrCustomerUSCCDuplicate) {
-		t.Fatalf("同 USCC 应返回 ErrCustomerUSCCDuplicate，got %v", err)
+	// 同上：USCC 冲突现在走 subject.DedupError(By=ByRegistrationNo)。
+	_, err := store.CreateCustomer(ctx, second)
+	var dedupErr *subject.DedupError
+	if !errors.As(err, &dedupErr) {
+		t.Fatalf("同 USCC 应返回 *subject.DedupError，got %T %v", err, err)
+	}
+	if dedupErr.By != subject.ByRegistrationNo && dedupErr.By != subject.ByBoth {
+		t.Fatalf("应命中注册编号维度（ByRegistrationNo/ByBoth），got %s", dedupErr.By)
 	}
 	if got := countSubjects(t, db, secondName); got != 0 {
 		t.Fatalf("USCC 冲突必须整体回滚：期望第二个名字 0 行主体，got %d", got)
@@ -373,13 +395,15 @@ func TestCustomerRegistryStoreConcurrentSameNameNoDirtyData(t *testing.T) {
 
 	successes := 0
 	for _, err := range errs {
+		var dedup *subject.DedupError
 		switch {
 		case err == nil:
 			successes++
-		case errors.Is(err, customer.ErrCustomerNameDuplicate):
+		case errors.As(err, &dedup):
 			// 也允许（两个请求被串行化，后到者被查重拦下）。
+			// 去重流程上线后，被拦下的那个返回的是 *subject.DedupError 而不是旧 sentinel。
 		default:
-			t.Fatalf("并发建客户出现意外错误：%v", err)
+			t.Fatalf("并发建客户出现意外错误：%T %v", err, err)
 		}
 	}
 	if successes == 0 {
