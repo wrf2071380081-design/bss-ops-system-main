@@ -57,6 +57,16 @@ export interface QuoteForEditPriceItemDTO {
   unit_quantity: string;
   unit_price: string;
   floor_price: string;
+  /** 需求 06：官方基准价（= amount 的新名字，两者同值）。 */
+  official_price?: string;
+  /** 需求 06：采购价 = 官方价 × 采购系数。 */
+  purchase_price?: string;
+  /** 需求 06：销售价 = 官方价 × 销售系数（= 落库单价）。 */
+  sale_price?: string;
+  /** 需求 06：毛利率（两位小数百分数，如 "4.08"）；缺依据时为空串。 */
+  gross_margin?: string;
+  /** 需求 06：COEFFICIENT_DIFF / PENDING（PENDING 时界面显示「待核对」）。 */
+  margin_basis?: string;
 }
 
 /** 「继续编辑」回填：一行 = 一个模型 + 一个供应来源。 */
@@ -78,6 +88,10 @@ export interface QuoteForEditLineDTO {
    * 那种情况下前端只能用「单价 ÷ 官方价」兜一个编辑初值，但绝不用于导出。
    */
   quotation_coefficient: string;
+  /** 需求 06：该行的计价方式。COEFFICIENT 原倍率 / AMOUNT 基准金额。 */
+  pricing_mode?: "COEFFICIENT" | "AMOUNT";
+  /** 需求 06：金额模式填的销售金额原值；系数模式为空串（老单也空）。 */
+  amount_input?: string;
   /** 来源最近一次实测：连通(ms) / RPS / TPS / 缓存命中率(%)；没有报告的来源为空串。 */
   test_connection_ms: string;
   test_rps: string;
@@ -142,7 +156,11 @@ export const customerQuotesApi = {
   getForEdit: (quoteID: string | number) =>
     apiRequest<QuoteForEditDTO>({ url: `${basePath}/${requestId(String(quoteID))}`, method: "GET" }),
 
-  generateResource: (draft: { customerId: string; validTo?: string; ourCompany?: string; items: Array<{ resourceId: string; priceItemKey: string; unitPrice: string; coefficient: string }> }) => {
+  generateResource: (draft: { customerId: string; validTo?: string; ourCompany?: string; items: Array<{
+    resourceId: string; priceItemKey: string; unitPrice: string; coefficient: string;
+    /** 需求 06：仅金额模式的基准价项带这两个字段；其他价项不传，按系数口径落库。 */
+    pricingMode?: "AMOUNT" | "COEFFICIENT"; amountInput?: string;
+  }> }) => {
     const payload = {
       customer_id: requestId(draft.customerId),
       ...(draft.validTo ? { valid_to: draft.validTo } : {}),
@@ -151,6 +169,9 @@ export const customerQuotesApi = {
         resource_id: requestId(item.resourceId), price_item_key: item.priceItemKey,
         // 系数是报价单主数据，单价只是它乘官方价的结果；两者都要传，后端落库并校验自洽。
         unit_price: item.unitPrice, coefficient: item.coefficient,
+        // 金额模式：服务端会按 amount_input 重算并与上面两个字段比对（不一致 400）。
+        ...(item.pricingMode ? { pricing_mode: item.pricingMode } : {}),
+        ...(item.amountInput ? { amount_input: item.amountInput } : {}),
       })),
     };
     return apiRequest<GeneratedQuoteWireDTO>({ url: `${basePath}/resource`, method: "POST", data: payload,

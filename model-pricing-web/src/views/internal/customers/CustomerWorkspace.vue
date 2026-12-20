@@ -19,6 +19,8 @@ import { useSessionStore } from "../../../stores/session";
 import CustomerTransferDialog from "./CustomerTransferDialog.vue";
 import SubjectDuplicateDialog from "../../../components/SubjectDuplicateDialog.vue";
 import { subjectConflictsFrom, type SubjectConflict } from "../../../domain/subjectConflict";
+// 需求 06：金额反算（BigInt 精确十进制，与后端 quote_calc 同口径）。
+import { computeAmountReprice } from "../../../domain/quoteAmount";
 
 const route = useRoute();
 const router = useRouter();
@@ -232,6 +234,16 @@ interface QuoteLine {
   margin: string;
   /** 报价系数 = 报价单价 ÷ 官方价 = 采购系数 ÷ (1 − 毛利率)。 */
   quoteCoefficient: string;
+  /**
+   * 计价方式（需求 06，**逐行独立**）：
+   *   COEFFICIENT 原倍率报价（填毛利率/系数，沿用 6 位口径）
+   *   AMOUNT      基准金额报价（填销售金额，反算 3 位系数）
+   */
+  pricingMode: "COEFFICIENT" | "AMOUNT";
+  /** 金额模式填的销售金额原值（系数模式为空串）。 */
+  amountInput: string;
+  /** 金额模式基于哪个价项反算（默认该行第一个有官方价的价项）。 */
+  amountBaseKey: string;
 }
 
 const lines = ref<QuoteLine[]>([]);
@@ -482,6 +494,75 @@ function priceFor(item: QuoteItem, line: QuoteLine) {
 /** 报价明细摘要：模型行「N 项」的悬浮内容（原型点开是明细，我们先给悬浮摘要）。 */
 /** 报价明细弹层（原型点「报价明细」展开一张表）。 */
 const itemDetailLine = ref<QuoteLine>();
+// ---------------- 需求 06：行内计价方式与计费明细 ----------------
+
+/**
+ * 该行金额反算的展示值（未取整倍率 / 最终倍率 / 实际单价 / 取整差异）。
+ *
+ * 计算交给 domain/quoteAmount（BigInt 精确十进制），这里只负责挑"基准价项"：
+ * 默认取该行第一个有官方价的价项；用户可以在行内换一个。
+ */
+const amountBaseOf = (line: QuoteLine) =>
+  line.items.find(item => item.key === line.amountBaseKey)
+  ?? line.items.find(item => Number(item.amount) > 0);
+
+const amountRepriceOf = (line: QuoteLine) => {
+  if (line.pricingMode !== "AMOUNT") return null;
+  const base = amountBaseOf(line);
+  if (!base) return null;
+  return computeAmountReprice(line.amountInput, base.amount);
+};
+
+/**
+ * 金额变化 → 把反算出的系数写回行。
+ *
+ * 为什么写回 quoteCoefficient 而不是只在展示时算：提交、明细表、毛利率全部读这个字段，
+ * 各算各的必然对不上（界面上会出现"系数 0.834、明细按 0.8333 算"）。
+ */
+function onAmountInput(line: QuoteLine) {
+  const reprice = amountRepriceOf(line);
+  if (reprice) line.quoteCoefficient = reprice.coefficient;
+}
+
+/** 切换计价方式：切到金额模式时，给基准价项一个默认值；切回系数模式保留当前系数（设计 §8 风险 3）。 */
+function onPricingModeChangePerLine(line: QuoteLine) {
+  if (line.pricingMode === "AMOUNT") {
+    if (!line.amountBaseKey) line.amountBaseKey = amountBaseOf(line)?.key || "";
+    const reprice = amountRepriceOf(line);
+    if (reprice) line.quoteCoefficient = reprice.coefficient;
+  }
+}
+
+/** 计费明细 8 列：项目 / 条件 / 单位 / 币种 / 官方基准价 / 采购价 / 销售价 / 毛利。 */
+function itemRowsOf(line: QuoteLine) {
+  const purchaseCoef = Number(line.coefficient);
+  const saleCoef = Number(line.quoteCoefficient);
+  return line.items.map(item => {
+    const official = Number(item.amount);
+    const hasOfficial = Number.isFinite(official) && official > 0;
+    const hasPurchase = Number.isFinite(purchaseCoef) && purchaseCoef > 0;
+    const purchase = hasOfficial && hasPurchase ? official * purchaseCoef : NaN;
+    const sale = hasOfficial && Number.isFinite(saleCoef) && saleCoef > 0 ? official * saleCoef : NaN;
+    const margin = Number.isFinite(sale) && sale > 0 && Number.isFinite(purchase)
+      ? ((sale - purchase) / sale) * 100
+      : NaN;
+    return {
+      key: item.key,
+      label: item.label,
+      condition: (item as { condition?: string }).condition || "默认档位",
+      unit: (item as { unit?: string }).unit || "—",
+      currency: item.currency,
+      official: hasOfficial ? roundText(official, 8) : "—",
+      purchase: Number.isFinite(purchase) ? roundText(purchase, 8) : "",
+      sale: Number.isFinite(sale) ? roundText(sale, 8) : "",
+      margin: Number.isFinite(margin) ? margin : NaN,
+    };
+  });
+}
+
+/** 毛利展示：缺依据显示「待核对」，不显示 0（0 会被读成"毛利为零"）。 */
+const marginText = (value: number) => Number.isFinite(value) ? `${value.toFixed(2)}%` : "待核对";
+
 function openItemDetail(line: QuoteLine) { itemDetailLine.value = line; }
 function itemQuotedPrice(item: QuoteItem, line: QuoteLine) {
   const amount = Number(item.amount), quoted = Number(line.quoteCoefficient);
@@ -682,6 +763,11 @@ function lineFromEdit(dto: QuoteForEditLineDTO): QuoteLine {
     items,
     margin,
     quoteCoefficient,
+    // 需求 06：老单没有 pricing_mode（列默认 COEFFICIENT），amount_input 为空——
+    // 切到金额模式时要提示「原单未记录金额」，不要凭空编一个。
+    pricingMode: dto.pricing_mode === "AMOUNT" ? "AMOUNT" : "COEFFICIENT",
+    amountInput: dto.amount_input || "",
+    amountBaseKey: "",
   };
 }
 
@@ -703,6 +789,10 @@ function buildLine(modelKey: string, source: ResourceQuoteCandidate): QuoteLine 
     items: source.price_items.map(item => ({ key: item.item_key, label: item.label, amount: item.amount, unitCost: item.unit_cost, currency: item.currency })),
     margin: DEFAULT_MARGIN,
     quoteCoefficient: coefficientFromMargin(source.coefficient, DEFAULT_MARGIN),
+    // 需求 06：新建行默认「原倍率」，金额模式由用户在该行显式切换。
+    pricingMode: "COEFFICIENT",
+    amountInput: "",
+    amountBaseKey: "",
   };
 }
 function confirmPicker() {
@@ -872,12 +962,21 @@ async function saveDraft(exportAfter: boolean, exportFormat: "xlsx" | "detail" =
     const validTo = new Date(Date.now() + 30 * 24 * 3600 * 1000).toISOString();
     // 一条报价行（模型 + 来源）展开成该来源的全部价项：单价 = 官方价 × 报价系数。
     // 系数一并提交——它是主数据，导出按系数出，不能事后从单价倒推。
-    const items = lines.value.flatMap(line => line.items.map(item => ({
-      resourceId: line.resourceId,
-      priceItemKey: item.key,
-      unitPrice: priceFor(item, line),
-      coefficient: line.quoteCoefficient,
-    })));
+    // 需求 06：金额模式只把「金额 + 计价方式」挂在**基准价项**那一行上；
+    // 同一模型的其他价项仍按系数口径提交（它们的单价 = 官方价 × 同一个系数）。
+    // 服务端对 AMOUNT 行会按金额重算并比对，对其他行沿用 1% 自洽容差。
+    const items = lines.value.flatMap(line => line.items.map(item => {
+      const isAmountBase = line.pricingMode === "AMOUNT"
+        && line.amountBaseKey === item.key
+        && line.amountInput.trim() !== "";
+      return {
+        resourceId: line.resourceId,
+        priceItemKey: item.key,
+        unitPrice: priceFor(item, line),
+        coefficient: line.quoteCoefficient,
+        ...(isAmountBase ? { pricingMode: "AMOUNT" as const, amountInput: line.amountInput.trim() } : {}),
+      };
+    }));
     const result = await customerQuotesApi.generateResource({ customerId, validTo, ourCompany: form.ourCompany.trim(), items });
     if (exportAfter) {
       // 需求 07：导出 = **生成一张独立的正式单**（不再覆盖/续版同一张）。
@@ -1281,7 +1380,6 @@ onMounted(async () => {
                 <el-option value="CN" label="国内" /><el-option value="OVERSEAS" label="海外" />
               </el-select>
             </div>
-            <div class="field"><label>结算币种</label><el-input :model-value="currencyText(form.currency)" disabled /></div>
             <div class="field field-wide"><label>商业条件</label><el-input v-model="form.remark" type="textarea" :rows="3" maxlength="200" placeholder="付款方式 / 账期 / 最低消费等" /></div>
           </div>
         </div>
@@ -1294,7 +1392,9 @@ onMounted(async () => {
               <span v-if="canQuote && !canEditQuote" class="hint">该客户由其他销售负责，仅可查看</span>
             </div>
             <div class="card-head-right">
-              <el-select v-model="pricingMode" style="width: 150px" aria-label="统一定价方式" @change="onPricingModeChange">
+              <!-- 需求 06：计价方式改为**逐行独立**。这里保留的只是"批量填充系数/毛利"的便捷入口，
+                   不再是全局计价方式；金额模式只能在行内选。 -->
+              <el-select v-model="pricingMode" style="width: 150px" aria-label="批量填充方式" @change="onPricingModeChange">
                 <el-option v-for="mode in PRICING_MODES" :key="mode.value" :value="mode.value" :label="mode.label" />
               </el-select>
               <el-input v-model="pricingValue" class="margin-input" :placeholder="pricingHint" aria-label="统一定价值" />
@@ -1306,6 +1406,25 @@ onMounted(async () => {
             <!-- 对比来源：像原型那样在行下展开一张来源列表，而不是弹一个浮层 -->
             <el-table-column type="expand" width="1" class-name="compare-expand">
               <template #default="{ row: line }">
+                <!-- 需求 06：计费明细 8 列并排（项目/条件/单位/币种/官方基准价/采购价/销售价/毛利）。
+                     采购价 = 官方价 × 采购系数；销售价 = 官方价 × 销售系数；毛利 = (销-采)/销。 -->
+                <div class="item-detail-inline">
+                  <div class="table-count">计费明细 · {{ line.modelName }}</div>
+                  <el-table :data="itemRowsOf(line)" size="small" row-key="key">
+                    <el-table-column label="项目" min-width="120"><template #default="{ row: item }">{{ item.label || item.key }}</template></el-table-column>
+                    <el-table-column label="条件" min-width="140"><template #default="{ row: item }">{{ item.condition }}</template></el-table-column>
+                    <el-table-column label="单位" width="120"><template #default="{ row: item }">{{ item.unit }}</template></el-table-column>
+                    <el-table-column label="币种" width="80"><template #default="{ row: item }">{{ item.currency }}</template></el-table-column>
+                    <el-table-column label="官方基准价" width="130" align="right"><template #default="{ row: item }"><span class="mono">{{ item.official }}</span></template></el-table-column>
+                    <el-table-column label="采购价" width="120" align="right"><template #default="{ row: item }"><span class="mono">{{ item.purchase || "待核对" }}</span></template></el-table-column>
+                    <el-table-column label="销售价" width="120" align="right"><template #default="{ row: item }"><span class="mono">{{ item.sale || "待核对" }}</span></template></el-table-column>
+                    <el-table-column label="毛利" width="110" align="right">
+                      <template #default="{ row: item }">
+                        <span class="mono" :class="{ warn: Number.isFinite(item.margin) && item.margin < 3 }">{{ marginText(item.margin) }}</span>
+                      </template>
+                    </el-table-column>
+                  </el-table>
+                </div>
                 <div class="source-compare">
                   <el-table :data="sourcesOf(line.modelKey)" size="small">
                     <el-table-column label="供应商名称" min-width="170">
@@ -1317,9 +1436,9 @@ onMounted(async () => {
                     <el-table-column label="部署节点" width="90"><template #default="{ row: source }">{{ regionText(source.region) }}</template></el-table-column>
                     <el-table-column label="采购系数" width="100" align="right"><template #default="{ row: source }"><span class="mono">{{ source.coefficient }}</span></template></el-table-column>
                     <el-table-column label="连通耗时 · ms" width="120" align="right"><template #default="{ row: source }"><span class="mono">{{ source.test_connection_ms || "未测试" }}</span></template></el-table-column>
-                    <el-table-column label="压力 · RPS" width="110" align="right"><template #default="{ row: source }"><span class="mono">{{ source.test_rps || "未测试" }}</span></template></el-table-column>
-                    <el-table-column label="压力 · TPS" width="110" align="right"><template #default="{ row: source }"><span class="mono">{{ source.test_tps || "未测试" }}</span></template></el-table-column>
-                    <el-table-column label="输入缓存命中率" min-width="140" align="right"><template #default="{ row: source }"><span class="mono">{{ source.test_cache_hit_rate ? source.test_cache_hit_rate + "%" : "未提供" }}</span></template></el-table-column>
+                    <!-- 需求 06：删「压力 RPS / TPS / 输入缓存命中率」三列。
+                         它们是单点压测的瞬时值，来源对比要看的是"这个来源贵不贵、稳不稳"，
+                         质量维度属需求 05 的四个字段（本期只留位，等 05 定字段名再加）。 -->
                     <!-- 2026-11-19：删掉「报价系数」「提示」「毛利率 %」三列。
                          报价系数全表同值（就是本行填的那个），占一列但没有比较价值；
                          「提示」只对当前来源有意义，非当前来源恒显示"非当前来源"，
@@ -1350,7 +1469,8 @@ onMounted(async () => {
                 <!-- 多来源才给下拉+对比；只有一个来源时摆文本，免得"下拉已写明供应商"下面再重复一行。 -->
                 <template v-if="sourcesOf(row.modelKey).length > 1">
                   <el-select :model-value="row.resourceId" size="small" aria-label="供应商" @change="onSupplierChange(row, $event)">
-                    <el-option v-for="source in sourcesOf(row.modelKey)" :key="source.resource_id" :value="String(source.resource_id)" :label="`${source.supplier_name} · ${source.coefficient}`" />
+                    <!-- 需求 06：选源显示「供应商 · 接口模型 ID · 采购系数」，不再暴露内部技术 ID（resource id）。 -->
+                    <el-option v-for="source in sourcesOf(row.modelKey)" :key="source.resource_id" :value="String(source.resource_id)" :label="`${source.supplier_name} · ${source.supplier_model_id || '接口模型待补'} · 采购 ${source.coefficient}`" />
                   </el-select>
                   <el-button link type="primary" size="small" @click="toggleCompare(row.modelKey)">
                     {{ expandedModels.includes(row.modelKey) ? "收起来源" : `对比来源（${sourcesOf(row.modelKey).length}）` }}
@@ -1365,14 +1485,40 @@ onMounted(async () => {
                 <el-button link type="primary" size="small" @click="openItemDetail(row)">{{ row.items.length }} 项</el-button>
               </template>
             </el-table-column>
+            <!-- 需求 06：计价方式逐行独立。金额模式只影响本行，且只把「金额 + 基准价项」交给反算。 -->
+            <el-table-column label="计价方式" width="250">
+              <template #default="{ row }">
+                <el-radio-group v-model="row.pricingMode" size="small" @change="onPricingModeChangePerLine(row)">
+                  <el-radio-button value="COEFFICIENT">原倍率</el-radio-button>
+                  <el-radio-button value="AMOUNT">基准金额</el-radio-button>
+                </el-radio-group>
+                <!-- 金额反算在该行下展开：金额 + 基于哪个价项 + 四个展示值 -->
+                <div v-if="row.pricingMode === 'AMOUNT'" class="amount-expand">
+                  <el-input v-model="row.amountInput" size="small" placeholder="销售金额" aria-label="销售金额" @change="onAmountInput(row)" />
+                  <el-select v-model="row.amountBaseKey" size="small" placeholder="基准价项" aria-label="基准价项" @change="onAmountInput(row)">
+                    <el-option v-for="item in row.items" :key="item.key" :value="item.key" :label="`${item.label || item.key}（官方 ${item.amount || '待补'}）`" />
+                  </el-select>
+                  <div v-if="amountRepriceOf(row)" class="amount-calc">
+                    未取整 {{ amountRepriceOf(row)!.rawRatio }} ·
+                    最终 <b>{{ amountRepriceOf(row)!.coefficient }}</b> ·
+                    实际单价 {{ amountRepriceOf(row)!.salePrice }} ·
+                    差异 {{ amountRepriceOf(row)!.roundingDiff }}
+                  </div>
+                  <div v-else class="cell-sub hint">填写销售金额后自动反算（向上取整到 3 位）</div>
+                </div>
+              </template>
+            </el-table-column>
             <el-table-column label="毛利率 %" width="140">
               <template #default="{ row }">
-                <el-input v-model="row.margin" size="small" aria-label="目标毛利率" @change="onMarginChange(row)" />
+                <!-- 金额模式下毛利率是反算结果的一部分，不再手填（免得两个值互相打架）。 -->
+                <el-input v-model="row.margin" size="small" aria-label="目标毛利率" :disabled="row.pricingMode === 'AMOUNT'" @change="onMarginChange(row)" />
                 <div class="cell-sub" :class="{ warn: lineMargin(row) < ALERT_MARGIN }">实际：{{ actualMargin(row) }}</div>
               </template>
             </el-table-column>
             <el-table-column label="报价系数" width="120">
-              <template #default="{ row }"><el-input v-model="row.quoteCoefficient" size="small" aria-label="报价系数" @change="onQuoteCoefficientChange(row)" /></template>
+              <template #default="{ row }">
+                <el-input v-model="row.quoteCoefficient" size="small" aria-label="报价系数" :disabled="row.pricingMode === 'AMOUNT'" @change="onQuoteCoefficientChange(row)" />
+              </template>
             </el-table-column>
             <el-table-column label="提示" min-width="180">
               <template #default="{ row }"><span :class="{ warn: lineHint(row) !== '—' }">{{ lineHint(row) }}</span></template>
@@ -1681,4 +1827,11 @@ onMounted(async () => {
 .combo-head-btn:hover{color:var(--el-color-primary)}
 .combo-head-btn.active{color:var(--el-color-primary);font-weight:600}
 .combo-cell{display:flex;flex-direction:column;line-height:1.35}
+
+/* 需求 06：行内金额反算的展开区与展开里的计费明细表。 */
+.amount-expand{display:flex;flex-wrap:wrap;gap:6px;margin-top:6px}
+.amount-expand .el-input{width:96px}
+.amount-expand .el-select{width:150px}
+.amount-calc{flex-basis:100%;font-size:12px;color:#5c6570}
+.item-detail-inline{padding:8px 12px 0}
 </style>
