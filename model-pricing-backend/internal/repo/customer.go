@@ -85,13 +85,13 @@ type customerQuoteItemRow struct {
 	QuotationCoefficient *string `gorm:"column:quotation_coefficient"`
 	// PricingMode / AmountInput 需求 06：计价方式（COEFFICIENT/AMOUNT）与金额原值。
 	// 历史行为 NULL——读的时候按 COEFFICIENT 兜底。
-	PricingMode *string `gorm:"column:pricing_mode"`
-	AmountInput *string `gorm:"column:amount_input"`
-	CreatedAt            time.Time `gorm:"column:created_at"`
-	UpdatedAt            time.Time `gorm:"column:updated_at"`
-	RequestID            *string   `gorm:"column:request_id"`
-	CreatedBy            *int64    `gorm:"column:created_by"`
-	UpdatedBy            *int64    `gorm:"column:updated_by"`
+	PricingMode *string   `gorm:"column:pricing_mode"`
+	AmountInput *string   `gorm:"column:amount_input"`
+	CreatedAt   time.Time `gorm:"column:created_at"`
+	UpdatedAt   time.Time `gorm:"column:updated_at"`
+	RequestID   *string   `gorm:"column:request_id"`
+	CreatedBy   *int64    `gorm:"column:created_by"`
+	UpdatedBy   *int64    `gorm:"column:updated_by"`
 }
 
 func (customerQuoteItemRow) TableName() string { return "customer_quote_item" }

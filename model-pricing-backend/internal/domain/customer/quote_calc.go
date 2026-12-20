@@ -41,7 +41,7 @@ const (
 // 价型的标度：金额与官方价都按 1e8 放大（数值与原库 numeric(20,8) 对齐），
 // 系数固定 3 位（放大 1e3）。这两个常量是反算能"精确"的全部依赖。
 const (
-	priceScale      = 8
+	priceScale       = 8
 	coefficientScale = 3
 )
 

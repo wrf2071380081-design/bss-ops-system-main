@@ -296,4 +296,3 @@ func (h *CustomerHandler) GenerateQuote(c *gin.Context) {
 	middleware.SetIdempotencyResult(c, res)
 	response.Success(c, res)
 }
-
