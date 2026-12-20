@@ -30,6 +30,9 @@ type quoteEditItemRow struct {
 	FloorPrice          string  `gorm:"column:floor_price"`
 	// QuotationCoefficient 落库的对外报价系数（000068 起）；历史单据为空串。
 	QuotationCoefficient string `gorm:"column:quotation_coefficient"`
+	// 需求 06：计价方式与金额原值（历史行为 COEFFICIENT / 空串）。
+	PricingMode string `gorm:"column:pricing_mode"`
+	AmountInput string `gorm:"column:amount_input"`
 	Currency            string  `gorm:"column:currency"`
 	StandardModelID     int64   `gorm:"column:standard_model_id"`
 	SupplierID          int64   `gorm:"column:supplier_id"`
@@ -104,6 +107,8 @@ func (r *CustomerRepo) LoadQuoteForEdit(ctx context.Context, quoteID int64) (*cu
 		       i.unit_price::text                              AS unit_price,
 		       i.floor_price::text                             AS floor_price,
 		       COALESCE(i.quotation_coefficient::text, '')     AS quotation_coefficient,
+		       COALESCE(i.pricing_mode, 'COEFFICIENT')         AS pricing_mode,
+		       COALESCE(i.amount_input::text, '')              AS amount_input,
 		       i.currency,
 		       COALESCE(r.standard_model_id, 0)                AS standard_model_id,
 		       COALESCE(r.supplier_id, 0)                      AS supplier_id,
@@ -181,6 +186,8 @@ func (r *CustomerRepo) LoadQuoteForEdit(ctx context.Context, quoteID int64) (*cu
 				Coefficient:      row.ResourceCoefficient,
 				// 落库的对外报价系数（000068 起）。为空表示历史单据，编辑器会自行兜底。
 				QuotationCoefficient: trimTrailingZero(row.QuotationCoefficient),
+				PricingMode:          row.PricingMode,
+				AmountInput:          row.AmountInput,
 				TestConnectionMS: row.TestConnectionMS,
 				TestRPS:          row.TestRPS,
 				TestTPS:          row.TestTPS,

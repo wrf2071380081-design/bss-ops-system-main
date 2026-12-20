@@ -30,6 +30,14 @@ var (
 	ErrQuoteCalcMismatch = errors.New("系数或单价与金额反算结果不一致")
 )
 
+// 计价方式（customer_quote_item.pricing_mode，需求 06）。
+const (
+	// QuotePricingCoefficient 原倍率报价：销售填毛利率/系数，沿用 6 位取整口径。
+	QuotePricingCoefficient = "COEFFICIENT"
+	// QuotePricingAmount 基准金额报价：销售填销售金额，反算出 3 位系数。
+	QuotePricingAmount = "AMOUNT"
+)
+
 // 价型的标度：金额与官方价都按 1e8 放大（数值与原库 numeric(20,8) 对齐），
 // 系数固定 3 位（放大 1e3）。这两个常量是反算能"精确"的全部依赖。
 const (

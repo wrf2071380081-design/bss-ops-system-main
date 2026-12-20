@@ -82,7 +82,11 @@ type customerQuoteItemRow struct {
 	UnitPrice       string  `gorm:"column:unit_price"`
 	FloorPrice      string  `gorm:"column:floor_price"`
 	// QuotationCoefficient 对外报价系数（迁移 000068）。历史单据为 NULL。
-	QuotationCoefficient *string   `gorm:"column:quotation_coefficient"`
+	QuotationCoefficient *string `gorm:"column:quotation_coefficient"`
+	// PricingMode / AmountInput 需求 06：计价方式（COEFFICIENT/AMOUNT）与金额原值。
+	// 历史行为 NULL——读的时候按 COEFFICIENT 兜底。
+	PricingMode *string `gorm:"column:pricing_mode"`
+	AmountInput *string `gorm:"column:amount_input"`
 	CreatedAt            time.Time `gorm:"column:created_at"`
 	UpdatedAt            time.Time `gorm:"column:updated_at"`
 	RequestID            *string   `gorm:"column:request_id"`
@@ -961,6 +965,15 @@ func (r *CustomerRepo) GenerateQuoteTx(ctx context.Context, in customer.Generate
 				RequestID:       strPtr(requestID),
 				CreatedBy:       int64Ptr(operatorID),
 				UpdatedBy:       int64Ptr(operatorID),
+			}
+			// 需求 06：计价方式固定写 COEFFICIENT 兜底；金额模式才带 amount_input。
+			mode := strings.TrimSpace(it.PricingMode)
+			if mode == "" {
+				mode = customer.QuotePricingCoefficient
+			}
+			item.PricingMode = &mode
+			if amount := strings.TrimSpace(it.AmountInput); amount != "" {
+				item.AmountInput = &amount
 			}
 			if it.ResourceID > 0 {
 				resourceID, priceItemKey := it.ResourceID, it.PriceItemKey
