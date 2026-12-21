@@ -217,6 +217,10 @@ func confirmSkipReason(err error) string {
 		return "开通明细不存在"
 	case errors.Is(err, ErrOnboardingModelMismatch):
 		return "明细的模型与资源不匹配"
+	case errors.Is(err, ErrCustomerRegionMissing):
+		return "客户未设置注册地区，请先在「维护主体资料」补填"
+	case errors.Is(err, ErrOnboardingResourceRegionMissing):
+		return "供应资源缺少部署地区"
 	case errors.Is(err, ErrOnboardingRegionMismatch):
 		return "客户区域与资源区域不一致"
 	case errors.Is(err, ErrNotAssignee):

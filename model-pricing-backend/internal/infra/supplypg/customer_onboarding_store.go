@@ -1033,9 +1033,13 @@ SELECT flow_id, status FROM %s WHERE id = $1 FOR UPDATE`,
 	}
 	var ownerID int64
 	var kind, flowRowStatus string
+	// 需求 09 修补：建绑定要把「开通时依据的报价单」一起记下来。
+	// 之前这里没取 customer_quote_id，导致按明细开通的 link.quote_id 恒为 NULL，
+	// 重新报价入口因此报「该模型没有历史报价单」（2026-12-21 实测）。
+	var flowQuoteID sql.NullInt64
 	if err := tx.QueryRowContext(ctx, fmt.Sprintf(`
-SELECT owner_id, kind, status FROM %s WHERE id = $1 FOR UPDATE`,
-		s.table("onboarding_flow")), flowID).Scan(&ownerID, &kind, &flowRowStatus); err != nil {
+SELECT owner_id, kind, status, customer_quote_id FROM %s WHERE id = $1 FOR UPDATE`,
+		s.table("onboarding_flow")), flowID).Scan(&ownerID, &kind, &flowRowStatus, &flowQuoteID); err != nil {
 		return 0, mapOnboardingError(err)
 	}
 	if kind != "CUSTOMER" || flowRowStatus != customer.OnboardingFlowProcessing {
@@ -1090,7 +1094,15 @@ SELECT COALESCE(assignee_id, 0) FROM %s WHERE flow_id = $1 AND node_key = 'CONFI
 SELECT COALESCE(region, '') FROM %s WHERE id = $1`, s.table("customer_profile")), customerID).Scan(&customerRegion); err != nil {
 		return 0, mapOnboardingError(err)
 	}
-	if customerRegion == "" || resRegion == "" || !strings.EqualFold(customerRegion, resRegion) {
+	// 空值单独报：客户没填注册地区时，说"不一致"会让人去查资源，方向全错
+	// （2026-12-21 实测：运营看到"区域不一致"，其实只是客户没填地区）。
+	if customerRegion == "" {
+		return 0, customer.ErrCustomerRegionMissing
+	}
+	if resRegion == "" {
+		return 0, customer.ErrOnboardingResourceRegionMissing
+	}
+	if !strings.EqualFold(customerRegion, resRegion) {
 		return 0, customer.ErrOnboardingRegionMismatch
 	}
 	// ⑤ 该客户该模型不能已有生效绑定
@@ -1109,10 +1121,16 @@ SELECT count(*) FROM %s WHERE customer_profile_id = $1 AND standard_model_id = $
 	if note == "" {
 		note = "确认开通（单模型办理登记）"
 	}
+	var quoteRef *int64
+	if flowQuoteID.Valid && flowQuoteID.Int64 > 0 {
+		q := flowQuoteID.Int64
+		quoteRef = &q
+	}
 	link, err := s.links.createLinkWith(ctx, tx, customer.CreateLinkRecord{
 		CustomerProfileID: customerID,
 		StandardModelID:   modelID,
 		ResourceID:        resourceID,
+		QuoteID:           quoteRef,
 		State:             customer.LinkStateActive,
 		ActivationNote:    note,
 		ActivatedAt:       &at,

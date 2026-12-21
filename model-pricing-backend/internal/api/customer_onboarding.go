@@ -74,6 +74,9 @@ func customerOnboardingErrToAppErr(err error) apperr.Error {
 		errors.Is(err, customer.ErrOnboardingModelDuplicated),
 		errors.Is(err, customer.ErrOnboardingResourceNotAdmitted),
 		errors.Is(err, customer.ErrOnboardingRegionMismatch),
+		// 客户没填注册地区 / 资源缺地区：都是「资料没补齐」，400 并给明确文案。
+		errors.Is(err, customer.ErrCustomerRegionMissing),
+		errors.Is(err, customer.ErrOnboardingResourceRegionMissing),
 		errors.Is(err, customer.ErrOnboardingAssigneeRequired),
 		errors.Is(err, customer.ErrOnboardingContractAssignee),
 		errors.Is(err, customer.ErrOnboardingReasonRequired),

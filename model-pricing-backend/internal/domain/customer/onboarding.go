@@ -60,6 +60,11 @@ var (
 	ErrOnboardingModelDuplicated     = errors.New("同一个供应资源不能在本次开通里重复出现")
 	ErrOnboardingResourceNotAdmitted = errors.New("供应资源不是已准入状态，不能开通给客户")
 	ErrOnboardingRegionMismatch      = errors.New("供应资源的部署节点与客户主体区域不一致")
+	// ErrCustomerRegionMissing 客户还没填注册地区。与「不一致」分开：
+	// 前者是资料没补（运营去维护主体资料），后者是真冲突（要查资源/客户哪边错了）。
+	ErrCustomerRegionMissing         = errors.New("客户未设置注册地区，请先在「维护主体资料」补填")
+	// ErrOnboardingResourceRegionMissing 资源自身缺地区（数据异常，需供应商侧补）。
+	ErrOnboardingResourceRegionMissing = errors.New("供应资源缺少部署地区，无法判断是否可开通")
 	ErrOnboardingAssigneeRequired    = errors.New("请选择资源配置办理人")
 	ErrOnboardingContractAssignee    = errors.New("首单开通必须选择合同与授信办理人")
 	ErrOnboardingInProgress          = errors.New("该客户已有进行中的开通流程，请先完成后再发起")
