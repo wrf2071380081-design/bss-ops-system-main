@@ -447,6 +447,9 @@ type GenerateQuoteItemRow struct {
 	// 系数是主数据、单价是派生值：导出直接用它，不再从单价倒推。
 	// 空串表示历史单据未记录（000068 之前），这类行导出时跳过。
 	QuotationCoefficient string
+	// PricingMode / AmountInput 需求 06：这一行用的哪种计价方式、金额模式填的原值。
+	PricingMode string
+	AmountInput string
 }
 
 // ============================================================

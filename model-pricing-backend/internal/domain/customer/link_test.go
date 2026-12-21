@@ -15,6 +15,10 @@ import (
 
 // fakeLinkStore 是 ResourceLinkStore 的内存实现，记录写入了什么，便于断言。
 type fakeLinkStore struct {
+	// 需求 09：重新报价用例用。
+	repriceFacts   *RepriceFacts
+	pendingReprice []int64
+
 	link      *ResourceLink
 	facts     *ResourceFacts
 	getErr    error
@@ -79,6 +83,24 @@ func (f *fakeLinkStore) LoadResourceFacts(_ context.Context, _ int64) (*Resource
 }
 
 // ListLinksByResource 供供应域联动测试使用：fake 只持有一条 link，按 resource 命中才返回。
+// 需求 09：重新报价上下文。默认「没有历史报价记录」，用例按需填 repriceFacts。
+func (f *fakeLinkStore) LoadRepriceFacts(_ context.Context, linkID, _ int64) (*RepriceFacts, error) {
+	if f.getErr != nil {
+		return nil, f.getErr
+	}
+	if f.repriceFacts == nil || f.repriceFacts.LinkID != linkID {
+		return nil, nil
+	}
+	return f.repriceFacts, nil
+}
+
+func (f *fakeLinkStore) PendingRepriceModelIDs(_ context.Context, _ int64) ([]int64, error) {
+	if f.getErr != nil {
+		return nil, f.getErr
+	}
+	return f.pendingReprice, nil
+}
+
 func (f *fakeLinkStore) ListLinksByResource(_ context.Context, resourceID int64) ([]ResourceLink, error) {
 	if f.getErr != nil {
 		return nil, f.getErr

@@ -2,6 +2,8 @@ package api
 
 import (
 	"context"
+	"database/sql"
+	"errors"
 	"fmt"
 	"strconv"
 	"testing"
@@ -30,7 +32,7 @@ func TestTestConfigGroupRefreshOnlyTouchesItsOwnRows(t *testing.T) {
 	}
 
 	// 用库里已有的供应商 3（云桥算力，CN）。不新建供应商：那要一整条审计链，与本用例无关。
-	const supplierID int64 = 3
+	supplierID := firstSupplierID(t, db)
 	stamp := time.Now().UnixNano()
 	nameA := fmt.Sprintf("集成A-%d", stamp)
 	nameB := fmt.Sprintf("集成B-%d", stamp)
@@ -64,7 +66,9 @@ func TestTestConfigGroupRefreshOnlyTouchesItsOwnRows(t *testing.T) {
 	rowsOf := func() map[int64]string {
 		t.Helper()
 		out := map[int64]string{}
-		result, err := db.QueryContext(ctx, `SELECT standard_model_id, COALESCE(test_base_url,'') FROM public.submission_row WHERE submission_id=$1`, submissionID)
+		// 2026-12 起申报行落在 submission_row_with_config（insertAppliedRows 只写这张），
+		// 老表 submission_row 不再有新行 —— 查老表永远得到空 map。
+		result, err := db.QueryContext(ctx, `SELECT standard_model_id, COALESCE(test_base_url,'') FROM public.submission_row_with_config WHERE submission_id=$1`, submissionID)
 		if err != nil {
 			t.Fatalf("load rows: %v", err)
 		}
@@ -152,7 +156,7 @@ func TestSubmissionDTOAlwaysCarriesConfigGroup(t *testing.T) {
 	if err != nil {
 		t.Fatalf("submission store: %v", err)
 	}
-	const supplierID int64 = 3
+	supplierID := firstSupplierID(t, db)
 	group, err := store.Create(ctx, supplierID, fmt.Sprintf("DTO组-%d", time.Now().UnixNano()), "https://dto.example/v1", ptrString("k"), nil, 3)
 	if err != nil {
 		t.Fatalf("create group: %v", err)
@@ -210,7 +214,7 @@ func TestTestConfigGroupPatchIsPartial(t *testing.T) {
 	}
 	// catalog 传 nil：本用例只验 PATCH 的局部语义，用内置 12 项做协议校验即可。
 	service := NewSupplierTestConfigGroupService(store, nil)
-	const supplierID int64 = 3
+	supplierID := firstSupplierID(t, db)
 	group, err := store.Create(ctx, supplierID, fmt.Sprintf("PATCH组-%d", time.Now().UnixNano()), "https://patch.example/v1", ptrString("old-key"), nil, 3)
 	if err != nil {
 		t.Fatalf("create group: %v", err)
@@ -271,4 +275,23 @@ func TestTestConfigGroupPatchIsPartial(t *testing.T) {
 			t.Fatal("空组名应被拒绝")
 		}
 	})
+}
+
+// firstSupplierID 取库里真实存在的第一个供应商。
+//
+// 这些用例原来硬编码 `const supplierID int64 = 3`，但供应商表清库重建后 id 从 15 起
+// （2026-12-18 实测），3 不存在 → 插 supplier_test_config_group 直接撞
+// supplier_test_config_group_supplier_id_fkey。这类"魔法 id"在共享库上迟早会失效，
+// 统一改成运行时取真实值；一条都没有就明确 SKIP 说明缺什么，而不是假装通过。
+func firstSupplierID(t *testing.T, db *sql.DB) int64 {
+	t.Helper()
+	var id int64
+	err := db.QueryRowContext(context.Background(), `SELECT id FROM public.supplier ORDER BY id LIMIT 1`).Scan(&id)
+	if errors.Is(err, sql.ErrNoRows) {
+		t.Skip("库里没有 supplier，跳过配置组集成测试（需要至少一个供应商）")
+	}
+	if err != nil {
+		t.Fatalf("load supplier id: %v", err)
+	}
+	return id
 }

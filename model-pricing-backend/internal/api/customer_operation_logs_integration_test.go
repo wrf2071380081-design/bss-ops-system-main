@@ -3,10 +3,10 @@ package api
 import (
 	"context"
 	"errors"
-	"strings"
-	"testing"
 	"model_bss/internal/domain/customer"
 	"model_bss/internal/infra/supplypg"
+	"strings"
+	"testing"
 )
 
 // 客户操作记录接口的真库回归（B3a 第 1 项）。
@@ -35,6 +35,8 @@ func TestCustomerOperationLogsTimeline(t *testing.T) {
 	}
 
 	profile := f.createCustomer(t, registry, "oplogs")
+	// 合同节点要求「合同归档 + 授信登记」，按当前规则补齐前置（不是绕过校验）。
+	f.archiveContractAndCredit(t, db, profile.ID)
 	svc := customer.NewOnboardingService(onboarding, links)
 	ctx := context.Background()
 
@@ -105,8 +107,10 @@ func TestCustomerOperationLogsTimeline(t *testing.T) {
 	if _, err := registrySvc.Profile(ctx, 9223372036854775806, customer.OwnerScope{}); !errors.Is(err, customer.ErrCustomerProfileNotFound) {
 		t.Fatalf("不存在的客户应返回 ErrCustomerProfileNotFound，got %v", err)
 	}
-	if _, err := registrySvc.Profile(ctx, profile.ID, customer.OwnerScope{StaffID: f.ownerID + 999999}); !errors.Is(err, customer.ErrCustomerOutOfScope) {
-		t.Fatalf("非归属销售应返回 ErrCustomerOutOfScope，got %v", err)
+	// 2026-12-11 起客户**可见性全开**（"看全开、改按责任"）：非归属销售也能读档案，
+	// 写才走 CheckCustomerWritable。原断言（越权 → ErrCustomerOutOfScope）是旧口径。
+	if _, err := registrySvc.Profile(ctx, profile.ID, customer.OwnerScope{StaffID: f.ownerID + 999999}); err != nil {
+		t.Fatalf("非归属销售也应能读档案（看全开），got %v", err)
 	}
 }
 

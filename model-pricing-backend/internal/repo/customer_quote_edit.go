@@ -24,29 +24,32 @@ func trimTrailingZero(s string) string {
 
 // quoteEditItemRow 是「继续编辑」回填的明细读侧：一条价项 + 它的来源与官方价项。
 type quoteEditItemRow struct {
-	ResourceID          *int64  `gorm:"column:resource_id"`
-	PriceItemKey        *string `gorm:"column:price_item_key"`
-	UnitPrice           string  `gorm:"column:unit_price"`
-	FloorPrice          string  `gorm:"column:floor_price"`
+	ResourceID   *int64  `gorm:"column:resource_id"`
+	PriceItemKey *string `gorm:"column:price_item_key"`
+	UnitPrice    string  `gorm:"column:unit_price"`
+	FloorPrice   string  `gorm:"column:floor_price"`
 	// QuotationCoefficient 落库的对外报价系数（000068 起）；历史单据为空串。
 	QuotationCoefficient string `gorm:"column:quotation_coefficient"`
-	Currency            string  `gorm:"column:currency"`
-	StandardModelID     int64   `gorm:"column:standard_model_id"`
-	SupplierID          int64   `gorm:"column:supplier_id"`
-	Region              string  `gorm:"column:region"`
-	ResourceCoefficient string  `gorm:"column:resource_coefficient"`
-	SupplierModelName   string  `gorm:"column:supplier_model_name"`
-	ModelName           string  `gorm:"column:model_name"`
-	OfficialID          string  `gorm:"column:official_id"`
-	Company             string  `gorm:"column:company"`
-	ModelType           string  `gorm:"column:model_type"`
-	PriceItemsJSON      string  `gorm:"column:price_items"`
-	SupplierName        string  `gorm:"column:supplier_name"`
-	TestConnectionMS    string  `gorm:"column:test_connection_ms"`
-	TestRPS             string  `gorm:"column:test_rps"`
-	TestTPS             string  `gorm:"column:test_tps"`
-	TestHitTokens       string  `gorm:"column:test_hit_tokens"`
-	TestInputTokens     string  `gorm:"column:test_input_tokens"`
+	// 需求 06：计价方式与金额原值（历史行为 COEFFICIENT / 空串）。
+	PricingMode         string `gorm:"column:pricing_mode"`
+	AmountInput         string `gorm:"column:amount_input"`
+	Currency            string `gorm:"column:currency"`
+	StandardModelID     int64  `gorm:"column:standard_model_id"`
+	SupplierID          int64  `gorm:"column:supplier_id"`
+	Region              string `gorm:"column:region"`
+	ResourceCoefficient string `gorm:"column:resource_coefficient"`
+	SupplierModelName   string `gorm:"column:supplier_model_name"`
+	ModelName           string `gorm:"column:model_name"`
+	OfficialID          string `gorm:"column:official_id"`
+	Company             string `gorm:"column:company"`
+	ModelType           string `gorm:"column:model_type"`
+	PriceItemsJSON      string `gorm:"column:price_items"`
+	SupplierName        string `gorm:"column:supplier_name"`
+	TestConnectionMS    string `gorm:"column:test_connection_ms"`
+	TestRPS             string `gorm:"column:test_rps"`
+	TestTPS             string `gorm:"column:test_tps"`
+	TestHitTokens       string `gorm:"column:test_hit_tokens"`
+	TestInputTokens     string `gorm:"column:test_input_tokens"`
 }
 
 // officialPriceItem 是 standard_model.price_items 里的一项。
@@ -104,6 +107,8 @@ func (r *CustomerRepo) LoadQuoteForEdit(ctx context.Context, quoteID int64) (*cu
 		       i.unit_price::text                              AS unit_price,
 		       i.floor_price::text                             AS floor_price,
 		       COALESCE(i.quotation_coefficient::text, '')     AS quotation_coefficient,
+		       COALESCE(i.pricing_mode, 'COEFFICIENT')         AS pricing_mode,
+		       COALESCE(i.amount_input::text, '')              AS amount_input,
 		       i.currency,
 		       COALESCE(r.standard_model_id, 0)                AS standard_model_id,
 		       COALESCE(r.supplier_id, 0)                      AS supplier_id,
@@ -168,24 +173,26 @@ func (r *CustomerRepo) LoadQuoteForEdit(ctx context.Context, quoteID int64) (*cu
 		pos, ok := index[resourceID]
 		if !ok {
 			lines = append(lines, customer.QuoteForEditLine{
-				ResourceID:       resourceID,
-				StandardModelID:  row.StandardModelID,
-				ModelName:        row.ModelName,
-				OfficialID:       row.OfficialID,
-				Company:          row.Company,
-				ModelType:        row.ModelType,
-				SupplierID:       row.SupplierID,
-				SupplierName:     row.SupplierName,
-				SupplierModel:    row.SupplierModelName,
-				Region:           row.Region,
-				Coefficient:      row.ResourceCoefficient,
+				ResourceID:      resourceID,
+				StandardModelID: row.StandardModelID,
+				ModelName:       row.ModelName,
+				OfficialID:      row.OfficialID,
+				Company:         row.Company,
+				ModelType:       row.ModelType,
+				SupplierID:      row.SupplierID,
+				SupplierName:    row.SupplierName,
+				SupplierModel:   row.SupplierModelName,
+				Region:          row.Region,
+				Coefficient:     row.ResourceCoefficient,
 				// 落库的对外报价系数（000068 起）。为空表示历史单据，编辑器会自行兜底。
 				QuotationCoefficient: trimTrailingZero(row.QuotationCoefficient),
-				TestConnectionMS: row.TestConnectionMS,
-				TestRPS:          row.TestRPS,
-				TestTPS:          row.TestTPS,
-				TestCacheHitRate: cacheHitPercent(row.TestHitTokens, row.TestInputTokens),
-				PriceItems:       []customer.QuoteForEditPriceItem{},
+				PricingMode:          row.PricingMode,
+				AmountInput:          row.AmountInput,
+				TestConnectionMS:     row.TestConnectionMS,
+				TestRPS:              row.TestRPS,
+				TestTPS:              row.TestTPS,
+				TestCacheHitRate:     cacheHitPercent(row.TestHitTokens, row.TestInputTokens),
+				PriceItems:           []customer.QuoteForEditPriceItem{},
 			})
 			pos = len(lines) - 1
 			index[resourceID] = pos

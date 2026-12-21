@@ -137,6 +137,8 @@ export interface CustomerModelServiceRow {
   can_confirm?: boolean;
   can_cancel?: boolean;
   can_reprice?: boolean;
+  /** 需求 09：该客户该模型已有进行中的改价审批——按钮置灰并提示，而不是当作没这功能。 */
+  has_pending_reprice?: boolean;
   /**
    * 客户报价区间：只有「已批准、待配置」的行才有值（来源是审批通过时的价目快照）。
    * 原型这里显示「客户报价系数」，我们是按单价报价，所以给的是价格区间而不是编一个系数。

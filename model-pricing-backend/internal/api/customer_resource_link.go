@@ -66,6 +66,14 @@ func resourceLinkErrToAppErr(err error) apperr.Error {
 		errors.Is(err, customer.ErrLinkQuoteInvalid),
 		errors.Is(err, customer.ErrLinkCustomerIDOutOfRange):
 		return apperr.New(apperr.ErrInvalidParams.Code, err.Error(), apperr.ErrInvalidParams.Status) // 400
+	// 需求 09：重新报价上下文。
+	// 40901/40902/40903 → 409（换个时间/换个对象才能过）；越域 → 403 走既有 ErrCustomerOutOfScope 分支。
+	case errors.Is(err, customer.ErrRepriceStateNotAllowed),
+		errors.Is(err, customer.ErrRepricePending),
+		errors.Is(err, customer.ErrRepriceNoQuote):
+		return apperr.New(apperr.ErrConflict.Code, err.Error(), apperr.ErrConflict.Status)
+	case errors.Is(err, customer.ErrCustomerOutOfScope):
+		return apperr.New(apperr.ErrForbidden.Code, err.Error(), apperr.ErrForbidden.Status)
 	case errors.Is(err, customer.ErrLinkStoreUnavailable):
 		return apperr.ErrSystem // 500（能力未接线，不是用户错误）
 	default:
@@ -215,4 +223,40 @@ func (h *CustomerResourceLinkHandler) ActResourceLink(c *gin.Context) {
 	}
 	middleware.SetIdempotencyResult(c, link)
 	response.Success(c, link)
+}
+
+// RepriceContext 读「重新报价」上下文（需求 09，M8:V）。
+//
+// **只读**：不创建报价、不创建审批、不创建办理任务，也不改现价与服务状态。
+// 它只回答"给这个已接入的模型重新报价时，编辑器该预填什么"。
+//
+// @Summary 重新报价上下文（M8:V）
+// @Description 按 link id 返回客户/模型/平台(含币种)/当前系数/旧报价单号/建议来源。
+// @Description 行非 ACTIVE|DISABLED、或同客户同模型有进行中改价审批 → 409；越域 → 403。
+// @Tags 客户报价
+// @Produce json
+// @Security BearerAuth
+// @Param linkId path int64 true "customer_resource_link.id"
+// @Success 200 {object} api.APIResponse "code=0；data=customer.RepriceContext"
+// @Failure 403 {object} api.APIResponse "code=10003 不在数据域内（改按责任）"
+// @Failure 404 {object} api.APIResponse "code=10004 绑定不存在"
+// @Failure 409 {object} api.APIResponse "code=10005 状态不支持 / 已有进行中改价 / 无历史报价"
+// @Router /api/internal/resource-links/{linkId}/reprice-context [get]
+func (h *CustomerResourceLinkHandler) RepriceContext(c *gin.Context) {
+	op := middleware.OperatorFrom(c)
+	if op == nil {
+		response.Error(c, apperr.ErrUnauthorized)
+		return
+	}
+	linkID, err := strconv.ParseInt(c.Param("linkId"), 10, 64)
+	if err != nil || linkID <= 0 {
+		response.Error(c, apperr.New(apperr.ErrInvalidParams.Code, "link id 非法", apperr.ErrInvalidParams.Status))
+		return
+	}
+	ctx, err := h.svc.RepriceContext(c.Request.Context(), linkID, scopeOf(op))
+	if err != nil {
+		response.Error(c, resourceLinkErrToAppErr(err))
+		return
+	}
+	response.Success(c, ctx)
 }

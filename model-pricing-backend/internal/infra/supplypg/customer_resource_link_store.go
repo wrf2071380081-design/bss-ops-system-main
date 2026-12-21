@@ -778,3 +778,92 @@ func cacheHitRate(hitTokens, inputTokens string) string {
 	}
 	return strconv.FormatFloat(hit/input*100, 'f', 2, 64)
 }
+
+// ------------------------------------------------------------------
+// 需求 09：重新报价上下文
+// ------------------------------------------------------------------
+
+// LoadRepriceFacts 读一条绑定的重新报价上下文（**只读**，不写任何表）。
+//
+// 一次查询取齐：客户/模型/来源/平台/旧价依据/旧系数 + 写权限要用的两个判据
+// （主体责任人、当前开通流程办理人）。分多次查会让"打开重新报价"变成一串 N+1。
+func (s *CustomerResourceLinkStore) LoadRepriceFacts(ctx context.Context, linkID, operatorID int64) (*customer.RepriceFacts, error) {
+	query := fmt.Sprintf(`
+SELECT l.id, l.customer_profile_id, COALESCE(ls.legal_name, ''),
+       l.standard_model_id, COALESCE(sm.name, ''),
+       COALESCE(l.resource_id, 0), COALESCE(sp.name, ''),
+       COALESCE(r.region, ''), COALESCE(r.coefficient::text, ''),
+       COALESCE(cq.id, 0), COALESCE(cq.quote_no, ''),
+       COALESCE((
+         SELECT qi.quotation_coefficient::text
+           FROM %s qi
+          WHERE qi.customer_quote_id = cq.id AND qi.resource_id = l.resource_id
+            AND qi.quotation_coefficient IS NOT NULL
+          ORDER BY qi.id DESC LIMIT 1), ''),
+       l.state, l.archived,
+       cp.owner_sales_operator_id,
+       EXISTS (SELECT 1 FROM %s f
+                 JOIN %s nd ON nd.flow_id = f.id
+                WHERE f.kind = 'CUSTOMER' AND f.owner_id = l.customer_profile_id
+                  AND f.status = 'PROCESSING' AND nd.enabled AND nd.assignee_id = $2)
+  FROM %s l
+  JOIN %s cp ON cp.id = l.customer_profile_id
+  LEFT JOIN %s ls ON ls.id = cp.subject_id
+  LEFT JOIN %s sm ON sm.id = l.standard_model_id
+  LEFT JOIN %s r  ON r.id  = l.resource_id
+  LEFT JOIN %s sp ON sp.id = r.supplier_id
+  LEFT JOIN %s cq ON cq.id = l.quote_id
+ WHERE l.id = $1`,
+		s.table("customer_quote_item"),
+		s.table("onboarding_flow"), s.table("onboarding_node"),
+		s.table("customer_resource_link"), s.table("customer_profile"), s.table("legal_subject"),
+		s.table("standard_model"), s.table("resource"), s.table("supplier"), s.table("customer_quote"))
+	// $2 是当前操作人：只用来算"是不是该客户进行中流程的办理人"，仓储不掺和鉴权，
+	// 是否放行由服务层按 OwnerScope 判定。
+	var facts customer.RepriceFacts
+	err := s.db.QueryRowContext(ctx, query, linkID, operatorID).Scan(
+		&facts.LinkID, &facts.CustomerID, &facts.CustomerName,
+		&facts.StandardModelID, &facts.ModelName,
+		&facts.ResourceID, &facts.SupplierName,
+		&facts.Region, &facts.ResourceCoefficient,
+		&facts.QuoteID, &facts.QuoteNo, &facts.QuoteCoefficient,
+		&facts.State, &facts.Archived,
+		&facts.OwnerSalesID, &facts.OnboardingHandler,
+	)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, mapLinkStorageError(err)
+	}
+	return &facts, nil
+}
+
+// PendingRepriceModelIDs 返回该客户有「进行中改价审批」的模型 id。
+//
+// 口径：customer_quote_approval.status='PENDING' 且审批行里的模型。
+// 设计 §11 提到"暂定按平台区分"，但**审批表没有平台字段**，
+// 按平台区分需要改表；本期按「同客户 + 同模型」判，改的时候只是 WHERE 加条件。
+func (s *CustomerResourceLinkStore) PendingRepriceModelIDs(ctx context.Context, customerProfileID int64) ([]int64, error) {
+	query := fmt.Sprintf(`
+SELECT DISTINCT arow.standard_model_id
+  FROM %s a
+  JOIN %s q ON q.id = a.customer_quote_id
+  JOIN %s arow ON arow.approval_id = a.id
+ WHERE q.customer_id = $1 AND a.status = 'PENDING'`,
+		s.table("customer_quote_approval"), s.table("customer_quote"), s.table("customer_quote_approval_row"))
+	rows, err := s.db.QueryContext(ctx, query, customerProfileID)
+	if err != nil {
+		return nil, mapLinkStorageError(err)
+	}
+	defer func() { _ = rows.Close() }()
+	out := make([]int64, 0, 4)
+	for rows.Next() {
+		var id int64
+		if err := rows.Scan(&id); err != nil {
+			return nil, mapLinkStorageError(err)
+		}
+		out = append(out, id)
+	}
+	return out, rows.Err()
+}

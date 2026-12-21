@@ -62,14 +62,28 @@ func TestConfiguredSubmissionConnectivity(t *testing.T) {
 	if err := db.QueryRow(`SELECT min(id) FROM supplier`).Scan(&supplier); err != nil {
 		t.Fatal(err)
 	}
-	modelName := "qa-submission-" + uuid.NewString()
-	if err := db.QueryRow(`INSERT INTO standard_model (company,model_type,name,official_id,status)
-VALUES ('QA','TEXT',$1,$1,'ACTIVE') RETURNING id`, modelName).Scan(&model); err != nil {
-		t.Fatal(err)
+	// 模型**借库里一条"可读"的现成数据**，不再自己插一条裸 standard_model。
+	//
+	// 原因：审批链的读适配器要求模型有版本快照（standard_model_version 行，
+	// 里面有 model.id / version_no），裸插一行会让 VersionNo=0 → supply.ErrReadContract，
+	// 表现为「standard model read adapter returned inconsistent data」。
+	// 这条用例要验的是"配置组行 + 连通性重测"，不是模型写入契约，
+	// 所以借一条带快照的真实模型最省事，也不会把写入契约的细节复制进夹具。
+	//
+	// 条件：ACTIVE 且确有版本快照；一条都没有就说明库没灌标准模型，明确 SKIP 缺什么。
+	var modelName string
+	if err := db.QueryRow(`
+SELECT m.id, m.name FROM public.standard_model m
+ WHERE m.status='ACTIVE'
+   AND EXISTS (SELECT 1 FROM public.standard_model_version v WHERE v.standard_model_id=m.id)
+ ORDER BY m.id LIMIT 1`).Scan(&model, &modelName); err != nil {
+		t.Skipf("库里没有带版本快照的 ACTIVE standard_model，跳过连通性用例：%v", err)
 	}
+	// 用例中途会把它置 INACTIVE 再改回 ACTIVE（验「停用模型提交被拦」）。
+	// 借来的是真实数据，**必须兜底还原**：中途失败不能让库里留一条被停用的模型。
 	t.Cleanup(func() {
-		if _, err := db.Exec(`DELETE FROM standard_model WHERE id=$1`, model); err != nil {
-			t.Error(err)
+		if _, err := db.Exec(`UPDATE public.standard_model SET status='ACTIVE' WHERE id=$1`, model); err != nil {
+			t.Logf("restore standard_model %d status failed: %v", model, err)
 		}
 	})
 	store, err := supplypg.NewSubmissionStore(db, "public")

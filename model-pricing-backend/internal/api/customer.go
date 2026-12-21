@@ -59,7 +59,12 @@ func customerErrToAppErr(err error) apperr.Error {
 		errors.Is(err, customer.ErrInvalidTransferTarget),
 		errors.Is(err, customer.ErrConfirmRequired),
 		// 跨区域报价是参数问题（客户与资源区域不一致），给 400 而不是 500。
-		errors.Is(err, customer.ErrResourceRegionMismatch):
+		errors.Is(err, customer.ErrResourceRegionMismatch),
+		// 需求 06：金额模式的反算校验——金额≤0 / 缺官方价 → 400；前端直传不一致的系数+单价 → 400。
+		// 这三条不加会掉进 default 变成 500（实测踩到）。
+		errors.Is(err, customer.ErrAmountInputInvalid),
+		errors.Is(err, customer.ErrOfficialPriceInvalid),
+		errors.Is(err, customer.ErrQuoteCalcMismatch):
 		return apperr.New(apperr.ErrInvalidParams.Code, err.Error(), apperr.ErrInvalidParams.Status) // 400
 	default:
 		return apperr.ErrSystem
@@ -291,4 +296,3 @@ func (h *CustomerHandler) GenerateQuote(c *gin.Context) {
 	middleware.SetIdempotencyResult(c, res)
 	response.Success(c, res)
 }
-

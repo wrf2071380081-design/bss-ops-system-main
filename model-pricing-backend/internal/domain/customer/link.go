@@ -402,6 +402,9 @@ type CustomerModelService struct {
 	CanConfirm bool `json:"can_confirm"`
 	CanCancel  bool `json:"can_cancel"`
 	CanReprice bool `json:"can_reprice"`
+	// HasPendingReprice 该客户该模型已有进行中的改价审批（需求 09）。
+	// 前端用它把「重新报价」置灰并给悬停提示，而不是直接当没这回事。
+	HasPendingReprice bool `json:"has_pending_reprice"`
 }
 
 // CustomerLinkDetail 是「接入模型」展开区的一行绑定明细。
@@ -513,4 +516,52 @@ func (r CustomerModelServiceRow) Project() CustomerModelService {
 		out.RiskFlags = append(out.RiskFlags, "无可用来源")
 	}
 	return out
+}
+
+// ------------------------------------------------------------------
+// 需求 09：已接入模型的「重新报价」入口
+// ------------------------------------------------------------------
+
+// RepriceContext 是「重新报价」跳编辑器前要带过去的上下文（设计 §4.1，字段名照设计，别改名）。
+//
+// 注意：这里只**读**，不做任何写入——打开重新报价不能创建报价单、审批、办理任务，
+// 也不能改现价或服务状态。它只是把"客户 + 模型 + 平台 + 旧价参照"带给编辑器。
+type RepriceContext struct {
+	CustomerID      int64  `json:"customer_id,string"`
+	CustomerName    string `json:"customer_name"`
+	StandardModelID int64  `json:"standard_model_id,string"`
+	ModelName       string `json:"model_name"`
+	// Platform 是部署节点（CN / OVERSEAS），币种由它派生，不让用户选。
+	Platform string `json:"platform"`
+	Currency string `json:"currency"`
+	// CurrentCoefficient 当前生效系数；CurrentQuoteID/No 是当初依据哪张单。
+	CurrentCoefficient string `json:"current_coefficient"`
+	CurrentQuoteID     int64  `json:"current_quote_id,string,omitempty"`
+	CurrentQuoteNo     string `json:"current_quote_no"`
+	// SuggestedResourceID/SupplierName 上次用的供货来源，**只是建议**：
+	// 需求明确"仍需选择本次适用采购参考来源"，编辑页不能把它当成已选中。
+	SuggestedResourceID   int64  `json:"suggested_resource_id,string,omitempty"`
+	SuggestedSupplierName string `json:"suggested_supplier_name"`
+	HasPendingReprice     bool   `json:"has_pending_reprice"`
+}
+
+// RepriceFacts 是仓储读回来的原始事实（区域 / 状态等在领域层再翻译成对外的 platform）。
+type RepriceFacts struct {
+	LinkID              int64
+	CustomerID          int64
+	CustomerName        string
+	StandardModelID     int64
+	ModelName           string
+	ResourceID          int64
+	SupplierName        string
+	Region              string
+	ResourceCoefficient string
+	QuoteID             int64
+	QuoteNo             string
+	QuoteCoefficient    string
+	State               string
+	Archived            bool
+	OwnerSalesID        int64
+	// OnboardingHandler 该客户进行中开通流程里的办理人是不是当前人（写权限的第二条口径）。
+	OnboardingHandler bool
 }

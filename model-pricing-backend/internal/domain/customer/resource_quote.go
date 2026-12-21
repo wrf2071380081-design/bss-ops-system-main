@@ -100,6 +100,12 @@ type ResourceQuoteItemInput struct {
 	// 必填：系数是报价单的主数据，单价只是「官方价 × 系数」的派生结果，
 	// 缺了它导出时无法还原客户当初承诺的报价。
 	Coefficient string `json:"coefficient"`
+	// PricingMode 该行的计价方式（需求 06）：COEFFICIENT（默认）/ AMOUNT。
+	// 空 = COEFFICIENT，兼容没升级的前端。
+	PricingMode string `json:"pricing_mode,omitempty"`
+	// AmountInput 金额模式下用户填的销售金额原值；系数模式为 NULL。
+	// 服务端**按它重算**系数与单价，不采信前端算好的值。
+	AmountInput string `json:"amount_input,omitempty"`
 }
 
 // ResourceQuoteStore 是资源口径报价需要的只读端口。
@@ -320,15 +326,39 @@ func (s *Service) prepareResourceQuote(ctx context.Context, in GenerateResourceQ
 		if coefErr != nil || !coef.IsPositive() {
 			return nil, fmt.Errorf("%w：resource=%d 的报价系数必填且须大于 0", ErrInvalidQuoteType, it.ResourceID)
 		}
-		// 系数与单价必须自洽：单价 = 官方价 × 系数。容差 1% 只吸收前端取整误差，
-		// 挡住"系数填 0.7、单价却按 3 倍给"这类错配——否则导出按系数、收钱按单价，两边对不上。
-		if official, aerr := decimal.NewFromString(strings.TrimSpace(base.Amount)); aerr == nil && official.IsPositive() {
-			expected := official.Mul(coef)
-			if unitPrice.Sub(expected).Abs().Div(expected).GreaterThan(decimal.NewFromFloat(0.01)) {
-				return nil, fmt.Errorf("%w：resource=%d 单价与报价系数不一致（单价 %s，官方价 %s × 系数 %s = %s）",
-					ErrInvalidQuoteType, it.ResourceID, unitPrice.String(),
-					base.Amount, coef.String(), expected.StringFixed(8))
+		// 需求 06：金额模式——**服务端按金额重算**系数与单价，不采信前端算好的值。
+		//
+		// 为什么不用前端传来的系数：它是 JS 用 BigInt 算的，虽然算法一致，
+		// 但"算好的值"一旦可以直传，就等于把定价口径交给客户端。
+		// 这里先重算，再与前端值比对（不一致 → 40002），最后用服务端结果落库。
+		pricingMode := strings.ToUpper(strings.TrimSpace(it.PricingMode))
+		amountInput := strings.TrimSpace(it.AmountInput)
+		if pricingMode == QuotePricingAmount {
+			reprice, rerr := ComputeAmountReprice(amountInput, base.Amount)
+			if rerr != nil {
+				return nil, fmt.Errorf("resource=%d：%w", it.ResourceID, rerr)
 			}
+			if verr := ValidateAmountQuote(amountInput, base.Amount, it.Coefficient, it.UnitPrice); verr != nil {
+				return nil, fmt.Errorf("resource=%d：%w", it.ResourceID, verr)
+			}
+			// 用服务端重算的值落库（与前端一致时无差别，不一致时已被上面拦掉）。
+			coef = decimal.RequireFromString(reprice.Coefficient)
+			if p, perr := decimal.NewFromString(reprice.SalePrice); perr == nil {
+				unitPrice = p
+			}
+		} else {
+			// 系数模式沿用既有口径：系数与单价必须大致自洽（容差 1% 吸收前端取整误差），
+			// 挡住"系数填 0.7、单价却按 3 倍给"这类错配——否则导出按系数、收钱按单价。
+			if official, aerr := decimal.NewFromString(strings.TrimSpace(base.Amount)); aerr == nil && official.IsPositive() {
+				expected := official.Mul(coef)
+				if unitPrice.Sub(expected).Abs().Div(expected).GreaterThan(decimal.NewFromFloat(0.01)) {
+					return nil, fmt.Errorf("%w：resource=%d 单价与报价系数不一致（单价 %s，官方价 %s × 系数 %s = %s）",
+						ErrInvalidQuoteType, it.ResourceID, unitPrice.String(),
+						base.Amount, coef.String(), expected.StringFixed(8))
+				}
+			}
+			pricingMode = QuotePricingCoefficient
+			amountInput = ""
 		}
 		if unitPrice.LessThan(floor) {
 			violations = append(violations, ResourceFloorViolation{
@@ -342,6 +372,8 @@ func (s *Service) prepareResourceQuote(ctx context.Context, in GenerateResourceQ
 			ResourceID: it.ResourceID, PriceItemKey: it.PriceItemKey,
 			Currency: base.Currency, UnitPrice: unitPrice, FloorPrice: floor,
 			QuotationCoefficient: coef.String(),
+			PricingMode:          pricingMode,
+			AmountInput:          amountInput,
 		})
 	}
 	return &preparedResourceQuote{lines: lines, violations: violations, tx: GenerateQuoteTxInput{

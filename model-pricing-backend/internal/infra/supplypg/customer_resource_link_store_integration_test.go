@@ -52,6 +52,7 @@ func openLinkTestStore(t *testing.T) (*CustomerResourceLinkStore, *sql.DB) {
 // linkFixture 是测试用的最小数据集：1 个客户 + 自建模型 + 3 条资源（CN×2、OVERSEAS×1）。
 type linkFixture struct {
 	customerID int64
+	subjectID  int64 // 夹具自建的法人主体（cleanup 用）
 	operatorID int64
 	modelID    int64
 	cnResA     int64 // 供应商甲 · CN · ADMITTED
@@ -63,14 +64,87 @@ func newLinkFixture(t *testing.T, db *sql.DB) *linkFixture {
 	t.Helper()
 	ctx := context.Background()
 	var f linkFixture
-	if err := db.QueryRowContext(ctx, `SELECT id FROM public.customer_profile ORDER BY id LIMIT 1`).Scan(&f.customerID); err != nil {
-		t.Skipf("database has no customer_profile: %v", err)
+	// 客户由 fixture 自己造，**不再借库里"第一个 customer_profile"**。
+	//
+	// 2026-12-18 踩过：库里第一个客户是 OVERSEAS（id=24），而本夹具的资源固定 region='CN'，
+	// 于是开通流程一进来就报「供应资源的部署节点与客户主体区域不一致」——
+	// 看起来像业务 bug，其实是夹具借了别人的数据、又按另一套区域造资源。
+	// 现在显式建一个 CN 客户，测试与存量数据彻底解耦（跑完连主体一起删）。
+	if err := db.QueryRowContext(ctx, `
+INSERT INTO public.legal_subject (subject_type, legal_name, real_name, verification_status, created_at, updated_at)
+VALUES ('COMPANY', $1, 'QA', 'VERIFIED', now(), now()) RETURNING id`,
+		fmt.Sprintf("QA-夹具客户-%d", time.Now().UnixNano())).Scan(&f.subjectID); err != nil {
+		t.Fatalf("insert legal_subject: %v", err)
 	}
+	t.Cleanup(func() {
+		// 先删档案再删主体：customer_profile.subject_id 指向它。
+		// 清理失败要报出来，否则下次跑会以"重复键/残留"假失败。
+		if _, err := db.ExecContext(context.Background(), `DELETE FROM public.customer_profile WHERE id = $1`, f.customerID); err != nil {
+			t.Logf("cleanup customer_profile failed: %v", err)
+		}
+		if _, err := db.ExecContext(context.Background(), `DELETE FROM public.legal_subject WHERE id = $1`, f.subjectID); err != nil {
+			t.Logf("cleanup legal_subject failed: %v", err)
+		}
+	})
 	// 审核日志的 operator_id 外键指向 internal_staff。以前测试硬编码 1，
 	// 但员工表清库重建后 id 从 49 起（2026-12-18 实测），1 不存在 → 写审计就撞外键，
 	// 被兜底成「客户绑定引用的对象不存在」，指错了方向。这里改成取库里真实的第一条。
 	if err := db.QueryRowContext(ctx, `SELECT id FROM public.internal_staff ORDER BY id LIMIT 1`).Scan(&f.operatorID); err != nil {
 		t.Skipf("database has no internal_staff: %v", err)
+	}
+	// 客户档案（CN）：字段值照现有记录的合法枚举填，避免撞 ck_customer_* 约束。
+	if _, err := db.ExecContext(ctx, `
+INSERT INTO public.customer_profile
+  (subject_id, level_code, payment_type, billing_cycle, credit_limit, credit_used,
+   deposit_amount, deposit_status, credit_status, invoice_type, owner_sales_operator_id, status,
+   created_at, updated_at, region, settlement_currency, contract_status, subject_attribute, first_region, established)
+VALUES ($1, 'BASIC', 'PREPAID', '30', 0, 0, 0, 'UNPAID', 'NORMAL', 'SPECIAL', $2, 'ACTIVE',
+        now(), now(), 'CN', 'CNY', '待记录', 'DOMESTIC', 'CN', true)`,
+		f.subjectID, f.operatorID); err != nil {
+		t.Fatalf("insert customer_profile: %v", err)
+	}
+	if err := db.QueryRowContext(ctx, `SELECT id FROM public.customer_profile WHERE subject_id = $1 ORDER BY id DESC LIMIT 1`, f.subjectID).
+		Scan(&f.customerID); err != nil {
+		t.Fatalf("load inserted customer_profile: %v", err)
+	}
+
+	// 合同 + 授信：客户开通的「完成合同节点」现在要求两者齐备（10/11 之后的口径）。
+	// 老夹具没造这两样，一走到 complete contract 就报「合同与授信资料未齐」。
+	// 注意：这是**按当前业务规则补齐前置**，不是把校验关掉。
+	// document_no 与 file_id 都必须非空——判定 SQL 两个都查（file_id 走 COS/本地 blob 的引用）。
+	// file_id 的形状被 ck_contract_f12_record / ck_credit_line_f12_record 卡着
+	// （contracts/YYYY/MM/<32 位小写 hex>[.后缀]），随便编会 23514；
+	// contract_key 留 NULL 可以让那条大 CHECK 短路，不需要凑 reason/created_by。
+	contractNo := fmt.Sprintf("QA-CONTRACT-%d", time.Now().UnixNano())
+	fileID := fmt.Sprintf("contracts/%d/%02d/%032x", time.Now().Year(), int(time.Now().Month()), time.Now().UnixNano())
+	// **注册要在插入之前**：清理是 t.Cleanup（LIFO），而 `t.Fatalf` 会跳过后续代码——
+	// 如果先插合同、插授信时才失败（比如 created_by 撞外键），注册语句根本执行不到，
+	// 合同行就留在库里了。2026-12-20 实测留下过 10 条孤儿合同，就是这个顺序造成的。
+	// 也顺手把错误日志打出来，不再用 `_` 静默吞掉。
+	t.Cleanup(func() {
+		c := context.Background()
+		if _, err := db.ExecContext(c, `DELETE FROM public.contract WHERE subject_type = 'CUSTOMER' AND subject_id = $1`, f.customerID); err != nil {
+			t.Logf("cleanup contract failed: %v", err)
+		}
+		if _, err := db.ExecContext(c, `DELETE FROM public.credit_line WHERE subject_type = 'CUSTOMER' AND subject_id = $1`, f.customerID); err != nil {
+			t.Logf("cleanup credit_line failed: %v", err)
+		}
+	})
+	if _, err := db.ExecContext(ctx, `
+INSERT INTO public.contract (subject_type, subject_id, status, version, created_at, updated_at,
+                             document_name, document_no, file_id)
+VALUES ('CUSTOMER', $1, 'ARCHIVED', 1, now(), now(), 'QA 合同', $2, $3)`,
+		f.customerID, contractNo, fileID); err != nil {
+		t.Fatalf("insert contract: %v", err)
+	}
+	// 授信的 ck_credit_line_f12_record 在 document_name 非空时同样校验 file_id 形状；
+	// reason 与 created_by 也要有值（那条 CHECK 没有"短路"分支）。
+	if _, err := db.ExecContext(ctx, `
+INSERT INTO public.credit_line (subject_type, subject_id, direction, amount, currency, version,
+                                status, created_at, document_name, document_no, file_id, reason, created_by)
+VALUES ('CUSTOMER', $1, 'US_TO_CUSTOMER', 10000, 'CNY', 1, 'ACTIVE', now(), 'QA 授信', $2, $3, 'QA 夹具', $4)`,
+		f.customerID, contractNo, fileID, f.operatorID); err != nil {
+		t.Fatalf("insert credit_line: %v", err)
 	}
 	rows, err := db.QueryContext(ctx, `SELECT id FROM public.supplier ORDER BY id LIMIT 2`)
 	if err != nil {

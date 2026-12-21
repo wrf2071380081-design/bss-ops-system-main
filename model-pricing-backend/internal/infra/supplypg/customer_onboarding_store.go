@@ -1136,6 +1136,15 @@ UPDATE %s SET status = 'OPENED' WHERE id = $1 AND status = 'PENDING'`,
 		return 0, customer.ErrOnboardingModelAlreadyOpened
 	}
 
+	// 需求 11：首次真正开通 = 商机转合作（与 CompleteConfig 的 opened>0 那条同口径）。
+	// 08 的按明细确认开通是新增路径，之前漏了这句 → 周宁开通后合作阶段仍显示「潜在」。
+	// 只 FALSE → TRUE，没有任何路径改回 false（停用不回退）。
+	if _, err := tx.ExecContext(ctx, fmt.Sprintf(`
+UPDATE %s SET established = TRUE, updated_at = $2 WHERE id = $1 AND established = FALSE`,
+		s.table("customer_profile")), customerID, at); err != nil {
+		return 0, mapOnboardingError(err)
+	}
+
 	if err := s.auditFlow(ctx, tx, flowID, in.OperatorID, "CONFIRM_MODEL",
 		map[string]any{"onboarding_model_id": in.OnboardingModelID, "status": modelStatus},
 		map[string]any{"onboarding_model_id": in.OnboardingModelID, "status": "OPENED", "link_id": link.ID},

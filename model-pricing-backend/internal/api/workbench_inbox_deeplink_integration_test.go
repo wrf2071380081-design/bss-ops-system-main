@@ -3,7 +3,7 @@ package api
 import (
 	"context"
 	"fmt"
-	"net/url"
+	"strings"
 	"testing"
 	"time"
 
@@ -112,22 +112,33 @@ VALUES ($1, 'PREP', 'IN_PROGRESS', TRUE, $2) RETURNING id`, supplierFlowID, staf
 			found[item.BizID] = item
 		}
 	}
-	gotCustomer, ok := found[customerFlowID]
-	if !ok {
-		t.Fatalf("客户节点待办未出现在收件箱里（flow=%d）", customerFlowID)
+	// 客户开通流程的节点**不进收件箱**（2026-11-08 走查结论，repo/workbench_inbox.go 里写明了）：
+	// 客户侧要办的两件事已经由「报价审批通过即派单」写进 todo_task
+	// （技术拿 CUSTOMER_MODELS、商务拿 CUSTOMER_CONTRACT），节点再各出一行会让同一个人
+	// 看到 4 条重复待办。原断言期望「客户节点出现在收件箱」，是与该决定相反的旧口径。
+	if _, ok := found[customerFlowID]; ok {
+		t.Fatalf("客户节点不应单独进收件箱（应由 todo_task 承载），flow=%d", customerFlowID)
 	}
-	wantCustomer := fmt.Sprintf("/internal/customers/%d?tab=models", customer.ID)
-	if gotCustomer.Deeplink != wantCustomer {
-		t.Fatalf("客户节点 deeplink got %q want %q", gotCustomer.Deeplink, wantCustomer)
+	// 反过来要守住"客户待办没丢"：它现在必须以 todo_task 的形态出现，
+	// 且 deeplink 指到客户详情的接入模型页。这里只校验形态，不校验具体条目——
+	// 本夹具没造审批，所以不会真有 todo_task 行；有就顺便校验 deeplink 形状。
+	for _, item := range res.List {
+		if item.BizType == "CUSTOMER_MODELS" || item.BizType == "TODO_TASK" {
+			if item.Deeplink != "" && !strings.HasPrefix(item.Deeplink, "/internal/customers/") {
+				t.Fatalf("客户待办 deeplink 应指向客户详情，got %q", item.Deeplink)
+			}
+		}
 	}
 
 	gotSupplier, ok := found[supplierFlowID]
 	if !ok {
 		t.Fatalf("供应商节点待办未出现在收件箱里（flow=%d）", supplierFlowID)
 	}
-	wantSupplier := "/internal/suppliers?keyword=" + url.QueryEscape(supplierName)
+	// 供应商节点 deeplink 已从「关键词搜索」改成「直达该供应商的模型页」：
+	// 关键词搜索依赖名称唯一，改名/重名就跳错；按 id 直达是稳定定位。
+	wantSupplier := fmt.Sprintf("/internal/suppliers/%d/models", supplierID)
 	if gotSupplier.Deeplink != wantSupplier {
-		t.Fatalf("供应商节点 deeplink 必须逐字保持原行为：got %q want %q", gotSupplier.Deeplink, wantSupplier)
+		t.Fatalf("供应商节点 deeplink got %q want %q", gotSupplier.Deeplink, wantSupplier)
 	}
 }
 

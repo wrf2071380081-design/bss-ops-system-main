@@ -33,6 +33,11 @@ type resourceQuoteItemBody struct {
 	// Coefficient 对外报价系数（编辑器里销售填的原值）。必填——
 	// 系数是报价单主数据，导出直接用它，事后从单价倒推会因官方价变动而失真。
 	Coefficient string `json:"coefficient" binding:"required"`
+	// PricingMode 计价方式（需求 06）：COEFFICIENT（默认）/ AMOUNT。
+	// AMOUNT 时服务端会按 amount_input 重算系数与单价，并与这两个字段比对。
+	PricingMode string `json:"pricing_mode,omitempty"`
+	// AmountInput 金额模式下用户填的销售金额原值（decimal 字符串）。
+	AmountInput string `json:"amount_input,omitempty"`
 }
 
 // resourceQuoteBody 是资源口径报价请求体。
@@ -123,6 +128,7 @@ func (h *CustomerHandler) resourceQuote(c *gin.Context, preview bool) {
 		items = append(items, customer.ResourceQuoteItemInput{
 			ResourceID: it.ResourceID, PriceItemKey: it.PriceItemKey,
 			UnitPrice: it.UnitPrice, Coefficient: it.Coefficient,
+			PricingMode: it.PricingMode, AmountInput: it.AmountInput,
 		})
 	}
 	input := customer.GenerateResourceQuoteInput{

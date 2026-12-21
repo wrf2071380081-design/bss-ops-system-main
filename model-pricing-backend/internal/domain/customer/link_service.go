@@ -2,6 +2,7 @@ package customer
 
 import (
 	"context"
+	"errors"
 	"strings"
 	"time"
 )
@@ -35,6 +36,12 @@ type ResourceLinkStore interface {
 	// ListCustomerLinkDetails 按客户列出**未归档**的绑定明细（「接入模型」展开区用）。
 	// 只依赖绑定表本身：不要求该绑定由开通流程产生（历史登记/补录的绑定也要能展开）。
 	ListCustomerLinkDetails(ctx context.Context, customerProfileID int64) ([]CustomerLinkDetail, error)
+	// LoadRepriceFacts 读「重新报价」上下文所需的原始事实（需求 09）。
+	// operatorID 只用于算「当前人是不是该客户进行中流程的办理人」这个布尔，不做鉴权。
+	LoadRepriceFacts(ctx context.Context, linkID, operatorID int64) (*RepriceFacts, error)
+	// PendingRepriceModelIDs 返回该客户**有进行中改价审批**的标准模型 id（需求 09）。
+	// 口径：customer_quote_approval.status='PENDING' 的审批行上的模型。
+	PendingRepriceModelIDs(ctx context.Context, customerProfileID int64) ([]int64, error)
 	// ListLinksByResource 按资源列出未归档的绑定（供应域下架/上架事件驱动联动用）。
 	// 返回带 revision 的快照：联动逐条迁移时要用它做乐观锁，冲突就跳过这一条。
 	ListLinksByResource(ctx context.Context, resourceID int64) ([]ResourceLink, error)
@@ -344,6 +351,15 @@ func (s *ResourceLinkService) ListCustomerModels(ctx context.Context, customerPr
 	if err != nil {
 		return nil, err
 	}
+	// 需求 09：一次查出「有进行中改价」的模型集合，避免逐行查（N+1）。
+	pendingIDs, err := s.store.PendingRepriceModelIDs(ctx, customerProfileID)
+	if err != nil {
+		return nil, err
+	}
+	pendingRepriceModels := make(map[int64]bool, len(pendingIDs))
+	for _, id := range pendingIDs {
+		pendingRepriceModels[id] = true
+	}
 	// 按模型分组，避免逐行查库（N+1）。绑定表规模天然很小（一个客户几十条）。
 	byModel := make(map[int64][]CustomerLinkDetail, len(details))
 	for _, d := range details {
@@ -365,8 +381,21 @@ func (s *ResourceLinkService) ListCustomerModels(ctx context.Context, customerPr
 		item.CanConfirm = pendingRow && item.ConfigReady && isAssignee
 		// 取消不要求配置已登记：配错了/配不下去了同样要能取消。
 		item.CanCancel = pendingRow && isAssignee
-		// 重新报价属于需求 09，本期按钮不放开（否则点了没反应）。
-		item.CanReprice = false
+		// 需求 09：重新报价入口（放开 08 留的桩）。
+		//
+		// 条件：该行有「已接入 / 已停用」的未归档绑定，且该客户该模型没有进行中的改价审批。
+		// 为什么按 link 状态判而不是按 onboarding_status：重新报价的对象是**已接入的服务**，
+		// 取消/待开通的模型谈不上改价（那要走开通申请）。
+		repriceableState := false
+		for _, link := range byModel[item.StandardModelID] {
+			if link.State == LinkStateActive || link.State == LinkStateDisabled {
+				repriceableState = true
+				break
+			}
+		}
+		pendingReprice := pendingRepriceModels[item.StandardModelID]
+		item.HasPendingReprice = pendingReprice
+		item.CanReprice = repriceableState && !pendingReprice
 		if links, ok := byModel[item.StandardModelID]; ok {
 			item.Links = links
 		} else {
@@ -411,4 +440,89 @@ func actionNote(action, reason string) string {
 		return base + "：" + reason
 	}
 	return base
+}
+
+// ------------------------------------------------------------------
+// 需求 09：重新报价入口
+// ------------------------------------------------------------------
+
+// 重新报价相关的领域错误（码值与设计 §4.3 对齐：40901/40902/40903）。
+var (
+	// ErrRepriceStateNotAllowed 该行状态不允许重新报价（不是已接入/已停用，或已归档）。
+	ErrRepriceStateNotAllowed = errors.New("该模型当前状态不支持重新报价")
+	// ErrRepricePending 同客户同模型已有进行中的改价（产品规则：禁止重复进行中的改价）。
+	ErrRepricePending = errors.New("该模型已有进行中的改价审批")
+	// ErrRepriceNoQuote 该行没有历史报价单，无法带入旧价（前端降级成普通新建）。
+	ErrRepriceNoQuote = errors.New("该模型没有历史报价单，无法带入旧价")
+)
+
+// RepriceContext 读「重新报价」上下文（需求 09）。
+//
+// 三条硬约束，缺一不可：
+//  1. **只读**：不写任何表——打开重新报价不能创建报价/审批/任务，也不能改现价；
+//  2. 行必须可报价：未归档且状态属于 {ACTIVE, DISABLED}（已接入 / 已停用）；
+//  3. 同客户同模型不能已有进行中的改价审批（否则返回 409）。
+//
+// 权限用「改」的口径（CanWriteOwner + 当前办理人）：这个入口最终会写报价单，
+// 不是只读查看，所以不能按"看全开"放行。
+func (s *ResourceLinkService) RepriceContext(ctx context.Context, linkID int64, scope OwnerScope) (*RepriceContext, error) {
+	if err := s.available(); err != nil {
+		return nil, err
+	}
+	if linkID <= 0 {
+		return nil, ErrLinkNotFound
+	}
+	facts, err := s.store.LoadRepriceFacts(ctx, linkID, scope.StaffID)
+	if err != nil {
+		return nil, err
+	}
+	if facts == nil {
+		return nil, ErrLinkNotFound
+	}
+	if !scope.CanWriteOwner(facts.OwnerSalesID) && !facts.OnboardingHandler {
+		return nil, ErrCustomerOutOfScope
+	}
+	if facts.Archived || (facts.State != LinkStateActive && facts.State != LinkStateDisabled) {
+		return nil, ErrRepriceStateNotAllowed
+	}
+	if facts.QuoteID <= 0 {
+		return nil, ErrRepriceNoQuote
+	}
+	pending, err := s.store.PendingRepriceModelIDs(ctx, facts.CustomerID)
+	if err != nil {
+		return nil, err
+	}
+	for _, modelID := range pending {
+		if modelID == facts.StandardModelID {
+			return nil, ErrRepricePending
+		}
+	}
+	// 币种由平台派生（设计 §4.1：不让用户选）；不认识区域就留空，由前端只读展示「未记录」。
+	currency := ""
+	switch facts.Region {
+	case "CN":
+		currency = "CNY"
+	case "OVERSEAS":
+		currency = "USD"
+	}
+	coefficient := facts.QuoteCoefficient
+	if coefficient == "" {
+		// 老单据没有记录系数：退回资源的采购系数只能作参照，
+		// 明确标出来源不同（前端提示"当前生效系数仅供参考"）。
+		coefficient = facts.ResourceCoefficient
+	}
+	return &RepriceContext{
+		CustomerID:            facts.CustomerID,
+		CustomerName:          facts.CustomerName,
+		StandardModelID:       facts.StandardModelID,
+		ModelName:             facts.ModelName,
+		Platform:              facts.Region,
+		Currency:              currency,
+		CurrentCoefficient:    coefficient,
+		CurrentQuoteID:        facts.QuoteID,
+		CurrentQuoteNo:        facts.QuoteNo,
+		SuggestedResourceID:   facts.ResourceID,
+		SuggestedSupplierName: facts.SupplierName,
+		HasPendingReprice:     false, // 已经拦在上面的 409 了；到这里必然没有进行中改价
+	}, nil
 }
