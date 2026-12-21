@@ -1345,7 +1345,7 @@ onMounted(async () => {
               </span>
             </div>
             <div class="hint">
-              本次是新报价：需要重新选择采购参考来源{{ repriceHint.suggestedSupplier ? `（上次用的是 ${repriceHint.suggestedSupplier}，仅供参考）` : "" }}，
+              本次是新报价：需要重新选择采购参考来源（供应商资源）{{ repriceHint.suggestedSupplier ? `；上次这个模型采购自「${repriceHint.suggestedSupplier}」，仅提示，不会自动选中` : "" }}。
               报价系数要重新填；导出、客户确认、审批都走完之后才会生效。
             </div>
           </template>

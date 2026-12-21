@@ -29,3 +29,5 @@ docs/Work_A/TDD/evidence/
 server_linux
 server_linux.gz
 *.exe
+# 本地跑服务产生的上传附件（15M+，不入库）
+model-pricing-backend/data/

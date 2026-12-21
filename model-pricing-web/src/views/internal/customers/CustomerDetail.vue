@@ -149,6 +149,11 @@ async function submitOpeningApply() {
   }
 }
 
+// 审批决定：默认通过，点一下切「不通过」，再点切回（需求反馈 2026-12-21）。
+function toggleOpeningDecision(id: number | string) {
+  openingDecisions.value[id] = openingDecisions.value[id] === "REJECTED" ? "APPROVED" : "REJECTED";
+}
+
 async function submitOpeningDecision() {
   const approval = openingApproval.value;
   if (!approval || openingDecideBusy.value) return;
@@ -1547,10 +1552,17 @@ function backToList() {
           </el-table-column>
           <el-table-column label="决定" width="220">
             <template #default="{ row }">
-              <el-radio-group v-model="openingDecisions[row.id]" size="small">
-                <el-radio-button value="APPROVED">通过</el-radio-button>
-                <el-radio-button value="REJECTED">不通过</el-radio-button>
-              </el-radio-group>
+              <!-- 默认通过（绿色），点一下切不通过（红色），再点切回。
+                   原先是两个 radio：默认就选中「通过」，点它没有任何变化，
+                   审批人常以为没点上（2026-12-21 反馈）。 -->
+              <el-tag
+                :type="openingDecisions[row.id] === 'REJECTED' ? 'danger' : 'success'"
+                effect="dark"
+                class="decision-toggle"
+                :aria-label="openingDecisions[row.id] === 'REJECTED' ? '不通过，点击改为通过' : '通过，点击改为不通过'"
+                @click="toggleOpeningDecision(row.id)"
+              >{{ openingDecisions[row.id] === "REJECTED" ? "不通过" : "通过" }}</el-tag>
+              <span class="cell-sub decision-hint">点击切换</span>
             </template>
           </el-table-column>
         </el-table>
@@ -2454,4 +2466,7 @@ function backToList() {
 
 /* 需求 08：「手工补录」角标——贴在模型名右侧，不换行挤掉官方 ID。 */
 .manual-entry-tag{margin-left:6px;vertical-align:middle}
+/* 审批决定：整块可点，鼠标手型，避免"点了没反应"的误解。 */
+.decision-toggle{cursor:pointer;user-select:none}
+.decision-hint{margin-left:8px;font-size:12px}
 </style>
