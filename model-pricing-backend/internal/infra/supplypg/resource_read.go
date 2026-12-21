@@ -488,13 +488,13 @@ func resourceIDCompare(a, b string) int {
 	return 0
 }
 func resourceNumber(value string) *big.Rat { n, _ := new(big.Rat).SetString(value); return n }
-func resourceMetric(e resourceReadEntry, sortBy string) *big.Rat {
-	switch sortBy {
+func resourceMetric(e resourceReadEntry, q supply.ResourceListQuery) *big.Rat {
+	switch q.SortBy {
 	case "coefficient":
 		return resourceNumber(e.view.Coefficient)
 	case "connection_ms":
-		if e.view.Test.Metrics.ConnectionMS != nil {
-			return resourceNumber(*e.view.Test.Metrics.ConnectionMS)
+		if ms := e.view.ConnectivityLatency(q.IncludeLatestConnectivity); ms != nil {
+			return resourceNumber(*ms)
 		}
 	case "rps":
 		if e.view.Test.Metrics.RPS != nil {
@@ -538,7 +538,7 @@ func resourceFlatCompare(a, b resourceReadEntry, q supply.ResourceListQuery) int
 			n = a.view.AdmittedAt.Compare(*b.view.AdmittedAt)
 		}
 	default:
-		x, y := resourceMetric(a, q.SortBy), resourceMetric(b, q.SortBy)
+		x, y := resourceMetric(a, q), resourceMetric(b, q)
 		if x == nil && y != nil {
 			return 1
 		}
@@ -584,6 +584,21 @@ func (s *ResourceReadStore) ListResourceRows(ctx context.Context, q supply.Resou
 				entries = append(entries, e)
 			}
 		}
+		// A latency filter or sort must run on the latest records before pagination.
+		usesLatestLatency := q.IncludeLatestConnectivity &&
+			(q.ConnectionMin != "" || q.ConnectionMax != "" || q.SortBy == "connection_ms")
+		if usesLatestLatency && len(entries) > 0 {
+			candidates := make([]*supply.ResourceRecord, 0, len(entries))
+			for _, entry := range entries {
+				candidates = append(candidates, entry.record)
+			}
+			if err := s.loadLatestConnectivity(ctx, tx, candidates); err != nil {
+				return err
+			}
+			for _, entry := range entries {
+				entry.view.LatestConnectivity = entry.record.LatestConnectivity
+			}
+		}
 		entries = filteredResourceEntries(entries, q)
 		total = int64(len(entries))
 		slices.SortFunc(entries, func(a, b resourceReadEntry) int { return resourceFlatCompare(a, b, q) })
@@ -591,12 +606,91 @@ func (s *ResourceReadStore) ListResourceRows(ctx context.Context, q supply.Resou
 		for _, e := range entries[start:end] {
 			result = append(result, e.record)
 		}
+		if len(result) == 0 {
+			return nil
+		}
+		if q.IncludeLatestConnectivity && !usesLatestLatency {
+			if err := s.loadLatestConnectivity(ctx, tx, result); err != nil {
+				return err
+			}
+		}
+		if q.IncludeResourceType {
+			return s.loadResourceTypes(ctx, tx, result)
+		}
 		return nil
 	})
 	if err != nil {
 		return nil, 0, err
 	}
 	return result, total, nil
+}
+
+func (s *ResourceReadStore) loadLatestConnectivity(ctx context.Context, tx *sql.Tx, records []*supply.ResourceRecord) error {
+	ids := make([]int64, 0, len(records))
+	byID := make(map[string]*supply.ResourceRecord, len(records))
+	for _, record := range records {
+		id, err := strconv.ParseInt(record.Resource.ID, 10, 64)
+		if err != nil {
+			return err
+		}
+		ids = append(ids, id)
+		byID[record.Resource.ID] = record
+	}
+	rows, err := tx.QueryContext(ctx, `
+SELECT DISTINCT ON (p.resource_id) p.resource_id::text,p.connection_passed,p.connection_ms::text
+FROM `+s.table("test_report")+` p
+JOIN `+s.table("test_job")+` j ON j.id=p.test_job_id AND j.resource_id=p.resource_id
+WHERE p.resource_id=ANY($1::bigint[])
+  AND j.category IN ('baseline','comprehensive','protocolprobe','CONNECTIVITY')
+ORDER BY p.resource_id,p.tested_at DESC NULLS LAST,p.id DESC`, ids)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var id string
+		var result supply.ResourceConnectivityResult
+		if err := rows.Scan(&id, &result.Passed, &result.ConnectionMS); err != nil {
+			return err
+		}
+		byID[id].LatestConnectivity = &result
+	}
+	return rows.Err()
+}
+
+func (s *ResourceReadStore) loadResourceTypes(ctx context.Context, tx *sql.Tx, records []*supply.ResourceRecord) error {
+	resourceIDs := make([]string, 0, len(records))
+	originIDs := make([]string, 0, len(records))
+	byID := make(map[string]*supply.ResourceRecord, len(records))
+	for _, record := range records {
+		resource := record.Resource
+		if resource.OriginRowID == "" {
+			continue
+		}
+		resourceIDs = append(resourceIDs, resource.ID)
+		originIDs = append(originIDs, resource.OriginRowID)
+		byID[resource.ID] = record
+	}
+	if len(resourceIDs) == 0 {
+		return nil
+	}
+	rows, err := tx.QueryContext(ctx, `
+SELECT r.resource_id::text, r.resource_type
+FROM unnest($1::text[], $2::text[]) AS origin(resource_id, row_id)
+JOIN `+s.table("submission_row_with_config")+` r ON r.id=origin.row_id::bigint AND r.resource_id=origin.resource_id::bigint
+WHERE r.resource_type IS NOT NULL`, resourceIDs, originIDs)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var id, resourceType string
+		if err := rows.Scan(&id, &resourceType); err != nil {
+			return err
+		}
+		byID[id].ResourceType = strings.TrimSpace(resourceType)
+	}
+	return rows.Err()
 }
 
 type resourceReadGroup struct {

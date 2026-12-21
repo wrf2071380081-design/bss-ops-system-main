@@ -57,11 +57,17 @@ type ResourceQuoteCandidate struct {
 	PriceItems []ResourcePriceItem `json:"price_items"`
 	// 来源最近一次测试结果：原型报价行里直接摆出 连通/RPS/TPS/缓存命中率，
 	// 销售当场就能判断这个来源稳不稳。没有报告的来源为空串（前端显示「未记录」）。
-	TestConnectionMS string `json:"test_connection_ms,omitempty"`
-	TestRPS          string `json:"test_rps,omitempty"`
-	TestTPS          string `json:"test_tps,omitempty"`
-	TestCacheHitRate string `json:"test_cache_hit_rate,omitempty"`
-	TestCacheStatus  string `json:"test_cache_status,omitempty"`
+	TestConnectionMS string                     `json:"test_connection_ms,omitempty"`
+	TestRPS          string                     `json:"test_rps,omitempty"`
+	TestTPS          string                     `json:"test_tps,omitempty"`
+	TestCacheHitRate string                     `json:"test_cache_hit_rate,omitempty"`
+	TestCacheStatus  string                     `json:"test_cache_status,omitempty"`
+	Connectivity     *ResourceQuoteConnectivity `json:"connectivity,omitempty"`
+}
+
+type ResourceQuoteConnectivity struct {
+	Passed       bool    `json:"passed"`
+	ConnectionMS *string `json:"connection_ms"`
 }
 
 // ResourcePriceItem 是候选资源上的一个官方价项。

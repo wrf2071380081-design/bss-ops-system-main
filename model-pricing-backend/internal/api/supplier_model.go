@@ -17,6 +17,7 @@ import (
 
 	"github.com/gin-gonic/gin"
 
+	"model_bss/internal/domain/supply"
 	"model_bss/internal/infra/supplypg"
 	"model_bss/pkg/apperr"
 	"model_bss/pkg/response"
@@ -75,6 +76,9 @@ type supplierModelDTO struct {
 	Revision        string                         `json:"revision"`
 	Test            supplierModelTestDTO           `json:"test"`
 	QuoteReadiness  supplierModelQuoteReadinessDTO `json:"quote_readiness"`
+
+	ResourceType          string                             `json:"resource_type,omitempty"`
+	AdmissionConnectivity *supply.ResourceConnectivityResult `json:"admission_connectivity,omitempty"`
 }
 
 type supplierModelPageDTO struct {
@@ -205,6 +209,9 @@ func buildSupplierModelDTO(record supplypg.SupplierModelRecord) supplierModelDTO
 		Revision:        supplierModelRevision,
 		Test:            test,
 		QuoteReadiness:  supplierModelQuoteReadinessDTO{Eligible: len(reasons) == 0, BlockedReasons: reasons},
+
+		ResourceType:          record.ResourceType,
+		AdmissionConnectivity: record.AdmissionConnectivity,
 	}
 }
 

@@ -512,6 +512,10 @@ func (e *InactiveSubmissionModelsError) Error() string {
 
 // Transition 做状态流转（乐观锁）。fromStatuses 为空表示不限来源状态。
 func (s *SubmissionStore) Transition(ctx context.Context, supplierID, id, expectedRevision int64, fromStatuses []string, to string, markSubmitted bool, submitterName string, submitterAccountID int64) (int64, error) {
+	return s.transition(ctx, supplierID, id, expectedRevision, fromStatuses, to, markSubmitted, submitterName, submitterAccountID, nil)
+}
+
+func (s *SubmissionStore) transition(ctx context.Context, supplierID, id, expectedRevision int64, fromStatuses []string, to string, markSubmitted bool, submitterName string, submitterAccountID int64, beforeCommit func(*sql.Tx, int64) error) (int64, error) {
 	args := []any{to, id, supplierID, expectedRevision}
 	clause := "id=$2 AND supplier_id=$3 AND revision=$4"
 	if to == "WITHDRAWN" {
@@ -572,6 +576,11 @@ func (s *SubmissionStore) Transition(ctx context.Context, supplierID, id, expect
 		return 0, err
 	}
 	if tx, ok := q.(*sql.Tx); ok {
+		if beforeCommit != nil {
+			if err := beforeCommit(tx, revision); err != nil {
+				return 0, err
+			}
+		}
 		if err := tx.Commit(); err != nil {
 			return 0, err
 		}

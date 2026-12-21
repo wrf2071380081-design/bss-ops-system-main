@@ -162,6 +162,12 @@ func resourceQuoteCandidate(snapshot *supply.ResourceSnapshot) (customer.Resourc
 	candidate.TestTPS = derefOrEmpty(snapshot.Test.Metrics.TPS)
 	candidate.TestCacheHitRate = snapshot.Test.CacheStats.HitPercent
 	candidate.TestCacheStatus = snapshot.Test.CacheStats.Status
+	if snapshot.Test.Status == "COMPLETED" && snapshot.Test.Valid {
+		candidate.Connectivity = &customer.ResourceQuoteConnectivity{
+			Passed:       snapshot.Test.ConnectivityPassed,
+			ConnectionMS: snapshot.Test.Metrics.ConnectionMS,
+		}
+	}
 	for _, item := range snapshot.OfficialPriceItems {
 		cost, cerr := customer.ResourceUnitCost(item.Amount, snapshot.Coefficient)
 		if cerr != nil {

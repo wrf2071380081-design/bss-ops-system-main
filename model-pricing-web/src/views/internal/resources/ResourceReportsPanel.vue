@@ -2,6 +2,7 @@
 import { computed, onBeforeUnmount, ref, watch } from "vue";
 import { ApiError } from "../../../domain/common";
 import { resourceReportsApi, type ResourceReport, type ResourceReportDetail } from "../../../api/resourceReports";
+import SupplierPerformanceReports from "../../../components/SupplierPerformanceReports.vue";
 import { apiRequest } from "../../../api/http";
 import { standardModelVersion } from "../../../api/standardModels.contract";
 import { resourceCacheDisplay, resourceMetricDisplay } from "../../../api/resources.contract";
@@ -298,6 +299,7 @@ onBeforeUnmount(() => { active = false; listRequest?.abort(); detailRequest?.abo
         <span v-if="modelName" class="muted">{{ modelName }}</span>
         <span class="muted">资源 #{{ resourceID }}</span>
         <el-button size="small" :loading="loading" @click="load">刷新报告</el-button>
+        <SupplierPerformanceReports toolbar :endpoint="'/internal/resources/' + encodeURIComponent(resourceID) + '/supplier-performance-attachments'" />
         <el-button size="small" @click="openUpload">上传专项报告</el-button>
         <el-button size="small" @click="openRetest">发起补测</el-button>
       </div>

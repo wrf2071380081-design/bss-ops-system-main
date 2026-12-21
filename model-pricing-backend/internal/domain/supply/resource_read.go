@@ -9,12 +9,14 @@ import (
 )
 
 type ResourceListQuery struct {
+	IncludeResourceType                                                                          bool
 	View, Keyword, Company, ModelType, SupplierID, StandardModelID, Region, State, SortBy, Order string
 	Companies, ModelTypes, SupplierIDs, Regions, States                                          []string
 	CoefficientMin, CoefficientMax, ConnectionMin, ConnectionMax, RPSMin, RPSMax, TPSMin, TPSMax string
 	Page, Size                                                                                   int
 	NullsLast                                                                                    bool
 	TieBreakBy                                                                                   string
+	IncludeLatestConnectivity                                                                    bool
 }
 
 // RegionCoefficient 是某部署节点内的采购系数区间。原型在列表里按节点分列展示
@@ -103,6 +105,9 @@ func normalizeResourceQuery(q ResourceListQuery) (ResourceListQuery, error) {
 	}
 	if q.View != "grouped" && q.View != "flat" {
 		return q, invalid("view", "expected grouped or flat")
+	}
+	if q.View == "grouped" {
+		q.IncludeLatestConnectivity = false
 	}
 	if q.Region != "" && q.Region != "CN" && q.Region != "OVERSEAS" {
 		return q, invalid("region", "expected CN or OVERSEAS")
@@ -265,6 +270,7 @@ func buildEmptyResourceGroup(model *ResourceGroup) (*ResourceGroup, error) {
 	}
 	return &ResourceGroup{ID: model.ID, Name: model.Name, OfficialID: model.OfficialID, Company: model.Company, ModelType: model.ModelType, Regions: []string{}, RegionCoefficients: []RegionCoefficient{}, StateCounts: map[string]int{}}, nil
 }
+
 // resourceGroupFallback 在某组数据构建失败时，尽量用模型元信息拼一个"只有问题、没有统计"的行，
 // 让前端仍能看到这个模型，而不是整页报错或静默消失。
 func resourceGroupFallback(row ResourceGroupRows) *ResourceGroup {
@@ -346,10 +352,12 @@ func (r *ResourceReader) List(ctx context.Context, q ResourceListQuery) (*Resour
 				}
 				return nil, err
 			}
+			row.LatestConnectivity = record.LatestConnectivity
 			if seen[row.ID] || !resourceMatches(row, q) {
 				continue
 			}
 			seen[row.ID] = true
+			row.ResourceType = record.ResourceType
 			result.Resources = append(result.Resources, row)
 		}
 	}

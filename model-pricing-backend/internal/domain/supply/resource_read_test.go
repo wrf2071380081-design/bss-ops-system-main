@@ -162,6 +162,36 @@ func TestResourceReaderGroupsAfterFilteringAndPagesModels(t *testing.T) {
 		t.Fatalf("flat applied group total: %+v %v", flat, err)
 	}
 }
+func TestResourceReaderFiltersRequestedLatestConnectivityWithoutChangingOtherMetrics(t *testing.T) {
+	record := resourceRecord(t, "31", "21", "11", "CN", "0.7")
+	previous, latest, rps := "125.00", "0.00", "30.00"
+	record.Report.Metrics = ResourceReportMetrics{ConnectionMS: &previous, RPS: &rps}
+	record.LatestConnectivity = &ResourceConnectivityResult{ConnectionMS: &latest}
+	store := &resourceReadMemory{rows: []*ResourceRecord{record}, total: 1}
+	reader := NewResourceReader(store)
+	query := ResourceListQuery{View: "flat", ConnectionMax: "0", RPSMin: "30", IncludeLatestConnectivity: true}
+
+	result, err := reader.List(context.Background(), query)
+	if err != nil || len(result.Resources) != 1 {
+		t.Fatalf("zero latest latency and existing RPS should match: %+v %v", result, err)
+	}
+	if shown := result.Resources[0]; *shown.ConnectivityLatency(true) != latest || *shown.Test.Metrics.ConnectionMS != previous {
+		t.Fatalf("list must keep the latest latency and the report metrics separate: %+v", shown)
+	}
+	query.IncludeLatestConnectivity = false
+	result, err = reader.List(context.Background(), query)
+	if err != nil || len(result.Resources) != 0 {
+		t.Fatalf("the default query should still use the report latency: %+v %v", result, err)
+	}
+	query.IncludeLatestConnectivity = true
+	record.LatestConnectivity = nil
+	query.ConnectionMax = "125"
+	result, err = reader.List(context.Background(), query)
+	if err != nil || len(result.Resources) != 0 {
+		t.Fatalf("older latency must not replace missing latest latency: %+v %v", result, err)
+	}
+}
+
 func TestResourceReaderRejectsBadQueriesAndMissingDependencies(t *testing.T) {
 	store := &resourceReadMemory{total: 0}
 	for _, query := range []ResourceListQuery{{View: "unknown"}, {Region: "DOMESTIC"}, {Size: 101}, {Page: -1}, {SortBy: "name;delete"}, {View: "flat", SortBy: "supplier_count"}, {SupplierID: "0"}, {StandardModelID: "01"}, {State: "APPROVED"}, {Order: "random"}} {

@@ -25,6 +25,8 @@ function version(value: unknown) { return value === "0" ? "0" : standardModelVer
 export function buildResourceQuery(source: Partial<ResourceQuery>, expand?: { modelID: string; page?: number; size?: number; sort_by?: string; order?: string }): ResourceQuery {
   const view = expand ? "flat" : source.view || "grouped";
   const result: ResourceQuery = { view, page: expand ? expand.page ?? 1 : source.page ?? 1, size: expand ? expand.size ?? 20 : source.size ?? 20, sort_by: expand ? expand.sort_by || "coefficient" : source.sort_by || (view === "flat" ? "coefficient" : "name"), order: expand ? expand.order || "asc" : source.order || "asc" };
+  if (view === "flat" && source.include_latest_connectivity) result.include_latest_connectivity = true;
+  if (view === "flat" && source.include_resource_type) result.include_resource_type = true;
   for (const key of ["keyword", "company", "model_type", "supplier_id", "region", "state"] as const) if (source[key]) result[key] = source[key]!.trim();
   for (const [key, single] of [["companies", "company"], ["model_types", "model_type"], ["supplier_ids", "supplier_id"], ["regions", "region"], ["states", "state"]] as const) {
     const values = source[key];
@@ -58,6 +60,15 @@ export function resourceMetricDisplay(value: string | null, status: string): str
   if (value === null) return "未提供";
   if (typeof value !== "string" || !/^\d+(?:\.\d+)?$/.test(value)) invalid();
   return value;
+}
+export function resourceConnectivityConclusion(result: ResourceRow["latest_connectivity"]): string {
+  if (!result) return "未测试";
+  if (result.passed === null) return "未记录";
+  return result.passed ? "通过" : "未通过";
+}
+export function resourceConnectivityLatency(result: ResourceRow["latest_connectivity"]): string {
+  if (!result) return "未测试";
+  return result.connection_ms ?? "未记录";
 }
 export function resourceCacheDisplay(cache: ResourceCache, testStatus: string): string {
   if (testStatus === "STALE") return "目标已变化";
@@ -137,6 +148,12 @@ export function validateResourceRow(value: unknown, expectedID?: string): Resour
   if (readiness.warnings !== undefined && (!Array.isArray(readiness.warnings) || readiness.warnings.some(reason => typeof reason !== "string"))) invalid();
   resourceCacheDisplay(cache as unknown as ResourceCache, String(test.status));
   for (const key of ["connection_ms", "rps", "tps"]) resourceMetricDisplay(metrics[key] as string | null, String(test.status));
+  if (row.latest_connectivity !== undefined) {
+    const connectivity = object(row.latest_connectivity);
+    if (connectivity.passed !== null && typeof connectivity.passed !== "boolean") invalid();
+    resourceMetricDisplay(connectivity.connection_ms as string | null, "COMPLETED");
+  }
+  if (row.resource_type !== undefined && typeof row.resource_type !== "string") invalid();
   if (!Array.isArray(row.official_price_items)) invalid();
   const officialPrices = row.official_price_items.map(value => {
     const price = object(value);

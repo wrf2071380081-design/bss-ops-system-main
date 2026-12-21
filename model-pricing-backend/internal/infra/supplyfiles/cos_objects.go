@@ -115,6 +115,26 @@ func (s *COSObjectStore) Put(ctx context.Context, key string, body []byte, conte
 	return nil
 }
 
+var ErrCOSObjectExists = errors.New("cos object already exists")
+
+// PutNew is reserved for callers that must never overwrite an object.
+func (s *COSObjectStore) PutNew(ctx context.Context, key string, body []byte, contentType string) error {
+	if s == nil || s.client == nil || key == "" {
+		return errors.New("cos object storage or key is unavailable")
+	}
+	headers := http.Header{}
+	headers.Set("x-cos-forbid-overwrite", "true")
+	options := &cos.ObjectPutOptions{ObjectPutHeaderOptions: &cos.ObjectPutHeaderOptions{
+		ContentType: contentType, XOptionHeader: &headers,
+	}}
+	_, err := s.client.Object.Put(ctx, key, bytes.NewReader(body), options)
+	var rejected *cos.ErrorResponse
+	if errors.As(err, &rejected) && rejected.Response != nil && rejected.Response.StatusCode == http.StatusConflict {
+		return ErrCOSObjectExists
+	}
+	return err
+}
+
 // Get 读一个对象（下载/校验用；前端走 SignedURL，不走这里）。
 func (s *COSObjectStore) Get(ctx context.Context, key string) ([]byte, error) {
 	if s == nil || s.client == nil {

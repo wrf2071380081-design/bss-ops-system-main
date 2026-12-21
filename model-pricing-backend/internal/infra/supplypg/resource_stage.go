@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"log"
 	"model_bss/internal/domain/supply"
 	"strconv"
 )
@@ -89,6 +90,21 @@ func (w *ResourceStageWriter) Apply(ctx context.Context, meta supply.WriteMeta, 
 			return nil, err
 		}
 	} else if action == "CONFIRM" {
+		if _, err := tx.ExecContext(ctx, "SAVEPOINT sync_admission_evidence"); err != nil {
+			return nil, err
+		}
+		withEvidence, syncErr := native.syncAvailableEvidence(ctx, tx, meta, r, "")
+		if syncErr != nil {
+			if _, err := tx.ExecContext(ctx, "ROLLBACK TO SAVEPOINT sync_admission_evidence"); err != nil {
+				return nil, errors.Join(syncErr, err)
+			}
+			log.Printf("resource admission evidence sync: resource=%s: %v", r.ID, syncErr)
+		} else {
+			r = withEvidence
+		}
+		if _, err := tx.ExecContext(ctx, "RELEASE SAVEPOINT sync_admission_evidence"); err != nil {
+			return nil, err
+		}
 		var configured bool
 		err = tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM `+w.state.table("operation_log")+` WHERE entity_type='resource' AND entity_id=$1 AND action='CONFIG_COMPLETE' AND "after"->>'contract'='supply.config_completion/v1' AND "after"->>'resource_revision'=$2 AND "after"->>'target_version'=$3 AND "after"->>'formal_config_id'=$4 AND "after"->>'formal_config_revision'=$5 AND "after"->>'source_row_id'=$6 AND "after"->>'flow_revision'=$7)`, r.ID, versionText(r.Revision), versionText(r.TargetVersion), r.FormalConfigID, versionText(r.FormalConfigRevision), r.OriginRowID, versionText(proof.FlowRevision)).Scan(&configured)
 		if err != nil {

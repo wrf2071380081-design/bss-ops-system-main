@@ -12,6 +12,101 @@ import (
 	"time"
 )
 
+func TestLoadLatestConnectivityUsesOneReportPerResource(t *testing.T) {
+	db, err := sql.Open("pgx", integrationTestDSN(t, ""))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	tx, err := db.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback()
+
+	if _, err := tx.ExecContext(ctx, `
+CREATE TEMP TABLE test_job (id bigint, resource_id bigint, category text);
+CREATE TEMP TABLE test_report (
+    id bigint, test_job_id bigint, resource_id bigint, tested_at timestamptz,
+    connection_passed boolean, connection_ms numeric(10,2)
+);
+INSERT INTO test_job VALUES
+    (1, 21, 'baseline'), (2, 21, 'protocolprobe'), (3, 21, 'stress'),
+    (4, 22, 'CONNECTIVITY'), (5, 99, 'protocolprobe');
+INSERT INTO test_report VALUES
+    (1, 1, 21, '2026-12-01', true, 12),
+    (2, 2, 21, '2026-12-02', false, NULL),
+    (3, 3, 21, '2026-12-03', true, 99),
+    (4, 4, 22, '2026-12-02', NULL, 0),
+    (5, 5, 21, '2026-12-04', true, 50),
+    (6, NULL, 23, '2026-12-02', true, 75);
+`); err != nil {
+		t.Fatal(err)
+	}
+	records := []*supply.ResourceRecord{
+		{Resource: &supply.Resource{ID: "21"}},
+		{Resource: &supply.Resource{ID: "22"}},
+		{Resource: &supply.Resource{ID: "23"}},
+	}
+	store := &ResourceReadStore{schema: "pg_temp"}
+	if err := store.loadLatestConnectivity(ctx, tx, records); err != nil {
+		t.Fatal(err)
+	}
+	failed := records[0].LatestConnectivity
+	if failed == nil || failed.Passed == nil || *failed.Passed || failed.ConnectionMS != nil {
+		t.Fatalf("latest connectivity failure should keep its missing latency: %+v", failed)
+	}
+	zero := records[1].LatestConnectivity
+	if zero == nil || zero.Passed != nil || zero.ConnectionMS == nil || *zero.ConnectionMS != "0.00" {
+		t.Fatalf("zero latency and an unknown result should both be preserved: %+v", zero)
+	}
+	if records[2].LatestConnectivity != nil {
+		t.Fatal("a standalone attachment must not be used as a connectivity result")
+	}
+}
+
+func TestLoadResourceTypesUsesOriginRow(t *testing.T) {
+	db, err := sql.Open("pgx", integrationTestDSN(t, ""))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	tx, err := db.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback()
+	if _, err := tx.ExecContext(ctx, `
+CREATE TEMP TABLE submission_row_with_config (id bigint, resource_id bigint, resource_type varchar(64));
+INSERT INTO submission_row_with_config VALUES
+    (1, 21, '专属资源'), (2, 21, '其他申报的类型'), (3, 22, NULL), (4, 24, '另一资源的类型');
+`); err != nil {
+		t.Fatal(err)
+	}
+	records := []*supply.ResourceRecord{
+		{Resource: &supply.Resource{ID: "21", OriginRowID: "1"}},
+		{Resource: &supply.Resource{ID: "22", OriginRowID: "3"}},
+		{Resource: &supply.Resource{ID: "23", OriginRowID: "4"}},
+		{Resource: &supply.Resource{ID: "24"}},
+	}
+	store := &ResourceReadStore{schema: "pg_temp"}
+	if err := store.loadResourceTypes(ctx, tx, records); err != nil {
+		t.Fatal(err)
+	}
+	if records[0].ResourceType != "专属资源" {
+		t.Fatalf("expected origin row resource type, got %q", records[0].ResourceType)
+	}
+	for _, record := range records[1:] {
+		if record.ResourceType != "" {
+			t.Fatalf("resource %s has no matching origin type, got %q", record.Resource.ID, record.ResourceType)
+		}
+	}
+}
+
 func TestResourceReadPostgres34Native(t *testing.T) {
 	name := os.Getenv("SUPPLY_SCHEMA_TEST_DB")
 	if name == "" {

@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"log"
 	"math"
 	"os"
 	"path/filepath"
@@ -19,9 +20,8 @@ import (
 
 // TestPlatformStore 落库测试任务与报告。
 //
-// 边界：只写 test_job / test_report 两张表，报告正文按 Q12 立即落本地副本
+// 管理 test_job / test_report 及报告正文存储，资源控制快照由 ResourceStateStore 维护
 // （平台会按 report_retention_days 归档，归档后下载接口返回 404）。
-// 本实现刻意不改 resource 表：最新报告由读取侧按时间取，避免扰动 A 侧的资源不变量。
 type TestPlatformStore struct {
 	db        *sql.DB
 	schema    string
@@ -363,7 +363,61 @@ WHERE id=$1`, reportID, done.Outcome.ConnectivityPassed); err != nil {
 	if err := tx.Commit(); err != nil {
 		return "", err
 	}
+	s.SyncCompletedTestEvidence(ctx, done.ResourceID, done.JobID)
 	return strconv.FormatInt(reportID, 10), nil
+}
+
+// SyncCompletedTestEvidence runs after the job or origin-row linkage commits, so
+// either commit order can bind the same pair without holding job and resource locks together.
+func (s *TestPlatformStore) SyncCompletedTestEvidence(ctx context.Context, resource, job string) {
+	if s.state == nil {
+		return
+	}
+	resourceID, resourceErr := parseID(resource)
+	jobID, jobErr := parseID(job)
+	if resourceErr != nil || jobErr != nil {
+		return
+	}
+	syncCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+	defer cancel()
+	if err := s.syncCompletedTestEvidence(syncCtx, resourceID, jobID); err != nil {
+		log.Printf("test completion evidence sync: resource=%d job=%d: %v", resourceID, jobID, err)
+	}
+}
+
+func (s *TestPlatformStore) syncCompletedTestEvidence(ctx context.Context, resourceID, jobID int64) error {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	var actor string
+	err = tx.QueryRowContext(ctx, `
+SELECT j.created_by::text
+FROM `+s.table("test_job")+` j
+JOIN `+s.table("internal_staff")+` staff ON staff.id=j.created_by
+WHERE j.id=$1 AND j.resource_id=$2 AND j.status='SUCCEEDED'
+  AND j.request_payload->>'source'='INTERNAL'
+  AND j.category IN ('baseline','comprehensive','protocolprobe','stress')
+  AND EXISTS (SELECT 1 FROM `+s.table("operation_log")+` l
+      WHERE l.entity_type='resource' AND l.entity_id=$2 AND l.action='RESOURCE_REVISION')`, jobID, resourceID).Scan(&actor)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	r, _, err := lockResourceUnderSupplier(ctx, tx, s.state, strconv.FormatInt(resourceID, 10))
+	if err != nil {
+		return err
+	}
+	job := strconv.FormatInt(jobID, 10)
+	native := &NativeHandling{State: s.state}
+	meta := supply.WriteMeta{ActorID: actor, Reason: "内部测试报告完成后自动同步测试证据", RequestID: "test-evidence-" + job}
+	if _, err := native.syncAvailableEvidence(ctx, tx, meta, r, job); err != nil {
+		return err
+	}
+	return tx.Commit()
 }
 
 // writeReportFiles 把报告正文落到本地目录，返回登记用的文件名。

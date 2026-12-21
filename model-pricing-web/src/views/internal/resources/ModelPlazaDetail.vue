@@ -3,7 +3,7 @@ import { computed, onBeforeUnmount, onMounted, ref, watch } from "vue";
 import { useRoute, useRouter } from "vue-router";
 import { ElMessage } from "element-plus";
 import { resourcesApi } from "../../../api/resources";
-import { resourceCacheDisplay, resourceMetricDisplay, resourceRegionLabels } from "../../../api/resources.contract";
+import { resourceConnectivityConclusion, resourceConnectivityLatency, resourceRegionLabels } from "../../../api/resources.contract";
 import { standardModelsApi } from "../../../api/standardModels";
 import { modelTypeLabels } from "../../../api/standardModels.contract";
 import type { ResourceRow } from "../../../api/resources.types";
@@ -50,15 +50,6 @@ const regionLabel = (region: string) => resourceRegionLabels[region] || region;
 // 「待测试/已测试」属于测试进度，不再混进接入状态。
 const stateLabel = (state: string) => state === "ADMITTED" ? "已接入" : state === "PENDING_ACCESS" || state === "PENDING_TEST" ? "待接入" : state === "OFFLINE" ? "已下架" : state === "PENDING_DISABLE" ? "待停用" : state;
 const stateType = (state: string) => state === "ADMITTED" ? "success" : state === "PENDING_ACCESS" ? "warning" : "info";
-// 指标空态按原型口径展示：没有记录=未记录，只跑出一部分=部分结果。
-const metric = (row: ResourceRow, key: "connection_ms" | "rps" | "tps") => {
-  const text = resourceMetricDisplay(row.test.metrics[key], row.test.status);
-  return text === "未测试" ? "未记录" : text === "未提供" ? "部分结果" : text;
-};
-const cacheText = (row: ResourceRow) => {
-  const text = resourceCacheDisplay(row.test.cache_stats, row.test.status);
-  return text === "未测试" ? "未记录" : text === "未提供" ? "部分结果" : text;
-};
 // 系数按原型保留有效位（0.7200 → 0.72），不丢精度。
 const coefficientText = (raw: string) => raw.includes(".") ? raw.replace(/0+$/, "").replace(/\.$/, "") : raw;
 const formatTime = (value?: string | null) => value ? formatDateTime(value, "未记录", false) : "未记录";
@@ -75,9 +66,11 @@ async function load() {
   controller?.abort(); const request = controller = new AbortController();
   const id = modelID.value; loading.value = true; error.value = ""; model.value = undefined; rows.value = []; selectedRows.value = [];
   try {
+    const sortBy = sortKey.value === "connection" ? "connection_ms" : sortKey.value;
+    const query = sourceResourceQuery(applied.value, page.value, size.value, sortBy, sortOrder.value, id);
     const [detail, list] = await Promise.all([
       standardModelsApi.get(id, request.signal),
-      resourcesApi.rows(sourceResourceQuery(applied.value, page.value, size.value, sortKey.value === "connection" ? "connection_ms" : sortKey.value, sortOrder.value, id), request.signal),
+      resourcesApi.rows({ ...query, include_latest_connectivity: true }, request.signal),
     ]);
     if (active && !request.signal.aborted) {
       model.value = detail; rows.value = list.list; total.value = list.total;
@@ -174,20 +167,15 @@ onBeforeUnmount(() => { active = false; controller?.abort(); });
               <template #header><button type="button" class="sort-head" @click="sortBy('coefficient')">采购系数 {{ arrow('coefficient') }}</button></template>
               <template #default="{ row }">{{ coefficientText(row.coefficient) }}</template>
             </el-table-column>
-            <el-table-column label="连通耗时（ms）" width="132">
+            <el-table-column label="连通结论" width="100">
+              <template #default="{ row }">{{ resourceConnectivityConclusion(row.latest_connectivity) }}</template>
+            </el-table-column>
+            <el-table-column label="连通耗时（ms）" width="132" align="left">
               <template #header><button type="button" class="sort-head" @click="sortBy('connection')">连通耗时（ms） {{ arrow('connection') }}</button></template>
-              <template #default="{ row }">{{ metric(row, 'connection_ms') }}<span v-if="row.test.status === 'COMPLETED'" class="muted metric-result">{{ row.test.connectivity_passed ? '通过' : '不通过' }}</span></template>
+              <template #default="{ row }">{{ resourceConnectivityLatency(row.latest_connectivity) }}</template>
             </el-table-column>
-            <el-table-column label="RPS" width="90">
-              <template #header><button type="button" class="sort-head" @click="sortBy('rps')">RPS {{ arrow('rps') }}</button></template>
-              <template #default="{ row }">{{ metric(row, 'rps') }}</template>
-            </el-table-column>
-            <el-table-column label="TPS" width="90">
-              <template #header><button type="button" class="sort-head" @click="sortBy('tps')">TPS {{ arrow('tps') }}</button></template>
-              <template #default="{ row }">{{ metric(row, 'tps') }}</template>
-            </el-table-column>
-            <el-table-column label="输入缓存命中率" width="130">
-              <template #default="{ row }">{{ cacheText(row) }}</template>
+            <el-table-column label="评级" width="90">
+              <template #default>未评级</template>
             </el-table-column>
             <el-table-column label="上架时间" width="170">
               <template #header><button type="button" class="sort-head" @click="sortBy('admitted_at')">上架时间 {{ arrow('admitted_at') }}</button></template>
@@ -234,7 +222,7 @@ onBeforeUnmount(() => { active = false; controller?.abort(); });
 .detail-panel { padding: 18px 20px; }
 .source-filters { margin-bottom: 12px; }
 .batch-actions{display:flex;align-items:center;gap:10px;margin:0 0 12px}
-.sources-title{font-size:17px;margin:10px 0 0}.query-scope{margin:14px 0 0;font-size:13px;color:var(--app-text-secondary)}.source-count{font-size:12px;color:var(--app-text-muted)}.metric-result{display:block;margin-top:4px}
+.sources-title{font-size:17px;margin:10px 0 0}.query-scope{margin:14px 0 0;font-size:13px;color:var(--app-text-secondary)}.source-count{font-size:12px;color:var(--app-text-muted)}
 .muted { color: var(--app-text-muted); font-size: 12px; }
 .sort-head { border: 0; background: none; padding: 0; color: inherit; font: inherit; cursor: pointer; }
 </style>

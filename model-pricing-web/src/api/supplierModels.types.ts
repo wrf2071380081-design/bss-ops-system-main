@@ -1,3 +1,5 @@
+import type { ResourceRow } from "./resources.types";
+
 export interface SupplierModelResourceDTO {
   id: string;
   standard_model_id: string;
@@ -13,6 +15,8 @@ export interface SupplierModelResourceDTO {
   state: string;
   ever_admitted: boolean;
   revision: string;
+  resource_type?: string;
+  admission_connectivity?: ResourceRow["latest_connectivity"];
   test: {
     report_id?: string;
     status: string;

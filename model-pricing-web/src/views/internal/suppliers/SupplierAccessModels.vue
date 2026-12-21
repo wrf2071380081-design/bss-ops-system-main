@@ -9,7 +9,7 @@ import { supplierEntitiesApi } from "../../../api/supplierEntities";
 import SupplierPlatformServicesCard from "./SupplierPlatformServicesCard.vue";
 import type { SupplierEntityDTO, SupplierEntityForm, SupplierQualificationDTO } from "../../../api/supplierEntities.contract";
 import { resourcesApi } from "../../../api/resources";
-import { buildResourceQuery, resourceCacheDisplay, resourceMetricDisplay, resourceRegionLabels, resourceStateLabels } from "../../../api/resources.contract";
+import { buildResourceQuery, resourceConnectivityConclusion, resourceConnectivityLatency, resourceRegionLabels, resourceStateLabels } from "../../../api/resources.contract";
 import {submissionFlowsApi,type SubmissionFlowView,type SupplierProgressNode} from '../../../api/submissionFlows';
 import type { F12FlowWriteContext } from "../../../api/f12SupplierRecords";
 import { supplierSourceOperationsApi } from "../../../api/supplierSourceOperations";
@@ -41,6 +41,12 @@ const filteredRows=computed(()=>{
 function resetModelFilters(){ Object.assign(modelFilters,{company:"",modelType:"",state:"",keyword:""}); }
 // 系数按有效位展示（1.0000 → 1），与模型广场一致。
 const coefficientText = (raw: string) => raw && raw.includes(".") ? raw.replace(/0+$/, "").replace(/\.$/, "") : raw;
+function deploymentPlatform(row: ResourceRow) {
+  const area = resourceRegionLabels[row.region];
+  if (!area) return "待核对";
+  const pending = row.state === "PENDING_TEST" || row.state === "PENDING_ACCESS";
+  return `${area}／${area}平台${pending ? "（待接入）" : ""}`;
+}
 
 const route = useRoute();
 const router = useRouter();
@@ -60,7 +66,7 @@ const resourceDetailPanelEnabled = false;
 const selectedID = ref("");
 const loading = ref(false);
 // ---- 测试结果自动刷新（2026-11-25）----
-// 只把每行的 test 字段原地合并，绝不替换 rows 数组，否则整表重渲染会闪。
+// 原地更新每行的测试数据，保留当前行和批量选择。
 let metricsTimer: number | undefined;
 const isTestRunning = (row: { test?: { status?: string } }) =>
   ["QUEUED", "RUNNING"].includes(String(row.test?.status || "").toUpperCase());
@@ -76,11 +82,15 @@ async function pollMetrics() {
   try {
     const supplier = standardModelVersion(supplierID.value);
     const region = queryString(route.query.region);
-    const query = buildResourceQuery({ view: "flat", page: 1, size: 100, sort_by: "supplier_name", order: "asc", supplier_id: supplier, region });
+    const query = buildResourceQuery({ view: "flat", page: 1, size: 100, sort_by: "supplier_name", order: "asc", supplier_id: supplier, region, include_latest_connectivity: true, include_resource_type: true });
     const next = await resourcesApi.allRows(query);
     for (const item of next) {
       const row = rows.value.find(entry => entry.id === item.id);
-      if (row && item.test) Object.assign(row.test, item.test);
+      if (row) {
+        Object.assign(row.test, item.test);
+        row.latest_connectivity = item.latest_connectivity;
+        row.resource_type = item.resource_type;
+      }
     }
   } catch { /* 轮询失败不打扰用户 */ }
   if (rows.value.some(isTestRunning)) scheduleMetricsPoll();
@@ -91,7 +101,7 @@ const activeTab = ref("models");
 // 测试列表弹窗：每次测试单独留档，仅在打开时按资源 ID 拉取报告。
 const reportsVisible = ref(false), reportsRow = ref<ResourceRow>();
 function openReports(row: ResourceRow) { reportsRow.value = row; reportsVisible.value = true; }
-// 弹窗里发起/完成测试后，主列表的 RPS/TPS 不会自己更新：
+// 弹窗里发起/完成测试后，主列表的连通结果不会自己更新：
 // pollMetrics 只跟踪主列表上已处于 RUNNING 的行，而补测是从弹窗发起的，
 // 列表不知道有任务在跑。关闭弹窗时静默重拉一次，回来就能看到最新指标。
 watch(reportsVisible, (visible) => { if (!visible) void load(); });
@@ -227,10 +237,11 @@ function canCancelAccess(row: ResourceRow) {
   return isPendingAdmit(row) && !row.ever_admitted && Boolean(row.formal_config_id);
 }
 
-async function registerAccess(row: ResourceRow) {
+async function registerAccess(selectedRow: ResourceRow) {
   if (accessBusyID.value) return;
-  accessBusyID.value = row.id;
+  accessBusyID.value = selectedRow.id;
   try {
+    const row = await resourcesApi.get(selectedRow.id, selectedRow.region);
     const workflow = await resourceOperationsApi.workflow(row.id);
     if (workflow.internal_connectivity_passed !== true) {
       ElMessage.warning("该资源还没有通过的内部连通性测试，请在「测试与报告」完成后再登记接入。");
@@ -789,7 +800,7 @@ async function load() {
     const modelValue = queryString(route.query.model_id);
     const region = queryString(route.query.region);
     const hasResourceContext = Boolean(resourceValue || modelValue || region);
-    const query = buildResourceQuery({ view: "flat", page: 1, size: 100, sort_by: "supplier_name", order: "asc", supplier_id: supplier, region });
+    const query = buildResourceQuery({ view: "flat", page: 1, size: 100, sort_by: "supplier_name", order: "asc", supplier_id: supplier, region, include_latest_connectivity: true, include_resource_type: true });
     const result = await resourcesApi.allRows(query, current.signal);
     if (!active || current.signal.aborted) return;
     if (result.some(isTestRunning)) scheduleMetricsPoll();
@@ -909,12 +920,15 @@ onBeforeUnmount(() => { active = false; stopMetricsPoll(); if (flashTimer) windo
           <el-table :data="filteredRows" row-key="id" highlight-current-row :current-row-key="selectedID" :row-class-name="rowClassName" style="width:100%" @selection-change="batchSelected=$event" @row-click="focus">
             <el-table-column type="selection" width="45"/>
             <el-table-column label="标准模型 / 官方 ID" min-width="190"><template #default="{ row }"><strong>{{ row.model_name }}</strong><span class="muted">{{ row.official_id }}</span></template></el-table-column>
+            <el-table-column label="模型公司" min-width="130"><template #default="{ row }">{{ row.company || "未记录" }}</template></el-table-column>
+            <el-table-column label="模型类型" min-width="110"><template #default="{ row }">{{ modelTypeLabels[row.model_type] || row.model_type || "未记录" }}</template></el-table-column>
             <el-table-column label="供应商接口模型 ID" min-width="180"><template #default="{ row }"><code>{{ row.supplier_model_id }}</code></template></el-table-column>
+            <el-table-column label="部署区域／上架平台" min-width="180"><template #default="{ row }">{{ deploymentPlatform(row) }}</template></el-table-column>
+            <el-table-column label="资源类型" min-width="120"><template #default="{ row }">{{ row.resource_type || "未填写" }}</template></el-table-column>
             <el-table-column label="采购系数" width="110"><template #default="{ row }">{{ coefficientText(row.coefficient) }}</template></el-table-column>
-            <el-table-column label="连通耗时(ms)" width="120"><template #default="{ row }">{{ resourceMetricDisplay(row.test.metrics.connection_ms, row.test.status) }}</template></el-table-column>
-            <el-table-column label="RPS" width="100"><template #default="{ row }"><el-icon v-if="isTestRunning(row)" class="is-loading" style="vertical-align:-2px" aria-label="测试中"><svg viewBox="0 0 1024 1024" width="14" height="14"><path fill="currentColor" d="M512 64a448 448 0 1 1 0 896 448 448 0 0 1 0-896zm0 128a320 320 0 1 0 0 640 320 320 0 0 0 0-640z" opacity=".25"/><path fill="currentColor" d="M512 64a448 448 0 0 1 448 448h-128a320 320 0 0 0-320-320z"/></svg></el-icon><span v-else>{{ resourceMetricDisplay(row.test.metrics.rps, row.test.status) }}</span></template></el-table-column>
-            <el-table-column label="TPS" width="100"><template #default="{ row }"><el-icon v-if="isTestRunning(row)" class="is-loading" style="vertical-align:-2px" aria-label="测试中"><svg viewBox="0 0 1024 1024" width="14" height="14"><path fill="currentColor" d="M512 64a448 448 0 1 1 0 896 448 448 0 0 1 0-896zm0 128a320 320 0 1 0 0 640 320 320 0 0 0 0-640z" opacity=".25"/><path fill="currentColor" d="M512 64a448 448 0 0 1 448 448h-128a320 320 0 0 0-320-320z"/></svg></el-icon><span v-else>{{ resourceMetricDisplay(row.test.metrics.tps, row.test.status) }}</span></template></el-table-column>
-            <el-table-column label="输入缓存命中率" width="130"><template #default="{ row }">{{ resourceCacheDisplay(row.test.cache_stats, row.test.status) }}</template></el-table-column>
+            <el-table-column label="连通结论" width="110"><template #default="{ row }">{{ resourceConnectivityConclusion(row.latest_connectivity) }}</template></el-table-column>
+            <el-table-column label="连通耗时（ms）" width="130" align="left"><template #default="{ row }">{{ resourceConnectivityLatency(row.latest_connectivity) }}</template></el-table-column>
+            <el-table-column label="评级" width="90"><template #default>未评级</template></el-table-column>
             <!-- 接入状态：2026-11-23 曾以「与进度条重复」为由移除，但登记接入后界面上没有任何
                  明确回执（只有「最近上架时间」变），用户只能反推。这里按 state 单独列一列。 -->
             <el-table-column label="接入状态" width="110">

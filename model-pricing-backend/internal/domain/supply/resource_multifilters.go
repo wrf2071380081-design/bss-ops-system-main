@@ -70,7 +70,12 @@ func resourceExtraMatches(row *ResourceSnapshot, q ResourceListQuery) bool {
 		min, max string
 		value    *string
 		metric   bool
-	}{{q.CoefficientMin, q.CoefficientMax, &coefficient, false}, {q.ConnectionMin, q.ConnectionMax, row.Test.Metrics.ConnectionMS, true}, {q.RPSMin, q.RPSMax, row.Test.Metrics.RPS, true}, {q.TPSMin, q.TPSMax, row.Test.Metrics.TPS, true}} {
+	}{
+		{q.CoefficientMin, q.CoefficientMax, &coefficient, false},
+		{q.ConnectionMin, q.ConnectionMax, row.ConnectivityLatency(q.IncludeLatestConnectivity), !q.IncludeLatestConnectivity},
+		{q.RPSMin, q.RPSMax, row.Test.Metrics.RPS, true},
+		{q.TPSMin, q.TPSMax, row.Test.Metrics.TPS, true},
+	} {
 		if r.min == "" && r.max == "" {
 			continue
 		}

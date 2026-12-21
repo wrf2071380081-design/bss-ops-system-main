@@ -19,6 +19,15 @@ function validateRow(value: unknown): SupplierModelResourceDTO {
       !Array.isArray(row.quote_readiness.blocked_reasons) || row.quote_readiness.blocked_reasons.some(reason => typeof reason !== "string")) {
     throw new Error("模型列表响应字段不完整，请重新查询。");
   }
+  if (row.resource_type !== undefined && typeof row.resource_type !== "string") {
+    throw new Error("模型列表的资源类型不符合约定，请重新查询。");
+  }
+  const admission = row.admission_connectivity;
+  if (admission !== undefined && (!admission ||
+      (admission.passed !== null && typeof admission.passed !== "boolean") ||
+      (admission.connection_ms !== null && (typeof admission.connection_ms !== "string" || !/^\d+(?:\.\d+)?$/.test(admission.connection_ms))))) {
+    throw new Error("模型列表的准入连通结果不符合约定，请重新查询。");
+  }
   if (row.test.report_id) standardModelVersion(row.test.report_id);
   return row;
 }

@@ -5,6 +5,8 @@ import (
 	"database/sql"
 	"fmt"
 	"strings"
+
+	"model_bss/internal/domain/supply"
 )
 
 // SupplierModelStore 是供应商门户「模型管理」的只读投影（2026-10-28）。
@@ -32,7 +34,10 @@ type SupplierModelRecord struct {
 	State           string
 	EverAdmitted    bool
 
-	// 最近一次测试报告（没有就是零值，HasReport=false）。
+	ResourceType          string
+	AdmissionConnectivity *supply.ResourceConnectivityResult
+
+	// 保留现有报价就绪判定使用的最近测试报告。
 	HasReport        bool
 	ReportID         string
 	ReportVerdict    string
@@ -143,8 +148,7 @@ ORDER BY 1`, supplierID)
 
 // List 按主体分页列出资源；supplier_id 必须由调用方从登录态取得。
 //
-// 报告取「该资源最近一次」：测试重跑过的话旧报告不参与展示，
-// 供应商看到的永远是最后一次结论。
+// 展示用的准入连通结果单独读取，避免混入内部复测或压力测试。
 func (s *SupplierModelStore) List(ctx context.Context, supplierID int64, page, size int) ([]SupplierModelRecord, int64, error) {
 	if supplierID <= 0 {
 		return nil, 0, nil
@@ -167,7 +171,8 @@ SELECT r.id::text, r.standard_model_id::text, m.name, COALESCE(m.official_id,'')
        COALESCE(m.company,''), COALESCE(m.model_type,''),
        r.region, r.coefficient::text, r.state, r.ever_admitted,
        tr.id::text, COALESCE(tr.verdict,''), COALESCE(tr.connection_passed,false), COALESCE(tr.stress_passed,false),
-       tr.connection_ms::text, tr.rps::text, tr.tps::text
+       tr.connection_ms::text, tr.rps::text, tr.tps::text,
+       COALESCE(origin.resource_type,''), admission.id, admission.connection_passed, admission.connection_ms::text
 FROM `+s.table("resource")+` r
 JOIN `+s.table("standard_model")+` m ON m.id = r.standard_model_id
 LEFT JOIN LATERAL (
@@ -177,6 +182,29 @@ LEFT JOIN LATERAL (
   ORDER BY tested_at DESC, id DESC
   LIMIT 1
 ) tr ON TRUE
+LEFT JOIN LATERAL (
+  SELECT l."after"->'resource'->>'origin_row_id' AS row_id
+  FROM `+s.table("operation_log")+` l
+  WHERE l.entity_type='resource' AND l.entity_id=r.id AND l.action='RESOURCE_REVISION'
+  ORDER BY l.id DESC LIMIT 1
+) control ON TRUE
+LEFT JOIN LATERAL (
+  SELECT CASE WHEN control.row_id IS NOT NULL OR count(*) OVER () = 1 THEN sr.resource_type END AS resource_type
+  FROM `+s.table("submission_row_with_config")+` sr
+  JOIN `+s.table("submission")+` h ON h.id=sr.submission_id AND h.supplier_id=r.supplier_id
+  WHERE sr.resource_id=r.id AND sr.supplier_id=r.supplier_id AND sr.standard_model_id=r.standard_model_id
+    AND h.kind='MODEL_NEW' AND h.status <> 'DRAFT'
+    AND (control.row_id IS NULL OR sr.id::text=control.row_id)
+  ORDER BY sr.id DESC LIMIT 1
+) origin ON TRUE
+LEFT JOIN LATERAL (
+  SELECT p.id,p.connection_passed,p.connection_ms
+  FROM `+s.table("test_report")+` p
+  JOIN `+s.table("test_job")+` j ON j.id=p.test_job_id AND j.resource_id=p.resource_id
+  WHERE p.resource_id=r.id AND j.created_by=r.supplier_id AND j.request_payload->>'source'='SUPPLIER'
+    AND j.category IN ('baseline','comprehensive','protocolprobe','CONNECTIVITY')
+  ORDER BY p.tested_at DESC NULLS LAST,p.id DESC LIMIT 1
+) admission ON TRUE
 WHERE r.supplier_id = $1 AND `+visible+`
 ORDER BY r.id
 LIMIT $2 OFFSET $3`, supplierID, size, (page-1)*size)
@@ -188,11 +216,14 @@ LIMIT $2 OFFSET $3`, supplierID, size, (page-1)*size)
 	for rows.Next() {
 		var item SupplierModelRecord
 		var reportID, verdict, connectionMS, rps, tps sql.NullString
+		var admissionID sql.NullInt64
+		var admission supply.ResourceConnectivityResult
 		if err := rows.Scan(&item.ID, &item.StandardModelID, &item.ModelName, &item.OfficialID, &item.SupplierModelID,
 			&item.Company, &item.ModelType,
 			&item.Region, &item.Coefficient, &item.State, &item.EverAdmitted,
 			&reportID, &verdict, &item.ConnectionPassed, &item.StressPassed,
-			&connectionMS, &rps, &tps); err != nil {
+			&connectionMS, &rps, &tps,
+			&item.ResourceType, &admissionID, &admission.Passed, &admission.ConnectionMS); err != nil {
 			return nil, 0, err
 		}
 		item.HasReport = reportID.Valid && strings.TrimSpace(reportID.String) != ""
@@ -201,6 +232,10 @@ LIMIT $2 OFFSET $3`, supplierID, size, (page-1)*size)
 		item.ConnectionMS = metricText(connectionMS)
 		item.RPS = metricText(rps)
 		item.TPS = metricText(tps)
+		item.ResourceType = strings.TrimSpace(item.ResourceType)
+		if admissionID.Valid {
+			item.AdmissionConnectivity = &admission
+		}
 		list = append(list, item)
 	}
 	return list, total, rows.Err()
