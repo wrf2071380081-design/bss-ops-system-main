@@ -78,10 +78,11 @@ type ExportStore interface {
 	LoadCustomerLegalName(ctx context.Context, customerID int64) (string, error)
 	// LoadQuoteHeaderInfo 读详单表头：客户名 / 税率 / 报价人姓名。
 	LoadQuoteHeaderInfo(ctx context.Context, customerID, ownerSalesID int64) (QuoteHeaderInfo, error)
-	// NextQuoteSeqForDay 取「同客户 + 同单号日期」已用的最大流水号（没有则 0）。
+	// NextQuoteSeqForDay 取「该单号日期」已用的最大流水号（没有则 0）。
+	// **全局口径**：单号是公司当日第 N 张，uk_cq_no 全表唯一，不按客户分组。
 	// 需求 07：单号 CQ-YYYYMMDD-NNNN 的 NNNN 由它 +1 得出。
 	// **不能用 count(*)+1**：删行会重号、并发会撞号（撞了由 uk_cq_no 兜底转 409）。
-	NextQuoteSeqForDay(ctx context.Context, customerID int64, day string) (int, error)
+	NextQuoteSeqForDay(ctx context.Context, day string) (int, error)
 	// CreateExportedQuote 按草稿复制出一张正式单（status=FORMAL、定稿快照、单号）。
 	// 单号撞 uk_cq_no 返回 ErrQuoteNoConflict（上层转 409，不自动重试）。
 	CreateExportedQuote(ctx context.Context, in CreateExportedQuoteInput) (*CreatedExportedQuote, error)
@@ -405,7 +406,7 @@ func (s *ExportService) ExportNewQuote(ctx context.Context, scope OwnerScope, qu
 	}
 	// 单号：用户手填优先（兼容公司既有编号），否则按「同客户当日流水 +1」生成。
 	day := QuoteNoDay(s.now(), s.loc)
-	quoteNo, err := s.resolveQuoteNo(ctx, requestedQuoteNo, quote.CustomerID, day)
+	quoteNo, err := s.resolveQuoteNo(ctx, requestedQuoteNo, day)
 	if err != nil {
 		return nil, err
 	}
@@ -442,7 +443,7 @@ func (s *ExportService) ExportNewQuote(ctx context.Context, scope OwnerScope, qu
 }
 
 // resolveQuoteNo 决定本次单号：手填优先，否则生成默认值。
-func (s *ExportService) resolveQuoteNo(ctx context.Context, requested string, customerID int64, day string) (string, error) {
+func (s *ExportService) resolveQuoteNo(ctx context.Context, requested string, day string) (string, error) {
 	if strings.TrimSpace(requested) != "" {
 		no, err := NormalizeQuoteNo(requested)
 		if err != nil {
@@ -450,7 +451,7 @@ func (s *ExportService) resolveQuoteNo(ctx context.Context, requested string, cu
 		}
 		return no, nil
 	}
-	seq, err := s.store.NextQuoteSeqForDay(ctx, customerID, day)
+	seq, err := s.store.NextQuoteSeqForDay(ctx, day)
 	if err != nil {
 		return "", fmt.Errorf("next quote seq: %w", err)
 	}

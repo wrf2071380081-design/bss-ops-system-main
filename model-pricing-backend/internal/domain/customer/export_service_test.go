@@ -48,7 +48,7 @@ type fakeExportStore struct {
 }
 
 // NextQuoteSeqForDay 返回桩里的当日最大流水（默认 0 → 首次导出是 0001）。
-func (f *fakeExportStore) NextQuoteSeqForDay(_ context.Context, _ int64, _ string) (int, error) {
+func (f *fakeExportStore) NextQuoteSeqForDay(_ context.Context, _ string) (int, error) {
 	if f.quoteSeqErr != nil {
 		return 0, f.quoteSeqErr
 	}

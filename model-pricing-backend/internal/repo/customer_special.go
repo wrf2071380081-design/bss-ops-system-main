@@ -676,19 +676,25 @@ func (r *CustomerSpecialRepo) RefreshTx(ctx context.Context, old customer.QuoteR
 // 需求 07：独立报价单（单号 / 定稿快照 / 成单）
 // ------------------------------------------------------------------
 
-// NextQuoteSeqForDay 取「同客户 + 同单号日期」已用的最大流水号。
+// NextQuoteSeqForDay 取「该单号日期」已用的最大流水号（**全局**，不按客户）。
+//
+// 为什么是全局：单号 CQ-YYYYMMDD-NNNN 是公司当日第 N 张报价单，
+// uk_cq_no 也是 **全表唯一**（`UNIQUE(quote_no) WHERE quote_no <> ''`）。
+// 2026-12-21 实测踩到：原先 WHERE 多了 customer_id，两个不同客户同一天导出
+// 各自算出 0001 → 第二个必然撞 uk_cq_no（不是并发，是必然而撞）。
+// 期望口径见 design 07 §3.2「当日流水」，没提按客户分组。
 //
 // 单号形如 CQ-20261218-0001，流水部分用正则取出最大值。
 // 不用 count(*)+1：删过单之后会重号；也不用 MAX(quote_no) 直接字符串比：
 // 流水超过 4 位时（10000）字符串序会把 "9999" 排在 "10000" 之后。
-func (r *CustomerSpecialRepo) NextQuoteSeqForDay(ctx context.Context, customerID int64, day string) (int, error) {
+func (r *CustomerSpecialRepo) NextQuoteSeqForDay(ctx context.Context, day string) (int, error) {
 	var maxSeq *int
 	err := r.txOf(ctx).Raw(`
 SELECT MAX((regexp_match(quote_no, '^CQ-[0-9]{8}-([0-9]+)$'))[1]::int) AS seq
   FROM customer_quote
- WHERE customer_id = ? AND quote_no LIKE ?`, customerID, "CQ-"+day+"-%").Scan(&maxSeq).Error
+ WHERE quote_no LIKE ?`, "CQ-"+day+"-%").Scan(&maxSeq).Error
 	if err != nil {
-		return 0, fmt.Errorf("max quote seq customer=%d day=%s: %w", customerID, day, err)
+		return 0, fmt.Errorf("max quote seq day=%s: %w", day, err)
 	}
 	if maxSeq == nil {
 		return 0, nil
