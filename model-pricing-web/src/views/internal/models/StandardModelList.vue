@@ -152,7 +152,7 @@ onBeforeUnmount(() => { active = false; clearTimeout(keywordTimer); request?.abo
       <StandardModelOperationRecords />
     </section>
     <template v-else>
-      <section class="catalog-panel">
+      <section class="catalog-panel standard-model-panel">
       <form class="catalog-filters" @submit.prevent="load(true)">
         <CatalogFilterSelect v-model="query.companies!" label="厂商" :options="companyOptions" :loading="optionsLoading" remote @search="loadOptions" @change="filtersChanged" />
         <CatalogFilterSelect v-model="query.model_types!" label="类型" :options="typeOptions" @change="filtersChanged" />
@@ -163,7 +163,7 @@ onBeforeUnmount(() => { active = false; clearTimeout(keywordTimer); request?.abo
       <p v-if="options.has_more" class="options-hint">还有更多选项，请输入名称缩小搜索范围。</p>
       <div class="catalog-note"><span>{{ data ? `${data.total} 个模型 · 官方参数快照` : '官方参数快照' }}</span><span>价格币种和特殊单位逐项标注 · 未核实 ≠ 不支持 · 内容随页面宽度排列，窄屏支持横向滚动</span></div>
       <el-alert v-if="error" :title="error" type="error" show-icon :closable="false"><el-button text @click="load()">重新加载</el-button></el-alert>
-      <div v-loading="loading" class="official-scroll" tabindex="0" role="region" aria-label="官方模型参数表，可横向滚动">
+      <div v-loading="loading" class="official-scroll" tabindex="0" role="region" aria-label="官方模型参数表，可横向和纵向滚动">
         <table class="official-table"><thead><tr>
           <th scope="col">模型 / 官方 ID</th><th scope="col">厂商</th><th scope="col">类型</th>
           <th scope="col">技术规格</th><th scope="col">核心能力</th><th scope="col">官方计费</th><th scope="col">API</th><th scope="col">生命周期</th>
@@ -244,20 +244,52 @@ onBeforeUnmount(() => { active = false; clearTimeout(keywordTimer); request?.abo
 .catalog-tabs:deep(.el-tabs__item){font-size:13px;height:44px;font-weight:500}
 .catalog-tabs:deep(.el-tabs__nav-wrap:after){height:1px}
 .catalog-panel{border:1px solid #e6e8eb;background:#fff;border-radius:8px;overflow:hidden}
+/* 仅在标准模型列表激活时，用门户剩余高度约束表格滚动区。 */
+:global(.app-workspace:has(> .app-main > .standard-library > .standard-model-panel)) {
+  display: flex;
+  flex-direction: column;
+  height: 100dvh;
+}
+:global(.app-main:has(> .standard-library > .standard-model-panel)) {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  width: 100%;
+}
+.standard-library:has(> .standard-model-panel), .standard-model-panel {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+}
+.standard-model-panel { min-height: min-content; }
+.catalog-toolbar, .standard-model-panel > :not(.official-scroll) { flex: none; }
 .catalog-filters{display:flex;align-items:center;gap:8px;flex-wrap:wrap;padding:12px 16px;border-bottom:1px solid #e6e8eb}
 .catalog-search{flex:1;min-width:180px;width:220px}
 .catalog-filters>.el-button{margin:0}
 .options-hint{margin:0;padding:8px 16px;font-size:12px;color:#8d929a}
 .catalog-note{display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;padding:10px 16px;font-size:12px;color:#8d929a}
-.official-scroll{width:100%;overflow:auto;min-height:180px;overscroll-behavior:contain}
-.official-table{width:100%;min-width:1150px;border-collapse:collapse;table-layout:fixed;font-size:12px;line-height:1.5;font-variant-numeric:tabular-nums}
+.official-scroll {
+  flex: 1;
+  width: 100%;
+  min-height: 180px;
+  overflow: auto;
+  overscroll-behavior-x: contain;
+  /* 避免表格行数撑大外层布局。 */
+  contain: size;
+}
+.official-scroll::-webkit-scrollbar { width: 10px; height: 10px; }
+.official-scroll::-webkit-scrollbar-track, .official-scroll::-webkit-scrollbar-corner { background: #f1f4f7; }
+.official-scroll::-webkit-scrollbar-thumb { background: #8b98a8; border-radius: 5px; }
+.official-table{width:100%;min-width:1150px;border-collapse:separate;border-spacing:0;table-layout:fixed;font-size:12px;line-height:1.5;font-variant-numeric:tabular-nums}
 .official-table th,.official-table td{padding:12px;text-align:left;vertical-align:top;border-bottom:1px solid #eceef1;overflow-wrap:anywhere;white-space:normal}
-.official-table th{background:#edf3f3;color:#536a70;font-size:12px;font-weight:500}
+.official-table th{position:sticky;top:0;z-index:2;background:#edf3f3;color:#536a70;font-size:12px;font-weight:500}
 .official-table th:first-child{width:12%}
 .official-table th:nth-child(5){width:15%}
 .official-table th:nth-last-child(2){width:13%}
 .official-table th:last-child{width:76px}
-.official-table th:first-child,.official-table td:first-child{position:sticky;left:0;z-index:1;border-right:1px solid #eceef1}
+.official-table th:first-child,.official-table td:first-child{position:sticky;left:0;border-right:1px solid #eceef1}
+.official-table th:first-child{z-index:3}
+.official-table td:first-child{z-index:1}
 .official-table td{background:white}
 .official-table tbody tr:nth-child(even) td{background:#f8fafb}
 .official-table tbody tr:hover td{background:#f4f7fa}
