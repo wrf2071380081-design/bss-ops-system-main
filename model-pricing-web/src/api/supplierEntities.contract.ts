@@ -2,6 +2,7 @@ import Decimal from "decimal.js";
 import { assertContractId } from "../domain/contractId.ts";
 
 export interface SupplierEntityForm {
+  registration_country?: string;
   name: string;
   /** 商务主体属性（v2）：必选、不预选。它决定区域与结算币种，后两者不再由表单独立决定。 */
   subject_attribute: "" | "DOMESTIC" | "OVERSEAS";
@@ -12,6 +13,8 @@ export interface SupplierEntityForm {
   tax_rate_percent: string;
   /** 主体档案备注（原型「基础资料」最后一行）。 */
   remark: string;
+  /** 内部备注名（0.4.5 需求 3.2）：仅内部可见与搜索，允许重复与清空，与资料备注 remark 分开保存。 */
+  internal_remark?: string;
   /** 以下 9 项对应 v0.2.1 原型的联系人信息与「主体默认商务与合规条款」。
    * 全部可选自由文本，空串表示未填写（原型里的示例只是 placeholder，不入库）。 */
   contact_title: string;
@@ -27,18 +30,20 @@ export interface SupplierEntityForm {
 
 export interface SupplierEntitySaveBody {
   name: string;
-  subject_attribute: "DOMESTIC" | "OVERSEAS";
-  region: "CN" | "OVERSEAS";
+  registration_country?: string;
+  subject_attribute?: "DOMESTIC" | "OVERSEAS";
+  region?: "CN" | "OVERSEAS";
   registration_no: string;
   contact: string;
   phone: string;
-  tax_rate: string | null;
+  tax_rate?: string | null;
   /**
    * @deprecated 需求 10：结算币种由后端按主体属性派生，前端不再上送。
    * 传了就得与属性一致（否则 400），所以干脆不传，避免两处口径。
    */
   settlement_currency?: "CNY" | "USD";
   remark: string;
+  internal_remark: string;
   contact_title: string;
   contact_email: string;
   default_settlement: string;
@@ -68,12 +73,15 @@ export interface SupplierEntityDTO {
   contact: string;
   phone: string;
   tax_rate: string | null;
-  settlement_currency: "CNY" | "USD";
+  settlement_currency: "" | "CNY" | "USD";
+  registration_country?: string;
+  deployment_node?: "" | "CN" | "OVERSEAS";
   /** settlement_currency 的同值别名（v2 契约名）。 */
-  settle_currency: "CNY" | "USD";
+  settle_currency: "" | "CNY" | "USD";
   /** 商务主体属性；空串表示历史未登记（展示为「待核对」）。 */
   subject_attribute: "" | "DOMESTIC" | "OVERSEAS";
   remark: string;
+  internal_remark: string;
   contact_title: string;
   contact_email: string;
   default_settlement: string;
@@ -173,11 +181,8 @@ function freeText(value: string | undefined, max: number, label: string): string
 export function buildSupplierEntitySave(form: SupplierEntityForm, reason: string, revision?: string): SupplierEntitySaveBody {
   const name = form.name.trim();
   if (!name) throw new Error("请填写供应商名称。");
-  // 商务主体属性必选且不预选；区域与结算币种由它派生，不再单独校验前端选择。
-  if (form.subject_attribute !== "DOMESTIC" && form.subject_attribute !== "OVERSEAS") throw new Error("请选择商务主体属性（国内/海外）。");
-  const region: "CN" | "OVERSEAS" = form.subject_attribute === "OVERSEAS" ? "OVERSEAS" : "CN";
   if (!reason.trim()) throw new Error("请填写操作说明。");
-  const taxInput = form.tax_rate_percent.trim();
+  const taxInput = revision === undefined ? form.tax_rate_percent.trim() : "";
   let taxRate: string | null = null;
   if (taxInput) {
     let percent: Decimal;
@@ -188,8 +193,8 @@ export function buildSupplierEntitySave(form: SupplierEntityForm, reason: string
     taxRate = percent.div(100).toFixed(4);
   }
   const body: SupplierEntitySaveBody = {
-    name, subject_attribute: form.subject_attribute, region, registration_no: form.registration_no.trim(), contact: form.contact.trim(), phone: form.phone.trim(),
-    tax_rate: taxRate, remark: form.remark.trim(), reason: reason.trim(),
+    name, registration_no: form.registration_no.trim(), contact: form.contact.trim(), phone: form.phone.trim(),
+    remark: form.remark.trim(), internal_remark: freeText(form.internal_remark, 128, "内部备注名"), reason: reason.trim(),
     contact_title: freeText(form.contact_title, 64, "联系人职务"),
     contact_email: freeText(form.contact_email, 128, "联系人邮箱"),
     default_settlement: freeText(form.default_settlement, 128, "默认账期"),
@@ -202,7 +207,15 @@ export function buildSupplierEntitySave(form: SupplierEntityForm, reason: string
   };
   // revision "0" = 档案审计链不可信（自助注册/历史数据），后端按「重建基线」处理，
   // 必须原样透传 0，不能当成非法 ID 拒掉。
-  if (revision !== undefined) body.expected_revision = revision === "0" ? "0" : positiveBigint(revision);
+  if (revision !== undefined) {
+    body.expected_revision = revision === "0" ? "0" : positiveBigint(revision);
+    body.registration_country = form.registration_country;
+  } else {
+    if (form.subject_attribute !== "DOMESTIC" && form.subject_attribute !== "OVERSEAS") throw new Error("请选择商务主体属性（国内/海外）。");
+    body.subject_attribute = form.subject_attribute;
+    body.region = form.subject_attribute === "OVERSEAS" ? "OVERSEAS" : "CN";
+    body.tax_rate = taxRate;
+  }
   return body;
 }
 
@@ -222,7 +235,7 @@ export function normalizeSupplierEntity(value: unknown): SupplierEntityDTO {
   if (subjectAttribute !== "" && subjectAttribute !== "DOMESTIC" && subjectAttribute !== "OVERSEAS") throw new Error("供应商主体响应 subject_attribute 格式不正确。");
   if (typeof row.name !== "string" || !row.name.trim() || (row.region !== "CN" && row.region !== "OVERSEAS") ||
       typeof row.aliases_supported !== "boolean" ||
-      (row.settlement_currency !== "CNY" && row.settlement_currency !== "USD") ||
+      (row.settlement_currency !== "" && row.settlement_currency !== "CNY" && row.settlement_currency !== "USD") ||
       typeof row.registration_no !== "string" || typeof row.contact !== "string" || typeof row.phone !== "string" || typeof row.remark !== "string" ||
       !(row.tax_rate === null || (typeof row.tax_rate === "string" && /^(0|1)(\.\d{1,8})?$/.test(row.tax_rate) && !new Decimal(row.tax_rate).greaterThan(1))) ||
       !Array.isArray(aliases) || aliases.some(alias => typeof alias !== "string" || !alias.trim()) ||
@@ -246,8 +259,10 @@ export function normalizeSupplierEntity(value: unknown): SupplierEntityDTO {
   return { id, buyer_id: buyerID, buyer_name: buyerName, pending_claim: pendingClaim, name: row.name, aliases: [...aliases], aliases_supported: row.aliases_supported, region: row.region, registration_no: row.registration_no,
     contact: row.contact, phone: row.phone, tax_rate: row.tax_rate === null ? null : new Decimal(row.tax_rate).toFixed(4),
     settlement_currency: row.settlement_currency,
-    settle_currency: (typeof row.settle_currency === "string" ? row.settle_currency : row.settlement_currency) as "CNY" | "USD",
-    subject_attribute: subjectAttribute, remark: row.remark,
+    settle_currency: row.settlement_currency,
+    registration_country: optionalText("registration_country"),
+    deployment_node: row.deployment_node === "CN" || row.deployment_node === "OVERSEAS" ? row.deployment_node : "",
+    subject_attribute: subjectAttribute, remark: row.remark, internal_remark: optionalText("internal_remark"),
     contact_title: optionalText("contact_title"), contact_email: optionalText("contact_email"),
     default_settlement: optionalText("default_settlement"), default_payment: optionalText("default_payment"),
     invoice_preference: optionalText("invoice_preference"), min_consumption: optionalText("min_consumption"),

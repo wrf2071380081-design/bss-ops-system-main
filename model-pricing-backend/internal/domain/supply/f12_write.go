@@ -38,6 +38,7 @@ type F12CreditWriteCommand struct {
 // Referenced file ownership and write authorization are checked by the
 // transaction-bound providers, not by this request-shape validator.
 type F12ContractWriteCommand struct {
+	Amount               *string
 	SubjectType          string
 	SubjectID            string
 	DocumentName         string
@@ -137,6 +138,17 @@ func ValidateF12ContractWriteCommand(input F12ContractWriteCommand) (F12Contract
 	}
 	input.AppliesToPlatforms = platforms
 	// 合同结算币种：允许为空（未记录），填了必须是三字母大写。
+	if input.Amount != nil {
+		value := strings.TrimSpace(*input.Amount)
+		if value != "" {
+			amount, err := decimal.NewFromString(value)
+			if !f12AmountText.MatchString(value) || len(strings.SplitN(value, ".", 2)[0]) > 18 || strings.HasPrefix(value, "-") || err != nil {
+				return F12ContractWriteCommand{}, invalid("amount", "expected a non-negative decimal with at most two fractional digits")
+			}
+			value = amount.StringFixed(2)
+		}
+		input.Amount = &value
+	}
 	input.SettlementCurrency = strings.ToUpper(strings.TrimSpace(input.SettlementCurrency))
 	if input.SettlementCurrency != "" && !currencyCode.MatchString(input.SettlementCurrency) {
 		return F12ContractWriteCommand{}, invalid("settlement_currency", "expected a three-letter uppercase currency or empty")

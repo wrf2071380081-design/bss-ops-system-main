@@ -1,8 +1,9 @@
-// Package subject 是「主体身份」的跨域规则（v2 任务 02）：
-// 供应商池、客户池**各自**按「名称 + 企业注册编号」全域查重。
+// Package subject 是「主体身份」的跨域规则：
+//   - 供应商池（0.4.5 需求 2.1）：全域仅按「企业注册编号」查重，同码异名拒绝、同名不同码放行；
+//   - 客户池：沿用「名称 + 企业注册编号」全域查重。
 //
 // 这里只放纯逻辑（归一化、冲突判定、错误形状），不碰数据库；
-// 具体查询在 internal/infra/subjectpg（三个创建路径共用同一个 CheckUnique）。
+// 具体查询在 internal/infra/subjectpg（所有创建/改名路径共用同一个 CheckUnique）。
 //
 // 为什么不做硬唯一索引：库里已有历史重复主体（产品口径：历史重复原样保留、不合并），
 // 直接上唯一索引会让迁移失败。查重的正确性靠「应用层校验 + 事务内主体行锁」保证，
@@ -130,14 +131,16 @@ func FoldForSQL(value string) string {
 // Classify 判断一组候选里命中哪些字段，返回冲突类型与命中的候选。
 //
 // 用归一化后的值做最终判定：SQL 只是宽筛（可能多捞），不直接决定结论。
+// 0.4.5 需求 2.1：供应商池仅按企业注册编号全域查重，同名不同码放行；客户池沿用名称+编号查重。
 func Classify(pool Pool, name, registrationNo string, rows []Conflict) (string, []Conflict) {
 	wantName := NormalizeName(name)
 	wantReg := NormalizeRegistrationNo(registrationNo)
+	checkName := pool != PoolSupplier
 	hitName, hitReg := false, false
 	hits := make([]Conflict, 0, len(rows))
 	seen := make(map[string]struct{}, len(rows))
 	for _, row := range rows {
-		byName := wantName != "" && NormalizeName(row.Name) == wantName
+		byName := checkName && wantName != "" && NormalizeName(row.Name) == wantName
 		byReg := wantReg != "" && NormalizeRegistrationNo(row.RegistrationNo) == wantReg
 		if !byName && !byReg {
 			continue

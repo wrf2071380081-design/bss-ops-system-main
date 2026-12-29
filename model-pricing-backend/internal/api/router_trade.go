@@ -4,6 +4,7 @@ import (
 	"github.com/gin-gonic/gin"
 
 	"model_bss/internal/api/middleware"
+	"model_bss/internal/infra/supplypg"
 	"model_bss/pkg/perm"
 )
 
@@ -87,11 +88,24 @@ func registerTradeRoutes(g *gin.RouterGroup, protected *gin.RouterGroup, portal 
 			middleware.Idempotency(deps.IdemStore, middleware.DefaultBizKey),
 			crh.UpdateCustomerProfile,
 		)
-		// 税率独立维护（需求 10 §4.3）：留空与 0% 分别保存，带维护人/时间留痕。
-		protected.PUT("/customers/:id/tax-rate",
+		// 0.4.5 PRD 3.8：仅超级管理员可在客户档案指定或更换责任人（不转移已有待办）。
+		protected.PUT("/customers/:id/owner",
 			middleware.RequirePerm(perm.M8Edit),
 			middleware.Idempotency(deps.IdemStore, middleware.DefaultBizKey),
-			crh.UpdateCustomerTaxRate,
+			crh.ChangeCustomerOwner,
+		)
+	}
+	// 0.4.5 需求 3.2：客户四平台多账号关联（TokenHub 国内/国外、TokenMall、SuperToken）。
+	if deps.SupplyRoutes != nil && deps.SupplyRoutes.SubjectPlatformAccounts != nil {
+		cpah := &subjectPlatformAccountHandler{svc: deps.SupplyRoutes.SubjectPlatformAccounts, subjectType: supplypg.PlatformAccountSubjectCustomer}
+		protected.GET("/customers/:id/platform-accounts",
+			middleware.RequirePerm(perm.M8View),
+			cpah.list,
+		)
+		protected.PUT("/customers/:id/platform-accounts",
+			middleware.RequirePerm(perm.M8Edit),
+			middleware.Idempotency(deps.IdemStore, middleware.DefaultBizKey),
+			cpah.save,
 		)
 	}
 

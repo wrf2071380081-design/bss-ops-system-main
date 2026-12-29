@@ -9,6 +9,7 @@ import { supplierModelsApi } from "../../api/supplierModels";
 import { supplierTestConfigGroupsApi, type SupplierTestConfigGroupDTO, type SupplierTestProtocolOptionDTO } from "../../api/supplierTestConfigGroups";
 import { ApiError } from "../../domain/common";
 import { priceApplicationIssue } from "../../domain/supplierAppliedApplication";
+import { supplierAccountApi } from "../../api/supplierAccount";
 import { useSessionStore } from "../../stores/session";
 import { copyText } from "../../utils/clipboard";
 import type { SupplierImportPreviewDTO, SupplierModelOptionDTO, SupplierSubmissionDTO, SupplierSubmissionRowDTO, SupplierSubmissionTestDTO, SupplierSubmissionWriteRow, SupplierTestCategory, SupplierTestJobDTO, SupplierTestProgressRowDTO } from "../../api/supplierSubmissions.types";
@@ -18,16 +19,16 @@ type EditableRow = SupplierSubmissionRowDTO & {
   apiKey?: string;
   resourceType?: string;
   configSaveAttempted?: boolean;
+  needsAPIKeyReentry?: boolean;
   protocolsEdited?: boolean;
   savedConnectivityTarget?: string;
-  needsAPIKeyReentry?: boolean;
 };
+
 type StashedRow = Pick<EditableRow, "id" | "localID" | "interface_model_id" | "standard_model_id" |
   "standard_model_name" | "official_id" | "coefficient" | "test_base_url" | "resourceType" | "configSaveAttempted" |
   "needsAPIKeyReentry" | "protocols" | "protocolsEdited">;
 interface StashedForm {
   revision: string;
-  region: "CN" | "OVERSEAS";
   reason: string;
   rows: StashedRow[];
   reportSnapshot?: string;
@@ -37,9 +38,10 @@ const route = useRoute();
 const router = useRouter();
 const session = useSessionStore();
 const openedSubmissionID = typeof route.query.id === "string" ? route.query.id : "";
-const stashKey = computed(() => session.user
-  ? `supplier:model-submission:stash:v1:${session.user.id}:${route.query.id || "new"}`
-  : "");
+function formStashKey(id: string) {
+  return session.user ? `supplier:model-submission:stash:v1:${session.user.id}:${id || "new"}` : "";
+}
+const stashKey = computed(() => formStashKey(typeof route.query.id === "string" ? route.query.id : ""));
 const legacyGroups = ref(false);
 const reportFiles = ref<StashedReportFiles>({});
 const reportRowKey = ref("");
@@ -47,6 +49,7 @@ const reportDialog = ref(false);
 const reportFileError = ref("");
 const reportPreview = ref("");
 const reportStashBusy = ref(false);
+const hasStashedForm = ref(false);
 const selectedReports = computed(() => reportFiles.value[reportRowKey.value] ?? []);
 const kind = computed(() => route.query.kind === "PRICE_CHANGE" ? "价格变更" : "模型新增");
 const isPriceChange = computed(() => route.query.kind === "PRICE_CHANGE");
@@ -92,12 +95,12 @@ const priceResourceIDs = computed(() => {
 const reason = ref("");
 const error = ref("");
 const submitting = ref(false);
+const attemptedSubmission = ref(false);
 const saving = ref(false);
 const lifecycle = ref(crypto.randomUUID());
 const submissionID = ref("");
 const revision = ref("");
 const canEdit = ref(true);
-// 提交成功后不再暂存本地表单（避免下次进来带出已提交的内容）
 const submittedOnce = ref(false);
 const rows = ref<EditableRow[]>([]);
 const savingRowConfigs = ref(new Set<string>());
@@ -111,7 +114,7 @@ const savedBaseline = ref("");
 const draftConflict = ref(false), draftRefreshed = ref(false), latestDraftReason = ref("");
 let savedRowIDs: string[] = [];
 const dirty = computed(() => !!savedBaseline.value && savedBaseline.value !== snapshot());
-const locked = computed(() => !canEdit.value || saving.value || submitting.value || loadingDraft.value || testing.value);
+const locked = computed(() => !canEdit.value || !deployRegion.value || saving.value || submitting.value || loadingDraft.value || testing.value);
 const testCategories: SupplierTestCategory[] = ["CONNECTIVITY"];
 let active = true;
 let optionRequest: AbortController | undefined;
@@ -535,13 +538,16 @@ async function ensureDraftSavedBeforeTest(): Promise<boolean> {
   return await ensureSubmission() && !!submissionID.value;
 }
 async function runConnectivity(groupID?: string) {
-  if (locked.value || savingRowConfigs.value.size || (!legacyGroups.value && hasRunningTest.value)) return;
+  if (locked.value || reportStashBusy.value || savingRowConfigs.value.size || (!legacyGroups.value && hasRunningTest.value)) return;
   testing.value = true;
   try {
+    const previousRevision = revision.value;
+    const previousStashKey = stashKey.value;
     if (!(await ensureDraftSavedBeforeTest())) return;
     const id = submissionID.value;
-    if (!legacyGroups.value && route.query.id !== id) {
-      await router.replace({ query: { ...route.query, id } });
+    if (!legacyGroups.value && id) {
+      advanceFormStash(previousRevision, previousStashKey, formStashKey(id));
+      if (route.query.id !== id) await router.replace({ query: { ...route.query, id } });
     }
     const groupsWithoutProtocols = groups.value.filter(group => group.enabled && !group.protocols?.length);
     if (legacyGroups.value && groupsWithoutProtocols.length) {
@@ -572,7 +578,7 @@ async function runConnectivity(groupID?: string) {
 const untestedCount = computed(() => rows.value.filter(row => !row.connectivity_tested).length);
 
 function blankRow(): EditableRow {
-  return { id: "", localID: crypto.randomUUID(), interface_model_id: "", standard_model_id: "", standard_model_name: "", official_id: "", coefficient: "1", test_base_url: "", apiKey: "", resourceType: "", test_api_key_configured: false, test_config_group_id: defaultGroupID.value, row_status: "DRAFT", connectivity_tested: false, connectivity_passed: false, stress_tested: false, stress_passed: false };
+  return { id: "", localID: crypto.randomUUID(), interface_model_id: "", standard_model_id: "", standard_model_name: "", official_id: "", coefficient: legacyGroups.value ? "1" : "0", test_base_url: "", apiKey: "", resourceType: "", test_api_key_configured: false, test_config_group_id: defaultGroupID.value, row_status: "DRAFT", connectivity_tested: false, connectivity_passed: false, stress_tested: false, stress_passed: false };
 }
 function snapshot() {
   // 凭据不参与脏检查：它是主体资源，改了也不影响「这份申报还没保存」的判断。
@@ -601,17 +607,45 @@ function coefficientIsValid(value: string) {
   const amount = Number(value.trim());
   return /^(?:0?\.\d+|1(?:\.0+)?)$/.test(value.trim()) && Number.isFinite(amount) && amount > 0 && amount <= 1;
 }
-function validateRows(): string {
+function submissionMultiplierError(value: string, forSubmission: boolean): string {
+  const input = value.trim();
+  if (!/^(?:[01](?:\.[0-9]{1,4})?|\.[0-9]{1,4})$/.test(input) || Number(input) > 1) {
+    return forSubmission ? "须大于 0 且不超过 1，最多三位小数。" : "须在 0 至 1 之间，最多四位小数。";
+  }
+  if (forSubmission && (Number(input) === 0 || (input.split(".")[1]?.length ?? 0) > 3)) {
+    return "须大于 0 且不超过 1，最多三位小数。";
+  }
+  return "";
+}
+const resourceTypes = ["官 Key", "官转", "号池", "自部署"];
+const duplicateRowNumbers = computed(() => {
+  if (legacyGroups.value) return [];
+  const byModelAndType = new Map<string, number[]>();
+  for (const [index, row] of rows.value.entries()) {
+    const resourceType = row.resourceType ?? "";
+    if (!row.standard_model_id || !resourceTypes.includes(resourceType)) continue;
+    const key = JSON.stringify([row.standard_model_id, resourceType]);
+    const numbers = byModelAndType.get(key) ?? [];
+    numbers.push(index + 1);
+    byModelAndType.set(key, numbers);
+  }
+  return [...byModelAndType.values()].filter(numbers => numbers.length > 1).flat().sort((a, b) => a - b);
+});
+
+function validateRows(forSubmission = false): string {
   if (!rows.value.length) return "请至少添加一条模型。";
   for (const [index, row] of rows.value.entries()) {
     const line = `第 ${index + 1} 行`;
-    if (!row.interface_model_id.trim()) return `${line}请填写接口模型 ID。`;
+    if (!row.interface_model_id.trim()) return `${line}请填写供货模型 ID。`;
     if (!row.standard_model_id) return `${line}请选择对应标准模型。`;
-    if (!coefficientIsValid(row.coefficient)) return `${line}采购系数须大于 0 且不超过 1。`;
     if (legacyGroups.value) {
+      if (!coefficientIsValid(row.coefficient)) return `${line}采购系数须大于 0 且不超过 1。`;
       if (!row.test_config_group_id) return `${line}请选择准入配置组。`;
     } else {
+      const multiplierError = submissionMultiplierError(row.coefficient, forSubmission);
+      if (multiplierError) return `${line}供货报价倍率${multiplierError}`;
       if (!row.test_base_url.trim()) return `${line}请填写 Base URL。`;
+      if (forSubmission && !resourceTypes.includes(row.resourceType ?? "")) return `${line}请选择资源类型。`;
       if (row.needsAPIKeyReentry && !row.apiKey?.trim()) return `${line}请重新填写暂存前修改的 API Key。`;
       if (!row.apiKey?.trim() && !(row.id && row.test_api_key_configured)) return `${line}请填写 API Key。`;
     }
@@ -660,9 +694,24 @@ async function loadDraft(id: string) {
     }
   } finally { if (active && !request.signal.aborted) loadingDraft.value = false; }
 }
-// 2026-11：部署节点由本次申报决定（国内部署→国内平台，海外部署→海外平台），
-// 与供应商主体注册地无关；国内部署的资源只能接入国内平台。
-const deployRegion = ref<"CN" | "OVERSEAS">("CN");
+const deployRegion = ref<"" | "CN" | "OVERSEAS">("");
+const deploymentError = ref("");
+const targetPlatform = computed(() => deployRegion.value === "CN" ? "国内平台" : deployRegion.value === "OVERSEAS" ? "海外平台" : "");
+
+async function loadDeployment() {
+  deploymentError.value = "";
+  try {
+    const { deploymentNode } = await supplierAccountApi.getAccount();
+    if (!active) return;
+    if (deploymentNode === "CN" || deploymentNode === "OVERSEAS") {
+      deployRegion.value = deploymentNode;
+    } else {
+      deploymentError.value = "开户部署节点待核对，确认后才能发起模型新增申报。";
+    }
+  } catch (value) {
+    if (active) deploymentError.value = value instanceof Error ? value.message : "无法读取开户部署节点，请重试。";
+  }
+}
 
 function addRow() { rows.value.push(blankRow()); }
 function rowKey(row: Pick<EditableRow, "localID" | "id">) { return row.localID || row.id; }
@@ -790,14 +839,13 @@ function writePayload() {
       ...(row.protocolsEdited ? { protocols: row.protocols ?? [] } : {}),
     }),
   }));
-  return { kind: "MODEL_NEW" as const, region: deployRegion.value, ...(submissionID.value ? { expected_revision: revision.value } : {}), reason: reason.value.trim(), rows: payloadRows };
+  return { kind: "MODEL_NEW" as const, ...(submissionID.value ? { expected_revision: revision.value } : {}), reason: reason.value.trim(), rows: payloadRows };
 }
 async function stashForm() {
   if (legacyGroups.value || locked.value || reportStashBusy.value || savingRowConfigs.value.size || !stashKey.value) return;
   const storageKey = stashKey.value;
   const form: StashedForm = {
     revision: revision.value,
-    region: deployRegion.value,
     reason: reason.value,
     rows: rows.value.map(row => ({
       id: row.id,
@@ -833,6 +881,7 @@ async function stashForm() {
       return;
     }
     sessionStorage.setItem(storageKey, JSON.stringify(form));
+    hasStashedForm.value = true;
     if (previousSnapshot) void reportStash.remove(previousSnapshot).catch(() => {});
     ElMessage.success("已暂存到当前标签页");
   } catch {
@@ -875,7 +924,7 @@ function restoreStashedForm() {
       protocols: row.protocolsEdited ? row.protocols : savedRows.get(row.id)?.protocols ?? row.protocols,
     }));
     rows.value = restoredRows;
-    deployRegion.value = form.region;
+    hasStashedForm.value = true;
     reason.value = form.reason;
     if (form.reportSnapshot) {
       const storageKey = stashKey.value;
@@ -897,16 +946,18 @@ function restoreStashedForm() {
   }
 }
 
-function advanceReportStash(saved: SupplierSubmissionDTO, previousRevision: string) {
+function advanceFormStash(previousRevision: string, oldKey: string, newKey = oldKey) {
+  if (!oldKey || !newKey) return;
   try {
-    const stored = sessionStorage.getItem(stashKey.value);
+    const stored = sessionStorage.getItem(oldKey);
     if (!stored) return;
     const form = JSON.parse(stored) as StashedForm;
-    if (!form.reportSnapshot || form.revision !== previousRevision) return;
-    const ids = new Map(saved.rows.map(row => [row.client_row_id, row.id]));
+    if (form.revision !== previousRevision) return;
+    const ids = new Map(rows.value.map(row => [rowKey(row), row.id]));
     form.rows = form.rows.map(row => ({ ...row, id: ids.get(rowKey(row)) || row.id }));
-    form.revision = saved.revision;
-    sessionStorage.setItem(stashKey.value, JSON.stringify(form));
+    form.revision = revision.value;
+    sessionStorage.setItem(newKey, JSON.stringify(form));
+    if (newKey !== oldKey) sessionStorage.removeItem(oldKey);
   } catch { /* The active form and files remain available for retry. */ }
 }
 
@@ -1253,9 +1304,10 @@ function applyImport() {
 }
 
 async function submitDraft() {
-  if (locked.value || reportStashBusy.value || savingRowConfigs.value.size || hasRunningTest.value) return;
+  if (locked.value || reportStashBusy.value || savingRowConfigs.value.size || hasRunningTest.value || duplicateRowNumbers.value.length) return;
+  attemptedSubmission.value = true;
   if (!canSubmitBatch.value) { error.value = `还不能提交：${gateError.value}`; return; }
-  const issue = validateRows();
+  const issue = validateRows(true);
   if (issue) { error.value = issue; return; }
   submitting.value = true;
   error.value = "";
@@ -1269,11 +1321,11 @@ async function submitDraft() {
       : await supplierSubmissionsApi.create(payload, lifecycle.value);
     if (!active) return;
     normalizeSaved(saved);
+    advanceFormStash(previousRevision, stashKey.value);
     if (batch.length) {
       const serverRows = new Map(saved.rows.map(row => [row.client_row_id || row.id, row.id]));
       const attachments = batch.map(row => ({ id: serverRows.get(row.key) || "", files: row.files }));
       if (attachments.some(row => !row.id)) throw new Error("无法确认报告对应的模型行，请重新加载申报。");
-      advanceReportStash(saved, previousRevision);
       await supplierPerformanceReportsApi.submit(saved.id, saved.revision, attachments);
     } else {
       await supplierSubmissionsApi.submit(saved.id, saved.revision, reason.value, lifecycle.value);
@@ -1427,7 +1479,6 @@ async function loadPriceDraft(id: string) {
     if (active) loadingDraft.value = false;
   }
 }
-// 新版表单仅恢复用户主动暂存的内容。
 onMounted(() => {
   void loadModelOptions();
   if (isPriceChange.value) {
@@ -1438,8 +1489,25 @@ onMounted(() => {
     void loadDraft(openedSubmissionID);
   } else {
     rows.value = [blankRow()];
-    restoreStashedForm();
     savedBaseline.value = snapshot();
+    restoreStashedForm();
+    void loadDeployment();
+  }
+});
+onBeforeRouteLeave(async () => {
+  if (isPriceChange.value || submittedOnce.value || !canEdit.value) return true;
+  const edited = dirty.value || rows.value.some(row => row.test_base_url.trim() || row.apiKey?.trim() || row.resourceType || row.protocolsEdited);
+  if (!edited && !Object.keys(reportFiles.value).length && (!submissionID.value || openedSubmissionID)) return true;
+  try {
+    const leaveMessage = hasStashedForm.value
+      ? "已暂存的内容可在当前标签页恢复，未暂存的修改会丢失。"
+      : "离开后，本次填写的申报内容不会保留。";
+    await ElMessageBox.confirm(leaveMessage, "离开申报页面？", {
+      confirmButtonText: "离开", cancelButtonText: "继续填写", type: "warning",
+    });
+    return true;
+  } catch {
+    return false;
   }
 });
 onBeforeUnmount(() => { active = false; clearReportPreview(); stopPolling(); optionRequest?.abort(); draftRequest?.abort(); });
@@ -1538,24 +1606,27 @@ onBeforeUnmount(() => { active = false; clearReportPreview(); stopPolling(); opt
       </div>
     </div>
 
+    <el-alert v-if="deploymentError" :title="deploymentError" type="warning" :closable="false" show-icon>
+      <el-button link type="primary" @click="loadDeployment">重新读取</el-button>
+    </el-alert>
     <div class="batch-actions">
-      <span class="deploy-region">
+      <label class="deploy-region">
         部署节点
-        <el-select v-model="deployRegion" size="small" style="width: 110px" :disabled="locked || !!savingRowConfigs.size">
-          <el-option label="国内" value="CN" />
-          <el-option label="海外" value="OVERSEAS" />
-        </el-select>
-      </span>
-      <span v-if="!legacyGroups" class="deploy-region">
+        <el-input :model-value="deployRegion === 'CN' ? '国内' : deployRegion === 'OVERSEAS' ? '海外' : ''" placeholder="待核对" readonly />
+      </label>
+      <label class="deploy-region">
         目标接入平台
-        <el-input :model-value="deployRegion === 'OVERSEAS' ? '海外平台' : '国内平台'" readonly />
-      </span>
+        <el-input :model-value="targetPlatform" placeholder="待核对" readonly />
+      </label>
     </div>
 
     <div v-if="!legacyGroups" class="model-table-heading">
       <h2>申报模型</h2>
       <el-button :disabled="locked" @click="addRow">添加模型</el-button>
     </div>
+    <el-alert v-if="duplicateRowNumbers.length"
+      :title="`第 ${duplicateRowNumbers.join('、')} 行有重复的标准模型和资源类型，请删除重复行或修改资源类型。`"
+      type="error" show-icon :closable="false" />
     <el-table :data="rows" :row-key="rowKey" class="submission-table" :row-class-name="rowClassName" empty-text="还没有模型，点「添加模型」开始">
       <el-table-column v-if="!legacyGroups" type="index" label="序号" width="62" />
       <el-table-column :label="legacyGroups ? '对应标准模型' : '标准模型'" :min-width="legacyGroups ? 260 : 170">
@@ -1573,7 +1644,7 @@ onBeforeUnmount(() => { active = false; clearReportPreview(); stopPolling(); opt
           <small v-if="row.standard_model_name" class="muted">{{ row.standard_model_name }} · {{ row.official_id }}</small>
         </template>
       </el-table-column>
-      <el-table-column label="接口模型 ID" :min-width="legacyGroups ? 200 : 160">
+      <el-table-column label="供货模型 ID" :min-width="legacyGroups ? 200 : 160">
         <template #default="{ row }"><el-input v-model="row.interface_model_id" placeholder="供应商侧接口模型 ID" maxlength="128" :disabled="locked || rowConfigBusy(row)" /></template>
       </el-table-column>
       <el-table-column v-if="legacyGroups" label="准入配置组" min-width="190">
@@ -1611,11 +1682,21 @@ onBeforeUnmount(() => { active = false; clearReportPreview(); stopPolling(); opt
           </div>
         </template>
       </el-table-column>
-      <el-table-column v-if="!legacyGroups" label="首次采购系数" width="108">
-        <template #default="{ row }"><el-input v-model="row.coefficient" inputmode="decimal" placeholder="0.6800" :disabled="locked || rowConfigBusy(row)" /></template>
+      <el-table-column v-if="!legacyGroups" label="供货报价倍率" width="140">
+        <template #default="{ row }">
+          <el-input v-model="row.coefficient" aria-label="供货报价倍率" inputmode="decimal" placeholder="例如 0.75" :disabled="locked || rowConfigBusy(row)" />
+          <small v-if="attemptedSubmission && submissionMultiplierError(row.coefficient, true)" class="submission-field-error">
+            {{ submissionMultiplierError(row.coefficient, true) }}
+          </small>
+        </template>
       </el-table-column>
-      <el-table-column v-if="!legacyGroups" label="资源类型" width="105">
-        <template #default="{ row }"><el-input v-model="row.resourceType" aria-label="资源类型" placeholder="选填" maxlength="64" :disabled="locked || rowConfigBusy(row)" /></template>
+      <el-table-column v-if="!legacyGroups" label="资源类型" width="125">
+        <template #default="{ row, $index }">
+          <el-select v-model="row.resourceType" aria-label="资源类型" :aria-invalid="duplicateRowNumbers.includes($index + 1)" placeholder="请选择" :disabled="locked || rowConfigBusy(row)">
+            <el-option v-for="type in resourceTypes" :key="type" :label="type" :value="type" />
+          </el-select>
+          <small v-if="duplicateRowNumbers.includes($index + 1)" class="submission-field-error">标准模型和资源类型重复</small>
+        </template>
       </el-table-column>
       <el-table-column label="连通性" width="145" align="center">
         <template #default="{ row }">
@@ -1693,7 +1774,7 @@ onBeforeUnmount(() => { active = false; clearReportPreview(); stopPolling(); opt
     </el-form-item>
     <template v-if="legacyGroups">
       <el-alert v-if="!canSubmitBatch" :title="`尚不能提交：${gateError}`" type="warning" :closable="false" show-icon />
-      <el-alert v-else title="全部模型连通性已通过，可以提交申报。" type="success" :closable="false" show-icon />
+      <el-alert v-else-if="!duplicateRowNumbers.length" title="全部模型连通性已通过，可以提交申报。" type="success" :closable="false" show-icon />
     </template>
 
     <el-dialog v-model="importDialog" title="导入预览" width="760px">
@@ -1804,19 +1885,20 @@ onBeforeUnmount(() => { active = false; clearReportPreview(); stopPolling(); opt
       <iframe v-if="reportPreview" :src="reportPreview" title="性能报告预览" sandbox="" style="width: 100%; height: 350px; border: 1px solid var(--el-border-color)" />
     </el-dialog>
     <div class="form-actions">
-      <span v-if="!legacyGroups" class="muted preview-status">暂存内容可在当前标签页刷新后恢复。已保存的 API Key 可复制，未保存的需重新输入。</span>
+      <span v-if="!legacyGroups" class="muted preview-status">暂存内容可在当前标签页刷新后恢复，未保存的 API Key 需重新输入。</span>
       <el-button @click="router.push('/supplier/home')">返回</el-button>
-      <el-button v-if="!legacyGroups" type="primary" :loading="reportStashBusy" :disabled="locked || !!savingRowConfigs.size" @click="stashForm">暂存</el-button>
-      <el-button v-if="!legacyGroups" :loading="testing" :disabled="locked || hasRunningTest || !!savingRowConfigs.size || !rows.length"
+      <el-button v-if="!legacyGroups" type="primary" :loading="reportStashBusy" :disabled="locked || !!savingRowConfigs.size || !stashKey" @click="stashForm">暂存</el-button>
+      <el-button v-if="!legacyGroups" :loading="testing" :disabled="locked || reportStashBusy || hasRunningTest || !!savingRowConfigs.size || !rows.length"
         @click="runConnectivity()">一键连通性检测</el-button>
       <el-button v-if="!legacyGroups" type="primary" :loading="submitting"
-        :disabled="locked || reportStashBusy || hasRunningTest || !!savingRowConfigs.size || !canSubmitBatch" @click="submitDraft">提交申报</el-button>
+        :disabled="locked || reportStashBusy || hasRunningTest || !!savingRowConfigs.size || !canSubmitBatch || !!duplicateRowNumbers.length" @click="submitDraft">提交申报</el-button>
     </div>
     <p v-if="legacyGroups" class="muted security-note">每个模型按所选「准入配置组」的 URL／Key 发起测试并计算指纹；改某一组的 URL 或 Key 只会让**挂在该组上**的旧结果失效（其它组不受影响）。内部人员发起测试使用平台自己的凭据与额度，与供应商凭据分开。</p>
   </section>
 </template>
 
 <style scoped>
+.submission-field-error { display: block; color: var(--el-color-danger); }
 .supplier-portal-head { margin-bottom: 18px; }
 .supplier-portal-head .eyebrow { color: var(--app-text-muted); font-size: 11px; letter-spacing: .16em; }
 .supplier-portal-head h1 { margin: 8px 0 6px; font-size: 32px; letter-spacing: -.02em; }
@@ -1846,7 +1928,6 @@ onBeforeUnmount(() => { active = false; clearReportPreview(); stopPolling(); opt
 .row-field :deep(.el-input) { min-width: 0; }
 .row-field :deep(.el-button), .row-actions :deep(.el-button) { flex-shrink: 0; margin-left: 0; }
 .row-actions:has(> .el-button:only-child) { justify-content: center; }
-.preview-status { align-self: center; margin-right: auto; }
 .batch-hint { color: var(--app-text-muted); font-size: 12px; }
 .submission-table :deep(.el-select) { width: 100%; }
 .test-cell { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
@@ -1855,6 +1936,7 @@ onBeforeUnmount(() => { active = false; clearReportPreview(); stopPolling(); opt
 .test-pill { display: inline-flex; }
 .rule-note { margin: 0; color: var(--app-text-muted); font-size: 12px; line-height: 1.7; }
 .form-actions { display: flex; justify-content: flex-end; gap: 10px; }
+.preview-status { align-self: center; margin-right: auto; }
 .form-actions--inline { justify-content: flex-start; flex-wrap: wrap; }
 .muted,.inline-error { color: var(--app-text-muted); font-size: 12px; }
 .inline-error { color: #b42318; }

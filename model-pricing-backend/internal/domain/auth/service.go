@@ -9,8 +9,11 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
+	"math/big"
 	"strings"
 	"time"
+	"unicode"
+	"unicode/utf8"
 
 	"golang.org/x/crypto/bcrypt"
 	"model_bss/internal/domain/supply"
@@ -135,7 +138,7 @@ func (s *Service) Login(ctx context.Context, portal, loginID, password, clientIP
 		s.limit.Reset(ipKey)
 	}
 
-	return s.issueSession(ctx, acct, portal, "", "")
+	return s.issueSession(ctx, acct, portal, acct.SupplierName, acct.SupplierRegion)
 }
 
 // issueSession 装配权限包、生成 token、落会话；登录/注册/手机号登录共用。
@@ -146,6 +149,7 @@ func (s *Service) issueSession(ctx context.Context, acct *Account, portal, suppl
 	}
 	snap.SupplierName = supplierName
 	snap.SupplierRegion = supplierRegion
+	snap.MustChangePassword = acct.MustChangePassword
 	token, err := randomToken()
 	if err != nil {
 		return nil, err
@@ -221,45 +225,352 @@ func (s *Service) LoginSupplierByMobile(ctx context.Context, mobile, code string
 	return s.issueSession(ctx, acct, "SUPPLIER", sup.Name, sup.Region)
 }
 
-// RegisterSupplier 供应商注册（手机号 + 验证码），成功后直接建会话。
-func (s *Service) RegisterSupplier(ctx context.Context, in SupplierRegisterInput) (*LoginResult, error) {
-	// 先归一化再验码：OTP 是按归一化后的号码存的，这里如果先用原始串验，会"码是对的却说错"。
+// ValidPassword 校验密码强度：8～64 个字符，且同时包含字母和数字。
+func ValidPassword(raw string) bool {
+	n := utf8.RuneCountInString(raw)
+	if n < 8 || n > 64 {
+		return false
+	}
+	var hasLetter, hasDigit bool
+	for _, r := range raw {
+		if unicode.IsLetter(r) {
+			hasLetter = true
+		} else if unicode.IsDigit(r) {
+			hasDigit = true
+		}
+	}
+	return hasLetter && hasDigit
+}
+
+// GenerateInitialPassword 生成 12 位高强度随机初始密码（含大写、小写、数字，去掉易混淆字符 0/O/1/I/l）。
+func GenerateInitialPassword() (string, error) {
+	const (
+		upper = "ABCDEFGHJKLMNPQRSTUVWXYZ"
+		lower = "abcdefghjkmnpqrstuvwxyz"
+		digit = "23456789"
+		all   = upper + lower + digit
+	)
+	pick := func(alphabet string) (byte, error) {
+		n, err := rand.Int(rand.Reader, big.NewInt(int64(len(alphabet))))
+		if err != nil {
+			return 0, err
+		}
+		return alphabet[n.Int64()], nil
+	}
+	buf := make([]byte, 12)
+	var err error
+	if buf[0], err = pick(upper); err != nil {
+		return "", err
+	}
+	if buf[1], err = pick(lower); err != nil {
+		return "", err
+	}
+	if buf[2], err = pick(digit); err != nil {
+		return "", err
+	}
+	for i := 3; i < len(buf); i++ {
+		if buf[i], err = pick(all); err != nil {
+			return "", err
+		}
+	}
+	// Fisher-Yates 洗牌，避免前三位固定类型。
+	for i := len(buf) - 1; i > 0; i-- {
+		jBig, err := rand.Int(rand.Reader, big.NewInt(int64(i+1)))
+		if err != nil {
+			return "", err
+		}
+		j := int(jBig.Int64())
+		buf[i], buf[j] = buf[j], buf[i]
+	}
+	return string(buf), nil
+}
+
+// normalizeAndValidateOnboardingInput 校验并归一化供应商自主注册 / 内部代开户共用的企业资料。
+func normalizeAndValidateOnboardingInput(in SupplierRegisterInput) (SupplierRegisterInput, error) {
 	in.Phone = NormalizeMobile(in.Phone)
+	in.CompanyName = strings.TrimSpace(in.CompanyName)
+	in.Contact = strings.TrimSpace(in.Contact)
+	in.ContactTitle = strings.TrimSpace(in.ContactTitle)
+	in.InternalRemark = strings.TrimSpace(in.InternalRemark)
+	in.RegistrationCountry = supply.NormalizeRegistrationCountry(in.RegistrationCountry)
+	in.DeploymentNode = supply.NormalizeDeploymentNode(in.DeploymentNode)
+
+	if in.Phone == "" || in.CompanyName == "" {
+		return SupplierRegisterInput{}, ErrInvalidRegister
+	}
+	if in.RegistrationCountry == "" {
+		return SupplierRegisterInput{}, ErrRegistrationCountryRequired
+	}
+	if in.DeploymentNode == "" {
+		return SupplierRegisterInput{}, ErrDeploymentNodeRequired
+	}
+	if in.Contact == "" {
+		return SupplierRegisterInput{}, ErrContactRequired
+	}
+
+	attribute := supply.SubjectAttributeForCountry(in.RegistrationCountry)
+	if attribute == "" {
+		return SupplierRegisterInput{}, ErrRegistrationCountryRequired
+	}
+	in.SubjectAttribute = attribute
+	in.Region = supply.RegionForAttribute(attribute)
+
+	// 0.4.5 需求 2.1：企业注册编号必填；国内须为 18 位统一社会信用代码，境外非空即可。
+	code := normalizeCreditCode(in.CreditCode)
+	if code == "" {
+		return SupplierRegisterInput{}, ErrCreditCodeRequired
+	}
+	if attribute == supply.SubjectAttributeDomestic && !validUnifiedCreditCode(code) {
+		return SupplierRegisterInput{}, ErrCreditCodeInvalid
+	}
+	in.CreditCode = code
+
+	// 至少上传一份有效企业证明。
+	validProofs := make([]SupplierProofFile, 0, len(in.Proofs))
+	for _, p := range in.Proofs {
+		name := strings.TrimSpace(p.Name)
+		ref := strings.TrimSpace(p.FileRef)
+		if name != "" && ref != "" {
+			validProofs = append(validProofs, SupplierProofFile{Name: name, FileRef: ref})
+		}
+	}
+	if len(validProofs) == 0 {
+		return SupplierRegisterInput{}, ErrProofRequired
+	}
+	in.Proofs = validProofs
+	return in, nil
+}
+
+// RegisterSupplier 供应商自主注册（0.4.5 需求 2.1：手机号验证 + 密码 + 完整企业资料 + 企业证明），成功后直接建会话。
+func (s *Service) RegisterSupplier(ctx context.Context, in SupplierRegisterInput) (*LoginResult, error) {
+	// 门户自主注册强制清空内部字段，防止外部伪造。
+	in.InternalRemark = ""
+	in.AuthConfirmed = false
+	in.AuthOperatorID = 0
+	in.AuthOperatorName = ""
+	in.MustChangePassword = false
+
+	in, err := normalizeAndValidateOnboardingInput(in)
+	if err != nil {
+		return nil, err
+	}
+	if !ValidPassword(in.Password) {
+		return nil, ErrPasswordInvalid
+	}
 	if err := s.verifyOTP(ctx, in.Phone, OTPSceneRegister, in.Code); err != nil {
 		return nil, err
 	}
-	in.CompanyName = strings.TrimSpace(in.CompanyName)
-	in.Region = strings.TrimSpace(in.Region)
-	// 商务主体属性由用户显式选择（v0.2.3 版本变更说明 §3.2）；region 已 DEPRECATED，
-	// 只做一致性校验，不再是必填项。
-	if in.Phone == "" || in.CompanyName == "" {
-		return nil, ErrInvalidRegister
+	hash, err := bcrypt.GenerateFromPassword([]byte(in.Password), bcrypt.DefaultCost)
+	if err != nil {
+		return nil, fmt.Errorf("hash password: %w", err)
 	}
-	attribute := supply.SubjectAttributeOf(in.SubjectAttribute)
-	if attribute == "" {
-		return nil, ErrSubjectAttributeRequired
-	}
-	// 企业注册编号：选填，但填了就要按主体属性校验（2026-12-09 用户口径）。
-	//   国内主体 → 统一社会信用代码，18 位、字符集数字+大写字母（不含 I O S V Z）；
-	//   海外主体 → 当地注册编号，不校验长度，只要非空。
-	// 注意：**不做唯一性校验**（用户明确"测试时要随便填 18 位"），也不加唯一索引。
-	if code := normalizeCreditCode(in.CreditCode); code != "" {
-		if attribute == supply.SubjectAttributeDomestic && !validUnifiedCreditCode(code) {
-			return nil, ErrCreditCodeInvalid
-		}
-		in.CreditCode = code
-	}
+	in.PasswordHash = string(hash)
+	in.Password = ""
+
 	acct, err := s.store.CreateSupplierWithAccount(ctx, in)
 	if err != nil {
 		return nil, err
 	}
-	// 会话里的 region 仍按属性派生，保持与 supplier 行一致。
-	return s.issueSession(ctx, acct, "SUPPLIER", in.CompanyName, supply.RegionForAttribute(supply.SubjectAttributeOf(in.SubjectAttribute)))
+	return s.issueSession(ctx, acct, "SUPPLIER", in.CompanyName, in.Region)
+}
+
+// OnboardSupplierByInternal 内部经授权新增供应商并一并开户（0.4.5 需求 2.1）。
+// 生成一次性初始密码并标记首次登录必须改密；失败不留半份档案或孤立账号。
+func (s *Service) OnboardSupplierByInternal(ctx context.Context, in SupplierRegisterInput) (*InternalSupplierOnboardResult, error) {
+	if !in.AuthConfirmed || in.AuthOperatorID <= 0 {
+		return nil, ErrAuthConfirmationRequired
+	}
+	if strings.TrimSpace(in.AuthOperatorName) == "" {
+		if staff, err := s.store.FindStaff(ctx, in.AuthOperatorID); err == nil && staff != nil {
+			in.AuthOperatorName = strings.TrimSpace(staff.Name)
+		}
+	}
+	in, err := normalizeAndValidateOnboardingInput(in)
+	if err != nil {
+		return nil, err
+	}
+	if err := s.verifyOTP(ctx, in.Phone, OTPSceneInternalOnboard, in.Code); err != nil {
+		return nil, err
+	}
+	initialPassword, err := GenerateInitialPassword()
+	if err != nil {
+		return nil, fmt.Errorf("generate initial password: %w", err)
+	}
+	hash, err := bcrypt.GenerateFromPassword([]byte(initialPassword), bcrypt.DefaultCost)
+	if err != nil {
+		return nil, fmt.Errorf("hash initial password: %w", err)
+	}
+	in.Password = ""
+	in.PasswordHash = string(hash)
+	in.MustChangePassword = true
+
+	acct, err := s.store.CreateSupplierWithAccount(ctx, in)
+	if err != nil {
+		return nil, err
+	}
+	now := s.now().UTC()
+	return &InternalSupplierOnboardResult{
+		SupplierID:          acct.OwnerID,
+		AccountID:           acct.ID,
+		Name:                in.CompanyName,
+		RegistrationCountry: in.RegistrationCountry,
+		RegistrationNo:      in.CreditCode,
+		DeploymentNode:      in.DeploymentNode,
+		SubjectAttribute:    in.SubjectAttribute,
+		SettlementCurrency:  supply.SettleCurrencyForAttribute(in.SubjectAttribute),
+		TaxRate:             supply.DefaultTaxRateForCountry(in.RegistrationCountry),
+		InternalRemark:      in.InternalRemark,
+		Contact:             in.Contact,
+		ContactTitle:        in.ContactTitle,
+		LoginID:             acct.LoginID,
+		Phone:               in.Phone,
+		InitialPassword:     initialPassword,
+		MustChangePassword:  true,
+		AuthConfirmed:       true,
+		AuthOperatorID:      in.AuthOperatorID,
+		AuthOperatorName:    in.AuthOperatorName,
+		AuthConfirmedAt:     now,
+	}, nil
 }
 
 // Logout 按 token 明文吊销会话。
 func (s *Service) Logout(ctx context.Context, token string) error {
 	return s.store.RevokeSession(ctx, tokenHash(token))
+}
+
+// GetAccountSecurity 读取当前登录账号的安全状态（手机号、邮箱、是否设密、是否首次强制改密）。
+func (s *Service) GetAccountSecurity(ctx context.Context, accountID int64) (*AccountSecurityView, error) {
+	acct, err := s.store.FindAccountByID(ctx, accountID)
+	if err != nil {
+		return nil, fmt.Errorf("find account %d: %w", accountID, err)
+	}
+	if acct == nil {
+		return nil, ErrBadCredentials
+	}
+	count := 0
+	if strings.TrimSpace(acct.Phone) != "" {
+		count++
+	}
+	if strings.TrimSpace(acct.Email) != "" {
+		count++
+	}
+	return &AccountSecurityView{
+		AccountID:          acct.ID,
+		Phone:              acct.Phone,
+		Email:              acct.Email,
+		HasPassword:        strings.TrimSpace(acct.PasswordHash) != "",
+		MustChangePassword: acct.MustChangePassword,
+		AuthMethodCount:    count,
+	}, nil
+}
+
+// ChangePassword 供应商修改密码：
+//   - 若账号处于首次登录强制改密（must_change_password=true）或历史未设密状态，直接校验新密码并保存；
+//   - 日常改密须先验证当前密码（oldPassword），验证失败原密码不变。
+func (s *Service) ChangePassword(ctx context.Context, accountID int64, oldPassword, newPassword string) error {
+	if !ValidPassword(newPassword) {
+		return ErrPasswordInvalid
+	}
+	acct, err := s.store.FindAccountByID(ctx, accountID)
+	if err != nil {
+		return fmt.Errorf("find account %d: %w", accountID, err)
+	}
+	if acct == nil || acct.Status != "ACTIVE" {
+		return ErrBadCredentials
+	}
+	reason := "供应商修改登录密码"
+	if acct.MustChangePassword {
+		reason = "首次登录修改初始密码"
+	} else if strings.TrimSpace(acct.PasswordHash) != "" {
+		if err := bcrypt.CompareHashAndPassword([]byte(acct.PasswordHash), []byte(oldPassword)); err != nil {
+			return ErrOldPasswordWrong
+		}
+	} else {
+		reason = "供应商首次设置登录密码"
+	}
+	hash, err := bcrypt.GenerateFromPassword([]byte(newPassword), bcrypt.DefaultCost)
+	if err != nil {
+		return fmt.Errorf("hash new password: %w", err)
+	}
+	return s.store.UpdateAccountPassword(ctx, acct.ID, string(hash), true, reason)
+}
+
+// ResetPasswordByPhoneOTP 供应商在「账号安全」通过已绑定手机号的短信验证码重设密码（忘记原密码场景）。
+func (s *Service) ResetPasswordByPhoneOTP(ctx context.Context, accountID int64, code, newPassword string) error {
+	if !ValidPassword(newPassword) {
+		return ErrPasswordInvalid
+	}
+	acct, err := s.store.FindAccountByID(ctx, accountID)
+	if err != nil {
+		return fmt.Errorf("find account %d: %w", accountID, err)
+	}
+	if acct == nil || acct.Status != "ACTIVE" {
+		return ErrBadCredentials
+	}
+	phone := NormalizeMobile(acct.Phone)
+	if phone == "" {
+		phone = NormalizeMobile(acct.LoginID)
+	}
+	if phone == "" {
+		return ErrBadCredentials
+	}
+	if err := s.verifyOTP(ctx, phone, OTPSceneResetPassword, code); err != nil {
+		return ErrCodeInvalid
+	}
+	hash, err := bcrypt.GenerateFromPassword([]byte(newPassword), bcrypt.DefaultCost)
+	if err != nil {
+		return fmt.Errorf("hash reset password: %w", err)
+	}
+	return s.store.UpdateAccountPassword(ctx, acct.ID, string(hash), true, "RESET_PASSWORD:通过绑定手机验证码重设登录密码")
+}
+
+// RebindPhone 供应商换绑手机号（0.4.5 需求 2.2）：
+// 须先核验原绑定手机号（oldCode），再验证新手机号（newCode），两项都通过才执行换绑。
+func (s *Service) RebindPhone(ctx context.Context, accountID int64, oldCode, newPhone, newCode string) error {
+	acct, err := s.store.FindAccountByID(ctx, accountID)
+	if err != nil {
+		return fmt.Errorf("find account %d: %w", accountID, err)
+	}
+	if acct == nil || acct.Status != "ACTIVE" {
+		return ErrBadCredentials
+	}
+	oldPhone := NormalizeMobile(acct.Phone)
+	if oldPhone == "" {
+		oldPhone = NormalizeMobile(acct.LoginID)
+	}
+	newPhone = NormalizeMobile(newPhone)
+	if !otpMobileRE.MatchString(newPhone) {
+		return ErrInvalidRegister
+	}
+	if oldPhone == "" {
+		return ErrBadCredentials
+	}
+	if newPhone == oldPhone {
+		return ErrPhoneUnchanged
+	}
+	// 先验本人原手机号，再验新手机号；任一失败不改绑定关系。
+	if err := s.verifyOTP(ctx, oldPhone, OTPSceneVerifyIdentity, oldCode); err != nil {
+		return ErrCodeInvalid
+	}
+	if err := s.verifyOTP(ctx, newPhone, OTPSceneBindPhone, newCode); err != nil {
+		return ErrCodeInvalid
+	}
+	return s.store.UpdateAccountPhone(ctx, acct.ID, newPhone)
+}
+
+// RemovePhone 移除绑定手机号（保底规则：始终至少保留一种有效的登录联系方式）。
+func (s *Service) RemovePhone(ctx context.Context, accountID int64) error {
+	acct, err := s.store.FindAccountByID(ctx, accountID)
+	if err != nil {
+		return fmt.Errorf("find account %d: %w", accountID, err)
+	}
+	if acct == nil || acct.Status != "ACTIVE" {
+		return ErrBadCredentials
+	}
+	if strings.TrimSpace(acct.Email) == "" {
+		return ErrLastContactMethod
+	}
+	return ErrLastContactMethod
 }
 
 // buildSnapshot 装配 role_snapshot：

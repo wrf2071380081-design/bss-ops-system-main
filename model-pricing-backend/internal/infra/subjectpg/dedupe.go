@@ -56,19 +56,19 @@ type Checker struct{ tables Tables }
 // NewChecker 构造。表名任一为空时，对应池的查重直接返回 ErrUnavailable（不静默放行）。
 func NewChecker(tables Tables) *Checker { return &Checker{tables: tables} }
 
-// findSQL 返回该池的候选查询语句。
+// supplierFindSQL 按归一化企业注册编号在全部供应商中查重（0.4.5 需求 2.1：不按注册地分开，同名不同码放行）。
 //
 // $1 = 归一化编号（大写，空串表示不查编号）
 // $2 = 全角字符映射串，$3 = 半角字符映射串（domain/subject 提供，保证规则只有一份）
-// $4 = 归一化名称（小写）
-// $5 = 需要排除的主体 id（改名时排除自己；空串不排除）
 const supplierFindSQL = `SELECT id::text, name, COALESCE(registration_no,''), status
   FROM %s
- WHERE ($1 <> '' AND upper(btrim(translate(COALESCE(registration_no,''), $2, $3))) = $1)
-    OR lower(btrim(translate(name, $2, $3))) = $4
+ WHERE $1 <> '' AND upper(btrim(translate(COALESCE(registration_no,''), $2, $3))) = $1
  ORDER BY id
  LIMIT 50`
 
+// customerFindSQL 客户池沿用「名称 + 企业注册编号」查重。
+//
+// $1 = 归一化编号，$2 = 全角映射串，$3 = 半角映射串，$4 = 归一化名称（小写）
 const customerFindSQL = `SELECT cp.id::text, ls.legal_name, COALESCE(ls.uscc,''), cp.status
   FROM %s cp
   JOIN %s ls ON ls.id = cp.subject_id
@@ -87,14 +87,20 @@ func (c *Checker) CheckUnique(ctx context.Context, q Querier, pool subject.Pool,
 	}
 	wantName := subject.NormalizeName(name)
 	wantReg := subject.NormalizeRegistrationNo(registrationNo)
-	if wantName == "" && wantReg == "" {
+	if pool == subject.PoolSupplier {
+		if wantReg == "" {
+			return nil
+		}
+	} else if wantName == "" && wantReg == "" {
 		return nil
 	}
 
-	// 1) 同键 advisory 锁：把「并发新建同名」的窗口关掉。
-	//    顺序固定（先名称后编号），避免两个请求以相反顺序取锁导致死锁。
-	if err := lockSubjectKey(ctx, q, pool, "name", wantName); err != nil {
-		return err
+	// 1) 同键 advisory 锁：把「并发新建」的窗口关掉。
+	//    供应商池仅按编号查重，只锁编号键；客户池按固定顺序（先名称后编号）取锁防死锁。
+	if pool != subject.PoolSupplier {
+		if err := lockSubjectKey(ctx, q, pool, "name", wantName); err != nil {
+			return err
+		}
 	}
 	if err := lockSubjectKey(ctx, q, pool, "reg", wantReg); err != nil {
 		return err
@@ -129,22 +135,27 @@ func (c *Checker) CheckUnique(ctx context.Context, q Querier, pool subject.Pool,
 }
 
 func (c *Checker) find(ctx context.Context, q Querier, pool subject.Pool, wantName, wantReg, excludeID string) ([]subject.Conflict, error) {
-	var query string
+	var (
+		query string
+		args  []any
+	)
 	switch pool {
 	case subject.PoolSupplier:
 		if c.tables.Supplier == "" {
 			return nil, ErrUnavailable
 		}
 		query = fmt.Sprintf(supplierFindSQL, c.tables.Supplier)
+		args = []any{wantReg, subject.FullWidthRunes, subject.ASCIIRunes}
 	case subject.PoolCustomer:
 		if c.tables.CustomerProfile == "" || c.tables.LegalSubject == "" {
 			return nil, ErrUnavailable
 		}
 		query = fmt.Sprintf(customerFindSQL, c.tables.CustomerProfile, c.tables.LegalSubject)
+		args = []any{wantReg, subject.FullWidthRunes, subject.ASCIIRunes, wantName}
 	default:
 		return nil, ErrUnavailable
 	}
-	rows, err := q.QueryContext(ctx, query, wantReg, subject.FullWidthRunes, subject.ASCIIRunes, wantName)
+	rows, err := q.QueryContext(ctx, query, args...)
 	if err != nil {
 		return nil, err
 	}

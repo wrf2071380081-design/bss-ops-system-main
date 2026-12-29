@@ -30,6 +30,7 @@ export interface CurrentUser {
   canApproveCustomerQuote?: boolean;
   supplierName?: string;
   supplierRegion?: string;
+  mustChangePassword?: boolean;
   staffId?: number;
 }
 
@@ -355,12 +356,19 @@ export const useSessionStore = defineStore("session", () => {
       canApproveCustomerQuote: Boolean(snapshot.can_approve_customer_quote),
       supplierName: snapshot.supplier_name,
       supplierRegion: snapshot.supplier_region,
+      mustChangePassword: Boolean(snapshot.must_change_password),
       staffId: snapshot.staff_id ? Number(snapshot.staff_id) : undefined,
       roleLabel: roleNames.join(" / ") || (targetPortal === "internal" ? "内部用户" : targetPortal === "supplier" ? "供应商" : "客户") };
     permissionCodes.value = [...(snapshot.perms || [])];
     legacyRole.value = "VIEWER";
     usePermissionStore().rebuild(permissionCodes.value, roleCodes);
     // 登录成功后落盘，刷新页面可恢复（见 persist 说明）。
+    persist();
+  }
+
+  function setMustChangePassword(flag: boolean) {
+    if (!user.value) return;
+    user.value = { ...user.value, mustChangePassword: flag };
     persist();
   }
 
@@ -377,5 +385,6 @@ export const useSessionStore = defineStore("session", () => {
     startDevSessionForPortal,
     clear,
     startSession,
+    setMustChangePassword,
   };
 });

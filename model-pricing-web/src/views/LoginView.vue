@@ -7,6 +7,17 @@ import { fetchCaptcha, login, loginSupplierMobile, registerSupplier, sendSupplie
 import { ApiError } from "../domain/common";
 import SubjectDuplicateDialog from "../components/SubjectDuplicateDialog.vue";
 import { subjectConflictsFrom, type SubjectConflict } from "../domain/subjectConflict";
+import {
+  REGISTRATION_COUNTRY_OPTIONS,
+  UNIFIED_CREDIT_CODE_RE,
+  PROOF_MAX_COUNT,
+  fileToBase64,
+  isDomesticCountry,
+  registrationNumberLabel,
+  registrationNumberPlaceholder,
+  registrationProofLabel,
+  validateProofFile,
+} from "../domain/registrationCountries";
 import { useSessionStore, type PortalType } from "../stores/session";
 import { usePermissionStore } from "../stores/permission";
 
@@ -31,29 +42,22 @@ const password = ref("");
 const busy = ref(false);
 const error = ref("");
 
-// 供应商登录/注册
+// 供应商登录/注册（0.4.5 需求 2.1 / 2.2）
 const supplierTab = ref<"login" | "register">("login");
+const supplierLoginMode = ref<"otp" | "password">("otp");
 const mobile = ref("");
 const code = ref("");
+const supplierPassword = ref("");
+const regPassword = ref("");
+const regPasswordConfirm = ref("");
 const companyName = ref("");
-// 商务主体属性：v0.2.3 版本变更说明 §3.2 要求「显式选择、不预选、不由平台/部署位置/税率/币种反推」。
-const subjectAttribute = ref<"" | "DOMESTIC" | "OVERSEAS">("");
-const region = ref<"CN" | "OVERSEAS">("CN");
+const registrationCountry = ref("");
+const deploymentNode = ref<"" | "CN" | "OVERSEAS">("");
 const creditCode = ref("");
 const contact = ref("");
-const licenseName = ref("");
+const contactTitle = ref("");
+const proofFiles = ref<File[]>([]);
 const agreement = ref(false);
-
-// 演示人员（迁移 000053 种下）：只有「领导 / 员工」两级。
-// 领导 = LEADER 角色 + can_approve_supplier=true；员工 = STAFF 角色（无审批权）。
-const demoStaff = [
-  { name: "林舟", role: "领导", login: "linzhou" },
-  { name: "许澄", role: "领导", login: "xucheng" },
-  { name: "陈乐", role: "员工", login: "chenle" },
-  { name: "周宁", role: "员工", login: "zhouning" },
-  { name: "沈安", role: "员工", login: "shenan" },
-];
-const DEMO_STAFF_PASSWORD = "Test@1234";
 
 watch(portal, () => {
   password.value = "";
@@ -165,14 +169,36 @@ function otpErrorMessage(cause: unknown) {
   return cause instanceof Error ? cause.message : "验证码发送失败，请重试。";
 }
 
-function onLicense(event: Event) {
+function onProofSelect(event: Event) {
   const input = event.target as HTMLInputElement;
-  licenseName.value = input.files?.[0]?.name || "";
+  const picked = Array.from(input.files || []);
+  input.value = "";
+  if (!picked.length) return;
+  for (const file of picked) {
+    const msg = validateProofFile(file);
+    if (msg) {
+      error.value = msg;
+      return;
+    }
+    if (proofFiles.value.length >= PROOF_MAX_COUNT) {
+      error.value = `最多上传 ${PROOF_MAX_COUNT} 份企业证明。`;
+      return;
+    }
+    proofFiles.value.push(file);
+  }
+  error.value = "";
+}
+
+function removeProof(index: number) {
+  proofFiles.value.splice(index, 1);
 }
 
 function errorText(cause: unknown) {
   if (cause instanceof ApiError) {
-    if (cause.httpStatus === 401) return isInternal.value ? "账号或密码不正确。" : "手机号或验证码不正确。";
+    if (cause.httpStatus === 401) {
+      if (isInternal.value) return "账号或密码不正确。";
+      return supplierLoginMode.value === "password" ? "手机号或密码不正确。" : "手机号或验证码不正确。";
+    }
     if (cause.httpStatus === 409) return "该手机号或企业已注册。";
     return cause.message;
   }
@@ -216,22 +242,29 @@ async function submitInternal() {
   }
 }
 
-/** 演示人员一键登录：填入账号与统一口令后直接提交，等同原型顶栏「切换成员」。 */
-async function loginAsStaff(item: { name: string; role: string; login: string }) {
-  if (busy.value) return;
-  account.value = item.login;
-  password.value = DEMO_STAFF_PASSWORD;
-  await submitInternal();
-}
-
 async function submitSupplierLogin() {
   if (busy.value) return;
   error.value = "";
-  if (!mobile.value.trim() || !code.value.trim()) { error.value = "请输入手机号和验证码。"; return; }
+  const phone = mobile.value.trim();
+  if (supplierLoginMode.value === "password") {
+    if (!phone || !supplierPassword.value) { error.value = "请输入手机号和密码。"; return; }
+    busy.value = true;
+    try {
+      const result = await login("supplier", phone, supplierPassword.value);
+      await finish(result, phone);
+    } catch (cause) {
+      error.value = errorText(cause);
+    } finally {
+      supplierPassword.value = "";
+      busy.value = false;
+    }
+    return;
+  }
+  if (!phone || !code.value.trim()) { error.value = "请输入手机号和验证码。"; return; }
   busy.value = true;
   try {
-    const result = await loginSupplierMobile(mobile.value.trim(), code.value.trim());
-    await finish(result, mobile.value.trim());
+    const result = await loginSupplierMobile(phone, code.value.trim());
+    await finish(result, phone);
   } catch (cause) {
     error.value = errorText(cause);
   } finally {
@@ -239,48 +272,62 @@ async function submitSupplierLogin() {
   }
 }
 
-// 自助注册命中主体池查重：只展示候选与指引（匿名用户没有内部档案权限，
-// 给一个点了会 403 的「打开档案」反而更糟）。关联已有档案属任务 05 的范围。
+// 自助注册命中主体池查重：只展示候选与指引（匿名用户没有内部档案权限）。
 const duplicateOpen = ref(false), duplicateCandidates = ref<SubjectConflict[]>([]), duplicateMessage = ref("");
 
-/** 企业注册编号随主体属性换名：国内=统一社会信用代码，海外=当地注册编号。 */
-const creditCodeLabel = computed(() =>
-  subjectAttribute.value === "OVERSEAS" ? "企业注册编号（当地企业注册编号）" : "企业注册编号（统一社会信用代码）");
-const creditCodePlaceholder = computed(() =>
-  subjectAttribute.value === "OVERSEAS" ? "请输入当地企业注册编号（不限长度）" : "请输入 18 位统一社会信用代码");
-
-/** 国内统一社会信用代码：18 位、数字或大写字母、不含 I O S V Z（与后端同一套规则）。 */
-const UNIFIED_CREDIT_CODE = /^[0-9A-HJ-NPQRTUWXY]{18}$/;
+const creditCodeLabel = computed(() => registrationNumberLabel(registrationCountry.value));
+const creditCodePlaceholder = computed(() => registrationNumberPlaceholder(registrationCountry.value));
+const proofLabel = computed(() => registrationProofLabel(registrationCountry.value));
 
 async function submitSupplierRegister() {
   if (busy.value) return;
   error.value = "";
-  if (!mobile.value.trim() || !code.value.trim() || !companyName.value.trim()) {
-    error.value = "请填写手机号、验证码和企业名称。"; return;
-  }
-  if (!subjectAttribute.value) { error.value = "请选择商务主体属性（国内主体 / 海外主体）。"; return; }
-  // 企业注册编号选填；填了才校验，且只有国内主体做 18 位格式校验（海外不限长度）。
+  const phone = mobile.value.trim();
+  if (!/^1[3-9]\d{9}$/.test(phone)) { error.value = "请输入正确的 11 位手机号。"; return; }
+  if (!code.value.trim()) { error.value = "请输入短信验证码。"; return; }
+  if (!companyName.value.trim()) { error.value = "请输入企业名称。"; return; }
+  if (!registrationCountry.value) { error.value = "请选择注册国家或地区。"; return; }
+  if (!deploymentNode.value) { error.value = "请选择部署节点（国内 / 海外）。"; return; }
   const credit = creditCode.value.trim().replace(/\s/g, "").toUpperCase();
-  if (credit && subjectAttribute.value === "DOMESTIC" && !UNIFIED_CREDIT_CODE.test(credit)) {
-    error.value = "统一社会信用代码须为 18 位数字或大写字母（不含 I O S V Z）。";
+  if (!credit) { error.value = "请填写企业注册编号。"; return; }
+  if (isDomesticCountry(registrationCountry.value) && !UNIFIED_CREDIT_CODE_RE.test(credit)) {
+    error.value = "中国大陆企业统一社会信用代码须为 18 位数字或大写字母（不含 I O S V Z）。";
     return;
   }
   creditCode.value = credit;
+  if (!contact.value.trim()) { error.value = "请填写联系人姓名。"; return; }
+  if (proofFiles.value.length === 0) { error.value = "请至少上传一份企业证明。"; return; }
+  if (regPassword.value.length < 8 || regPassword.value.length > 64 || !/[A-Za-z]/.test(regPassword.value) || !/\d/.test(regPassword.value)) {
+    error.value = "登录密码须为 8～64 位，且同时包含字母和数字。";
+    return;
+  }
+  if (regPassword.value !== regPasswordConfirm.value) {
+    error.value = "两次输入的密码不一致。";
+    return;
+  }
   if (!agreement.value) { error.value = "请先勾选确认规则。"; return; }
+
   busy.value = true;
   try {
+    const proofs = await Promise.all(
+      proofFiles.value.map(async (file) => ({
+        file_name: file.name,
+        content_base64: await fileToBase64(file),
+      })),
+    );
     const result = await registerSupplier({
-      mobile: mobile.value.trim(),
+      mobile: phone,
       code: code.value.trim(),
+      password: regPassword.value,
       company_name: companyName.value.trim(),
-      subject_attribute: subjectAttribute.value,
-      region: region.value,
-      credit_code: creditCode.value.trim(),
+      registration_country: registrationCountry.value,
+      deployment_node: deploymentNode.value,
+      credit_code: credit,
       contact: contact.value.trim(),
-      license_name: licenseName.value,
+      contact_title: contactTitle.value.trim() || undefined,
+      proofs,
       agreement: agreement.value,
     });
-    // 2026-12-03「待认领」概念取消；2026-12-09 明确：注册后立即可用，没有「运营开通」这一步。
     ElMessage.success("注册成功，可直接维护企业资料并提交模型申报");
     await finish(result, companyName.value.trim());
   } catch (cause) {
@@ -334,25 +381,46 @@ async function submitSupplierRegister() {
         <el-button type="primary" native-type="submit" :loading="busy">登录</el-button>
       </form>
 
-      <div v-if="isInternal" class="demo-accounts">
-        <span>演示人员（点击直接登录）：</span>
-        <button v-for="item in demoStaff" :key="item.login" type="button" :disabled="busy" @click="loginAsStaff(item)">
-          {{ item.name }} · {{ item.role }}
-        </button>
-      </div>
-
       <div v-else class="supplier-panel">
         <el-tabs v-model="supplierTab">
           <el-tab-pane label="登录" name="login">
+            <div class="login-mode-switch" role="tablist" aria-label="选择登录方式">
+              <button
+                type="button"
+                class="login-mode-btn"
+                :class="{ 'is-active': supplierLoginMode === 'otp' }"
+                @click="supplierLoginMode = 'otp'; error = ''"
+              >
+                验证码登录
+              </button>
+              <button
+                type="button"
+                class="login-mode-btn"
+                :class="{ 'is-active': supplierLoginMode === 'password' }"
+                @click="supplierLoginMode = 'password'; error = ''"
+              >
+                密码登录
+              </button>
+            </div>
+
             <form class="login-form" @submit.prevent="submitSupplierLogin">
               <label for="supplier-mobile">手机号</label>
               <el-input id="supplier-mobile" v-model="mobile" placeholder="请输入手机号" :disabled="busy" />
-              <label for="supplier-code">验证码</label>
-              <div class="code-row">
-                <el-input id="supplier-code" v-model="code" placeholder="请输入 6 位验证码" maxlength="6" autocomplete="one-time-code" :disabled="busy" />
-                <el-button :loading="sendingCode" :disabled="busy || cooldown > 0" @click="sendCode">{{ cooldown > 0 ? `重新获取(${cooldown}s)` : "获取验证码" }}</el-button>
-              </div>
-              <p class="login-hint">验证码 5 分钟内有效，用于登录或注册同一个手机号。</p>
+
+              <template v-if="supplierLoginMode === 'otp'">
+                <label for="supplier-code">验证码</label>
+                <div class="code-row">
+                  <el-input id="supplier-code" v-model="code" placeholder="请输入 6 位验证码" maxlength="6" autocomplete="one-time-code" :disabled="busy" />
+                  <el-button :loading="sendingCode" :disabled="busy || cooldown > 0" @click="sendCode">{{ cooldown > 0 ? `重新获取(${cooldown}s)` : "获取验证码" }}</el-button>
+                </div>
+                <p class="login-hint">验证码 5 分钟内有效，用于登录已注册的手机号。</p>
+              </template>
+
+              <template v-else>
+                <label for="supplier-password">密码</label>
+                <el-input id="supplier-password" v-model="supplierPassword" type="password" show-password autocomplete="current-password" placeholder="请输入登录密码" :disabled="busy" />
+              </template>
+
               <p v-if="error" role="alert" class="login-error">{{ error }}</p>
               <el-button type="primary" native-type="submit" :loading="busy">登录</el-button>
             </form>
@@ -363,49 +431,76 @@ async function submitSupplierRegister() {
             <form class="login-form" @submit.prevent="submitSupplierRegister">
               <div class="form-grid">
                 <div>
-                  <label for="reg-mobile">手机号</label>
-                  <el-input id="reg-mobile" v-model="mobile" placeholder="请输入手机号" :disabled="busy" />
+                  <label for="reg-company">企业名称<span class="req-mark">*</span></label>
+                  <el-input id="reg-company" v-model="companyName" maxlength="128" placeholder="请输入企业名称" :disabled="busy" />
                 </div>
                 <div>
-                  <label for="reg-code">验证码</label>
+                  <label for="reg-country">注册国家或地区<span class="req-mark">*</span></label>
+                  <el-select
+                    id="reg-country"
+                    v-model="registrationCountry"
+                    filterable
+                    style="width: 100%"
+                    placeholder="请选择注册国家或地区"
+                    :disabled="busy"
+                  >
+                    <el-option
+                      v-for="item in REGISTRATION_COUNTRY_OPTIONS"
+                      :key="item.code"
+                      :value="item.code"
+                      :label="`${item.label} (${item.code})`"
+                    />
+                  </el-select>
+                </div>
+                <div>
+                  <label for="reg-credit">{{ creditCodeLabel }}<span class="req-mark">*</span></label>
+                  <el-input id="reg-credit" v-model="creditCode" maxlength="64" :placeholder="creditCodePlaceholder" :disabled="busy" />
+                </div>
+                <div>
+                  <label for="reg-node">部署节点<span class="req-mark">*</span></label>
+                  <el-select id="reg-node" v-model="deploymentNode" style="width: 100%" placeholder="请选择（开户后锁定）" :disabled="busy">
+                    <el-option value="CN" label="国内节点" />
+                    <el-option value="OVERSEAS" label="海外节点" />
+                  </el-select>
+                </div>
+                <div>
+                  <label for="reg-contact">联系人姓名<span class="req-mark">*</span></label>
+                  <el-input id="reg-contact" v-model="contact" maxlength="64" placeholder="请输入联系人姓名" :disabled="busy" />
+                </div>
+                <div>
+                  <label for="reg-contact-title">联系人职务</label>
+                  <el-input id="reg-contact-title" v-model="contactTitle" maxlength="64" placeholder="选填" :disabled="busy" />
+                </div>
+                <div>
+                  <label for="reg-mobile">手机号（用于登录与业务联系）<span class="req-mark">*</span></label>
+                  <el-input id="reg-mobile" v-model="mobile" placeholder="请输入 11 位手机号" :disabled="busy" />
+                </div>
+                <div>
+                  <label for="reg-code">验证码<span class="req-mark">*</span></label>
                   <div class="code-row">
-                    <el-input id="reg-code" v-model="code" placeholder="请输入 6 位验证码" maxlength="6" autocomplete="one-time-code" :disabled="busy" />
+                    <el-input id="reg-code" v-model="code" placeholder="请输入验证码" maxlength="6" autocomplete="one-time-code" :disabled="busy" />
                     <el-button :loading="sendingCode" :disabled="busy || cooldown > 0" @click="sendCode">{{ cooldown > 0 ? `重新获取(${cooldown}s)` : "获取验证码" }}</el-button>
                   </div>
                 </div>
                 <div>
-                  <label for="reg-company">企业名称</label>
-                  <el-input id="reg-company" v-model="companyName" placeholder="请输入企业名称" :disabled="busy" />
+                  <label for="reg-password">登录密码<span class="req-mark">*</span></label>
+                  <el-input id="reg-password" v-model="regPassword" type="password" show-password autocomplete="new-password" placeholder="8～64 位，含字母和数字" :disabled="busy" />
                 </div>
                 <div>
-                  <label for="reg-attribute">商务主体属性</label>
-                  <el-select id="reg-attribute" v-model="subjectAttribute" style="width: 100%" placeholder="请选择（不预选）" :disabled="busy">
-                    <el-option value="DOMESTIC" label="国内主体" />
-                    <el-option value="OVERSEAS" label="海外主体" />
-                  </el-select>
-                </div>
-                <div>
-                  <label for="reg-region">业务平台 / 部署节点</label>
-                  <el-select id="reg-region" v-model="region" style="width: 100%" :disabled="busy">
-                    <el-option value="CN" label="国内" />
-                    <el-option value="OVERSEAS" label="海外" />
-                  </el-select>
-                </div>
-                <div>
-                  <!-- 国内主体填统一社会信用代码（18 位）；海外主体填当地注册编号（不限长度）。
-                       两个都是选填，只有国内主体填了才做 18 位校验。 -->
-                  <label for="reg-credit">{{ creditCodeLabel }}</label>
-                  <el-input id="reg-credit" v-model="creditCode" :placeholder="creditCodePlaceholder" :disabled="busy" />
-                </div>
-                <div>
-                  <label for="reg-contact">对接负责人</label>
-                  <el-input id="reg-contact" v-model="contact" placeholder="请输入对接负责人" :disabled="busy" />
+                  <label for="reg-password-confirm">确认密码<span class="req-mark">*</span></label>
+                  <el-input id="reg-password-confirm" v-model="regPasswordConfirm" type="password" show-password autocomplete="new-password" placeholder="请再次输入密码" :disabled="busy" />
                 </div>
               </div>
 
-              <label>营业执照</label>
-              <input class="login-file" type="file" accept="image/*,.pdf" :disabled="busy" @change="onLicense" />
-              <p class="login-hint">演示阶段仅记录文件名，不上传文件。</p>
+              <label>{{ proofLabel }}<span class="req-mark">*</span>（至少上传 1 份）</label>
+              <input class="login-file" type="file" multiple accept=".pdf,.png,.jpg,.jpeg,.txt" :disabled="busy" @change="onProofSelect" />
+              <ul v-if="proofFiles.length" class="proof-list">
+                <li v-for="(file, idx) in proofFiles" :key="`${file.name}-${idx}`">
+                  <span>{{ file.name }}</span>
+                  <button type="button" class="proof-remove" :disabled="busy" @click="removeProof(idx)">移除</button>
+                </li>
+              </ul>
+              <p class="login-hint">支持 pdf / png / jpg / jpeg / txt，单份不超过 10 MB。部署节点开户后锁定，后续申报自动沿用。</p>
 
               <el-checkbox v-model="agreement" :disabled="busy">
                 我已知悉并确认主体、部署节点、签约主体及上架平台的对应规则
@@ -468,6 +563,7 @@ async function submitSupplierRegister() {
 .login-role__text small { color: var(--app-text-muted); font-size: 11px; }
 .login-form { display: grid; gap: 9px; }
 .login-form label { margin-top: 7px; font-size: 13px; font-weight: 650; }
+.req-mark { color: var(--el-color-danger, #f56c6c); margin-left: 2px; }
 .login-form > .el-button { width: 100%; margin-top: 14px; }
 .login-hint { margin: 2px 0 0; color: var(--app-text-muted); font-size: 11px; }
 .login-hint b { color: var(--app-accent); }
@@ -475,12 +571,15 @@ async function submitSupplierRegister() {
 .code-row { display: flex; gap: 8px; }
 .code-row .el-input { flex: 1; }
 .supplier-panel { margin-top: 2px; }
+.login-mode-switch { display: inline-flex; gap: 6px; padding: 3px; margin-bottom: 10px; border: 1px solid var(--app-border); border-radius: 10px; background: var(--app-surface-muted); }
+.login-mode-btn { padding: 6px 14px; border: 0; border-radius: 7px; background: transparent; color: var(--app-text-secondary); font-size: 12px; font-weight: 600; cursor: pointer; transition: background-color .15s, color .15s; }
+.login-mode-btn.is-active { background: var(--app-surface); color: var(--app-accent); box-shadow: 0 1px 3px rgba(0, 0, 0, .08); }
 .form-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 11px 14px; }
 .form-grid > div { display: grid; gap: 7px; }
 .login-file { width: 100%; padding: 8px 10px; border: 1px solid var(--app-border); border-radius: 8px; background: var(--app-surface-muted); color: var(--app-text-secondary); font-size: 12px; }
-.demo-accounts { display: flex; flex-wrap: wrap; gap: 7px; margin-top: 16px; padding-top: 13px; border-top: 1px dashed var(--app-border); color: var(--app-text-muted); font-size: 11px; }
-.demo-accounts button { padding: 4px 9px; border: 1px solid var(--app-border); border-radius: 999px; background: var(--app-surface); color: var(--app-text-secondary); cursor: pointer; font-size: 11px; }
-.demo-accounts button:hover { border-color: var(--app-accent); color: var(--app-accent); }
+.proof-list { list-style: none; margin: 2px 0 0; padding: 0; display: grid; gap: 6px; }
+.proof-list li { display: flex; justify-content: space-between; align-items: center; padding: 6px 10px; border: 1px solid var(--app-border); border-radius: 6px; background: var(--app-surface-muted); font-size: 12px; }
+.proof-remove { border: 0; background: none; color: var(--el-color-danger); cursor: pointer; font-size: 12px; }
 @media (max-width: 560px) { .login-page { padding: 16px; }.login-card { padding: 26px 20px; }.login-roles { grid-template-columns: 1fr; }.form-grid { grid-template-columns: 1fr; } }
 
 /* 登录页品牌名对齐原型：两行粗体 */

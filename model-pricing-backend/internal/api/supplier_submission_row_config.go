@@ -2,12 +2,14 @@ package api
 
 import (
 	"fmt"
+	"regexp"
 	"strconv"
 	"strings"
 	"unicode/utf8"
 
 	"github.com/gin-gonic/gin"
 	"github.com/google/uuid"
+	"github.com/shopspring/decimal"
 
 	"model_bss/internal/api/middleware"
 	tpdomain "model_bss/internal/domain/testplatform"
@@ -24,6 +26,21 @@ type submissionRowConfigRequest struct {
 	Coefficient      string `json:"coefficient"`
 	ResourceType     string `json:"resource_type"`
 	Region           string `json:"region"`
+}
+
+var submissionMultiplierInput = regexp.MustCompile(`^(?:[01](?:\.[0-9]{1,4})?|\.[0-9]{1,4})$`)
+
+func parseDraftSubmissionMultiplier(raw string) (string, bool) {
+	value := strings.TrimSpace(raw)
+	if !submissionMultiplierInput.MatchString(value) {
+		return "", false
+	}
+	amount, err := decimal.NewFromString(value)
+	if err != nil || amount.GreaterThan(decimal.NewFromInt(1)) {
+		return "", false
+	}
+	// Keep the input's decimal scale until formal submission.
+	return amount.StringFixed(-amount.Exponent()), true
 }
 
 func rowConfigInvalid(c *gin.Context, message string) {
@@ -45,6 +62,11 @@ func (h *supplierSubmissionHandler) saveRowConfig(c *gin.Context) {
 		rowConfigInvalid(c, "模型行配置格式无效")
 		return
 	}
+	node, ready := h.modelSubmissionDeploymentNode(c, supplierID)
+	if !ready {
+		return
+	}
+	body.Region = node
 	row, issue := body.parse(false)
 	if issue != "" {
 		rowConfigInvalid(c, issue)
@@ -65,9 +87,9 @@ func (body submissionRowConfigRequest) parse(existing bool) (row supplypg.Submis
 	if err != nil {
 		return row, "请选择标准模型"
 	}
-	coefficient, err := parsePurchaseCoefficient(body.Coefficient)
-	if err != nil {
-		return row, "首次采购系数须大于 0 且不超过 1，最多四位小数"
+	coefficient, ok := parseDraftSubmissionMultiplier(body.Coefficient)
+	if !ok {
+		return row, "供货报价倍率须在 0 至 1 之间，最多四位小数"
 	}
 	row = supplypg.SubmissionRowConfigInput{
 		StandardModelID: modelID, Coefficient: coefficient,
@@ -82,8 +104,8 @@ func (body submissionRowConfigRequest) parse(existing bool) (row supplypg.Submis
 		return row, "请填写有效的 Base URL"
 	case (!existing && row.APIKey == "") || len(row.APIKey) > 512:
 		return row, "API Key 必填，最多 512 字节"
-	case utf8.RuneCountInString(row.ResourceType) > 64:
-		return row, "资源类型最多 64 个字符"
+	case row.ResourceType != "" && !supplypg.ValidSubmissionResourceType(row.ResourceType):
+		return row, "资源类型只支持官 Key、官转、号池或自部署"
 	case row.Region != "CN" && row.Region != "OVERSEAS":
 		return row, "请选择部署节点"
 	}

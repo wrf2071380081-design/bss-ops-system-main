@@ -28,7 +28,8 @@ watch(
   () => {
     const raw = route.query.node_id || route.query.submission_id;
     if (typeof raw === "string" && /^[1-9]\d*$/.test(raw)) {
-      selectedFlow.value = { id: raw, node: !!route.query.node_id };
+      if (route.query.node_id) selectedFlow.value = { id: raw, node: true };
+      else void router.replace(`/internal/submissions/${raw}`);
     }
   },
   { immediate: true },
@@ -412,11 +413,14 @@ async function jumpToContract(item: InboxItemDTO) {
   selectedFlow.value = { id: String(item.biz_id), node: true };
 }
 
-// 供应资源接入：原型是从供应商详情的「接入模型」进入（能看到同批所有模型与进度），
-// 不是单条资源的详情抽屉——抽屉里看不到其他模型，也没法对照办理进度。
+// 上下架在原申报登记；新增资源在供应商的「接入模型」页办理。
 async function jumpToHandling(item: InboxItemDTO) {
   try {
     const view = await submissionFlowsApi.get(String(item.biz_id), true);
+    if (view.kind === "OFFLINE" || view.kind === "ONLINE") {
+      await router.push({ path: `/internal/submissions/${view.id}` });
+      return;
+    }
     const targets = (view.rows || []).filter(row => row.resource_id && row.status !== "CANCELED");
     if (view.supplier_id) {
       await router.push({

@@ -36,7 +36,7 @@ async function reject(){if(!data.value||busy.value)return;busy.value=true;error.
 async function completeContract(){
   if(!data.value||busy.value)return;
   // 按钮不再置灰：资料没齐、说明没填都改成点击时明确告知，避免"点了没反应、以为已办完"。
-  if(!data.value.can_complete_contract||!contractReady.value){ElMessage.warning('合同与授信资料尚未齐备：请先上传合同与对应币种的授信资料。');return;}
+  if(!data.value.can_complete_contract||!contractReady.value){ElMessage.warning('合同与授信资料尚未齐备：请先上传合同与按实际约定登记的授信资料。');return;}
   if(!reason.value.trim()){ElMessage.warning('请先填写完成说明，再登记合同授信完成。');return;}
   busy.value=true;error.value='';
   try{
@@ -86,8 +86,8 @@ watch(()=>[props.id,props.node],()=>{contractReady.value=false;void load();},{im
     <template v-if="isContract">
      <el-alert v-if="!data.can_handle_contract" type="info" :closable="false" title="当前为只读查看，只有此节点指定办理人可以维护首次合同授信资料。"/>
      <el-alert v-else-if="selectedNode?.status==='WAITING_PREDECESSOR'" type="info" :closable="false" title="可以先准备合同与授信资料；资源配置完成后再登记商务完成。"/>
-     <el-alert v-else-if="!data.can_complete_contract" type="warning" :closable="false" title="合同授信资料尚未齐备：请先补齐合同与对应币种的授信记录，系统不会跳过核验结束流程。"/>
-     <F12SubjectPanel v-if="flowContext" subject-type="SUPPLIER" :subject-id="data.supplier_id" :can-manage="false" :flow-context="flowContext" :flow-can-manage="data.can_handle_contract" :currency="data.region === 'OVERSEAS' ? 'USD' : 'CNY'" @readiness-change="contractReady=$event" @refresh-flow-context="load" @changed="load"/>
+     <el-alert v-else-if="!data.can_complete_contract" type="warning" :closable="false" title="合同授信资料尚未齐备：请先补齐合同与按实际约定登记的授信记录，系统不会跳过核验结束流程。"/>
+     <F12SubjectPanel v-if="flowContext" subject-type="SUPPLIER" :subject-id="data.supplier_id" :can-manage="false" :flow-context="flowContext" :flow-can-manage="data.can_handle_contract" @readiness-change="contractReady=$event" @refresh-flow-context="load" @changed="load"/>
     </template>
    </template>
   </div>
@@ -98,7 +98,7 @@ watch(()=>[props.id,props.node],()=>{contractReady.value=false;void load();},{im
     <p class="complete-hint" :class="{ ready: data.can_complete_contract && contractReady }">
      {{ data.can_complete_contract && contractReady
         ? '合同与授信资料已齐备：填写完成说明后点「登记合同授信完成」，这条待办才会结束。'
-        : '先把合同与对应币种的授信资料传齐，再登记完成；系统不会跳过核验。' }}
+        : '先把合同与按实际约定登记的授信资料传齐，再登记完成；系统不会跳过核验。' }}
     </p>
     <el-input v-model="reason" type="textarea" :rows="2" maxlength="500" aria-label="合同授信完成说明" placeholder="完成说明（必填）：例如合同已用印、授信额度已确认"/>
     <div class="complete-actions">

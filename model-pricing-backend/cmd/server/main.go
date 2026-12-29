@@ -333,6 +333,13 @@ func main() {
 		platformServiceSvc = nil
 	}
 	supplyRoutes.SupplierPlatformServices = platformServiceSvc
+	// 0.4.5 需求 3.2：企业（供应商/客户）四平台多账号关联。
+	platformAccountSvc, err := newSubjectPlatformAccountService(dbClient.DB)
+	if err != nil {
+		log.Warn("initialize subject platform account service", zap.Error(err))
+		platformAccountSvc = nil
+	}
+	supplyRoutes.SubjectPlatformAccounts = platformAccountSvc
 	api.SetBuildInfo(buildSHA, buildAt)
 	loadStressTemplate(cfg, log)
 	router := api.New(api.Deps{

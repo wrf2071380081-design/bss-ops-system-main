@@ -76,6 +76,7 @@ export interface SupplierSubmissionRowDTO {
 }
 
 export interface SupplierSubmissionDTO {
+  public_rejection_reason?: string;
   id: string;
   /** 对外内部编号，形如 S00000003 */
   submission_no?: string;

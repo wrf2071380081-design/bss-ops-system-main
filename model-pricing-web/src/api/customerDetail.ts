@@ -36,24 +36,32 @@ export interface CustomerProfileDTO {
   subject_type: string;
   region: string;
   /** 商务主体属性；历史数据后端已按 region 回退，两者都空才是空串（前端显示「待核对」）。 */
+  registration_country?: string;
   subject_attribute: "" | "DOMESTIC" | "OVERSEAS";
   settlement_currency: string;
   /** settlement_currency 的同值别名（v2 契约名）。 */
   settle_currency?: string;
   /** 未填写时后端返回空串（不是 null）。税率是比率（0.06 = 6%）。 */
   tax_rate: string;
-  /** 原型「主体资料」：联系人 / 网关用户名 / 备注，空串表示未填写。 */
+  /** 原型「主体资料」：联系人 / 职务 / 电话 / 邮箱 / 网关用户名 / 备注，空串表示未填写。 */
   contact_name: string;
+  contact_title?: string;
+  contact_phone?: string;
+  contact_email?: string;
   gateway_username: string;
   remark: string;
+  /** 内部备注名（0.4.5 需求 3.2）：仅内部可见与搜索，允许重复与清空。 */
+  internal_remark: string;
   contract_status: string;
   owner_sales_operator_id: number;
   owner_sales_name: string;
+  owner_assigned_by_admin?: boolean;
   payment_type: string;
   billing_cycle: number;
   credit_limit: string;
   credit_used: string;
   status: string;
+  established?: boolean;
   created_at: string;
   updated_at: string;
 }
@@ -293,9 +301,9 @@ export interface CreateCustomerPayload {
   subject_attribute?: "DOMESTIC" | "OVERSEAS";
   /** 首次业务区域：客户第一次接触/落地区域。一次性事实，与注册地区语义不同。 */
   first_region?: "CN" | "OVERSEAS";
+  registration_country?: string;
   /**
-   * 注册地区（CN / OVERSEAS）：主体分类与结算币种的唯一权威来源。
-   * 需求 11 起可空——商机允许「未记录」，后端写 NULL，不推断成国内。
+   * 注册地区（CN / OVERSEAS）：兼容旧调用方；新商机优先传 registration_country（ISO 两位码）。
    */
   region?: "CN" | "OVERSEAS" | string;
   /**
@@ -305,7 +313,10 @@ export interface CreateCustomerPayload {
   settlement_currency?: string;
   /** 字符串小数（如 "0.06"）；不要传 number。 */
   tax_rate?: string;
-  owner_sales_operator_id: number;
+  /** 0.4.5 需求 3.1：新增商机无需指定责任人（可不传）。 */
+  owner_sales_operator_id?: number;
+  /** 内部备注名（选填，可重复、可清空）。 */
+  internal_remark?: string;
   /** 联系人 / 备注：原型「新增潜在客户」表单字段（规则 38/48 的新增客户入口）。 */
   contact_name?: string;
   remark?: string;
@@ -351,11 +362,18 @@ export const customerDetailApi = {
   profile: (customerId: string) =>
     apiRequest<CustomerProfileDTO>({ url: `${basePath}/${customerIdParam(customerId)}`, method: "GET" }),
 
-  /** 主体资料维护（联系人 / 税率 / 网关用户名 / 备注）。税率可传 6 或 0.06，后端统一按比率存。 */
-  updateProfile: (customerId: string, body: { contact_name: string; tax_rate: string; gateway_username: string; remark: string; reason: string; region?: "CN" | "OVERSEAS" | ""; subject_attribute?: "DOMESTIC" | "OVERSEAS" }, lifecycle: string) =>
+  /** 主体资料维护（联系人 / 职务 / 电话 / 邮箱 / 网关用户名 / 内部备注名 / 备注 / 注册国家或地区）。 */
+  updateProfile: (customerId: string, body: { contact_name: string; contact_title?: string; contact_phone?: string; contact_email?: string; gateway_username: string; remark: string; internal_remark?: string; reason: string; registration_country?: string }, lifecycle: string) =>
     apiRequest<CustomerProfileDTO>({
       url: `${basePath}/${customerIdParam(customerId)}/profile`, method: "PUT", data: body,
       idempotency: { scope: `customer:profile:${customerId}`, payload: body, lifecycle },
+    }),
+
+  /** 0.4.5 PRD 3.8：仅超级管理员可在客户档案指定或更换长期责任人（不转移已有待办）。 */
+  changeOwner: (customerId: string, body: { owner_staff_id: number; reason: string }, lifecycle: string) =>
+    apiRequest<{ owner_staff_id: number; owner_name: string; changed_by: string; changed_at: string }>({
+      url: `${basePath}/${customerIdParam(customerId)}/owner`, method: "PUT", data: body,
+      idempotency: { scope: `customer:owner:${customerId}`, payload: body, lifecycle },
     }),
 
   resourceLinks: (customerId: string, signal?: AbortSignal) =>

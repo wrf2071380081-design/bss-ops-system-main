@@ -28,6 +28,7 @@ import (
 	"gorm.io/gorm"
 
 	"model_bss/internal/domain/customer"
+	"model_bss/internal/domain/supply"
 	"model_bss/internal/infra/db"
 )
 
@@ -169,10 +170,10 @@ func (r *CustomerRepo) ListCustomers(ctx context.Context, scope customer.OwnerSc
 	}
 	if err := base().
 		Select(`cp.id, cp.subject_id, ls.legal_name, cp.level_code,
-			cp.owner_sales_operator_id, st.name AS owner_sales_name,
+			COALESCE(cp.owner_sales_operator_id, 0) AS owner_sales_operator_id, COALESCE(st.name, '') AS owner_sales_name,
 			cp.status, cp.credit_limit, cp.credit_used, cp.deposit_amount, cp.deposit_status,
 			cp.created_at`).
-		Joins("JOIN internal_staff st ON st.id = cp.owner_sales_operator_id").
+		Joins("LEFT JOIN internal_staff st ON st.id = cp.owner_sales_operator_id").
 		Order("cp.created_at DESC, cp.id DESC").
 		Limit(size).Offset((page - 1) * size).
 		Scan(&rows).Error; err != nil {
@@ -217,9 +218,9 @@ func (r *CustomerRepo) LoadCustomerByID(ctx context.Context, id int64) (*custome
 	}
 	err := r.txOf(ctx).Table("customer_profile cp").
 		Joins("JOIN legal_subject ls ON ls.id = cp.subject_id").
-		Joins("JOIN internal_staff st ON st.id = cp.owner_sales_operator_id").
+		Joins("LEFT JOIN internal_staff st ON st.id = cp.owner_sales_operator_id").
 		Select(`cp.id, cp.subject_id, ls.legal_name, cp.level_code,
-			cp.owner_sales_operator_id, st.name AS owner_sales_name,
+			COALESCE(cp.owner_sales_operator_id, 0) AS owner_sales_operator_id, COALESCE(st.name, '') AS owner_sales_name,
 			cp.status, cp.credit_limit, cp.credit_used, cp.deposit_amount, cp.deposit_status,
 			cp.created_at`).
 		Where("cp.id = ?", id).
@@ -311,8 +312,8 @@ func (r *CustomerRepo) LoadTransferImpact(ctx context.Context, customerID, toOpe
 		OwnerName string `gorm:"column:owner_name"`
 	}
 	err := r.txOf(ctx).Table("customer_profile cp").
-		Joins("JOIN internal_staff st ON st.id = cp.owner_sales_operator_id").
-		Select("cp.id, cp.owner_sales_operator_id, st.name AS owner_name").
+		Joins("LEFT JOIN internal_staff st ON st.id = cp.owner_sales_operator_id").
+		Select("cp.id, COALESCE(cp.owner_sales_operator_id, 0) AS owner_sales_operator_id, COALESCE(st.name, '') AS owner_name").
 		Where("cp.id = ?", customerID).
 		Take(&cur).Error
 	if err != nil {
@@ -392,7 +393,7 @@ func (r *CustomerRepo) LoadCustomerLevel(ctx context.Context, customerID int64) 
 	}
 	err = r.txOf(ctx).Table("customer_profile").
 		Where("id = ?", customerID).
-		Select("level_code, owner_sales_operator_id").
+		Select("level_code, COALESCE(owner_sales_operator_id, 0) AS owner_sales_operator_id").
 		Take(&row).Error
 	if err != nil {
 		if errors.Is(err, gorm.ErrRecordNotFound) {
@@ -869,7 +870,7 @@ func writeCustomerQuoteSnapshot(tx *gorm.DB, quoteID, customerID int64) error {
 	}
 	snapshot := map[string]any{
 		"subject_currency":  settlementCurrency,
-		"model_currency":    modelCurrencyOfPlatform(region),
+		"model_currency":    supply.ModelPricingCurrencyForPlatform(region),
 		"subject_attribute": subjectAttribute,
 	}
 	if taxRate == "" {
@@ -887,20 +888,6 @@ func writeCustomerQuoteSnapshot(tx *gorm.DB, quoteID, customerID int64) error {
 	return nil
 }
 
-// modelCurrencyOfPlatform 是「业务平台 → 模型计价币种」的唯一映射：
-// 国内平台 CNY、海外平台 USD。入参是区域标记（CN / OVERSEAS）。
-// 不认识的值返回空串，由调用方决定是否留空，绝不猜。
-func modelCurrencyOfPlatform(region string) string {
-	switch strings.ToUpper(strings.TrimSpace(region)) {
-	case "CN":
-		return "CNY"
-	case "OVERSEAS":
-		return "USD"
-	default:
-		return ""
-	}
-}
-
 // GenerateQuoteTx 实现 customer.Store.GenerateQuoteTx。
 //
 // 单事务三写：
@@ -916,6 +903,11 @@ func (r *CustomerRepo) GenerateQuoteTx(ctx context.Context, in customer.Generate
 	now := time.Now().UTC()
 	var quoteID int64
 	var versionNo int
+	// 0.4.5 PRD 3.7：无责任人商机报价时，报价单归属记当前报价操作人（不反写客户长期责任人）。
+	quoteOwnerID := in.OwnerSalesID
+	if quoteOwnerID <= 0 {
+		quoteOwnerID = operatorID
+	}
 
 	txErr := r.txOf(ctx).WithContext(ctx).Transaction(func(tx *gorm.DB) error {
 		// 1. version_no 固定为 1（需求 07）。
@@ -931,7 +923,7 @@ func (r *CustomerRepo) GenerateQuoteTx(ctx context.Context, in customer.Generate
 			NeedRefresh:          false,
 			ValidUntil:           in.ValidUntil,
 			PriceBookVersion:     in.PriceBookVersion,
-			OwnerSalesOperatorID: in.OwnerSalesID,
+			OwnerSalesOperatorID: quoteOwnerID,
 			QuoteType:            in.QuoteType,
 			OurCompany:           in.OurCompany,
 			CreatedBy:            operatorID,
@@ -1032,7 +1024,7 @@ func (r *CustomerRepo) GenerateQuoteTx(ctx context.Context, in customer.Generate
 		BelowFloorCount:  0, // 校验已过，无违规
 		PriceBookVersion: in.PriceBookVersion,
 		ValidUntil:       in.ValidUntil,
-		OwnerSalesID:     in.OwnerSalesID,
+		OwnerSalesID:     quoteOwnerID,
 		OurCompany:       in.OurCompany,
 		CreatedAt:        now,
 	}, nil

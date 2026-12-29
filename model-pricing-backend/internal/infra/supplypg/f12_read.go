@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"fmt"
+	"strconv"
 	"strings"
 
 	"model_bss/internal/domain/supply"
@@ -138,7 +139,7 @@ func (s *F12ReadStore) ListF12Contracts(ctx context.Context, q supply.F12Contrac
 			isLatest = `(c.contract_key IS NOT NULL AND c.version=(SELECT max(latest.version) FROM ` + s.table("contract") + ` latest WHERE latest.subject_type=c.subject_type AND latest.subject_id=c.subject_id AND latest.contract_key=c.contract_key))`
 		}
 		rows, err := tx.QueryContext(ctx, `SELECT c.id::text,`+contractKey+`,c.subject_type,c.subject_id::text,c.status,`+f12TextProjection(columns, "c", "document_name")+`,`+f12TextProjection(columns, "c", "document_no")+`,`+f12TextProjection(columns, "c", "file_id")+`,`+f12TextProjection(columns, "c", "source_flow_id")+`,`+f12TextProjection(columns, "c", "source_module_key")+`,`+f12RevisionProjection(columns, "c")+`,`+f12TextProjection(columns, "c", "reason")+`,`+f12TextProjection(columns, "c", "created_by")+`,`+f12TextProjection(columns, "c", "applies_to_platforms")+`,`+isLatest+`,c.version,
-`+attachment+`,c.signed_at,c.created_at,c.updated_at,`+f12TextProjection(columns, "c", "settlement_currency")+`
+`+attachment+`,c.signed_at,c.created_at,c.updated_at,`+f12TextProjection(columns, "c", "settlement_currency")+","+f12TextProjection(columns, "c", "amount")+`
 FROM `+s.table("contract")+` c WHERE `+where+fmt.Sprintf(` ORDER BY c.created_at DESC,c.id DESC LIMIT $%d OFFSET $%d`, len(args)+1, len(args)+2), queryArgs...)
 		if err != nil {
 			return err
@@ -151,7 +152,7 @@ FROM `+s.table("contract")+` c WHERE `+where+fmt.Sprintf(` ORDER BY c.created_at
 			var isLatest bool
 			var signed sql.NullTime
 			var platformsJSON string
-			if err := rows.Scan(&row.ID, &row.ContractKey, &row.SubjectType, &row.SubjectID, &row.Status, &row.DocumentName, &row.DocumentNo, &row.FileID, &row.SourceFlowID, &row.SourceModuleKey, &sourceFlowRevision, &row.Reason, &row.CreatedBy, &platformsJSON, &isLatest, &version, &row.HasAttachment, &signed, &row.CreatedAt, &row.UpdatedAt, &row.SettlementCurrency); err != nil {
+			if err := rows.Scan(&row.ID, &row.ContractKey, &row.SubjectType, &row.SubjectID, &row.Status, &row.DocumentName, &row.DocumentNo, &row.FileID, &row.SourceFlowID, &row.SourceModuleKey, &sourceFlowRevision, &row.Reason, &row.CreatedBy, &platformsJSON, &isLatest, &version, &row.HasAttachment, &signed, &row.CreatedAt, &row.UpdatedAt, &row.SettlementCurrency, &row.Amount); err != nil {
 				return err
 			}
 			if platformsJSON != "" {
@@ -215,7 +216,7 @@ func f12CreditWhere(q supply.F12CreditQuery, includeUnrecorded bool) (string, []
 	}
 	if !includeUnrecorded {
 		// 放在最后：不加绑定参数，历史断言里的占位符序号不受影响。
-		where += ` AND btrim(c.currency) <> ''`
+		where += ` AND c.currency ~ '^[A-Z]{3}$'`
 	}
 	return where, args
 }
@@ -245,16 +246,58 @@ func f12CreditProjection(columns map[string]bool) string {
 //	❌ WHERE status='ACTIVE' ... ORDER BY version DESC LIMIT 1
 //	   —— v2 已归档、v1 仍 ACTIVE 时，筛掉 v2 后 max 变 v1，作废的链会拿旧版本"复活"
 //	✅ 先 max(version) 再判 status —— 链的最新版归档后，该链就没有当前授信，不回退
+
 func f12LatestCreditQuery(table, where, outerWhere string, args []any, metadata string) (string, []any) {
+	const platform = `COALESCE(to_jsonb(c)->>'platform','')`
 	query := `SELECT c.id::text,c.subject_type,c.subject_id::text,c.direction,c.amount::text,c.currency,c.version,c.effective_at,c.created_at` + metadata + `
 FROM ` + table + ` c JOIN (
- SELECT direction,currency,COALESCE(platform,'') AS platform,MAX(version) AS version FROM ` + table + ` c WHERE ` + where + ` GROUP BY direction,currency,COALESCE(platform,'')
-) current ON current.direction=c.direction AND current.currency=c.currency
-        AND COALESCE(c.platform,'')=current.platform AND current.version=c.version
-WHERE ` + outerWhere + ` ORDER BY c.direction,c.currency,COALESCE(c.platform,''),c.id`
-	// The same predicate and placeholders appear in both SELECT scopes, so one
-	// binding list serves both occurrences.
+ SELECT subject_type,subject_id,direction,currency,` + platform + ` AS platform,MAX(version) AS version FROM ` + table + ` c WHERE ` + where + ` GROUP BY subject_type,subject_id,direction,currency,` + platform + `
+) current ON current.subject_type=c.subject_type AND current.subject_id=c.subject_id
+        AND current.direction=c.direction AND current.currency=c.currency
+        AND ` + platform + `=current.platform AND current.version=c.version
+WHERE ` + outerWhere + ` ORDER BY c.subject_id,c.direction,c.currency,` + platform + `,c.id`
 	return query, append([]any(nil), args...)
+}
+
+// ListF12CreditSummaries batches the latest versions for a workspace page.
+func ListF12CreditSummaries(ctx context.Context, db sqlQuerier, subjectType string, ids []int64) (map[int64]supply.F12CreditSummary, error) {
+	summaries := make(map[int64]supply.F12CreditSummary, len(ids))
+	if len(ids) == 0 {
+		return summaries, nil
+	}
+	where := `c.subject_type=$1 AND c.subject_id=ANY($2::bigint[]) AND c.direction=$3`
+	direction := "SUPPLIER_TO_US"
+	if subjectType == "CUSTOMER" {
+		direction = "US_TO_CUSTOMER"
+	}
+	metadata := `,COALESCE(to_jsonb(c)->>'platform',''),COALESCE(to_jsonb(c)->>'status','ACTIVE')`
+	query, args := f12LatestCreditQuery("public.credit_line", where, where, []any{subjectType, ids, direction}, metadata)
+	rows, err := db.QueryContext(ctx, query, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	bySubject := make(map[string][]*supply.F12CreditRecord, len(ids))
+	for rows.Next() {
+		var row supply.F12CreditRecord
+		if err := rows.Scan(&row.ID, &row.SubjectType, &row.SubjectID, &row.Direction, &row.Amount,
+			&row.Currency, &row.Version, &row.EffectiveAt, &row.CreatedAt, &row.Platform, &row.Status); err != nil {
+			return nil, err
+		}
+		bySubject[row.SubjectID] = append(bySubject[row.SubjectID], &row)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	for _, id := range ids {
+		subjectID := strconv.FormatInt(id, 10)
+		summary, err := supply.SummarizeF12Credits(supply.F12CreditQuery{SubjectType: subjectType, SubjectID: subjectID}, bySubject[subjectID])
+		if err != nil {
+			return nil, err
+		}
+		summaries[id] = summary
+	}
+	return summaries, nil
 }
 
 func scanF12Credit(scanner interface{ Scan(...any) error }) (*supply.F12CreditRecord, error) {
@@ -288,6 +331,9 @@ func (s *F12ReadStore) ListF12Credits(ctx context.Context, q supply.F12CreditQue
 	if err != nil || (q.SubjectType != "SUPPLIER" && q.SubjectType != "CUSTOMER") || !modelIdentity(q.SubjectID) || (q.Direction != "" && q.Direction != expectedDirection) || (q.Currency != "" && len(q.Currency) != 3) {
 		return nil, 0, nil, supply.ErrReadContract
 	}
+	if q.Direction == "" {
+		q.Direction = expectedDirection
+	}
 	var records, latest []*supply.F12CreditRecord
 	var total int64
 	err = (&ModelReadStore{schema: s.schema, read: s.read}).within(ctx, func(tx *sql.Tx) error {
@@ -302,11 +348,6 @@ func (s *F12ReadStore) ListF12Credits(ctx context.Context, q supply.F12CreditQue
 		// 最新版查询单独拼谓词：需要保留「币种空串」的历史行，交给域层放进
 		// unrecorded_currency 单独展示，而不是被列表谓词整条丢掉。
 		latestWhere, latestArgs := f12CreditWhere(q, true)
-		outerWhere := latestWhere
-		if columns["status"] {
-			// 先取链最大版本（子查询不带 status），再判该版是否 ACTIVE。
-			outerWhere += ` AND c.status='ACTIVE'`
-		}
 		if err := tx.QueryRowContext(ctx, `SELECT count(*) FROM `+s.table("credit_line")+` c WHERE `+where, args...).Scan(&total); err != nil {
 			return err
 		}
@@ -332,7 +373,7 @@ FROM ` + s.table("credit_line") + ` c WHERE ` + where + fmt.Sprintf(` ORDER BY c
 		if err != nil {
 			return err
 		}
-		latestQuery, latestArgs := f12LatestCreditQuery(s.table("credit_line"), latestWhere, outerWhere, latestArgs, metadata)
+		latestQuery, latestArgs := f12LatestCreditQuery(s.table("credit_line"), latestWhere, latestWhere, latestArgs, metadata)
 		latestRows, err := tx.QueryContext(ctx, latestQuery, latestArgs...)
 		if err != nil {
 			return err
@@ -414,11 +455,11 @@ FROM `+s.table("contract")+` c WHERE c.subject_type=$1 AND c.subject_id=$2 AND c
 			return err
 		}
 		rows, err = tx.QueryContext(ctx, `SELECT c.id::text,c.subject_type,c.subject_id::text,c.direction,c.amount::text,c.currency,c.version,c.effective_at,c.created_at,COALESCE(c.document_name,''),COALESCE(c.document_no,''),COALESCE(c.file_id::text,''),COALESCE(c.source_flow_id::text,''),COALESCE(c.source_module_key,''),COALESCE(c.source_flow_revision,0)::bigint,(c.file_id IS NOT NULL AND btrim(c.file_id::text)<>''),COALESCE(c.reason,''),COALESCE(c.created_by::text,''),
-COALESCE(c.status,'ACTIVE')
+COALESCE(c.status,'ACTIVE'),COALESCE(c.platform,'')
 FROM `+s.table("credit_line")+` c WHERE c.subject_type=$1 AND c.subject_id=$2 AND c.source_flow_id::text=$3 AND c.source_module_key=$4
 AND c.version=(SELECT max(latest.version) FROM `+s.table("credit_line")+` latest WHERE latest.subject_type=c.subject_type AND latest.subject_id=c.subject_id AND latest.direction=c.direction AND latest.currency=c.currency AND latest.platform IS NOT DISTINCT FROM c.platform)
-AND c.status='ACTIVE'
-ORDER BY c.direction,c.currency`, request.SubjectType, request.SubjectID, request.FlowID, request.ModuleKey)
+AND c.status='ACTIVE' AND (c.effective_at IS NULL OR c.effective_at<=now())
+ORDER BY c.direction,c.currency,c.platform`, request.SubjectType, request.SubjectID, request.FlowID, request.ModuleKey)
 		if err != nil {
 			return err
 		}
@@ -427,7 +468,7 @@ ORDER BY c.direction,c.currency`, request.SubjectType, request.SubjectID, reques
 			var row supply.F12CreditRecord
 			var version, flowRevision int64
 			var effective sql.NullTime
-			if err := rows.Scan(&row.ID, &row.SubjectType, &row.SubjectID, &row.Direction, &row.Amount, &row.Currency, &version, &effective, &row.CreatedAt, &row.DocumentName, &row.DocumentNo, &row.FileID, &row.SourceFlowID, &row.SourceModuleKey, &flowRevision, &row.HasAttachment, &row.Reason, &row.CreatedBy, &row.Status); err != nil {
+			if err := rows.Scan(&row.ID, &row.SubjectType, &row.SubjectID, &row.Direction, &row.Amount, &row.Currency, &version, &effective, &row.CreatedAt, &row.DocumentName, &row.DocumentNo, &row.FileID, &row.SourceFlowID, &row.SourceModuleKey, &flowRevision, &row.HasAttachment, &row.Reason, &row.CreatedBy, &row.Status, &row.Platform); err != nil {
 				_ = rows.Close()
 				return err
 			}

@@ -1,4 +1,4 @@
-import { apiRequest } from "./http";
+import { apiFileRequest, apiRequest } from "./http";
 import {
   validateOperationLogPage,
   validateSupplierAccount,
@@ -6,6 +6,7 @@ import {
 } from "./supplierAccount.contract";
 import type {
   SupplierAccountDTO,
+  SupplierAccountSecurityDTO,
   SupplierLicenseDTO,
   SupplierOperationLogPage,
   UpdateSupplierAccountRequest,
@@ -57,9 +58,45 @@ export const supplierAccountApi = {
       throw new Error("企业证明上传响应不符合约定，请重新上传。");
     }
     return {
+      ...(typeof result.id === "string" && result.id ? { id: result.id } : {}),
       name: result.name,
       fileRef: result.fileRef,
+      ...(typeof result.uploadedBy === "string" && result.uploadedBy ? { uploadedBy: result.uploadedBy } : {}),
       ...(result.uploadedAt ? { uploadedAt: result.uploadedAt } : {}),
     };
   },
+  fetchLicenseFile: async (licenseId: string, inline = false) =>
+    apiFileRequest({
+      url: `/supplier/account/licenses/${encodeURIComponent(licenseId)}/file`,
+      params: inline ? { inline: 1 } : undefined,
+    }),
+  getSecurity: async (): Promise<SupplierAccountSecurityDTO> =>
+    apiRequest<SupplierAccountSecurityDTO>({ url: "/supplier/account/security", method: "GET" }),
+  changePassword: async (payload: { old_password?: string; new_password: string }): Promise<{ must_change_password: boolean }> =>
+    apiRequest<{ must_change_password: boolean }>({
+      url: "/supplier/account/security/password",
+      method: "POST",
+      data: payload,
+    }),
+  sendSecurityOtp: async (payload: {
+    scene: "reset_password" | "verify_identity" | "bind_phone";
+    phone?: string;
+  }): Promise<{ expires_in: number; retry_after: number }> =>
+    apiRequest<{ expires_in: number; retry_after: number }>({
+      url: "/supplier/account/security/otp/send",
+      method: "POST",
+      data: payload,
+    }),
+  resetPasswordByOtp: async (payload: { code: string; new_password: string }): Promise<{ must_change_password: boolean }> =>
+    apiRequest<{ must_change_password: boolean }>({
+      url: "/supplier/account/security/password/reset",
+      method: "POST",
+      data: payload,
+    }),
+  rebindPhone: async (payload: { old_code: string; new_phone: string; new_code: string }): Promise<{ phone: string }> =>
+    apiRequest<{ phone: string }>({
+      url: "/supplier/account/security/phone/rebind",
+      method: "POST",
+      data: payload,
+    }),
 };

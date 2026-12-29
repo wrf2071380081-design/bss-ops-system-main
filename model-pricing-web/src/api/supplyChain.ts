@@ -1,3 +1,4 @@
+import type { SubjectCreditTotal, SubjectCreditUnrecorded } from "./subjectCreditLine";
 import { apiRequest } from "./http";
 
 export interface SupplierModelOption {
@@ -24,8 +25,15 @@ export interface ApprovalRow {
 }
 
 export interface SupplierWorkspaceRow {
+  credit_totals?: SubjectCreditTotal[];
+  credit_unrecorded?: SubjectCreditUnrecorded[];
+  credit_needs_review?: boolean;
+  registration_country?: string;
+  deployment_node?: string;
+  access_operators?: string[];
   id: number;
   name: string;
+  internal_remark?: string;
   aliases?: string[];
   region: string;
   phone: string;
@@ -53,11 +61,11 @@ export interface SupplierWorkspaceQuery {
   size: number;
   keyword?: string;
   region?: string;
+  deployment_node?: string;
   contract_status?: "办理中" | "已归档" | "未登记";
   cooperation_stage?: string;
   handling_status?: string;
-  /** 需求 11：组合列两个排序键分别排（region=注册地，subject_classification=主体分类）。 */
-  sort_by?: "id" | "name" | "region" | "resource_count" | "subject_classification" | "contract_status" | "cooperation_stage" | "handling_status";
+  sort_by?: "id" | "name" | "region" | "registration_country" | "deployment_node" | "resource_count" | "access_operators" | "tax_rate" | "subject_classification" | "contract_status" | "cooperation_stage" | "handling_status";
   sort_order?: "asc" | "desc";
 }
 

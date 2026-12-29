@@ -6,7 +6,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"strings"
 
 	"github.com/jackc/pgx/v5/pgconn"
 
@@ -140,15 +139,16 @@ RETURNING id`, s.table("legal_subject"))
 	//        建档不写就会把每条新商机都当成"已合作"；
 	//      · 不再写 first_region：列还在，只是这个入口不再产生值。
 	profileQuery := fmt.Sprintf(`
-INSERT INTO %s (subject_id, region, subject_attribute, settlement_currency, tax_rate, owner_sales_operator_id,
-                payment_type, billing_cycle, request_id, created_by, updated_by, contact_name, remark, established)
-VALUES ($1, NULLIF($2,''), NULLIF($3,''), $4, $5::numeric, $6, $7, $8, NULLIF($9, ''), $10, $10, NULLIF($11, ''), NULLIF($12, ''), FALSE)
+INSERT INTO %s (subject_id, registration_country, region, subject_attribute, settlement_currency, tax_rate, owner_sales_operator_id,
+                payment_type, billing_cycle, request_id, created_by, updated_by, contact_name, remark, internal_remark, established)
+VALUES ($1, NULLIF($2,''), NULLIF($3,''), NULLIF($4,''), $5, $6::numeric, NULLIF($7, 0), $8, $9, NULLIF($10, ''), $11, $11, NULLIF($12, ''), NULLIF($13, ''), NULLIF($14, ''), FALSE)
 RETURNING id, credit_limit::text, credit_used::text, status, contract_status, created_at, updated_at`,
 		s.table("customer_profile"))
 	profile := customer.CustomerProfile{
 		SubjectID:            subjectID,
 		LegalName:            in.LegalName,
 		SubjectType:          in.SubjectType,
+		RegistrationCountry:  in.RegistrationCountry,
 		Region:               in.Region,
 		SubjectAttribute:     in.SubjectAttribute,
 		SettlementCurrency:   in.SettlementCurrency,
@@ -156,6 +156,9 @@ RETURNING id, credit_limit::text, credit_used::text, status, contract_status, cr
 		OwnerSalesOperatorID: in.OwnerSalesOperatorID,
 		PaymentType:          in.PaymentType,
 		BillingCycle:         in.BillingCycle,
+		ContactName:          in.ContactName,
+		Remark:               in.Remark,
+		InternalRemark:       in.InternalRemark,
 	}
 	if in.USCC != nil {
 		profile.USCC = *in.USCC
@@ -164,9 +167,9 @@ RETURNING id, credit_limit::text, credit_used::text, status, contract_status, cr
 		profile.TaxRate = *in.TaxRate
 	}
 	if err := tx.QueryRowContext(ctx, profileQuery,
-		subjectID, in.Region, in.SubjectAttribute, in.SettlementCurrency, nullableRegistryText(in.TaxRate),
+		subjectID, in.RegistrationCountry, in.Region, in.SubjectAttribute, in.SettlementCurrency, nullableRegistryText(in.TaxRate),
 		in.OwnerSalesOperatorID, in.PaymentType, in.BillingCycle, in.RequestID, in.OperatorID,
-		in.ContactName, in.Remark,
+		in.ContactName, in.Remark, in.InternalRemark,
 	).Scan(&profile.ID, &profile.CreditLimit, &profile.CreditUsed, &profile.Status,
 		&profile.ContractStatus, &profile.CreatedAt, &profile.UpdatedAt); err != nil {
 		return nil, mapCustomerRegistryError(err)
@@ -175,6 +178,8 @@ RETURNING id, credit_limit::text, credit_used::text, status, contract_status, cr
 	// 4) 审计（红线：状态变更必须留痕；before 为 null，after 记关键字段快照）。
 	snapshot := map[string]any{
 		"legal_name":              profile.LegalName,
+		"internal_remark":         profile.InternalRemark,
+		"registration_country":    profile.RegistrationCountry,
 		"subject_id":              subjectID,
 		"subject_type":            profile.SubjectType,
 		"uscc":                    profile.USCC,
@@ -201,10 +206,12 @@ VALUES ('customer_profile', $1, 'CREATE', $2,
 		return nil, mapCustomerRegistryError(err)
 	}
 
-	// 销售姓名回填（读一次，失败不影响创建结果：档案已经落库了）。
-	ownerQuery := fmt.Sprintf(`SELECT name FROM %s WHERE id = $1`, s.table("internal_staff"))
-	if err := tx.QueryRowContext(ctx, ownerQuery, in.OwnerSalesOperatorID).Scan(&profile.OwnerSalesName); err != nil {
-		profile.OwnerSalesName = ""
+	// 责任人姓名回填（商机建档无责任人时跳过查询）。
+	if in.OwnerSalesOperatorID > 0 {
+		ownerQuery := fmt.Sprintf(`SELECT name FROM %s WHERE id = $1`, s.table("internal_staff"))
+		if err := tx.QueryRowContext(ctx, ownerQuery, in.OwnerSalesOperatorID).Scan(&profile.OwnerSalesName); err != nil {
+			profile.OwnerSalesName = ""
+		}
 	}
 
 	if err := tx.Commit(); err != nil {
@@ -220,7 +227,7 @@ VALUES ('customer_profile', $1, 'CREATE', $2,
 func (s *CustomerRegistryStore) GetCustomerProfile(ctx context.Context, customerID int64, scope customer.OwnerScope) (*customer.CustomerProfile, bool, bool, error) {
 	query := fmt.Sprintf(`
 SELECT cp.id, cp.subject_id, ls.legal_name, COALESCE(ls.uscc, ''), ls.subject_type,
-       COALESCE(cp.region, ''), COALESCE(cp.subject_attribute, ''), COALESCE(cp.settlement_currency, ''), COALESCE(cp.tax_rate::text, ''),
+       COALESCE(cp.registration_country, ''), COALESCE(cp.region, ''), COALESCE(cp.subject_attribute, ''), COALESCE(cp.settlement_currency, ''), COALESCE(cp.tax_rate::text, ''),
        -- 与客户列表同一口径：按 CONTRACT 节点推导，而不是读静态列。
        COALESCE((
          SELECT CASE
@@ -232,21 +239,23 @@ SELECT cp.id, cp.subject_id, ls.legal_name, COALESCE(ls.uscc, ''), ls.subject_ty
            JOIN onboarding_node n ON n.flow_id = f.id AND n.node_key = 'CONTRACT' AND n.enabled
           WHERE f.kind = 'CUSTOMER' AND f.owner_id = cp.id
        ), '暂无'),
-       cp.owner_sales_operator_id, st.name, cp.payment_type, cp.billing_cycle,
-       cp.credit_limit::text, cp.credit_used::text, cp.status, cp.created_at, cp.updated_at,
-       COALESCE(cp.contact_name, ''), COALESCE(cp.gateway_username, ''), COALESCE(cp.remark, '')
+       COALESCE(cp.owner_sales_operator_id, 0), COALESCE(st.name, ''), COALESCE(cp.owner_assigned_by_admin, false), cp.payment_type, cp.billing_cycle,
+       cp.credit_limit::text, cp.credit_used::text, cp.status, cp.established, cp.created_at, cp.updated_at,
+       COALESCE(cp.contact_name, ''), COALESCE(cp.contact_title, ''), COALESCE(cp.contact_phone, ''), COALESCE(cp.contact_email, ''),
+       COALESCE(cp.gateway_username, ''), COALESCE(cp.remark, ''), COALESCE(cp.internal_remark, '')
   FROM %s cp
   JOIN %s ls ON ls.id = cp.subject_id
-  JOIN %s st ON st.id = cp.owner_sales_operator_id
+  LEFT JOIN %s st ON st.id = cp.owner_sales_operator_id
  WHERE cp.id = $1`, s.table("customer_profile"), s.table("legal_subject"), s.table("internal_staff"))
 
 	var profile customer.CustomerProfile
 	err := s.db.QueryRowContext(ctx, query, customerID).Scan(
 		&profile.ID, &profile.SubjectID, &profile.LegalName, &profile.USCC, &profile.SubjectType,
-		&profile.Region, &profile.SubjectAttribute, &profile.SettlementCurrency, &profile.TaxRate, &profile.ContractStatus,
-		&profile.OwnerSalesOperatorID, &profile.OwnerSalesName, &profile.PaymentType, &profile.BillingCycle,
-		&profile.CreditLimit, &profile.CreditUsed, &profile.Status, &profile.CreatedAt, &profile.UpdatedAt,
-		&profile.ContactName, &profile.GatewayUsername, &profile.Remark,
+		&profile.RegistrationCountry, &profile.Region, &profile.SubjectAttribute, &profile.SettlementCurrency, &profile.TaxRate, &profile.ContractStatus,
+		&profile.OwnerSalesOperatorID, &profile.OwnerSalesName, &profile.OwnerAssignedByAdmin, &profile.PaymentType, &profile.BillingCycle,
+		&profile.CreditLimit, &profile.CreditUsed, &profile.Status, &profile.Established, &profile.CreatedAt, &profile.UpdatedAt,
+		&profile.ContactName, &profile.ContactTitle, &profile.ContactPhone, &profile.ContactEmail,
+		&profile.GatewayUsername, &profile.Remark, &profile.InternalRemark,
 	)
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
@@ -263,12 +272,7 @@ SELECT cp.id, cp.subject_id, ls.legal_name, COALESCE(ls.uscc, ''), ls.subject_ty
 	return &profile, true, inScope, nil
 }
 
-// UpdateCustomerProfile 维护主体资料（联系人 / 税率 / 网关用户名 / 备注）。
-// 与创建一样落在 customer_profile 上；留痕写一条 operation_log，便于「操作记录」Tab 看到。
-//
-// 需求 10 起不再动 subject_attribute / settlement_currency / region：
-// 主体分类由 region 派生（域层已拒绝属性写入），这里再跟着改币种就等于
-// 又让"手填属性"从后门生效了。
+// UpdateCustomerProfile persists the profile and its audit entry atomically.
 func (s *CustomerRegistryStore) UpdateCustomerProfile(ctx context.Context, in customer.UpdateCustomerProfileRecord) error {
 	if s == nil || s.db == nil {
 		return customer.ErrCustomerCreateUnavailable
@@ -276,53 +280,37 @@ func (s *CustomerRegistryStore) UpdateCustomerProfile(ctx context.Context, in cu
 	if in.CustomerID <= 0 {
 		return customer.ErrCustomerProfileNotFound
 	}
-	// 需求 11 修补：主体资料支持补填注册地区。Region 为 nil 时走原 UPDATE（不动 region）；
-	// 非 nil 时同时按 region 派生主体分类与结算币种（需求 10 的唯一权威口径）。
-	// 空串表示清空 → region 落 NULL、分类落 NULL、币种落空串（与建档口径一致）。
-	var query string
-	var args []any
-	if in.Region == nil {
-		query = fmt.Sprintf(`UPDATE %s
-   SET contact_name=$2, tax_rate=$3::numeric, gateway_username=$4, remark=$5,
-       updated_at=now(), updated_by=$6, request_id=$7
- WHERE id=$1`, s.table("customer_profile"))
-		args = []any{in.CustomerID, in.ContactName, in.TaxRate, in.GatewayUsername, in.Remark, in.OperatorID, in.RequestID}
-	} else {
-		var regionPtr, attrPtr, currencyPtr *string
-		if strings.TrimSpace(*in.Region) != "" {
-			r := strings.TrimSpace(*in.Region)
-			regionPtr = &r
-			a := customer.SubjectAttributeOf(r)
-			attrPtr = &a
-			c := customer.SettlementCurrencyOf(r)
-			currencyPtr = &c
-		} else {
-			empty := ""
-			currencyPtr = &empty // settlement_currency NOT NULL，空串表示未记录
-		}
-		query = fmt.Sprintf(`UPDATE %s
-   SET contact_name=$2, tax_rate=$3::numeric, gateway_username=$4, remark=$5,
-       region=$8, subject_attribute=$9, settlement_currency=$10,
-       updated_at=now(), updated_by=$6, request_id=$7
- WHERE id=$1`, s.table("customer_profile"))
-		args = []any{in.CustomerID, in.ContactName, in.TaxRate, in.GatewayUsername, in.Remark, in.OperatorID, in.RequestID, regionPtr, attrPtr, currencyPtr}
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
 	}
-	result, err := s.db.ExecContext(ctx, query, args...)
+	defer tx.Rollback()
+	query := fmt.Sprintf(`UPDATE %s
+   SET contact_name=$2, contact_title=$3, contact_phone=$4, contact_email=$5, gateway_username=$6, remark=$7, internal_remark=$8,
+       registration_country=CASE WHEN $9::text IS NULL THEN registration_country ELSE NULLIF($9,'') END,
+       region=COALESCE(NULLIF(region,''),NULLIF($10,'')),
+       updated_at=now(), updated_by=$11, request_id=$12
+ WHERE id=$1
+ RETURNING registration_country`, s.table("customer_profile"))
+	var registrationCountry *string
+	err = tx.QueryRowContext(ctx, query, in.CustomerID, in.ContactName, in.ContactTitle, in.ContactPhone, in.ContactEmail,
+		in.GatewayUsername, in.Remark, in.InternalRemark, in.RegistrationCountry, in.InitialBusinessRegion, in.OperatorID, in.RequestID).Scan(&registrationCountry)
+	if errors.Is(err, sql.ErrNoRows) {
+		return customer.ErrCustomerProfileNotFound
+	}
 	if err != nil {
 		return mapCustomerRegistryError(err)
 	}
-	if affected, err := result.RowsAffected(); err == nil && affected == 0 {
-		return customer.ErrCustomerProfileNotFound
-	}
-	after := fmt.Sprintf(`{"contact_name":%s,"gateway_username":%s,"remark":%s,"tax_rate":%s,"region":%s}`,
-		jsonText(in.ContactName), jsonText(in.GatewayUsername), jsonText(in.Remark), jsonText(in.TaxRate), jsonText(in.Region))
+	after := fmt.Sprintf(`{"contact_name":%s,"contact_title":%s,"contact_phone":%s,"contact_email":%s,"gateway_username":%s,"remark":%s,"internal_remark":%s,"registration_country":%s}`,
+		jsonText(in.ContactName), jsonText(in.ContactTitle), jsonText(in.ContactPhone), jsonText(in.ContactEmail),
+		jsonText(in.GatewayUsername), jsonText(in.Remark), jsonText(in.InternalRemark), jsonText(registrationCountry))
 	logQuery := fmt.Sprintf(`INSERT INTO %s (entity_type, entity_id, action, operator_id, operator_name_snapshot, reason, after, request_id)
 SELECT 'customer_profile', $1, 'UPDATE', $2, COALESCE(st.name, ''), $3, $4::jsonb, $5
   FROM (SELECT 1) seed LEFT JOIN %s st ON st.id = $2`, s.table("operation_log"), s.table("internal_staff"))
-	if _, err := s.db.ExecContext(ctx, logQuery, in.CustomerID, in.OperatorID, in.Reason, after, in.RequestID); err != nil {
+	if _, err := tx.ExecContext(ctx, logQuery, in.CustomerID, in.OperatorID, in.Reason, after, in.RequestID); err != nil {
 		return mapCustomerRegistryError(err)
 	}
-	return nil
+	return tx.Commit()
 }
 
 // UpdateCustomerTaxRate 只改税率，并把「谁 / 什么时候 / 改成什么 / 为什么」写进 operation_log。
@@ -370,6 +358,85 @@ RETURNING operator_name_snapshot, created_at`, s.table("operation_log"), s.table
 	}
 	meta.At = meta.At.UTC()
 	return &meta, nil
+}
+
+// ChangeCustomerOwner 超级管理员指定或更换客户长期责任人（0.4.5 PRD 3.8）。
+// 仅更新 customer_profile.owner_sales_operator_id 与 owner_assigned_by_admin=true，
+// 绝不修改已分派的在办任务（onboarding_node / customer_quote）。
+func (s *CustomerRegistryStore) ChangeCustomerOwner(ctx context.Context, customerID, newOwnerStaffID, operatorID int64, requestID, reason string) (*customer.ChangeCustomerOwnerResult, error) {
+	if s == nil || s.db == nil {
+		return nil, customer.ErrCustomerCreateUnavailable
+	}
+	if customerID <= 0 {
+		return nil, customer.ErrCustomerProfileNotFound
+	}
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return nil, mapCustomerRegistryError(err)
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	var oldOwnerID sql.NullInt64
+	var oldOwnerName string
+	if err := tx.QueryRowContext(ctx, fmt.Sprintf(`
+SELECT cp.owner_sales_operator_id, COALESCE(st.name, '')
+  FROM %s cp
+  LEFT JOIN %s st ON st.id = cp.owner_sales_operator_id
+ WHERE cp.id = $1
+ FOR UPDATE OF cp`, s.table("customer_profile"), s.table("internal_staff")), customerID).Scan(&oldOwnerID, &oldOwnerName); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil, customer.ErrCustomerProfileNotFound
+		}
+		return nil, mapCustomerRegistryError(err)
+	}
+
+	var newOwnerName string
+	if err := tx.QueryRowContext(ctx, fmt.Sprintf(`
+SELECT name FROM %s WHERE id = $1 AND status = 'ACTIVE'`, s.table("internal_staff")), newOwnerStaffID).Scan(&newOwnerName); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil, customer.ErrCustomerOwnerNotFound
+		}
+		return nil, mapCustomerRegistryError(err)
+	}
+
+	if oldOwnerID.Valid && oldOwnerID.Int64 == newOwnerStaffID {
+		return nil, customer.ErrCustomerOwnerSame
+	}
+
+	if _, err := tx.ExecContext(ctx, fmt.Sprintf(`
+UPDATE %s
+   SET owner_sales_operator_id = $2,
+       owner_assigned_by_admin = true,
+       updated_at = now(),
+       updated_by = $3,
+       request_id = NULLIF($4, '')
+ WHERE id = $1`, s.table("customer_profile")), customerID, newOwnerStaffID, operatorID, requestID); err != nil {
+		return nil, mapCustomerRegistryError(err)
+	}
+
+	var beforeVal any = map[string]any{"owner_staff_id": nil, "owner_name": ""}
+	if oldOwnerID.Valid {
+		beforeVal = map[string]any{"owner_staff_id": oldOwnerID.Int64, "owner_name": oldOwnerName}
+	}
+	beforeRaw, _ := json.Marshal(beforeVal)
+	afterRaw, _ := json.Marshal(map[string]any{"owner_staff_id": newOwnerStaffID, "owner_name": newOwnerName, "assigned_by_admin": true})
+
+	res := &customer.ChangeCustomerOwnerResult{
+		OwnerStaffID: newOwnerStaffID,
+		OwnerName:    newOwnerName,
+	}
+	if err := tx.QueryRowContext(ctx, fmt.Sprintf(`
+INSERT INTO %s (entity_type, entity_id, action, operator_id, operator_name_snapshot, "before", "after", reason, request_id, created_at)
+VALUES ('customer_profile', $1, 'CHANGE_OWNER', $2, COALESCE((SELECT name FROM %s WHERE id = $2), ''), $3::jsonb, $4::jsonb, $5, NULLIF($6, ''), now())
+RETURNING operator_name_snapshot, created_at`, s.table("operation_log"), s.table("internal_staff")),
+		customerID, operatorID, string(beforeRaw), string(afterRaw), reason, requestID).Scan(&res.ChangedBy, &res.ChangedAt); err != nil {
+		return nil, mapCustomerRegistryError(err)
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, mapCustomerRegistryError(err)
+	}
+	res.ChangedAt = res.ChangedAt.UTC()
+	return res, nil
 }
 
 // jsonText 把可空字符串转成 JSON 字面量（nil → null）。

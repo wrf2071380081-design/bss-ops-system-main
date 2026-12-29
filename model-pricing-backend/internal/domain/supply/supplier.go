@@ -5,6 +5,7 @@ import (
 	"errors"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/shopspring/decimal"
 )
@@ -89,19 +90,22 @@ const (
 // SupplierData contains only ordinary profile fields. Assignment, onboarding,
 // website credentials, credit and contract records have separate write paths.
 type SupplierData struct {
-	Name               string  `json:"name"`
-	Region             string  `json:"region"` // DEPRECATED（000084）：仅历史/展示回退，新逻辑用 SubjectAttribute
-	RegistrationNo     string  `json:"registration_no"`
-	Contact            string  `json:"contact"`
-	Phone              string  `json:"phone"`
-	TaxRate            *string `json:"tax_rate"`
-	SettlementCurrency string  `json:"settlement_currency"`
+	RegistrationCountry string  `json:"registration_country"`
+	Name                string  `json:"name"`
+	Region              string  `json:"region"` // DEPRECATED（000084）：仅历史/展示回退，新逻辑用 SubjectAttribute
+	RegistrationNo      string  `json:"registration_no"`
+	Contact             string  `json:"contact"`
+	Phone               string  `json:"phone"`
+	TaxRate             *string `json:"tax_rate"`
+	SettlementCurrency  string  `json:"settlement_currency"`
 	// SubjectAttribute 是商务主体属性（DOMESTIC / OVERSEAS）。空串 = 历史未登记。
 	// 写入时由它派生 SettlementCurrency 与 Region；读取时原样返回数据库值，
 	// 「待核对」的回退展示放在 API 层做（不能进 Data，否则会破坏 operation_log 快照比对）。
 	SubjectAttribute string `json:"subject_attribute,omitempty"`
 	// Remark 是主体档案的自述备注（原型「基础资料」最后一行），与合同/授信的备注无关。
 	Remark string `json:"remark"`
+	// InternalRemark 是内部备注名（0.4.5 需求 3.2）：仅内部可见与搜索，允许重复与清空，与资料备注 remark 分开保存。
+	InternalRemark string `json:"internal_remark,omitempty"`
 
 	// 以下 9 个字段对应 Token-Ops v0.2.1 原型的 b1ContactFields /
 	// b1CommercialDefaultFields（迁移 000083），全部是可选自由文本：
@@ -117,15 +121,16 @@ type SupplierData struct {
 	DefaultSLA         string `json:"default_sla"`
 }
 type Supplier struct {
-	ID          string       `json:"id"`
-	BuyerID     string       `json:"buyer_id"`
-	Data        SupplierData `json:"data"`
-	Aliases     []string     `json:"aliases,omitempty"`
-	Status      string       `json:"status"`
-	Established bool         `json:"established"`
-	Revision    uint64       `json:"revision,string"`
-	CreatedAt   time.Time    `json:"created_at"`
-	UpdatedAt   time.Time    `json:"updated_at"`
+	DeploymentNode string       `json:"deployment_node,omitempty"`
+	ID             string       `json:"id"`
+	BuyerID        string       `json:"buyer_id"`
+	Data           SupplierData `json:"data"`
+	Aliases        []string     `json:"aliases,omitempty"`
+	Status         string       `json:"status"`
+	Established    bool         `json:"established"`
+	Revision       uint64       `json:"revision,string"`
+	CreatedAt      time.Time    `json:"created_at"`
+	UpdatedAt      time.Time    `json:"updated_at"`
 	// PendingClaim 表示「自助注册后还没人认领」：没有归属流水且审计链不完整。
 	// 内部新增一定带归属，所以它只会落在自助注册的主体上（v2 任务 08）。
 	PendingClaim bool `json:"pending_claim"`
@@ -195,6 +200,10 @@ func canonicalSupplierData(data SupplierData) (SupplierData, error) {
 	data.Contact = strings.TrimSpace(data.Contact)
 	data.Phone = strings.TrimSpace(data.Phone)
 	data.Remark = strings.TrimSpace(data.Remark)
+	data.InternalRemark = strings.TrimSpace(data.InternalRemark)
+	if utf8.RuneCountInString(data.InternalRemark) > 128 {
+		return data, invalid("internal_remark", "internal remark must be at most 128 characters")
+	}
 	// 9 个可选自由文本字段同样只做 trim：不校验枚举、不套格式（邮箱暂不校验）。
 	data.ContactTitle = strings.TrimSpace(data.ContactTitle)
 	data.ContactEmail = strings.TrimSpace(data.ContactEmail)

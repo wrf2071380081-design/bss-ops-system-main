@@ -452,3 +452,33 @@ SELECT cp.id FROM public.customer_profile cp JOIN public.legal_subject ls ON ls.
 		}
 	}
 }
+
+func TestCustomerRegistryStoreRegistrationCountryKeepsBusinessRegion(t *testing.T) {
+	store, db := openRegistryTestStore(t)
+	fixture := newRegistryFixture(t, db)
+	ctx := context.Background()
+	created, err := store.CreateCustomer(ctx, fixture.record(fixture.name("REGISTRATION")))
+	if err != nil {
+		t.Fatal(err)
+	}
+	country := "US"
+	record := customer.UpdateCustomerProfileRecord{
+		CustomerID: created.ID, RegistrationCountry: &country, InitialBusinessRegion: "OVERSEAS",
+		OperatorID: fixture.ownerID, RequestID: fixture.prefix, Reason: "registration country verification",
+	}
+	if err := store.UpdateCustomerProfile(ctx, record); err != nil {
+		t.Fatal(err)
+	}
+	got, found, _, err := store.GetCustomerProfile(ctx, created.ID, customer.OwnerScope{})
+	if err != nil || !found || got.RegistrationCountry != "US" || got.Region != "CN" {
+		t.Fatalf("unexpected country or business region: %+v, found=%v, err=%v", got, found, err)
+	}
+	country = ""
+	if err := store.UpdateCustomerProfile(ctx, record); err != nil {
+		t.Fatal(err)
+	}
+	got, found, _, err = store.GetCustomerProfile(ctx, created.ID, customer.OwnerScope{})
+	if err != nil || !found || got.RegistrationCountry != "" || got.Region != "CN" {
+		t.Fatalf("clearing country changed the business region: %+v, found=%v, err=%v", got, found, err)
+	}
+}

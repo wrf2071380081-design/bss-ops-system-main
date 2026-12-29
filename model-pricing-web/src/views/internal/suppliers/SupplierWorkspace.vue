@@ -1,10 +1,11 @@
 <script setup lang="ts">
+import SubjectCreditSummary from "../subjects/SubjectCreditSummary.vue";
+import { registrationCountryLabel } from "../../../domain/registrationCountries";
 import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from "vue";
 import { useRoute, useRouter } from "vue-router";
 import { ElMessage } from "element-plus";
 import { supplyChainApi, type SupplierWorkspaceRow } from "../../../api/supplyChain";
 import { formatSupplierTaxRate } from "../../../domain/supplierTax";
-import { formatAmount, isZeroAmount } from "../../../utils/format";
 import { PERMISSIONS } from "../../../domain/permissions";
 import { usePermissionStore } from "../../../stores/permission";
 import SupplierQuoteWorkspace from "./SupplierQuoteWorkspace.vue";
@@ -15,8 +16,7 @@ const permissions = usePermissionStore();
 const routeFilter = (key: string) => typeof route.query[key] === "string" ? route.query[key] : "";
 const routePage = Number(routeFilter("page"));
 const routeSize = Number(routeFilter("size"));
-// 需求 11：subject_classification 是组合列「主体分类」那一行表头的排序键。
-const supplierSortFields = ["id", "name", "region", "resource_count", "subject_classification", "contract_status", "cooperation_stage", "handling_status"] as const;
+const supplierSortFields = ["id", "name", "region", "registration_country", "deployment_node", "resource_count", "access_operators", "tax_rate", "subject_classification", "contract_status", "cooperation_stage", "handling_status"] as const;
 type SupplierSortField = (typeof supplierSortFields)[number];
 // 二级 Tab：供应商列表 / 供应商报价。没有报价查看权限时「供应商报价」不渲染，深链回落列表。
 type WorkspaceTab = "list" | "quote";
@@ -52,28 +52,15 @@ const supplierSortOrder = ref<"asc" | "desc">(routeFilter("sort_order") === "des
 type SupplierContractStatus = SupplierWorkspaceRow["contract_status"];
 const contractStatuses: SupplierContractStatus[] = ["已归档", "办理中", "未登记"];
 const routeContractStatus = routeFilter("contract");
-const filters = reactive<{ keyword: string; region: string; contract: SupplierContractStatus | ""; stage: string; handling: string }>({ keyword: routeFilter("keyword"), region: routeFilter("region"), contract: contractStatuses.includes(routeContractStatus as SupplierContractStatus) ? routeContractStatus as SupplierContractStatus : "", stage: routeFilter("stage"), handling: routeFilter("handling") });
+const filters = reactive<{ keyword: string; deploymentNode: string; contract: SupplierContractStatus | ""; stage: string; handling: string }>({ keyword: routeFilter("keyword"), deploymentNode: routeFilter("deployment_node"), contract: contractStatuses.includes(routeContractStatus as SupplierContractStatus) ? routeContractStatus as SupplierContractStatus : "", stage: routeFilter("stage"), handling: routeFilter("handling") });
 
-const regionLabel = (region: string) => region === "OVERSEAS" ? "海外" : "国内";
 // 原型文案：合作阶段显示「合作」，合同状态「未登记」显示「暂无」（筛选值仍是后端枚举）。
 const stageText = (stage: string) => stage === "已有" ? "合作" : stage;
 const contractStatusText = (status: string) => status === "未登记" ? "暂无" : status;
 const contractStatusType = (status: SupplierWorkspaceRow["contract_status"]) => status === "已归档" ? "info" : status === "办理中" ? "primary" : "info";
-// 原型：结算币种显示「人民币 CNY / 美元 USD」。
-/** 商务主体属性：空串 = 历史未登记，显示灰色「待核对」，不阻断其它操作。 */
-const subjectAttributeText = (value?: string) => value === "DOMESTIC" ? "国内主体" : value === "OVERSEAS" ? "海外主体" : "";
+const deploymentNodeText = (value?: string) => value === "CN" ? "国内" : value === "OVERSEAS" ? "海外" : "待核对";
 const contractStatusPlain = (status: string) => status === "未登记";
-const currencyAmount = (row: SupplierWorkspaceRow) => {
-  // 需求 10：多币种授信不合并展示（币种之间不相加），交给详情页按币种看。
-  // 真要在列表里分行显示，需要后端按币种返回明细（credit_line 有，列表接口没给），属后端改动。
-  if (row.credit_status === "MULTI_CURRENCY") return "多币种，见详情";
-  if (row.credit_status === "AMBIGUOUS_VERSION") return "版本冲突，待核对";
-  if (row.credit_status === "INVALID_LEGACY_AMOUNT") return "额度异常，待核对";
-  // 未登记（空 / 0）统一显示「未记录」；金额符号看授信自己的币种，不再拿主体币种猜。
-  if (isZeroAmount(row.credit_amount)) return "未记录";
-  const currency = row.credit_currency || row.settlement_currency;
-  return formatAmount(row.credit_amount, currency) || "未记录";
-};
+
 
 // 供应商名称下拉：选项取已加载的名称（随翻页累积）。
 const supplierNameOptions = ref<string[]>([]);
@@ -91,7 +78,7 @@ async function loadSuppliers() {
   try {
     const result = await supplyChainApi.suppliers({
       page: supplierPage.value, size: supplierPageSize.value,
-      keyword: filters.keyword.trim(), region: filters.region, contract_status: filters.contract || undefined,
+      keyword: filters.keyword.trim(), deployment_node: filters.deploymentNode, contract_status: filters.contract || undefined,
       cooperation_stage: filters.stage, handling_status: filters.handling,
       sort_by: supplierSortBy.value, sort_order: supplierSortOrder.value,
     });
@@ -118,23 +105,10 @@ function changeSupplierPageSize(size: number) { supplierPageSize.value = size; s
 function supplierSortChanged({ prop, order }: { prop?: string; order?: string | null }) {
   if (!order) { supplierSortBy.value = "id"; supplierSortOrder.value = "asc"; }
   else {
-    const allowed = ["id", "name", "region", "resource_count", "subject_classification", "contract_status", "cooperation_stage", "handling_status"] as const;
-    if (!prop || !allowed.includes(prop as (typeof allowed)[number])) return;
-    supplierSortBy.value = prop as (typeof allowed)[number];
+    if (!prop || !supplierSortFields.includes(prop as SupplierSortField)) return;
+    supplierSortBy.value = prop as SupplierSortField;
     supplierSortOrder.value = order === "descending" ? "desc" : "asc";
   }
-  searchSuppliers();
-}
-
-/**
- * 组合列表头的两个排序键（需求 11 §6.1）。
- *
- * 与客户侧不同，供应商列表是**服务端分页**，所以排序必须回后端：
- * 同一个表头点两次 = 升/降切换，点另一个 = 换键并回到升序。
- */
-function sortByComboKey(key: "region" | "subject_classification") {
-  if (supplierSortBy.value === key) supplierSortOrder.value = supplierSortOrder.value === "asc" ? "desc" : "asc";
-  else { supplierSortBy.value = key; supplierSortOrder.value = "asc"; }
   searchSuppliers();
 }
 
@@ -144,7 +118,7 @@ function openSupplier(row: SupplierWorkspaceRow, tab: "models" | "profile" = "mo
   void router.push({ path: `/internal/suppliers/${id}/models`, query: {
     ...(tab === "profile" ? { tab: "profile" } : {}),
     return_to: "suppliers", supplier_name: row.name,
-    supplier_keyword: filters.keyword, supplier_region: filters.region,
+    supplier_keyword: filters.keyword, supplier_deployment_node: filters.deploymentNode || "",
     supplier_contract: filters.contract, supplier_stage: filters.stage, supplier_handling: filters.handling,
     supplier_page: String(supplierPage.value), supplier_size: String(supplierPageSize.value),
     supplier_sort_by: supplierSortBy.value, supplier_sort_order: supplierSortOrder.value,
@@ -158,9 +132,8 @@ function createSupplier() {
 function openSupplierEntities() {
   const query: Record<string, string> = { return_to: "suppliers" };
   if (filters.keyword) query.keyword = filters.keyword;
-  if (filters.region) query.region = filters.region;
   if (filters.keyword) query.return_keyword = filters.keyword;
-  if (filters.region) query.return_region = filters.region;
+  if (filters.deploymentNode) query.return_deployment_node = filters.deploymentNode;
   if (filters.contract) query.return_contract = filters.contract;
   if (filters.stage) query.return_stage = filters.stage;
   if (filters.handling) query.return_handling = filters.handling;
@@ -170,7 +143,7 @@ function openSupplierEntities() {
 }
 
 function openWorkbenchTodos() { void router.push({ path: "/internal/workbench" }); }
-function resetFilters() { Object.assign(filters, { keyword: "", region: "", contract: "", stage: "", handling: "" }); searchSuppliers(); }
+function resetFilters() { Object.assign(filters, { keyword: "", deploymentNode: "", contract: "", stage: "", handling: "" }); searchSuppliers(); }
 onMounted(() => {
   // 无报价权限时把 ?tab=quote 回落到列表 Tab 并清掉参数，避免刷新后停在空白页。
   if (routeFilter("tab") || routeFilter("sub") || routeFilter("approval")) syncTabQuery(activeTab.value);
@@ -195,51 +168,54 @@ onBeforeUnmount(() => { supplierLoadRevision += 1; });
       <el-tab-pane label="供应商列表" name="list">
         <el-alert v-if="supplierError" :title="supplierError" type="error" show-icon :closable="false" />
         <div class="filters">
-          <el-select v-model="filters.region" placeholder="国内 / 海外主体" clearable style="width: 140px" @change="searchSuppliers">
+          <el-select v-model="filters.deploymentNode" placeholder="部署节点" clearable style="width: 140px" @change="searchSuppliers">
             <el-option value="CN" label="国内" /><el-option value="OVERSEAS" label="海外" />
           </el-select>
           <el-select v-model="filters.contract" placeholder="合同状态" clearable style="width: 120px" @change="searchSuppliers">
             <el-option value="已归档" label="已归档" /><el-option value="办理中" label="办理中" /><el-option value="未登记" label="暂无" />
           </el-select>
-          <el-select v-model="filters.stage" placeholder="合作/潜在" clearable style="width: 120px" @change="searchSuppliers">
-            <el-option value="潜在" label="潜在" /><el-option value="已有" label="已有" />
+          <el-select v-model="filters.stage" placeholder="合作状态" clearable style="width: 120px" @change="searchSuppliers">
+            <el-option value="潜在" label="潜在" /><el-option value="已有" label="合作" />
           </el-select>
           <el-select v-model="filters.handling" placeholder="办理状态" clearable style="width: 150px" @change="searchSuppliers">
             <el-option value="有未完成事项" label="有未完成事项" /><el-option value="无未完成事项" label="无未完成事项" />
           </el-select>
-          <el-input v-model="filters.keyword" placeholder="搜索供应商名称 / 曾用名" clearable class="filters-keyword" @change="searchSuppliers" @keyup.enter="searchSuppliers" />
+          <el-input v-model="filters.keyword" placeholder="搜索供应商名称或备注名" clearable class="filters-keyword" @change="searchSuppliers" @keyup.enter="searchSuppliers" />
           <el-button @click="resetFilters">重置</el-button>
         </div>
         <el-table v-loading="supplierLoading" :data="filteredSuppliers" :default-sort="{ prop: supplierSortBy, order: supplierSortOrder === 'desc' ? 'descending' : 'ascending' }" style="width: 100%" @sort-change="supplierSortChanged">
-          <el-table-column prop="name" label="供应商名称" min-width="160" sortable="custom" />
-          <el-table-column prop="resource_count" label="资源数" width="80" sortable="custom" />
-          <!-- 需求 11：注册地 + 主体分类合成一列（一格两行），两个表头分别排序。
-               服务端排序键：region / subject_classification，互不干扰。 -->
-          <el-table-column width="150">
-            <template #header>
-              <span class="combo-head">
-                <button type="button" class="combo-head-btn" :class="{ active: supplierSortBy === 'region' }" @click="sortByComboKey('region')">注册地{{ supplierSortBy === 'region' ? (supplierSortOrder === 'asc' ? ' ▲' : ' ▼') : '' }}</button>
-                <button type="button" class="combo-head-btn" :class="{ active: supplierSortBy === 'subject_classification' }" @click="sortByComboKey('subject_classification')">主体分类{{ supplierSortBy === 'subject_classification' ? (supplierSortOrder === 'asc' ? ' ▲' : ' ▼') : '' }}</button>
-              </span>
-            </template>
+          <el-table-column prop="name" label="供应商名称" min-width="180" sortable="custom">
             <template #default="{ row }">
-              <div class="combo-cell">
-                <span :class="{ hint: !row.region }">{{ regionLabel(row.region) }}</span>
-                <span v-if="row.subject_attribute" class="hint">{{ subjectAttributeText(row.subject_attribute) }}</span>
-                <span v-else class="hint">未知</span>
-              </div>
+              <div>{{ row.name }}</div>
+              <div v-if="row.internal_remark" class="hint">备注名：{{ row.internal_remark }}</div>
+            </template>
+          </el-table-column>
+          <el-table-column prop="resource_count" label="资源数" width="90" sortable="custom" />
+          <el-table-column prop="access_operators" label="接入运营" min-width="125" sortable="custom">
+            <template #default="{ row }">
+              <span :class="{ hint: !row.access_operators?.length }">{{ row.access_operators?.join("、") || "—" }}</span>
+            </template>
+          </el-table-column>
+          <el-table-column prop="cooperation_stage" label="合作状态" width="110" sortable="custom">
+            <template #default="{ row }"><el-tag type="info" :effect="row.cooperation_stage === '已有' ? 'light' : 'plain'" size="small">{{ stageText(row.cooperation_stage) }}</el-tag></template>
+          </el-table-column>
+          <el-table-column prop="registration_country" label="注册地" min-width="115" sortable="custom">
+            <template #default="{ row }">
+              <span :class="{ hint: !row.registration_country }">{{ registrationCountryLabel(row.registration_country) }}</span>
+            </template>
+          </el-table-column>
+          <el-table-column prop="deployment_node" label="部署节点" width="110" sortable="custom">
+            <template #default="{ row }">
+              <span :class="{ hint: !row.deployment_node }">{{ deploymentNodeText(row.deployment_node) }}</span>
             </template>
           </el-table-column>
           <el-table-column label="授信额度" width="130" align="right">
-            <template #default="{ row }"><strong>{{ currencyAmount(row) }}</strong></template>
+            <template #default="{ row }"><SubjectCreditSummary :totals="row.credit_totals" :unrecorded="row.credit_unrecorded" :needs-review="row.credit_needs_review" /></template>
           </el-table-column>
           <el-table-column prop="contract_status" label="合同状态" width="110" sortable="custom">
             <template #default="{ row }"><el-tag :type="contractStatusType(row.contract_status)" :effect="contractStatusPlain(row.contract_status) ? 'plain' : 'light'" size="small">{{ contractStatusText(row.contract_status) }}</el-tag></template>
           </el-table-column>
-          <el-table-column label="税率" width="90"><template #default="{ row }">{{ formatSupplierTaxRate(row.tax_rate) }}</template></el-table-column>
-          <el-table-column prop="cooperation_stage" label="合作/潜在" width="110" sortable="custom">
-            <template #default="{ row }"><el-tag type="info" :effect="row.cooperation_stage === '已有' ? 'light' : 'plain'" size="small">{{ stageText(row.cooperation_stage) }}</el-tag></template>
-          </el-table-column>
+          <el-table-column prop="tax_rate" label="税率" width="90" sortable="custom"><template #default="{ row }">{{ row.tax_rate ? formatSupplierTaxRate(row.tax_rate) : "待核对" }}</template></el-table-column>
           <el-table-column prop="handling_status" label="办理状态" width="150" sortable="custom">
             <template #default="{ row }">
               <el-button link type="primary" @click="openSupplier(row, 'profile')">{{ row.handling_status }}</el-button>
@@ -267,10 +243,4 @@ onBeforeUnmount(() => { supplierLoadRevision += 1; });
 .supplier-pagination { justify-content: flex-end; margin-top: 16px; }
 .muted { display: block; color: var(--app-text-muted); font-size: 12px; margin-top: 4px; }
 
-/* 需求 11：组合列（一格两行 + 两个可点表头），与客户侧同式。 */
-.combo-head{display:flex;flex-direction:column;align-items:flex-start;line-height:1.35}
-.combo-head-btn{padding:0;border:0;background:none;font:inherit;color:var(--app-text-muted);cursor:pointer}
-.combo-head-btn:hover{color:var(--el-color-primary)}
-.combo-head-btn.active{color:var(--el-color-primary);font-weight:600}
-.combo-cell{display:flex;flex-direction:column;line-height:1.35}
 </style>

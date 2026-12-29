@@ -1,4 +1,6 @@
 <script setup lang="ts">
+import SubjectCreditSummary from "../subjects/SubjectCreditSummary.vue";
+import { registrationCountryLabel } from "../../../domain/registrationCountries";
 import { computed, onMounted, reactive, ref, watch } from "vue";
 import { useRoute, useRouter } from "vue-router";
 import { ElMessage } from "element-plus";
@@ -12,12 +14,13 @@ import { ApiError } from "../../../domain/common";
 import { formatDateTime } from "../../../domain/date";
 import { isDecimalAmount } from "../../../domain/money";
 import { formatSupplierTaxRate } from "../../../domain/supplierTax";
-import { formatAmount, isZeroAmount } from "../../../utils/format";
 import Decimal from "decimal.js";
 import { PERMISSIONS } from "../../../domain/permissions";
 import { usePermissionStore } from "../../../stores/permission";
 import { useSessionStore } from "../../../stores/session";
 import CustomerTransferDialog from "./CustomerTransferDialog.vue";
+import SubjectRegistrationFields from "../subjects/SubjectRegistrationFields.vue";
+import { platformLabelOf } from "../../../api/subjectPlatformAccounts";
 import SubjectDuplicateDialog from "../../../components/SubjectDuplicateDialog.vue";
 import { subjectConflictsFrom, type SubjectConflict } from "../../../domain/subjectConflict";
 // 需求 06：金额反算（BigInt 精确十进制，与后端 quote_calc 同口径）。
@@ -62,7 +65,7 @@ function unique(values: string[]) {
 // 需求 11：注册地区可为空（商机可以没有地区）→ 显示「未记录」，绝不落到「国内」。
 const regionText = (region: string) => region === "OVERSEAS" ? "海外" : region === "CN" ? "国内" : "未记录";
 // 主体分类由 region 派生，缺失时显示「未知」（与「未记录」是两种不同表述，别都写成「—」）。
-const subjectAttributeText = (value?: string) => value === "DOMESTIC" ? "国内主体" : value === "OVERSEAS" ? "海外主体" : "未知";
+const subjectAttributeText = (value?: string) => value === "DOMESTIC" ? "国内主体" : value === "OVERSEAS" ? "海外主体" : "待核对";
 
 /**
  * 组合列「注册地 / 主体分类」的两个排序键（需求 11 §6.1）。
@@ -78,17 +81,7 @@ function toggleComboSort(key: "region" | "subject") {
   else { comboSort.key = key; comboSort.order = "asc"; }
 }
 const currencyText = (currency: string) => currency === "USD" ? "美元 USD" : "人民币 CNY";
-/**
- * 授信额度展示（需求 11 · 017）。
- *
- * 这一列**沿用业务语义**：credit_limit 的 0 表示「还没登记额度」，不是「额度为零」，
- * 所以 0/空都显示「未记录」（文案统一成「未记录」，原先叫「待记录」）。
- * 金额本身的格式化交给 formatAmount：千分位 + 保留后端给的精度，不经 float。
- */
-function creditText(currency: string, amount: string) {
-  if (isZeroAmount(amount)) return "未记录";
-  return formatAmount(amount, currency) || "未记录";
-}
+
 
 // ---------------- 客户列表 ----------------
 const rows = ref<CustomerWorkspaceRow[]>([]);
@@ -102,12 +95,12 @@ const loadError = ref("");
  */
 const FILTERS_STORAGE_KEY = "customer-workspace:filters";
 type CustomerFilters = {
-  /** 原型是「搜索客户名称 / 曾用名」的自由文本；我们库里没有曾用名字段，只按法定名称匹配。 */
+  /** 0.4.5 需求 3.2：按客户正式名称或内部备注名匹配（曾用名已退出搜索）。 */
   keyword: string;
-  owners: string[]; regions: string[]; contracts: string[]; stages: string[]; handlings: string[];
+  owners: string[]; platforms: string[]; contracts: string[]; stages: string[]; handlings: string[];
 };
 const emptyFilters = (): CustomerFilters => ({
-  keyword: "", owners: [], regions: [], contracts: [], stages: [], handlings: [],
+  keyword: "", owners: [], platforms: [], contracts: [], stages: [], handlings: [],
 });
 function readFilters(): CustomerFilters {
   const base = emptyFilters();
@@ -146,9 +139,21 @@ watch(filters, value => {
   }
 }, { deep: true });
 
+function ownerDisplay(row: CustomerWorkspaceRow): string {
+  return row.owner_name || "未确定";
+}
+function accessPlatformLabels(row: CustomerWorkspaceRow): string[] {
+  const known = (row.opened_platforms ?? []).map(platformLabelOf);
+  if (row.has_unrecorded_platform) known.push("待核对");
+  return known.length ? known : ["未接入"];
+}
+
 const options = computed(() => ({
-  owners: unique(rows.value.map(row => row.owner_name)),
-  regions: unique(rows.value.map(row => regionText(row.region))),
+  owners: unique(rows.value.map(ownerDisplay)),
+  platforms: unique([
+    "TokenHub 国内", "TokenHub 国外", "TokenMall", "SuperToken", "未接入", "待核对",
+    ...rows.value.flatMap(accessPlatformLabels),
+  ]),
   contracts: unique(rows.value.map(row => row.contract_status)),
   stages: unique(rows.value.map(row => row.cooperation_stage)),
   handlings: unique(rows.value.map(row => row.handling_status)),
@@ -156,9 +161,12 @@ const options = computed(() => ({
 
 const filteredRows = computed(() => rows.value.filter(row => {
   const keyword = filters.keyword.trim().toLowerCase();
-  if (keyword && !row.name.toLowerCase().includes(keyword)) return false;
-  if (filters.owners.length && !filters.owners.includes(row.owner_name)) return false;
-  if (filters.regions.length && !filters.regions.includes(regionText(row.region))) return false;
+  if (keyword && !row.name.toLowerCase().includes(keyword) && !(row.internal_remark || "").toLowerCase().includes(keyword)) return false;
+  if (filters.owners.length && !filters.owners.includes(ownerDisplay(row))) return false;
+  if (filters.platforms.length) {
+    const labels = accessPlatformLabels(row);
+    if (!filters.platforms.some(selected => labels.includes(selected))) return false;
+  }
   if (filters.contracts.length && !filters.contracts.includes(row.contract_status)) return false;
   if (filters.stages.length && !filters.stages.includes(row.cooperation_stage)) return false;
   if (filters.handlings.length && !filters.handlings.includes(row.handling_status)) return false;
@@ -167,7 +175,7 @@ const filteredRows = computed(() => rows.value.filter(row => {
 
 const sortedRows = computed(() => {
   if (!comboSort.key) return filteredRows.value;
-  const read = (row: CustomerWorkspaceRow) => comboSort.key === "region" ? regionText(row.region) : subjectAttributeText(row.subject_attribute);
+  const read = (row: CustomerWorkspaceRow) => comboSort.key === "region" ? registrationCountryLabel(row.registration_country) : subjectAttributeText(row.subject_attribute);
   const factor = comboSort.order === "asc" ? 1 : -1;
   return [...filteredRows.value].sort((left, right) => read(left).localeCompare(read(right), "zh-Hans-CN") * factor);
 });
@@ -850,30 +858,18 @@ const creatingCustomer = ref(false);
 const customerFormError = ref("");
 const customerForm = reactive({
   legalName: "",
-  /** 注册地区：可空（未记录）。主体分类与结算币种由它派生（需求 10），不单独选。 */
-  region: "" as "" | "CN" | "OVERSEAS",
-  /** 企业注册编号（统一社会信用代码），选填。 */
+  internalRemark: "",
+  /** 0.4.5 需求 3.1/3.3：注册国家或地区（ISO 3166-1 alpha-2，选填，不选为待核对）。 */
+  registrationCountry: "",
+  /** 企业注册编号（选填，沿用客户查重规则）。 */
   uscc: "",
-  /** 销售负责人：默认当前登录人，可改派（原型：默认填自己，允许选其他人）。 */
-  salesOperatorId: "",
-  contactName: "",
-  remark: "",
 });
 
-const salesPeople = ref<WorkbenchPersonDTO[]>([]);
-async function loadSalesPeople() {
-  if (salesPeople.value.length) return;
-  try { salesPeople.value = await workbenchApi.people(); } catch { salesPeople.value = []; }
-}
-
 function openCreateCustomerDialog() {
-  void loadSalesPeople();
-  customerForm.salesOperatorId = session.user?.staffId ? String(session.user.staffId) : "";
   customerForm.legalName = "";
-  customerForm.region = "";
+  customerForm.internalRemark = "";
+  customerForm.registrationCountry = "";
   customerForm.uscc = "";
-  customerForm.contactName = "";
-  customerForm.remark = "";
   customerFormError.value = "";
   customerDialog.value = true;
 }
@@ -883,23 +879,14 @@ async function submitCreateCustomer() {
   customerFormError.value = "";
   const legalName = customerForm.legalName.trim();
   if (!legalName) { customerFormError.value = "请填写客户名称。"; return; }
-  const operatorId = Number(customerForm.salesOperatorId || session.user?.staffId || 0);
-  if (!operatorId) {
-    customerFormError.value = "请选择销售负责人。";
-    return;
-  }
   creatingCustomer.value = true;
   try {
     const profile = await customerDetailApi.createCustomer({
       legal_name: legalName,
       subject_type: "COMPANY",
-      // 需求 11：只送这 5 个（名称已在上面），不送地区时后端按「未记录」落库。
-      // 不再有 first_region / subject_attribute / settlement_currency / tax_rate。
+      internal_remark: customerForm.internalRemark.trim() || undefined,
+      registration_country: customerForm.registrationCountry || undefined,
       uscc: customerForm.uscc.trim() || undefined,
-      region: customerForm.region || undefined,
-      owner_sales_operator_id: Number(operatorId),
-      contact_name: customerForm.contactName.trim() || undefined,
-      remark: customerForm.remark.trim() || undefined,
       reason: "新增商机",
     });
     customerDialog.value = false;
@@ -1227,22 +1214,22 @@ onMounted(async () => {
     <!-- ================= 客户列表 ================= -->
     <template v-if="activeTab === 'list'">
       <div class="filterbar">
-        <el-select v-model="filters.owners" multiple filterable clearable collapse-tags placeholder="销售" class="flt" filter-placeholder="输入匹配已有选项">
+        <el-select v-model="filters.owners" multiple filterable clearable collapse-tags placeholder="责任人" class="flt" filter-placeholder="输入匹配已有选项">
           <el-option v-for="item in options.owners" :key="item" :label="item" :value="item" />
         </el-select>
-        <el-select v-model="filters.regions" multiple filterable clearable collapse-tags placeholder="国内/海外" class="flt" filter-placeholder="输入匹配已有选项">
-          <el-option v-for="item in options.regions" :key="item" :label="item" :value="item" />
+        <el-select v-model="filters.stages" multiple filterable clearable collapse-tags placeholder="合作状态" class="flt" filter-placeholder="输入匹配已有选项">
+          <el-option v-for="item in options.stages" :key="item" :label="item" :value="item" />
+        </el-select>
+        <el-select v-model="filters.platforms" multiple filterable clearable collapse-tags placeholder="接入平台" class="flt" filter-placeholder="输入匹配已有选项">
+          <el-option v-for="item in options.platforms" :key="item" :label="item" :value="item" />
         </el-select>
         <el-select v-model="filters.contracts" multiple filterable clearable collapse-tags placeholder="合同状态" class="flt" filter-placeholder="输入匹配已有选项">
           <el-option v-for="item in options.contracts" :key="item" :label="item" :value="item" />
         </el-select>
-        <el-select v-model="filters.stages" multiple filterable clearable collapse-tags placeholder="合作/商机" class="flt" filter-placeholder="输入匹配已有选项">
-          <el-option v-for="item in options.stages" :key="item" :label="item" :value="item" />
-        </el-select>
         <el-select v-model="filters.handlings" multiple filterable clearable collapse-tags placeholder="办理状态" class="flt" filter-placeholder="输入匹配已有选项">
           <el-option v-for="item in options.handlings" :key="item" :label="item" :value="item" />
         </el-select>
-        <el-input v-model="filters.keyword" class="flt keyword" placeholder="搜索客户名称 / 曾用名" clearable aria-label="搜索客户名称" />
+        <el-input v-model="filters.keyword" class="flt keyword" placeholder="搜索客户名称或备注名" clearable aria-label="搜索客户名称或备注名" />
         <el-button text @click="resetFilters">重置</el-button>
       </div>
 
@@ -1254,24 +1241,29 @@ onMounted(async () => {
         <el-table-column label="客户名称" min-width="190">
           <template #default="{ row }">
             <div class="cell-main">{{ row.name }}</div>
+            <div v-if="row.internal_remark" class="muted">备注名：{{ row.internal_remark }}</div>
           </template>
         </el-table-column>
-        <el-table-column label="销售" width="110">
-          <template #default="{ row }">{{ row.owner_name || "未分配" }}</template>
-        </el-table-column>
-        <!-- 需求 11：注册地 + 主体分类合成一列（一格两行），两个表头分别排序。 -->
-        <el-table-column width="150">
-          <template #header>
-            <span class="combo-head">
-              <button type="button" class="combo-head-btn" :class="{ active: comboSort.key === 'region' }" @click="toggleComboSort('region')">注册地{{ comboSort.key === 'region' ? (comboSort.order === 'asc' ? ' ▲' : ' ▼') : '' }}</button>
-              <button type="button" class="combo-head-btn" :class="{ active: comboSort.key === 'subject' }" @click="toggleComboSort('subject')">主体分类{{ comboSort.key === 'subject' ? (comboSort.order === 'asc' ? ' ▲' : ' ▼') : '' }}</button>
-            </span>
-          </template>
+        <el-table-column label="责任人" width="110">
           <template #default="{ row }">
-            <div class="combo-cell">
-              <span :class="{ muted: !row.region }">{{ regionText(row.region) }}</span>
-              <span class="muted">{{ subjectAttributeText(row.subject_attribute) }}</span>
-            </div>
+            <span :class="{ muted: !row.owner_name }">{{ row.owner_name || "未确定" }}</span>
+          </template>
+        </el-table-column>
+        <el-table-column label="合作状态" width="100">
+          <template #default="{ row }">
+            <el-tag size="small" :type="row.cooperation_stage === '合作' ? 'success' : 'info'" :effect="row.cooperation_stage === '合作' ? 'light' : 'plain'">{{ row.cooperation_stage }}</el-tag>
+          </template>
+        </el-table-column>
+        <el-table-column label="注册地" min-width="115">
+          <template #default="{ row }">
+            <span :class="{ muted: !row.registration_country }">{{ registrationCountryLabel(row.registration_country) }}</span>
+          </template>
+        </el-table-column>
+        <el-table-column label="接入平台" min-width="150">
+          <template #default="{ row }">
+            <span :class="{ muted: !row.opened_platforms?.length && !row.has_unrecorded_platform }">
+              {{ accessPlatformLabels(row).join("、") }}
+            </span>
           </template>
         </el-table-column>
         <el-table-column label="已开通模型数" width="120" align="right">
@@ -1280,9 +1272,9 @@ onMounted(async () => {
           </template>
         </el-table-column>
         <!-- 需求 10：credit_limit 是历史的单值字段，只作留档展示；真实授信以 credit_line 为准（见主体详情的授信凭证区）。 -->
-        <el-table-column label="授信额度（历史）" width="150" align="right">
+        <el-table-column label="授信额度" width="150" align="right">
           <template #default="{ row }">
-            <span class="mono">{{ creditText(currencyOfRegion(row.region), row.credit_limit) }}</span>
+            <SubjectCreditSummary :totals="row.credit_totals" :unrecorded="row.credit_unrecorded" :needs-review="row.credit_needs_review" />
           </template>
         </el-table-column>
         <el-table-column label="合同状态" width="110">
@@ -1291,24 +1283,17 @@ onMounted(async () => {
           </template>
         </el-table-column>
         <el-table-column label="税率" width="100">
-          <template #default="{ row }">{{ formatSupplierTaxRate(row.tax_rate) }}</template>
-        </el-table-column>
-        <el-table-column label="合作阶段" width="110">
-          <template #default="{ row }">
-            <el-tag size="small" type="info" effect="plain">{{ row.cooperation_stage }}</el-tag>
-          </template>
+          <template #default="{ row }">{{ row.tax_rate ? formatSupplierTaxRate(row.tax_rate) : "待核对" }}</template>
         </el-table-column>
         <el-table-column label="办理状态" width="150">
           <template #default="{ row }">
             <el-button link type="primary" @click="openDetail(row, 'onboarding')">{{ row.handling_status }}</el-button>
           </template>
         </el-table-column>
-        <!-- 行操作：详情（独立页）。
-             2026-11-19：「移交」按钮按 PM 要求隐藏，当前版本不做客户移交；
-             弹窗与接口都还在（CustomerTransferDialog / transfer 接口），要恢复只需把按钮加回来。 -->
-        <el-table-column label="操作" width="90" fixed="right">
+        <!-- 行操作：详情（独立页）。 -->
+        <el-table-column label="详情" width="90" fixed="right">
           <template #default="{ row }">
-            <el-button link type="primary" @click="openDetail(row)">详情</el-button>
+            <el-button size="small" @click="openDetail(row)">详情</el-button>
           </template>
         </el-table-column>
         <template #empty><el-empty description="没有符合条件的客户" :image-size="64" /></template>
@@ -1717,40 +1702,26 @@ onMounted(async () => {
 
     <!-- 客户池查重命中：候选由后端给，选一条去它的客户档案继续办理 -->
     <SubjectDuplicateDialog v-model="duplicateOpen" pool="CUSTOMER" :message="duplicateMessage" :candidates="duplicateCandidates" @open="openDuplicateArchive" />
-    <!-- 新增商机（需求 11 §6.3）：6 个字段，只有名称与销售负责人必填。
-         没有业务区域 / 商务主体属性 / 结算币种——区域不选就是「未记录」。 -->
+    <!-- 新增商机（0.4.5 PRD 3.7）：仅填正式名称、选填内部备注名、按已知填注册国家或地区与企业注册编号；
+         不填联系人、不指定销售负责人，建档不产生责任人。 -->
     <el-dialog v-model="customerDialog" title="新增商机" width="min(560px, 94vw)" :close-on-click-modal="false">
       <el-alert v-if="customerFormError" :title="customerFormError" type="error" :closable="false" show-icon />
+      <p class="muted" style="margin: 0 0 12px">创建潜在客户档案（商机），不自动发起审批、不产生责任人；联系人与联系方式请在建档后于「档案与办理」维护。</p>
       <el-form label-position="top" :disabled="creatingCustomer">
         <el-form-item label="客户名称" required>
-          <el-input v-model="customerForm.legalName" maxlength="128" placeholder="填写客户名称" />
+          <el-input v-model="customerForm.legalName" maxlength="128" placeholder="填写客户正式名称" />
         </el-form-item>
-        <el-form-item label="注册地区">
-          <el-select v-model="customerForm.region" clearable placeholder="未记录" style="width: 100%">
-            <el-option value="CN" label="中国" />
-            <el-option value="OVERSEAS" label="海外" />
-          </el-select>
-          <small class="muted">选填。不选就是「未记录」，不推断成国内；主体分类与结算币种由它派生。</small>
+        <el-form-item label="内部备注名">
+          <el-input v-model="customerForm.internalRemark" maxlength="128" clearable placeholder="选填，仅内部查找与区分使用" />
         </el-form-item>
+        <SubjectRegistrationFields v-model="customerForm.registrationCountry" />
         <el-form-item label="企业注册编号">
-          <el-input v-model="customerForm.uscc" maxlength="18" placeholder="统一社会信用代码，选填" />
-        </el-form-item>
-        <el-form-item label="联系人">
-          <el-input v-model="customerForm.contactName" maxlength="64" placeholder="选填" />
-        </el-form-item>
-        <el-form-item label="销售负责人">
-          <el-select v-model="customerForm.salesOperatorId" filterable placeholder="默认当前登录人，可改派" style="width: 100%">
-            <el-option v-for="person in salesPeople" :key="person.id" :label="person.name" :value="String(person.id)" />
-          </el-select>
-          <small class="muted">默认填你自己，也可以直接改派给其他销售。</small>
-        </el-form-item>
-        <el-form-item label="备注">
-          <el-input v-model="customerForm.remark" type="textarea" :rows="2" maxlength="500" show-word-limit placeholder="选填" />
+          <el-input v-model="customerForm.uscc" maxlength="64" placeholder="统一社会信用代码或境外注册编号，选填" />
         </el-form-item>
       </el-form>
       <template #footer>
         <el-button :disabled="creatingCustomer" @click="customerDialog = false">取消</el-button>
-        <el-button type="primary" :loading="creatingCustomer" @click="submitCreateCustomer">保存</el-button>
+        <el-button type="primary" :loading="creatingCustomer" @click="submitCreateCustomer">保存并查看</el-button>
       </template>
     </el-dialog>
   </section>
@@ -1772,6 +1743,7 @@ onMounted(async () => {
 .approval-filters label { display: flex; align-items: center; gap: 6px; }
 .filterbar { display: flex; flex-wrap: wrap; gap: 10px; align-items: center; margin-bottom: 12px; }
 .flt { width: 148px; }
+.flt.keyword { width: 240px; }
 .grid { width: 100%; }
 .cell-main { font-weight: 600; }
 .cell-sub { color: var(--app-text-muted); font-size: 12px; margin-top: 2px; }

@@ -230,7 +230,7 @@ func registerPortal(api *gin.RouterGroup, portal string, deps Deps) {
 	// 验证码由本服务生成并校验，短信平台只负责发送。
 	if portal == "supplier" {
 		authGroup.POST("/login-mobile", SupplierMobileLoginHandler(deps.AuthService))
-		authGroup.POST("/register", SupplierRegisterHandler(deps.AuthService))
+		authGroup.POST("/register", SupplierRegisterHandlerWithStorage(deps.AuthService, deps.UploadDir, deps.Objects))
 		if deps.OTP != nil {
 			authGroup.POST("/otp/send", SendOTPHandler(deps.OTP, deps.Captcha))
 		}

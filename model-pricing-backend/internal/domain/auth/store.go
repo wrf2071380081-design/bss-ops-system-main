@@ -31,6 +31,15 @@ type Store interface {
 	// FindAccountByOwner 按门户+归属定位账号（供应商手机号登录用）。
 	FindAccountByOwner(ctx context.Context, portal, ownerType string, ownerID int64) (*Account, error)
 
+	// FindAccountByID 按 account.id 定位账号（账号安全 / 改密 / 换绑用）。
+	FindAccountByID(ctx context.Context, accountID int64) (*Account, error)
+
+	// UpdateAccountPassword 更新账号密码哈希，按需清零 must_change_password，并落操作留痕。
+	UpdateAccountPassword(ctx context.Context, accountID int64, passwordHash string, clearMustChange bool, reason string) error
+
+	// UpdateAccountPhone 换绑手机号：事务内查重并同步更新 account.phone / login_id 与 supplier.phone。
+	UpdateAccountPhone(ctx context.Context, accountID int64, newPhone string) error
+
 	// CreateSupplierWithAccount 单事务创建供应商 + 登录账号，返回账号。
 	CreateSupplierWithAccount(ctx context.Context, in SupplierRegisterInput) (*Account, error)
 

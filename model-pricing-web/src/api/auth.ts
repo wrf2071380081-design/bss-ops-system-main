@@ -14,6 +14,7 @@ export interface LoginResult {
     staff_name?: string;
     supplier_name?: string;
     supplier_region?: string;
+    must_change_password?: boolean;
     staff_id?: number | string;
     roles: { code: string; name?: string }[] | null;
     perms: string[] | null;
@@ -36,16 +37,22 @@ export const loginSupplierMobile = (mobile: string, code: string) =>
     anonymous: true,
   });
 
+export interface SupplierProofUploadPayload {
+  file_name: string;
+  content_base64: string;
+}
+
 export interface SupplierRegisterPayload {
   mobile: string;
   code: string;
+  password: string;
   company_name: string;
-  /** 商务主体属性：必填、不预选（v0.2.3 版本变更说明 §3.2：不由平台/部署位置/税率/币种反推）。 */
-  subject_attribute: "DOMESTIC" | "OVERSEAS";
-  region: "CN" | "OVERSEAS";
+  registration_country: string;
+  deployment_node: "CN" | "OVERSEAS";
   credit_code: string;
   contact: string;
-  license_name: string;
+  contact_title?: string;
+  proofs: SupplierProofUploadPayload[];
   agreement: boolean;
 }
 

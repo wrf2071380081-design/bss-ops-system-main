@@ -6,7 +6,6 @@ import { formatDateTime } from "../../../domain/date";
 import { standardModelsApi } from "../../../api/standardModels";
 import { inputModalityLabels, modelTypeLabels } from "../../../api/standardModels.contract";
 import type { ModelFilterOptions, StandardModelDTO, StandardModelQuery } from "../../../api/standardModels.types";
-import { supplierEntitiesApi } from "../../../api/supplierEntities";
 import StandardModelMaintainDialog from "./StandardModelMaintainDialog.vue";
 import StandardModelOperationRecords from "./StandardModelOperationRecords.vue";
 import CatalogFilterSelect from "./CatalogFilterSelect.vue";
@@ -75,47 +74,6 @@ function open(model?: StandardModelDTO, panel: 'profile' | 'history' | 'records'
   }
   prefillTask.value = undefined;
   editID.value = model?.id; editorPanel.value = panel; editorOpen.value = true;
-}
-function openMore(model: StandardModelDTO, panel: unknown) {
-  if (panel === "resource") { void openManualResource(model); return; }
-  if (panel === 'history' || panel === 'records' || panel === 'advanced') open(model, panel);
-}
-// 零货源模型手工登记一条资源（运营兜底）。
-// 落库是 PENDING_TEST，仍然要过测试与准入；这里只是省掉"必须先有供应商申报"这一步。
-const resOpen = ref(false);
-const resModel = ref<StandardModelDTO>();
-const resSaving = ref(false);
-const resError = ref("");
-const resForm = reactive({ supplier_id: "", supplier_model_name: "", coefficient: "", region: "CN", reason: "" });
-const resSuppliers = ref<{ id: string; name: string }[]>([]);
-async function openManualResource(model: StandardModelDTO) {
-  resModel.value = model;
-  resError.value = "";
-  resForm.supplier_id = "";
-  resForm.supplier_model_name = model.official_id || model.name;
-  resForm.coefficient = "";
-  resForm.region = "CN";
-  resForm.reason = "人工补录线下已确认的货源";
-  resOpen.value = true;
-  if (!resSuppliers.value.length) {
-    try {
-      const page = await supplierEntitiesApi.list({ page: 1, size: 200 });
-      resSuppliers.value = page.list.map((item: { id: number | string; name: string }) => ({ id: String(item.id), name: item.name }));
-    } catch { resSuppliers.value = []; }
-  }
-}
-async function submitManualResource() {
-  if (resSaving.value || !resModel.value) return;
-  resError.value = "";
-  resSaving.value = true;
-  try {
-    await standardModelsApi.manualResource(String(resModel.value.id), { ...resForm }, undefined);
-    ElMessage.success("已登记一条资源（待接入）。测试与准入通过后才可用于报价");
-    resOpen.value = false;
-    await load();
-  } catch (value) {
-    resError.value = value instanceof Error ? value.message : "登记失败，请重试。";
-  } finally { resSaving.value = false; }
 }
 
 const factText = modelFactText;
@@ -196,38 +154,6 @@ onBeforeUnmount(() => { active = false; clearTimeout(keywordTimer); request?.abo
   </section>
 
   <CatalogUpdateDialog v-if="updateOpen && canCrawl" @close="updateOpen = false" @started="reviewRefresh++" />
-
-  <!-- 登记货源：零货源模型手工补一条资源（待接入，不等于准入） -->
-  <el-dialog v-model="resOpen" :title="`登记货源 · ${resModel?.name || ''}`" width="min(560px, 94vw)">
-    <el-alert type="info" :closable="false" show-icon
-      title="登记后资源状态为「待接入」，仍需通过测试与准入才可用于报价；已有货源的模型请到供应商侧维护。" />
-    <el-alert v-if="resError" :title="resError" type="error" :closable="false" show-icon />
-    <el-form label-position="top">
-      <el-form-item label="供应商">
-        <el-select v-model="resForm.supplier_id" filterable placeholder="选择供应商" style="width: 100%">
-          <el-option v-for="item in resSuppliers" :key="item.id" :label="item.name" :value="item.id" />
-        </el-select>
-      </el-form-item>
-      <el-form-item label="接口模型名（供应商侧的调用名）">
-        <el-input v-model="resForm.supplier_model_name" maxlength="128" placeholder="例如 deepseek-v3" />
-      </el-form-item>
-      <el-form-item label="采购系数（相对官方价的折扣）">
-        <el-input v-model="resForm.coefficient" inputmode="decimal" placeholder="例如 0.5200" />
-      </el-form-item>
-      <el-form-item label="部署节点">
-        <el-select v-model="resForm.region" style="width: 100%">
-          <el-option label="国内" value="CN" /><el-option label="海外" value="OVERSEAS" />
-        </el-select>
-      </el-form-item>
-      <el-form-item label="登记说明（必填，会进操作记录）">
-        <el-input v-model="resForm.reason" maxlength="200" placeholder="例如：线下已确认，先补录以便走测试" />
-      </el-form-item>
-    </el-form>
-    <template #footer>
-      <el-button :disabled="resSaving" @click="resOpen = false">取消</el-button>
-      <el-button type="primary" :loading="resSaving" @click="submitManualResource">登记</el-button>
-    </template>
-  </el-dialog>
 </template>
 
 <style scoped>

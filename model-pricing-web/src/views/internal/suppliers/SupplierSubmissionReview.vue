@@ -13,7 +13,7 @@
 import { computed, onBeforeUnmount, ref, watch } from "vue";
 import { useRoute, useRouter } from "vue-router";
 import { ElMessage, ElMessageBox } from "element-plus";
-import { submissionFlowsApi, type SubmissionFlowView } from "../../../api/submissionFlows";
+import { submissionFlowsApi, type SubmissionFlowView, type SubmissionReviewDecision } from "../../../api/submissionFlows";
 import { workbenchApi, type WorkbenchPersonDTO } from "../../../modules/workbench/api/workbench";
 import { modelTypeLabels } from "../../../api/standardModels.contract";
 import { resourcesApi } from "../../../api/resources";
@@ -94,6 +94,9 @@ let controller: AbortController | undefined;
 
 /** 逐模型勾选（原型：勾=通过，不勾=不通过）。默认全不勾，避免"没看就全放行"。 */
 const picked = ref<Record<string, boolean>>({});
+const modelDecisions = ref<Partial<Record<string, SubmissionReviewDecision>>>({});
+const internalHandlingNote = ref("");
+const publicRejectionReason = ref("");
 const test = ref("");
 const contract = ref("");
 const reason = ref("");
@@ -169,6 +172,17 @@ const nodeStates: Record<string, string> = { IN_PROGRESS: "办理中", WAITING_P
 
 const approvedCount = computed(() => (view.value?.rows ?? []).filter(row => picked.value[row.id]).length);
 const rejectedCount = computed(() => (view.value?.rows.length ?? 0) - approvedCount.value);
+const isModelReview = computed(() => view.value?.kind === "MODEL_NEW");
+const reviewRows = computed(() => (view.value?.rows ?? [])
+  .filter(row => row.status !== "CANCELED" && row.status !== "REJECTED"));
+const reviewApproved = computed(() => reviewRows.value.filter(row => modelDecisions.value[row.id] === "APPROVED").length);
+const reviewRejected = computed(() => reviewRows.value.filter(row => modelDecisions.value[row.id] === "REJECTED").length);
+const reviewPending = computed(() => reviewRows.value.length - reviewApproved.value - reviewRejected.value);
+const needsBusinessHandler = computed(() => Boolean(view.value?.needs_contract ?? view.value?.first_model));
+
+function hasReviewDecision(row: SubmissionFlowView["rows"][number]) {
+  return row.status !== "CANCELED" && row.status !== "REJECTED";
+}
 
 async function load() {
   controller?.abort();
@@ -225,6 +239,39 @@ async function approve() {
         ? `审批已提交：通过 ${approvedCount.value} 个，不通过 ${rejectedCount.value} 个`
         : "审批通过，已分派办理任务",
     );
+    backToSupplier();
+  } catch (value) {
+    error.value = value instanceof Error ? value.message : "审批失败，输入已保留，请刷新后核对。";
+  } finally {
+    busy.value = false;
+  }
+}
+
+async function completeModelReview() {
+  const detail = view.value;
+  if (!detail?.can_approve || busy.value || !reviewRows.value.length || reviewPending.value) return;
+  if (reviewApproved.value > 0) {
+    if (!test.value) { ElMessage.warning("请选择接入运营。"); return; }
+    if (needsBusinessHandler.value && !contract.value) { ElMessage.warning("请选择商务办理人。"); return; }
+    if (!internalHandlingNote.value.trim()) { ElMessage.warning("请填写内部办理要求。"); return; }
+  }
+  if (reviewRejected.value > 0 && !publicRejectionReason.value.trim()) {
+    ElMessage.warning("请填写对外不通过原因。");
+    return;
+  }
+  busy.value = true;
+  error.value = "";
+  try {
+    await submissionFlowsApi.completeModelReview(
+      detail, modelDecisions.value,
+      reviewApproved.value ? internalHandlingNote.value : "",
+      reviewRejected.value ? publicRejectionReason.value : "",
+      reviewApproved.value ? test.value : "",
+      reviewApproved.value && needsBusinessHandler.value ? contract.value : "",
+      lifecycle,
+    );
+    lifecycle = crypto.randomUUID();
+    ElMessage.success(`审批已提交：通过 ${reviewApproved.value} 行，不通过 ${reviewRejected.value} 行`);
     backToSupplier();
   } catch (value) {
     error.value = value instanceof Error ? value.message : "审批失败，输入已保留，请刷新后核对。";
@@ -312,7 +359,16 @@ function openResource(row: SubmissionFlowView["rows"][number]) {
   void router.push({ path: `/internal/model-plaza/${row.resource_id}`, query: { region: view.value.region, tab: "operations" } });
 }
 
-watch(submissionID, () => { confirmed.value = false; reason.value = ""; void load(); }, { immediate: true });
+watch(submissionID, () => {
+  confirmed.value = false;
+  reason.value = "";
+  modelDecisions.value = {};
+  internalHandlingNote.value = "";
+  publicRejectionReason.value = "";
+  test.value = "";
+  contract.value = "";
+  void load();
+}, { immediate: true });
 onBeforeUnmount(() => { active = false; controller?.abort(); });
 </script>
 
@@ -388,7 +444,7 @@ onBeforeUnmount(() => { active = false; controller?.abort(); });
                 </div>
               </template>
             </el-table-column>
-            <el-table-column v-if="view.can_approve" label="通过" width="60">
+            <el-table-column v-if="view.can_approve && !isModelReview" label="通过" width="60">
               <template #default="{ row }">
                 <input type="checkbox" :checked="!!picked[row.id]" :aria-label="`通过模型 ${row.model_name}`" :disabled="busy" @change="toggle(row.id, ($event.target as HTMLInputElement).checked)">
               </template>
@@ -397,6 +453,7 @@ onBeforeUnmount(() => { active = false; controller?.abort(); });
               <template #default="{ row }">
                 <div class="cell-main">{{ row.model_name }}</div>
                 <div class="cell-sub">{{ row.company || "—" }} · {{ modelTypeLabels[row.model_type] || "未分类" }}</div>
+                <div v-if="isModelReview && row.submission_config?.resource_type" class="cell-sub">{{ row.submission_config.resource_type }}</div>
               </template>
             </el-table-column>
             <el-table-column label="供应商接口模型 ID" min-width="150"><template #default="{ row }">{{ row.interface_model_id }}</template></el-table-column>
@@ -412,7 +469,7 @@ onBeforeUnmount(() => { active = false; controller?.abort(); });
             <el-table-column label="RPS" width="90" align="right"><template #default="{ row }"><span class="mono">{{ metricText(row, "rps") }}</span></template></el-table-column>
             <el-table-column label="TPS" width="90" align="right"><template #default="{ row }"><span class="mono">{{ metricText(row, "tps") }}</span></template></el-table-column>
             <el-table-column label="输入缓存命中率" width="115" align="right"><template #default="{ row }"><span class="mono">{{ cacheText(row) }}</span></template></el-table-column>
-            <el-table-column label="审批结果" width="100">
+            <el-table-column v-if="!isModelReview || !view.can_approve" label="审批结果" width="100">
               <template #default="{ row }">
                 <el-tag v-if="row.decision === 'APPROVED'" size="small" type="success">通过</el-tag>
                 <el-tag v-else-if="row.decision === 'REJECTED'" size="small" type="danger">不通过</el-tag>
@@ -442,10 +499,49 @@ onBeforeUnmount(() => { active = false; controller?.abort(); });
             <el-table-column v-if="view.status !== 'PENDING_APPROVAL'" label="资源" width="104">
               <template #default="{ row }"><el-button v-if="row.resource_id" link type="primary" @click="openResource(row)">{{ view.can_handle && row.status !== 'CANCELED' ? "去办理" : "查看资源" }}</el-button><span v-else class="muted">{{ view.can_approve ? "批准后生成" : "未接入" }}</span></template>
             </el-table-column>
+            <el-table-column v-if="isModelReview && view.can_approve" fixed="right" label="审批决定" width="146">
+              <template #default="{ row }">
+                <el-select v-if="hasReviewDecision(row)" v-model="modelDecisions[row.id]" size="small"
+                  :aria-label="`审批决定 ${row.model_name} ${row.submission_config?.resource_type || ''}`"
+                  placeholder="待选择" :disabled="busy">
+                  <el-option label="通过" value="APPROVED" />
+                  <el-option label="不通过" value="REJECTED" />
+                </el-select>
+                <span v-else class="muted">—</span>
+              </template>
+            </el-table-column>
           </el-table>
         </div>
 
-        <div v-if="view.can_approve" class="card approval">
+        <div v-if="view.can_approve && isModelReview" class="card approval">
+          <h2>审批及办理</h2>
+          <p class="decision-summary">通过 {{ reviewApproved }} 行 · 不通过 {{ reviewRejected }} 行 · 待选择 {{ reviewPending }} 行</p>
+          <el-form label-position="top" :disabled="busy">
+            <el-form-item v-if="reviewApproved > 0" required label="内部办理要求">
+              <el-input v-model="internalHandlingNote" type="textarea" :rows="3" maxlength="500" aria-label="内部办理要求" />
+            </el-form-item>
+            <el-form-item v-if="reviewRejected > 0" required label="对外不通过原因">
+              <el-input v-model="publicRejectionReason" type="textarea" :rows="3" maxlength="500" aria-label="对外不通过原因" />
+            </el-form-item>
+            <div v-if="reviewApproved > 0" class="assign-row">
+              <el-form-item required label="接入运营">
+                <el-select v-model="test" placeholder="请选择接入运营" aria-label="接入运营" style="width:220px">
+                  <el-option v-for="person in people" :key="person.id" :value="String(person.id)" :label="person.name" />
+                </el-select>
+              </el-form-item>
+              <el-form-item v-if="needsBusinessHandler" required label="商务办理人">
+                <el-select v-model="contract" placeholder="请选择商务办理人" aria-label="商务办理人" style="width:220px">
+                  <el-option v-for="person in people" :key="person.id" :value="String(person.id)" :label="person.name" />
+                </el-select>
+              </el-form-item>
+            </div>
+          </el-form>
+          <div class="actions">
+            <el-button type="primary" :loading="busy" :disabled="reviewPending > 0 || !reviewRows.length"
+              @click="completeModelReview">完成审批</el-button>
+          </div>
+        </div>
+        <div v-else-if="view.can_approve" class="card approval">
           <h2>审批意见</h2>
           <p class="decision-summary">通过 {{ approvedCount }} 个 · 不通过 {{ rejectedCount }} 个 · 共 {{ view.rows.length }} 个。勾选为通过，未勾选为不通过。</p>
           <el-form label-position="top" :disabled="busy">
@@ -480,6 +576,8 @@ onBeforeUnmount(() => { active = false; controller?.abort(); });
             {{ view.status === "PENDING_APPROVAL" ? "当前账号没有审批资格，或不是本单指定的审批人；可查看申报内容与测试证据。" : `本单已结束（${statusLabel}${view.approval_result ? " · " + view.approval_result : ""}），以下为只读记录。` }}
           </p>
           <p v-if="view.approver">审批人：{{ view.approver }}<span v-if="view.approved_at"> · {{ formatDateTime(view.approved_at) }}</span></p>
+          <p v-if="view.internal_handling_note">内部办理要求：{{ view.internal_handling_note }}</p>
+          <p v-if="view.public_rejection_reason">对外不通过原因：{{ view.public_rejection_reason }}</p>
         </div>
 
         <div v-if="canCompleteStateChange" class="card approval">

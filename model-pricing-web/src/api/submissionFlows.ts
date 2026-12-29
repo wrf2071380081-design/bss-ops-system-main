@@ -17,7 +17,10 @@ export interface SubmissionFlowView {
   approved_at?:string|null;approver?:string;
   /** 逐模型决定的派生结论：通过 / 部分通过 / 不通过；未决策时为空。 */
   approval_result?:string;
+ internal_handling_note?:string;
+ public_rejection_reason?:string;
 }
+export type SubmissionReviewDecision = 'APPROVED' | 'REJECTED';
 export interface SupplierProgressNode {resource_id:string;submission_id:string;node_id:string;key:string;status:string;assignee_id:string;assignee_name:string;row_status:string}
 export const submissionFlowsApi={
   /**
@@ -47,6 +50,24 @@ export const submissionFlowsApi={
   if(rows.length&&!rows.some(row=>row.decision==='APPROVED'))throw new Error('请至少勾选一个模型通过，否则请用「驳回申报」。');
   const data={expected_revision:standardModelVersion(current.revision),test_assignee_id:standardModelVersion(test),...(contract?{contract_assignee_id:standardModelVersion(contract)}:{}),...(reason.trim()?{reason:reason.trim()}:{}),rows};
   return apiRequest<{submission_id:string;revision:string;status:string}>({method:'POST',url:`/internal/flows/submissions/${standardModelVersion(current.id)}/approve`,data,idempotency:{scope:`submission-approve:${current.id}`,payload:data,lifecycle}});
+ },
+ async completeModelReview(current: SubmissionFlowView, decisions: Partial<Record<string, SubmissionReviewDecision>>,
+   internalNote: string, publicReason: string, test: string, contract: string, lifecycle: string) {
+   const rows = current.rows.filter(row => row.status !== 'CANCELED' && row.status !== 'REJECTED')
+     .map(row => ({ id: standardModelVersion(row.id), decision: decisions[row.id] }));
+   if (!rows.length || rows.some(row => !row.decision)) throw new Error('请逐行选择通过或不通过。');
+   const data = {
+     expected_revision: standardModelVersion(current.revision),
+     rows,
+     internal_handling_note: internalNote.trim(),
+     public_rejection_reason: publicReason.trim(),
+     ...(test ? { test_assignee_id: standardModelVersion(test) } : {}),
+     ...(contract ? { contract_assignee_id: standardModelVersion(contract) } : {}),
+   };
+   return apiRequest<{submission_id:string;revision:string;status:string}>({
+     method: 'POST', url: `/internal/flows/submissions/${standardModelVersion(current.id)}/approve`, data,
+     idempotency: { scope: `submission-approve:${current.id}`, payload: data, lifecycle },
+   });
  },
  async reject(current:SubmissionFlowView,reason:string,lifecycle:string){
   if(!current.can_approve)throw new Error('当前账号没有审批权限。');

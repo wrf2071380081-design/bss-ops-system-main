@@ -5,6 +5,8 @@ import (
 	"database/sql"
 	"fmt"
 	"os"
+	"reflect"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -15,14 +17,20 @@ import (
 
 // Only temporary tables are created; this test remains deferred while Docker is maintained.
 func TestF12LatestContractTemporaryPostgres(t *testing.T) {
-	if os.Getenv("SUPPLY_TEMP_READ_TEST") != "1" { t.Skip("explicit temporary-table PG check required") }
+	if os.Getenv("SUPPLY_TEMP_READ_TEST") != "1" {
+		t.Skip("explicit temporary-table PG check required")
+	}
 	db, err := sql.Open("pgx", "")
-	if err != nil { t.Fatal(err) }
+	if err != nil {
+		t.Fatal(err)
+	}
 	defer db.Close()
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
 	tx, err := db.BeginTx(ctx, nil)
-	if err != nil { t.Fatal(err) }
+	if err != nil {
+		t.Fatal(err)
+	}
 	defer tx.Rollback()
 	for _, query := range []string{
 		`CREATE TEMP TABLE supplier(id bigint PRIMARY KEY) ON COMMIT DROP`,
@@ -33,25 +41,45 @@ func TestF12LatestContractTemporaryPostgres(t *testing.T) {
 		`INSERT INTO pg_temp.contract(id,contract_key,subject_type,subject_id,status,version,created_at,updated_at) VALUES(8,'8','SUPPLIER',21,'PROCESSING',1,'2026-01-01','2026-01-01'),(18,'8','SUPPLIER',21,'PROCESSING',9,'2026-01-02','2026-01-02'),(28,'8','CUSTOMER',21,'ARCHIVED',99,'2026-01-03','2026-01-03')`,
 		`INSERT INTO pg_temp.contract(id,contract_key,subject_type,subject_id,status,version,created_at,updated_at) SELECT n,n::text,'SUPPLIER',21,'PROCESSING',1,'2026-10-25'::timestamptz,'2026-10-25'::timestamptz FROM generate_series(100,124) n`,
 	} {
-		if _, err := tx.ExecContext(ctx, query); err != nil { t.Fatal(err) }
+		if _, err := tx.ExecContext(ctx, query); err != nil {
+			t.Fatal(err)
+		}
 	}
 	var schema string
-	if err := tx.QueryRowContext(ctx, `SELECT nspname FROM pg_namespace WHERE oid=pg_my_temp_schema()`).Scan(&schema); err != nil { t.Fatal(err) }
+	if err := tx.QueryRowContext(ctx, `SELECT nspname FROM pg_namespace WHERE oid=pg_my_temp_schema()`).Scan(&schema); err != nil {
+		t.Fatal(err)
+	}
 	store, err := NewF12ReadStore(schema, func(ctx context.Context, run func(*sql.Tx) error) error { return run(tx) })
-	if err != nil { t.Fatal(err) }
+	if err != nil {
+		t.Fatal(err)
+	}
 	reader := supply.NewF12Reader(store)
 	history, err := reader.ListContracts(ctx, supply.F12ContractQuery{SubjectType: "SUPPLIER", SubjectID: "21", Page: 1, Size: 20})
-	if err != nil { t.Fatal(err) }
-	for _, row := range history.List { if row.ContractKey == "8" { t.Fatal("fixture must put target archive outside visible page") } }
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, row := range history.List {
+		if row.ContractKey == "8" {
+			t.Fatal("fixture must put target archive outside visible page")
+		}
+	}
 	q := supply.F12ContractQuery{SubjectType: "SUPPLIER", SubjectID: "21", ContractKey: "8", LatestOnly: true, Page: 1, Size: 2}
 	latest, err := reader.ListContracts(ctx, q)
 	if err != nil || latest.Total != 1 || latest.List[0].Version != 9 || latest.List[0].ID != "18" {
 		t.Fatalf("archive lookup must ignore pagination and same-id customer data: %+v %v", latest, err)
 	}
-	if _, err := tx.ExecContext(ctx, `INSERT INTO pg_temp.contract SELECT 19,contract_key,subject_type,subject_id,status,version,file_ref,signed_at,created_at,updated_at FROM pg_temp.contract WHERE id=18`); err != nil { t.Fatal(err) }
-	if _, err := reader.ListContracts(ctx, q); err != supply.ErrRevisionConflict { t.Fatalf("duplicate latest version accepted: %v", err) }
-	if _, err := tx.ExecContext(ctx, `ALTER TABLE pg_temp.contract DROP COLUMN contract_key`); err != nil { t.Fatal(err) }
-	if _, err := reader.ListContracts(ctx, q); err != supply.ErrDependencyUnavailable { t.Fatalf("missing archive structure misreported as no record: %v", err) }
+	if _, err := tx.ExecContext(ctx, `INSERT INTO pg_temp.contract SELECT 19,contract_key,subject_type,subject_id,status,version,file_ref,signed_at,created_at,updated_at FROM pg_temp.contract WHERE id=18`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := reader.ListContracts(ctx, q); err != supply.ErrRevisionConflict {
+		t.Fatalf("duplicate latest version accepted: %v", err)
+	}
+	if _, err := tx.ExecContext(ctx, `ALTER TABLE pg_temp.contract DROP COLUMN contract_key`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := reader.ListContracts(ctx, q); err != supply.ErrDependencyUnavailable {
+		t.Fatalf("missing archive structure misreported as no record: %v", err)
+	}
 }
 
 func TestF12ReadSeparatesSameNumericIDAcrossSubjectTypes(t *testing.T) {
@@ -164,5 +192,87 @@ func TestF12ReadSeparatesSameNumericIDAcrossSubjectTypes(t *testing.T) {
 	supplierCredits, err := reader.ListCredits(ctx, supply.F12CreditQuery{SubjectType: "SUPPLIER", SubjectID: stamp, Direction: "SUPPLIER_TO_US", Currency: "CNY"})
 	if err != nil || supplierCredits.Total != 2 || len(supplierCredits.Current) != 1 || supplierCredits.Current[0].Record == nil || supplierCredits.Current[0].Record.Amount != "125.00" {
 		t.Fatalf("supplier current credit was not isolated or selected by version: %+v %v", supplierCredits, err)
+	}
+}
+
+func TestF12ContractAmountAndSharedCreditSummaryPostgres(t *testing.T) {
+	dsn := integrationTestDSN(t, "F12_RECORDS_TEST_DSN")
+	db, err := sql.Open("pgx", dsn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	ctx := t.Context()
+	tx, err := db.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback()
+
+	subjectID := seedSelfRegisteredSupplier(t, tx)
+	var staffID string
+	if err := tx.QueryRowContext(ctx, `SELECT id::text FROM public.internal_staff WHERE status='ACTIVE' ORDER BY id LIMIT 1`).Scan(&staffID); err != nil {
+		t.Fatal(err)
+	}
+	writer := &f12RecordTransaction{store: &F12RecordStore{schema: "public"}, tx: tx}
+	contractID, err := writer.NextID(ctx, supply.F12ContractRecordID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	contract := &supply.F12ContractVersion{
+		ID: contractID, ContractKey: contractID, SubjectType: "SUPPLIER", SubjectID: subjectID,
+		DocumentName: "Amount verification", DocumentNo: "QA-39600", FileID: "contracts/2026/12/0123456789abcdef0123456789abcdef.pdf",
+		Version: 1, Status: "PROCESSING", SettlementCurrency: "USD", Amount: "39600.00",
+		CreatedBy: staffID, CreatedAt: time.Now(), Reason: "contract amount test",
+	}
+	if err := writer.AppendF12ContractVersion(ctx, contract); err != nil {
+		t.Fatal(err)
+	}
+	versions, err := writer.ContractVersionsForUpdate(ctx, contractID)
+	if err != nil || len(versions) != 1 || versions[0].Amount != contract.Amount {
+		t.Fatalf("contract write/read mismatch: %+v %v", versions, err)
+	}
+	store, err := NewF12ReadStore("public", func(_ context.Context, run func(*sql.Tx) error) error { return run(tx) })
+	if err != nil {
+		t.Fatal(err)
+	}
+	reader := supply.NewF12Reader(store)
+	contracts, err := reader.ListContracts(ctx, supply.F12ContractQuery{SubjectType: "SUPPLIER", SubjectID: subjectID})
+	if err != nil || len(contracts.List) != 1 || contracts.List[0].Amount != "39600.00" {
+		t.Fatalf("contract document did not project its amount: %+v %v", contracts, err)
+	}
+	if _, err := tx.ExecContext(ctx, `
+INSERT INTO public.credit_line(subject_type,subject_id,direction,amount,currency,platform,version,status) VALUES
+ ('SUPPLIER',$1,'SUPPLIER_TO_US',100,'CNY','CN',1,'ACTIVE'),
+ ('SUPPLIER',$1,'SUPPLIER_TO_US',150,'CNY','CN',2,'ACTIVE'),
+ ('SUPPLIER',$1,'SUPPLIER_TO_US',25,'CNY',NULL,1,'ACTIVE'),
+ ('SUPPLIER',$1,'SUPPLIER_TO_US',60,'USD','OVERSEAS',1,'ACTIVE'),
+ ('SUPPLIER',$1,'SUPPLIER_TO_US',60,'USD','OVERSEAS',2,'ARCHIVED'),
+ ('SUPPLIER',$1,'SUPPLIER_TO_US',40,'USD',NULL,1,'ACTIVE'),
+ ('SUPPLIER',$1,'SUPPLIER_TO_US',12.34,'',NULL,1,'ACTIVE'),
+ ('CUSTOMER',$1,'US_TO_CUSTOMER',99,'USD',NULL,1,'ACTIVE')`, subjectID); err != nil {
+		t.Fatal(err)
+	}
+	id, err := strconv.ParseInt(subjectID, 10, 64)
+	if err != nil {
+		t.Fatal(err)
+	}
+	supplier, err := ListF12CreditSummaries(ctx, tx, "SUPPLIER", []int64{id})
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []supply.F12CreditTotal{{Currency: "CNY", Amount: "175.00"}, {Currency: "USD", Amount: "40.00"}}
+	summary := supplier[id]
+	if !reflect.DeepEqual(summary.Totals, want) || len(summary.UnrecordedCurrency) != 1 || summary.UnrecordedCurrency[0].Amount != "12.34" {
+		t.Fatalf("supplier list totals or unknown currency: %+v", summary)
+	}
+	detail, err := reader.ListCredits(ctx, supply.F12CreditQuery{SubjectType: "SUPPLIER", SubjectID: subjectID})
+	if err != nil || !reflect.DeepEqual(detail.Totals, want) || len(detail.UnrecordedCurrency) != 1 ||
+		detail.UnrecordedCurrency[0].ID != summary.UnrecordedCurrency[0].ID {
+		t.Fatalf("supplier detail disagrees with list: %+v %v", detail, err)
+	}
+	customers, err := ListF12CreditSummaries(ctx, tx, "CUSTOMER", []int64{id})
+	if err != nil || !reflect.DeepEqual(customers[id].Totals, []supply.F12CreditTotal{{Currency: "USD", Amount: "99.00"}}) {
+		t.Fatalf("customer credit leaked across subject types: %+v %v", customers, err)
 	}
 }

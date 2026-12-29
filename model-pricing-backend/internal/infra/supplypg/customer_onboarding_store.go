@@ -231,6 +231,30 @@ INSERT INTO %s (flow_id, node_key, status, assignee_id) VALUES ($1, 'CONFIG', $2
 		s.table("onboarding_node")), flowID, configStatus, in.ConfigAssigneeID); err != nil {
 		return nil, mapOnboardingError(err)
 	}
+	// 0.4.5 PRD 3.8：首次有效分派接入运营时自动确定客户长期责任人（保留超管已明确指定的人）。
+	if in.ConfigAssigneeID > 0 {
+		res, err := tx.ExecContext(ctx, fmt.Sprintf(`
+UPDATE %s
+   SET owner_sales_operator_id = $2, updated_at = now(), updated_by = $3
+ WHERE id = $1
+   AND owner_sales_operator_id IS NULL
+   AND COALESCE(owner_assigned_by_admin, false) = false`, s.table("customer_profile")),
+			in.CustomerProfileID, in.ConfigAssigneeID, in.OperatorID)
+		if err != nil {
+			return nil, mapOnboardingError(err)
+		}
+		if affected, _ := res.RowsAffected(); affected > 0 {
+			afterOwner := fmt.Sprintf(`{"owner_staff_id":%d,"source":"FIRST_OPS_ASSIGNMENT"}`, in.ConfigAssigneeID)
+			if _, err := tx.ExecContext(ctx, fmt.Sprintf(`
+INSERT INTO %s (entity_type, entity_id, action, operator_id, operator_name_snapshot, "before", "after", reason, request_id, created_at)
+VALUES ('customer_profile', $1, 'ASSIGN_OWNER', $2, COALESCE((SELECT name FROM %s WHERE id = $2), ''),
+        '{"owner_staff_id":null}'::jsonb, $3::jsonb, '首次有效分派接入运营自动确定客户责任人', NULLIF($4, ''), now())`,
+				s.table("operation_log"), s.table("internal_staff")),
+				in.CustomerProfileID, in.OperatorID, afterOwner, in.RequestID); err != nil {
+				return nil, mapOnboardingError(err)
+			}
+		}
+	}
 	for _, model := range in.Models {
 		if _, err := tx.ExecContext(ctx, fmt.Sprintf(`
 INSERT INTO %s (flow_id, standard_model_id, resource_id) VALUES ($1, $2, $3)`,
@@ -682,18 +706,27 @@ UPDATE %s SET status = 'CANCELED', cancel_reason = $3 WHERE flow_id = $1 AND sta
 			canceled++
 			continue
 		}
-		if _, err := s.links.createLinkWith(ctx, tx, customer.CreateLinkRecord{
-			CustomerProfileID: ownerID,
-			StandardModelID:   m.standardModelID,
-			ResourceID:        m.resourceID,
-			QuoteID:           quoteRef,
-			State:             customer.LinkStateActive,
-			ActivationNote:    note,
-			ActivatedAt:       &now,
-			CreatedBy:         in.OperatorID,
-			RequestID:         in.RequestID,
-		}); err != nil {
-			return nil, err // 已经是领域错误（ErrLinkDuplicateResource 等），整批回滚
+		// 若单模型确认开通已提前建立有效绑定，直接视为已开通并推进节点，避免重复插入撞 uk_crl_customer_resource。
+		var alreadyLinked bool
+		if err := tx.QueryRowContext(ctx, fmt.Sprintf(`
+SELECT EXISTS(SELECT 1 FROM %s WHERE customer_profile_id = $1 AND resource_id = $2 AND archived = FALSE)`,
+			s.table("customer_resource_link")), ownerID, m.resourceID).Scan(&alreadyLinked); err != nil {
+			return nil, mapOnboardingError(err)
+		}
+		if !alreadyLinked {
+			if _, err := s.links.createLinkWith(ctx, tx, customer.CreateLinkRecord{
+				CustomerProfileID: ownerID,
+				StandardModelID:   m.standardModelID,
+				ResourceID:        m.resourceID,
+				QuoteID:           quoteRef,
+				State:             customer.LinkStateActive,
+				ActivationNote:    note,
+				ActivatedAt:       &now,
+				CreatedBy:         in.OperatorID,
+				RequestID:         in.RequestID,
+			}); err != nil {
+				return nil, err // 已经是领域错误（ErrLinkDuplicateResource 等），整批回滚
+			}
 		}
 		if _, err := tx.ExecContext(ctx, fmt.Sprintf(`
 UPDATE %s SET status = 'OPENED' WHERE flow_id = $1 AND standard_model_id = $2 AND status <> 'CANCELED'`,

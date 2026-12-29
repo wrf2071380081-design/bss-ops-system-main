@@ -3,6 +3,8 @@ package api
 import (
 	"context"
 	"database/sql"
+	"model_bss/internal/domain/supply"
+	"model_bss/internal/infra/supplypg"
 	"strconv"
 	"strings"
 
@@ -35,13 +37,16 @@ func NewCustomerWorkspaceRuntime(raw *sql.DB) *CustomerWorkspaceRuntime {
 
 // CustomerWorkspaceRow 客户列表行。
 type CustomerWorkspaceRow struct {
-	ID                 int64  `json:"id"`
-	Name               string `json:"name"`
-	LevelCode          string `json:"level_code"`
-	Source             string `json:"source"`
-	OwnerName          string `json:"owner_name"`
-	OwnerSalesOperator int64  `json:"owner_sales_operator_id"`
-	Region             string `json:"region"`
+	workspaceCredits
+	RegistrationCountry string `json:"registration_country"`
+	ID                  int64  `json:"id"`
+	Name                string `json:"name"`
+	InternalRemark      string `json:"internal_remark"`
+	LevelCode           string `json:"level_code"`
+	Source              string `json:"source"`
+	OwnerName           string `json:"owner_name"`
+	OwnerSalesOperator  int64  `json:"owner_sales_operator_id"`
+	Region              string `json:"region"`
 	// SubjectAttribute 商务主体属性；历史 NULL 时回退到 region（都空才是空串 → 前端「待核对」）。
 	SubjectAttribute   string `json:"subject_attribute"`
 	SettlementCurrency string `json:"settlement_currency"`
@@ -65,6 +70,10 @@ type CustomerWorkspaceRow struct {
 	// 禁用/禁用待确认/恢复待确认/来源待处理/停供**都不计入**——「已开通」表示"现在能用"，
 	// 不是"曾经有过关系"。这些状态在客户详情「接入模型」Tab 里仍然可见，只是不进这个计数。
 	OpenedModelCount int64 `json:"opened_model_count"`
+	// 0.4.5 PRD 3.10：当前有效开通记录（archived=FALSE AND state='ACTIVE'）涉及的实际生产平台去重列表，
+	// 以及是否存在缺平台（actual_platform IS NULL）的有效记录。
+	OpenedPlatforms       []string `json:"opened_platforms"`
+	HasUnrecordedPlatform bool     `json:"has_unrecorded_platform"`
 }
 
 // CustomerQuoteRow 客户报价行。
@@ -121,7 +130,8 @@ func (rt *CustomerWorkspaceRuntime) ListCustomers(ctx context.Context, op *middl
 	args := []any{}
 	if keyword = strings.TrimSpace(keyword); keyword != "" {
 		args = append(args, "%"+keyword+"%")
-		where = append(where, "ls.legal_name ILIKE $"+strconv.Itoa(len(args)))
+		n := strconv.Itoa(len(args))
+		where = append(where, "(ls.legal_name ILIKE $"+n+" OR COALESCE(cp.internal_remark, '') ILIKE $"+n+")")
 	}
 	cond := strings.Join(where, " AND ")
 
@@ -137,11 +147,11 @@ func (rt *CustomerWorkspaceRuntime) ListCustomers(ctx context.Context, op *middl
 
 	args = append(args, size, (page-1)*size)
 	rows, err := rt.raw.QueryContext(ctx, `
-		SELECT cp.id, ls.legal_name, cp.level_code, st.name, cp.owner_sales_operator_id, cp.status,
+		SELECT cp.id, ls.legal_name, COALESCE(cp.internal_remark, ''), cp.level_code, COALESCE(st.name, ''), COALESCE(cp.owner_sales_operator_id, 0), cp.status,
 		       cp.credit_limit::text, cp.credit_used::text,
 		       -- region 可为 NULL（需求 11：商机可以没有注册地区），扫描目标是 string，
 		       -- 不 COALESCE 会直接 scan error 把整个列表打成 500。
-		       COALESCE(cp.region, ''), COALESCE(cp.subject_attribute, ''), cp.settlement_currency, COALESCE(cp.tax_rate::text, ''),
+		       COALESCE(cp.region, ''), COALESCE(cp.registration_country, ''),
 		       -- 合同状态按 CONTRACT 节点推导（与供应商列表同一套口径），不再读 cp.contract_status：
 		       -- 那个字段只在建客户时写入默认值、全库没有任何更新路径，导致列表永远"待记录"，
 		       -- 与档案里已经登记的合同完全脱节。
@@ -158,10 +168,13 @@ func (rt *CustomerWorkspaceRuntime) ListCustomers(ctx context.Context, op *middl
 		           AND l.archived = FALSE
 		           AND l.state = 'ACTIVE'),
 		       -- 需求 11：合作阶段的事实来源（顺序必须与 Scan 一致，放在已开通模型数之后）。
-		       cp.established
+		       cp.established,
+		       -- 0.4.5 办理状态：只看真实在办事项（待审批申请或进行中的开通流程），不把历史草稿报价算作未完成事项。
+		       (EXISTS (SELECT 1 FROM onboarding_flow f WHERE f.kind = 'CUSTOMER' AND f.owner_id = cp.id AND f.status = 'PROCESSING')
+		        OR EXISTS (SELECT 1 FROM customer_quote_approval a JOIN customer_quote cq ON cq.id = a.customer_quote_id WHERE cq.customer_id = cp.id AND a.status = 'PENDING')) AS has_pending_tasks
 		  FROM customer_profile cp
 		  JOIN legal_subject ls ON ls.id = cp.subject_id
-		  JOIN internal_staff st ON st.id = cp.owner_sales_operator_id
+		  LEFT JOIN internal_staff st ON st.id = cp.owner_sales_operator_id
 		  LEFT JOIN (
 		        SELECT customer_id,
 		               COUNT(*) FILTER (WHERE status = 'EFFECTIVE') AS active_cnt,
@@ -195,15 +208,17 @@ func (rt *CustomerWorkspaceRuntime) ListCustomers(ctx context.Context, op *middl
 	list := make([]CustomerWorkspaceRow, 0, size)
 	for rows.Next() {
 		var row CustomerWorkspaceRow
-		if err := rows.Scan(&row.ID, &row.Name, &row.LevelCode, &row.OwnerName, &row.OwnerSalesOperator,
+		var hasPendingTasks bool
+		if err := rows.Scan(&row.ID, &row.Name, &row.InternalRemark, &row.LevelCode, &row.OwnerName, &row.OwnerSalesOperator,
 			&row.Status, &row.CreditLimit, &row.CreditUsed,
-			&row.Region, &row.SubjectAttribute, &row.SettlementCurrency, &row.TaxRate, &row.ContractStatus,
-			&row.ActiveQuotes, &row.PendingQuotes, &row.OpenedModelCount, &row.Established); err != nil {
+			&row.Region, &row.RegistrationCountry, &row.ContractStatus,
+			&row.ActiveQuotes, &row.PendingQuotes, &row.OpenedModelCount, &row.Established, &hasPendingTasks); err != nil {
 			return nil, 0, err
 		}
 		// 币种别名 + 主体属性展示回退（只影响展示，不改库）。
-		row.SettleCurrency = row.SettlementCurrency
-		row.SubjectAttribute = effectiveSubjectAttribute(row.SubjectAttribute, row.Region)
+		row.RegistrationCountry = supply.NormalizeRegistrationCountry(row.RegistrationCountry)
+		attribute, currency, rate := registrationDefaults(row.RegistrationCountry)
+		row.SubjectAttribute, row.SettleCurrency, row.SettlementCurrency, row.TaxRate = attribute, currency, currency, registrationTaxText(rate)
 		row.Source = ""
 		// 需求 11（本需求核心）：**合作阶段看 established 这个事实，不再看报价**。
 		//
@@ -220,8 +235,9 @@ func (rt *CustomerWorkspaceRuntime) ListCustomers(ctx context.Context, op *middl
 		if row.Established {
 			row.CooperationStage = "合作"
 		} else {
-			row.CooperationStage = "潜在"
+			row.CooperationStage = "商机"
 		}
+		row.OpenedPlatforms = []string{}
 		switch {
 		case row.ActiveQuotes > 0 || row.OpenedModelCount > 0:
 			row.ServiceStatus = "服务中"
@@ -230,14 +246,75 @@ func (rt *CustomerWorkspaceRuntime) ListCustomers(ctx context.Context, op *middl
 		default:
 			row.ServiceStatus = "潜在客户"
 		}
-		if row.PendingQuotes > 0 {
+		if hasPendingTasks {
 			row.HandlingStatus = "有未完成事项"
 		} else {
 			row.HandlingStatus = "无未完成事项"
 		}
 		list = append(list, row)
 	}
-	return list, total, rows.Err()
+	if err := rows.Err(); err != nil {
+		return nil, 0, err
+	}
+	if err := rows.Close(); err != nil {
+		return nil, 0, err
+	}
+	ids := make([]int64, 0, len(list))
+	byID := make(map[int64]*CustomerWorkspaceRow, len(list))
+	for i := range list {
+		ids = append(ids, list[i].ID)
+		byID[list[i].ID] = &list[i]
+	}
+	if len(ids) > 0 {
+		pRows, pErr := rt.raw.QueryContext(ctx, `
+			SELECT customer_profile_id, COALESCE(actual_platform, '') AS plat
+			  FROM public.customer_resource_link
+			 WHERE customer_profile_id = ANY($1::bigint[])
+			   AND archived = FALSE
+			   AND state = 'ACTIVE'
+			 GROUP BY customer_profile_id, COALESCE(actual_platform, '')
+			 ORDER BY customer_profile_id,
+			   CASE COALESCE(actual_platform, '')
+			     WHEN 'TOKENHUB_CN' THEN 1
+			     WHEN 'TOKENHUB_OVERSEAS' THEN 2
+			     WHEN 'TOKENMALL' THEN 3
+			     WHEN 'SUPERTOKEN' THEN 4
+			     ELSE 9
+			   END`, ids)
+		if pErr != nil {
+			return nil, 0, pErr
+		}
+		for pRows.Next() {
+			var cid int64
+			var plat string
+			if scanErr := pRows.Scan(&cid, &plat); scanErr != nil {
+				_ = pRows.Close()
+				return nil, 0, scanErr
+			}
+			target := byID[cid]
+			if target == nil {
+				continue
+			}
+			if plat == "" {
+				target.HasUnrecordedPlatform = true
+			} else {
+				target.OpenedPlatforms = append(target.OpenedPlatforms, plat)
+			}
+		}
+		if err := pRows.Err(); err != nil {
+			_ = pRows.Close()
+			return nil, 0, err
+		}
+		_ = pRows.Close()
+	}
+	summaries, err := supplypg.ListF12CreditSummaries(ctx, rt.raw, "CUSTOMER", ids)
+	if err != nil {
+		return nil, 0, err
+	}
+	for i := range list {
+		list[i].workspaceCredits = workspaceCreditsFrom(summaries[list[i].ID])
+	}
+	return list, total, nil
 }
 
 // ListQuotes 客户报价列表（可按客户/状态过滤）。
@@ -260,7 +337,8 @@ func (rt *CustomerWorkspaceRuntime) ListQuotes(ctx context.Context, op *middlewa
 	}
 	if keyword = strings.TrimSpace(keyword); keyword != "" {
 		args = append(args, "%"+keyword+"%")
-		where = append(where, "ls.legal_name ILIKE $"+strconv.Itoa(len(args)))
+		n := strconv.Itoa(len(args))
+		where = append(where, "(ls.legal_name ILIKE $"+n+" OR COALESCE(cp.internal_remark, '') ILIKE $"+n+")")
 	}
 	cond := strings.Join(where, " AND ")
 	from := ` FROM customer_quote cq

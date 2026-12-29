@@ -6,8 +6,9 @@ import (
 )
 
 type F12RecordSubject struct {
-	Type string
-	ID   string
+	DeploymentNode string
+	Type           string
+	ID             string
 }
 
 type F12RecordOperation struct {
@@ -84,15 +85,38 @@ func (s *F12RecordService) checkWrite(meta WriteMeta) error {
 	return validateWriteMetaStorage(meta)
 }
 
-func f12WriteSubject(ctx context.Context, tx F12RecordTransaction, actorID, subjectType, subjectID, flowID, moduleKey string, expectedFlowRevision uint64) (uint64, error) {
+func f12WriteSubject(ctx context.Context, tx F12RecordTransaction, actorID, subjectType, subjectID, flowID, moduleKey string, expectedFlowRevision uint64) (*F12RecordSubject, uint64, error) {
 	subject, err := tx.SubjectForUpdate(ctx, subjectType, subjectID)
 	if err != nil {
-		return 0, err
+		return nil, 0, err
 	}
 	if subject == nil || subject.Type != subjectType || subject.ID != subjectID {
-		return 0, ErrReadContract
+		return nil, 0, ErrReadContract
 	}
-	return tx.AuthorizeF12Write(ctx, actorID, subjectType, subjectID, flowID, moduleKey, expectedFlowRevision)
+	revision, err := tx.AuthorizeF12Write(ctx, actorID, subjectType, subjectID, flowID, moduleKey, expectedFlowRevision)
+	return subject, revision, err
+}
+
+func newF12ContractCurrency(subject *F12RecordSubject, requested string) (string, error) {
+	if subject.Type == "CUSTOMER" {
+		if requested != "CNY" && requested != "USD" {
+			return "", invalid("settlement_currency", "请选择客户合同实际约定的币种（CNY 或 USD）")
+		}
+		return requested, nil
+	}
+	var currency string
+	switch subject.DeploymentNode {
+	case DeploymentNodeCN:
+		currency = "CNY"
+	case DeploymentNodeOverseas:
+		currency = "USD"
+	default:
+		return "", invalid("deployment_node", "供应商部署节点待核对，无法确定新合同币种")
+	}
+	if requested != "" && requested != currency {
+		return "", invalid("settlement_currency", "供应商新合同币种须与部署节点一致")
+	}
+	return currency, nil
 }
 
 func f12NextRecordID(ctx context.Context, tx F12RecordTransaction, kind F12RecordIDKind) (string, error) {
@@ -131,15 +155,13 @@ func (s *F12RecordService) CreateContract(ctx context.Context, meta WriteMeta, i
 		if tx == nil {
 			return ErrDependencyUnavailable
 		}
-		flowRevision, err := f12WriteSubject(ctx, tx, meta.ActorID, canonical.SubjectType, canonical.SubjectID, canonical.SourceFlowID, canonical.SourceModuleKey, canonical.ExpectedFlowRevision)
+		subject, flowRevision, err := f12WriteSubject(ctx, tx, meta.ActorID, canonical.SubjectType, canonical.SubjectID, canonical.SourceFlowID, canonical.SourceModuleKey, canonical.ExpectedFlowRevision)
 		if err != nil {
 			return err
 		}
 		canonical.SourceFlowRevision = flowRevision
-		// v2 任务 02：先锁主体行，再判「是否已有未归档合同」。
-		// 历史重复（服务器 SUPPLIER/1008 两条 version=1）导致唯一索引建不上，
-		// 唯一性只能在这里 + 行锁上落实；并发两个新建会被这把锁串行化。
-		if _, err := tx.SubjectForUpdate(ctx, canonical.SubjectType, canonical.SubjectID); err != nil {
+		canonical.SettlementCurrency, err = newF12ContractCurrency(subject, canonical.SettlementCurrency)
+		if err != nil {
 			return err
 		}
 		exists, err := tx.ActiveContractExists(ctx, canonical.SubjectType, canonical.SubjectID)
@@ -193,7 +215,7 @@ func (s *F12RecordService) ReviseContract(ctx context.Context, meta WriteMeta, c
 		if tx == nil {
 			return ErrDependencyUnavailable
 		}
-		flowRevision, err := f12WriteSubject(ctx, tx, meta.ActorID, canonical.SubjectType, canonical.SubjectID, canonical.SourceFlowID, canonical.SourceModuleKey, canonical.ExpectedFlowRevision)
+		_, flowRevision, err := f12WriteSubject(ctx, tx, meta.ActorID, canonical.SubjectType, canonical.SubjectID, canonical.SourceFlowID, canonical.SourceModuleKey, canonical.ExpectedFlowRevision)
 		if err != nil {
 			return err
 		}
@@ -214,6 +236,17 @@ func (s *F12RecordService) ReviseContract(ctx context.Context, meta WriteMeta, c
 		}
 		if versions[maxVersion].Status == "ARCHIVED" {
 			return ErrF12ContractArchived
+		}
+		previousCurrency := versions[maxVersion].SettlementCurrency
+		if canonical.SubjectType == "SUPPLIER" {
+			if canonical.SettlementCurrency != "" && canonical.SettlementCurrency != previousCurrency {
+				return invalid("settlement_currency", "供应商合同修订沿用原币种")
+			}
+			canonical.SettlementCurrency = previousCurrency
+		} else if canonical.SettlementCurrency == "" {
+			canonical.SettlementCurrency = previousCurrency
+		} else if canonical.SettlementCurrency != previousCurrency && canonical.SettlementCurrency != "CNY" && canonical.SettlementCurrency != "USD" {
+			return invalid("settlement_currency", "请选择客户合同实际约定的币种（CNY 或 USD）")
 		}
 		// 续版未显式给适用平台时沿用上一版本：续版是「同一份合同的换版」，
 		// 不该因为前端没带这个字段就把适用范围清空（v2 任务 02）。
@@ -279,7 +312,7 @@ func (s *F12RecordService) ArchiveContract(ctx context.Context, meta WriteMeta, 
 		if subject == nil || !validID(subject.ID) || (subject.Type != "SUPPLIER" && subject.Type != "CUSTOMER") {
 			return ErrReadContract
 		}
-		flowRevision, err := f12WriteSubject(ctx, tx, meta.ActorID, subject.Type, subject.ID, canonical.SourceFlowID, canonical.SourceModuleKey, canonical.ExpectedFlowRevision)
+		_, flowRevision, err := f12WriteSubject(ctx, tx, meta.ActorID, subject.Type, subject.ID, canonical.SourceFlowID, canonical.SourceModuleKey, canonical.ExpectedFlowRevision)
 		if err != nil {
 			return err
 		}
@@ -339,12 +372,15 @@ func (s *F12RecordService) AddCreditVersion(ctx context.Context, meta WriteMeta,
 	if err != nil {
 		return nil, err
 	}
+	if expectedLatest == 0 && canonical.Currency != "CNY" && canonical.Currency != "USD" {
+		return nil, invalid("currency", "请选择授信实际约定的币种（CNY 或 USD）")
+	}
 	var result *F12CreditVersion
 	err = s.work.Within(ctx, func(tx F12RecordTransaction) error {
 		if tx == nil {
 			return ErrDependencyUnavailable
 		}
-		flowRevision, err := f12WriteSubject(ctx, tx, meta.ActorID, canonical.SubjectType, canonical.SubjectID, canonical.SourceFlowID, canonical.SourceModuleKey, canonical.ExpectedFlowRevision)
+		_, flowRevision, err := f12WriteSubject(ctx, tx, meta.ActorID, canonical.SubjectType, canonical.SubjectID, canonical.SourceFlowID, canonical.SourceModuleKey, canonical.ExpectedFlowRevision)
 		if err != nil {
 			return err
 		}
@@ -441,7 +477,7 @@ func (s *F12RecordService) ArchiveCreditVersion(ctx context.Context, meta WriteM
 		if target == nil || target.ID != id || !validID(target.SubjectID) {
 			return ErrReadContract
 		}
-		flowRevision, err := f12WriteSubject(ctx, tx, meta.ActorID, target.SubjectType, target.SubjectID, canonical.SourceFlowID, canonical.SourceModuleKey, canonical.ExpectedFlowRevision)
+		_, flowRevision, err := f12WriteSubject(ctx, tx, meta.ActorID, target.SubjectType, target.SubjectID, canonical.SourceFlowID, canonical.SourceModuleKey, canonical.ExpectedFlowRevision)
 		if err != nil {
 			return err
 		}

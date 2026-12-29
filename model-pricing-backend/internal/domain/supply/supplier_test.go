@@ -143,6 +143,7 @@ func (db *supplierMemory) CreateSupplier(_ context.Context, profile *Supplier) e
 	db.profiles[profile.ID] = profile.Clone()
 	return nil
 }
+
 // CurrentBuyer / AppendBuyerAssignment / AdvanceSupplierRevision 是 v2 任务 06 加的
 // 归属变更通道，内存桩按最小行为实现，够 ChangeBuyer 的用例跑通。
 func (db *supplierMemory) CurrentBuyer(_ context.Context, supplierID string) (string, error) {
@@ -246,7 +247,7 @@ func TestSupplierUpdatePreservesBindingAndDerivedFacts(t *testing.T) {
 	}
 }
 
-func TestSupplierRenameKeepsFormerNamesSearchableInOrderAndAudit(t *testing.T) {
+func TestSupplierRenameDoesNotAccumulateFormerNamesAndKeepsAudit(t *testing.T) {
 	db := newSupplierMemory()
 	old := existingSupplier(t, db)
 	data := old.Data
@@ -255,11 +256,11 @@ func TestSupplierRenameKeepsFormerNamesSearchableInOrderAndAudit(t *testing.T) {
 	if err != nil {
 		t.Fatalf("rename supplier: %v", err)
 	}
-	if len(first.Aliases) != 1 || first.Aliases[0] != "示例供应商" {
-		t.Fatalf("rename must retain the prior name as a searchable alias: %#v", first.Aliases)
+	if len(first.Aliases) != 0 {
+		t.Fatalf("0.4.5 3.2: rename must not accumulate former names: %#v", first.Aliases)
 	}
-	if len(db.operations) != 1 || len(db.operations[0].After.Aliases) != 1 || db.operations[0].After.Aliases[0] != "示例供应商" {
-		t.Fatalf("rename alias must be captured in the same audit snapshot: %+v", db.operations)
+	if len(db.operations) != 1 || db.operations[0].Before.Data.Name != "示例供应商" || db.operations[0].After.Data.Name != "供应商新名" {
+		t.Fatalf("rename must still be captured in audit before/after: %+v", db.operations)
 	}
 
 	data.Name = "供应商第三名"
@@ -267,16 +268,8 @@ func TestSupplierRenameKeepsFormerNamesSearchableInOrderAndAudit(t *testing.T) {
 	if err != nil {
 		t.Fatalf("rename supplier a second time: %v", err)
 	}
-	if len(second.Aliases) != 2 || second.Aliases[0] != "示例供应商" || second.Aliases[1] != "供应商新名" {
-		t.Fatalf("rename history must remain ordered and deduplicated: %#v", second.Aliases)
-	}
-	data.Name = "示例供应商"
-	third, err := supplierService(db).Update(context.Background(), writeMeta("7"), "11", second.Revision, data)
-	if err != nil {
-		t.Fatalf("rename supplier back to a former name: %v", err)
-	}
-	if len(third.Aliases) != 2 || third.Aliases[0] != "供应商新名" || third.Aliases[1] != "供应商第三名" {
-		t.Fatalf("current name must not remain duplicated in former names: %#v", third.Aliases)
+	if len(second.Aliases) != 0 {
+		t.Fatalf("0.4.5 3.2: former names must remain empty after repeated renames: %#v", second.Aliases)
 	}
 }
 
@@ -444,5 +437,32 @@ func TestSupplierCreateDoesNotInventTaxRate(t *testing.T) {
 	}
 	if confirmed.Data.TaxRate == nil || *confirmed.Data.TaxRate != "0.0000" {
 		t.Fatalf("明确 0 必须保留 0.0000，got %v", confirmed.Data.TaxRate)
+	}
+}
+
+func TestSupplierProfileRegistrationDoesNotChangeBusinessRegion(t *testing.T) {
+	db := newSupplierMemory()
+	old := existingSupplier(t, db)
+	old.DeploymentNode = "OVERSEAS"
+	db.profiles[old.ID] = old
+	data := old.Data
+	data.Phone = "should not overwrite supplier contact"
+	service := supplierService(db)
+
+	foreign := " us "
+	updated, err := service.UpdateProfile(context.Background(), writeMeta("7"), old.ID, old.Revision, data, &foreign)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if updated.Data.RegistrationCountry != "US" || updated.Data.Region != old.Data.Region ||
+		updated.DeploymentNode != old.DeploymentNode || updated.Data.Phone != old.Data.Phone {
+		t.Fatalf("country update changed unrelated fields: %+v", updated)
+	}
+	if db.operations[0].After.Data.RegistrationCountry != "US" {
+		t.Fatal("country update was not audited")
+	}
+	invalid := "ZZ"
+	if _, err := service.UpdateProfile(context.Background(), writeMeta("7"), old.ID, updated.Revision, updated.Data, &invalid); err == nil {
+		t.Fatal("invalid registration country accepted")
 	}
 }

@@ -45,9 +45,8 @@ func F12ReadTransactions(db *sql.DB) ModelReadRunner {
 }
 
 type nativeF12Flow struct {
-	decision                                                           uint64
-	assignee, nodeStatus, flowStatus, currentNode, submissionStatus    string
-	currency, region                                                   string
+	decision                                                        uint64
+	assignee, nodeStatus, flowStatus, currentNode, submissionStatus string
 }
 
 func (n *NativeSupplierF12) flow(ctx context.Context, tx *sql.Tx, subjectType, subjectID, flowID, module string, lock bool) (nativeF12Flow, error) {
@@ -62,12 +61,12 @@ func (n *NativeSupplierF12) flow(ctx context.Context, tx *sql.Tx, subjectType, s
 	if lock {
 		suffix = " FOR SHARE OF f,nd,s"
 	}
-	err := tx.QueryRowContext(ctx, `SELECT l.id,coalesce(nd.assignee_id::text,''),nd.status,f.status,coalesce(f.current_node,''),s.status,coalesce(sp.settlement_currency,''),coalesce(sp.region,'')
+	err := tx.QueryRowContext(ctx, `SELECT l.id,coalesce(nd.assignee_id::text,''),nd.status,f.status,coalesce(f.current_node,''),s.status
  FROM `+n.table("supplier")+` sp JOIN `+n.table("onboarding_flow")+` f ON f.owner_id=sp.id AND f.kind='SUPPLIER'
  JOIN `+n.table("onboarding_node")+` nd ON nd.flow_id=f.id AND nd.node_key='CONTRACT' AND (NOT $3::boolean OR nd.enabled)
  JOIN `+n.table("operation_log")+` l ON l.entity_type='submission' AND l.action='APPROVE' AND l."after"->>'contract'='supply.handling_approval' AND l."after"->>'flow_id'=f.id::text AND l."after"->>'supplier_id'=sp.id::text
  JOIN `+n.table("submission")+` s ON s.id=l.entity_id AND s.supplier_id=sp.id
- WHERE sp.id=$1 AND f.id=$2 ORDER BY l.id DESC LIMIT 1`+suffix, subjectID, flowID, lock).Scan(&facts.decision, &facts.assignee, &facts.nodeStatus, &facts.flowStatus, &facts.currentNode, &facts.submissionStatus, &facts.currency, &facts.region)
+ WHERE sp.id=$1 AND f.id=$2 ORDER BY l.id DESC LIMIT 1`+suffix, subjectID, flowID, lock).Scan(&facts.decision, &facts.assignee, &facts.nodeStatus, &facts.flowStatus, &facts.currentNode, &facts.submissionStatus)
 	if errors.Is(err, sql.ErrNoRows) {
 		return facts, supply.ErrForbidden
 	}
@@ -151,21 +150,7 @@ func (n *NativeSupplierF12) ResolveF12BusinessContext(ctx context.Context, q sup
 		if (f.flowStatus != "PROCESSING" && f.flowStatus != "COMPLETED") || (f.submissionStatus != "PROCESSING" && f.submissionStatus != "COMPLETED") {
 			return supply.ErrRevisionConflict
 		}
-		// supplier.settlement_currency 允许为空（000067 之前无默认值，历史新建路径漏写），
-		// 空值直接报错会让整条合同授信办理链断掉且用户无从修复。按主体区域兜底推断，
-		// 与申报页同一口径：国内结算 CNY、海外结算 USD。
-		currency := f.currency
-		if currency == "" {
-			if f.region == "OVERSEAS" {
-				currency = "USD"
-			} else {
-				currency = "CNY"
-			}
-		}
-		if !f12AttachmentCurrency.MatchString(currency) {
-			return &supply.FieldError{Path: "settlement_currency", Reason: "supplier settlement currency is required for first contract and credit handling"}
-		}
-		result = &supply.F12BusinessContext{SubjectType: q.SubjectType, SubjectID: q.SubjectID, FlowID: q.FlowID, ModuleKey: q.ModuleKey, FlowRevision: f.decision, RequiredItems: []supply.F12ReadinessRequirement{{Item: supply.F12RequiredContract}, {Item: supply.F12RequiredCredit, Currency: currency}}}
+		result = &supply.F12BusinessContext{SubjectType: q.SubjectType, SubjectID: q.SubjectID, FlowID: q.FlowID, ModuleKey: q.ModuleKey, FlowRevision: f.decision, RequiredItems: []supply.F12ReadinessRequirement{{Item: supply.F12RequiredContract}, {Item: supply.F12RequiredCredit}}}
 		return nil
 	})
 	return result, err

@@ -30,6 +30,17 @@ var (
 	// ErrSupplierRegionInvalid 注册时给的区域不在 CN / OVERSEAS 枚举里，
 	// 无法派生主体属性与结算币种（v2 任务 08）。
 	ErrSupplierRegionInvalid = errors.New("supplier region invalid")
+	// 0.4.5 需求 2.1 开户与自主注册校验错误。
+	ErrRegistrationCountryRequired = errors.New("请选择有效的注册国家或地区")
+	ErrDeploymentNodeRequired      = errors.New("请选择部署节点（国内/海外）")
+	ErrCreditCodeRequired          = errors.New("请填写企业注册编号")
+	ErrContactRequired             = errors.New("请填写联系人姓名")
+	ErrProofRequired               = errors.New("请至少上传一份企业证明")
+	ErrPasswordInvalid             = errors.New("密码须为 8～64 位，且同时包含字母和数字")
+	ErrOldPasswordWrong            = errors.New("当前密码不正确")
+	ErrPhoneUnchanged              = errors.New("新手机号不能与当前绑定手机号相同")
+	ErrLastContactMethod           = errors.New("至少保留一种有效的登录联系方式，无法移除")
+	ErrAuthConfirmationRequired    = errors.New("请先确认已获得供应商授权")
 )
 
 // ToAppErr 把登录链路的内部错误映射为 HTTP 响应错误码。
@@ -43,9 +54,23 @@ func ToAppErr(err error) apperr.Error {
 	case errors.Is(err, ErrBadCredentials), errors.Is(err, ErrAccountInactive):
 		return apperr.ErrUnauthorized
 	case errors.Is(err, ErrSupplierExists):
-		return apperr.ErrConflict
+		return apperr.New(apperr.ErrConflict.Code, "该手机号已绑定其他供应商账号，请核对或直接登录", apperr.ErrConflict.Status)
+	case errors.Is(err, ErrCodeInvalid):
+		return apperr.ErrCodeInvalid
+	case errors.Is(err, ErrRegistrationCountryRequired),
+		errors.Is(err, ErrDeploymentNodeRequired),
+		errors.Is(err, ErrCreditCodeRequired),
+		errors.Is(err, ErrContactRequired),
+		errors.Is(err, ErrProofRequired),
+		errors.Is(err, ErrPasswordInvalid),
+		errors.Is(err, ErrOldPasswordWrong),
+		errors.Is(err, ErrPhoneUnchanged),
+		errors.Is(err, ErrLastContactMethod),
+		errors.Is(err, ErrAuthConfirmationRequired),
+		errors.Is(err, ErrCreditCodeInvalid):
+		return apperr.New(apperr.ErrInvalidParams.Code, err.Error(), apperr.ErrInvalidParams.Status)
 	case errors.Is(err, ErrInvalidRegister), errors.Is(err, ErrSupplierRegionInvalid),
-		errors.Is(err, ErrSubjectAttributeRequired), errors.Is(err, ErrCreditCodeInvalid):
+		errors.Is(err, ErrSubjectAttributeRequired):
 		return apperr.ErrInvalidParams
 	default:
 		return apperr.ErrSystem

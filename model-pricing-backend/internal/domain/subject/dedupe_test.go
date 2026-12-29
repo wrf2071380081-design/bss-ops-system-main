@@ -23,7 +23,7 @@ func TestNormalizeFoldsWidthAndCase(t *testing.T) {
 	}
 }
 
-// TestClassifySeparatesNameAndRegistration 冲突类型必须能区分名称/编号/两者。
+// TestClassifySeparatesNameAndRegistration 客户池沿用「名称 + 编号」查重，冲突类型必须能区分名称/编号/两者。
 func TestClassifySeparatesNameAndRegistration(t *testing.T) {
 	existing := []Conflict{{ID: "1", Name: "云桥算力", RegistrationNo: "91310000MA1K000001"}}
 	cases := []struct {
@@ -38,9 +38,33 @@ func TestClassifySeparatesNameAndRegistration(t *testing.T) {
 		{"", "", ByNone, 0},        // 空值不参与
 	}
 	for _, c := range cases {
+		by, hits := Classify(PoolCustomer, c.name, c.reg, existing)
+		if by != c.wantBy || len(hits) != c.wantHits {
+			t.Fatalf("Classify(customer,%q,%q) = %q/%d, want %q/%d", c.name, c.reg, by, len(hits), c.wantBy, c.wantHits)
+		}
+	}
+}
+
+// TestClassifySupplierDeduplicatesByRegistrationNoOnly 0.4.5 需求 2.1：
+// 供应商池全域仅按企业注册编号查重：同码异名拒绝、同名不同码放行。
+func TestClassifySupplierDeduplicatesByRegistrationNoOnly(t *testing.T) {
+	existing := []Conflict{{ID: "1", Name: "云桥算力", RegistrationNo: "91310000MA1K000001"}}
+	cases := []struct {
+		name, reg, wantBy string
+		wantHits          int
+	}{
+		{"云桥算力", "999999999999999999", ByNone, 0},             // 同名不同码放行
+		{"另一家", "91310000MA1K000001", ByRegistrationNo, 1},    // 同码异名拒绝
+		{"云桥算力", "91310000MA1K000001", ByRegistrationNo, 1},   // 同码同名拒绝
+		{"另一家", "  91310000ma1k000001 ", ByRegistrationNo, 1}, // 大小写/首尾空格归一后同码拒绝
+		{"另一家", "９１３１００００ＭＡ１Ｋ０００００１", ByRegistrationNo, 1},    // 全角同码拒绝
+		{"云桥算力", "", ByNone, 0},                               // 不因同名拒绝
+		{"另一家", "999999999999999999", ByNone, 0},
+	}
+	for _, c := range cases {
 		by, hits := Classify(PoolSupplier, c.name, c.reg, existing)
 		if by != c.wantBy || len(hits) != c.wantHits {
-			t.Fatalf("Classify(%q,%q) = %q/%d, want %q/%d", c.name, c.reg, by, len(hits), c.wantBy, c.wantHits)
+			t.Fatalf("Classify(supplier,%q,%q) = %q/%d, want %q/%d", c.name, c.reg, by, len(hits), c.wantBy, c.wantHits)
 		}
 	}
 }

@@ -42,19 +42,20 @@ func TestSubmissionReportsAtomicPublication(t *testing.T) {
 	})
 	fixture := `
 CREATE TABLE supplier(id bigint PRIMARY KEY);
-CREATE TABLE submission(id bigint PRIMARY KEY,supplier_id bigint,kind text,status text,revision bigint,updated_at timestamptz,submitted_at timestamptz,submitter_name text,submitter_account_id bigint);
+CREATE TABLE submission(id bigint PRIMARY KEY,supplier_id bigint,kind text,status text,revision bigint,updated_at timestamptz,submitted_at timestamptz,submitter_name text,submitter_account_id bigint,region text DEFAULT 'CN');
 CREATE TABLE standard_model(id bigint PRIMARY KEY,name text,status text);
-CREATE TABLE resource(id bigint PRIMARY KEY,supplier_id bigint,standard_model_id bigint,supplier_model_name text,region text);
+CREATE TABLE resource(id bigint PRIMARY KEY,supplier_id bigint,standard_model_id bigint,supplier_model_name text,region text,coefficient numeric,state text,ever_admitted boolean,flow_id bigint,updated_at timestamptz);
+CREATE TABLE operation_log(entity_type text,entity_id bigint,action text,id bigint GENERATED ALWAYS AS IDENTITY,"after" jsonb);
 CREATE TABLE test_job(id bigint PRIMARY KEY,status text,verdict text,target_fingerprint text);
 CREATE TABLE test_report(test_job_id bigint,resource_id bigint);
-CREATE TABLE submission_row_with_config(id bigint PRIMARY KEY,submission_id bigint,supplier_id bigint,standard_model_id bigint,supplier_model_name text,region text,row_status text,resource_id bigint,test_job_id bigint,connectivity_status text,connectivity_fingerprint text);
+CREATE TABLE submission_row_with_config(id bigint PRIMARY KEY,submission_id bigint,supplier_id bigint,standard_model_id bigint,supplier_model_name text,region text,row_status text,resource_id bigint,test_job_id bigint,connectivity_status text,connectivity_fingerprint text,client_row_id uuid,resource_type text,coefficient numeric,sort_order int DEFAULT 0,decision text DEFAULT 'PENDING');
 INSERT INTO supplier VALUES(1),(2);
 INSERT INTO submission VALUES(3,1,'MODEL_NEW','DRAFT',1,now(),NULL,NULL,NULL);
 INSERT INTO standard_model VALUES(4,'model','ACTIVE');
-INSERT INTO resource VALUES(5,1,4,'model','CN'),(9,2,4,'model','CN');
+INSERT INTO resource VALUES(5,1,4,'model','CN',0,'PENDING_TEST',false,NULL,now()),(9,2,4,'model','CN',1,'ADMITTED',true,NULL,now());
 INSERT INTO test_job VALUES(6,'SUCCEEDED','pass','fingerprint');
 INSERT INTO test_report VALUES(6,5);
-INSERT INTO submission_row_with_config VALUES(7,3,1,4,'model','CN','PENDING',5,6,'PASS','fingerprint');
+INSERT INTO submission_row_with_config VALUES(7,3,1,4,'model','CN','PENDING',5,6,'PASS','fingerprint','6e08554a-89a3-461c-9eba-2638ad82db30',NULL,0);
 `
 	tx, err := db.Begin()
 	if err != nil {
@@ -88,6 +89,57 @@ INSERT INTO submission_row_with_config VALUES(7,3,1,4,'model','CN','PENDING',5,6
 		return store.SubmitWithReports(ctx, 1, 3, 1, []string{"DRAFT"}, "PENDING_APPROVAL", "supplier", 14,
 			[]SubmissionReport{{ID: id, RowID: row, Name: "readme.HTML", Size: 42, ObjectKey: "supplier-performance-reports/test/3/7/" + id}}, upload)
 	}
+	if _, err := submit(7, func() error { t.Error("uploaded before validating resource type"); return nil }); !errors.Is(err, ErrInvalidSubmissionResourceType) {
+		t.Fatalf("missing resource type must be rejected: %v", err)
+	}
+	if _, err := db.Exec("UPDATE " + schema + ".submission_row_with_config SET resource_type='官 Key' WHERE id=7"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := submit(7, func() error { t.Error("uploaded before validating multiplier"); return nil }); !errors.Is(err, ErrInvalidSubmissionQuoteMultiplier) {
+		t.Fatalf("zero quote multiplier must be rejected: %v", err)
+	}
+	if _, err := db.Exec("UPDATE " + schema + ".submission_row_with_config SET coefficient=0.750 WHERE id=7"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec("INSERT INTO " + schema + `.submission_row_with_config
+VALUES(8,3,1,4,'other-model-id','CN','PENDING',NULL,NULL,NULL,NULL,'81426820-51db-41ca-9804-18b4f60c5e18','官 Key',0.75)`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := submit(7, func() error { t.Error("uploaded before checking duplicate rows"); return nil }); !errors.Is(err, ErrDuplicateSubmissionRows) {
+		t.Fatalf("duplicate rows must be rejected: %v", err)
+	}
+	if _, err := db.Exec("DELETE FROM " + schema + ".submission_row_with_config WHERE id=8"); err != nil {
+		t.Fatal(err)
+	}
+	for _, state := range []string{"PENDING_TEST", "PENDING_ACCESS", "ADMITTED", "OFFLINE"} {
+		conflictTx, err := db.Begin()
+		if err != nil {
+			t.Fatal(err)
+		}
+		func() {
+			defer conflictTx.Rollback()
+			if _, err := conflictTx.Exec("SET LOCAL search_path TO " + schema); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := conflictTx.Exec(`INSERT INTO submission VALUES(21,1,'MODEL_NEW','PROCESSING',1,now(),now(),NULL,NULL);
+INSERT INTO submission_row_with_config VALUES(22,21,1,4,'different-interface','OVERSEAS','PENDING',23,NULL,NULL,NULL,gen_random_uuid(),'官 Key',0.75,0,'APPROVED');
+INSERT INTO operation_log(entity_type,entity_id,action,"after")
+VALUES ('resource',23,'RESOURCE_REVISION','{"resource":{"origin_row_id":"22"}}');`); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := conflictTx.Exec(`INSERT INTO resource VALUES(23,1,4,'different-interface','OVERSEAS',0.75,$1,$1 IN ('ADMITTED','OFFLINE'),31,now())`, state); err != nil {
+				t.Fatal(err)
+			}
+			err = CheckSubmissionResourceConflicts(ctx, conflictTx, schema, 1, 3, nil)
+			var conflict *SubmissionResourceConflictsError
+			if !errors.As(err, &conflict) || len(conflict.Conflicts) != 1 || conflict.Conflicts[0].RowID != "7" {
+				t.Fatalf("%s resource did not block submission: %v", state, err)
+			}
+			if state == "OFFLINE" && !strings.Contains(err.Error(), "请在原资源申请上架") {
+				t.Fatalf("missing relisting guidance: %v", err)
+			}
+		}()
+	}
 	uploadFailed := errors.New("failed second upload")
 	if _, err := submit(7, func() error { return uploadFailed }); !errors.Is(err, uploadFailed) {
 		t.Fatalf("failure was not propagated: %v", err)
@@ -110,6 +162,75 @@ INSERT INTO submission_row_with_config VALUES(7,3,1,4,'model','CN','PENDING',5,6
 		t.Fatalf("unexpected attachment projection: %v %v", reports, err)
 	}
 	id := reports[0].ID
+	t.Run("concurrent submissions", func(t *testing.T) {
+		setup, err := db.Begin()
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer setup.Rollback()
+		if _, err := setup.Exec("SET LOCAL search_path TO " + schema); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := setup.Exec(`
+INSERT INTO submission(id,supplier_id,kind,status,revision,updated_at,submitted_at,submitter_name,submitter_account_id)
+SELECT n,1,'MODEL_NEW','DRAFT',1,now(),NULL,NULL,NULL FROM generate_series(31,32) n;
+INSERT INTO submission VALUES
+ (33,1,'MODEL_NEW','PENDING_APPROVAL',1,now(),now(),NULL,NULL),
+ (34,1,'MODEL_NEW','REJECTED',1,now(),now(),NULL,NULL),
+ (35,1,'MODEL_NEW','WITHDRAWN',1,now(),now(),NULL,NULL);
+INSERT INTO resource
+SELECT n,1,4,'model','CN',0.75,'PENDING_TEST',false,NULL,now() FROM generate_series(41,42) n;
+INSERT INTO resource VALUES(43,1,4,'model','CN',0.75,'PENDING_TEST',false,31,now());
+INSERT INTO test_report VALUES(6,41),(6,42);
+INSERT INTO submission_row_with_config
+SELECT n,n-30,1,4,'model','CN','PENDING',n-20,6,'PASS','fingerprint',gen_random_uuid(),'号池',0.75,0,'PENDING'
+FROM generate_series(61,62) n;
+INSERT INTO submission_row_with_config VALUES
+ (63,33,1,4,'model','CN','CANCELED',NULL,NULL,NULL,NULL,gen_random_uuid(),'号池',0.75,0,'PENDING'),
+ (64,34,1,4,'model','CN','REJECTED',43,NULL,NULL,NULL,gen_random_uuid(),'号池',0.75,0,'REJECTED'),
+ (65,35,1,4,'model','CN','PENDING',NULL,NULL,NULL,NULL,gen_random_uuid(),'号池',0.75,0,'PENDING');`); err != nil {
+			t.Fatal(err)
+		}
+		if err := setup.Commit(); err != nil {
+			t.Fatal(err)
+		}
+		ready := make(chan struct{})
+		results := make(chan error, 2)
+		for _, draftID := range []int64{31, 32} {
+			go func() {
+				<-ready
+				_, err := store.Transition(ctx, 1, draftID, 1, []string{"DRAFT"}, "PENDING_APPROVAL", true, "supplier", 14)
+				results <- err
+			}()
+		}
+		close(ready)
+		success, conflicts := 0, 0
+		for range 2 {
+			var conflict *SubmissionResourceConflictsError
+			switch err := <-results; {
+			case err == nil:
+				success++
+			case errors.As(err, &conflict) && strings.Contains(err.Error(), "已有待审批申报"):
+				conflicts++
+			default:
+				t.Fatalf("unexpected concurrent submission error: %v", err)
+			}
+		}
+		if success != 1 || conflicts != 1 {
+			t.Fatalf("concurrent results: %d submitted, %d conflicts", success, conflicts)
+		}
+		var losingID int64
+		if err := db.QueryRow("SELECT id FROM " + schema + ".submission WHERE id IN (31,32) AND status='DRAFT' AND revision=1").Scan(&losingID); err != nil {
+			t.Fatal(err)
+		}
+		_, err = store.SubmitWithReports(ctx, 1, losingID, 1, []string{"DRAFT"}, "PENDING_APPROVAL", "supplier", 14,
+			[]SubmissionReport{{ID: uuid.NewString(), RowID: losingID + 30, Name: "report.html", Size: 1, ObjectKey: "test/report.html"}},
+			func() error { t.Error("uploaded before detecting a pending conflict"); return nil })
+		var conflict *SubmissionResourceConflictsError
+		if !errors.As(err, &conflict) {
+			t.Fatalf("submission with attachments did not detect a pending conflict: %v", err)
+		}
+	})
 	for _, route := range []struct {
 		supplier, sub, row, resource int64
 		want                         int

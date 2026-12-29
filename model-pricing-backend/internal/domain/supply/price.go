@@ -33,6 +33,19 @@ type PriceItem struct {
 	SourceURL    string            `json:"source_url"`
 }
 
+// ModelPricingCurrencyForPlatform maps the business platform to the currency
+// of its commercial prices, independently of the subject's settlement currency.
+func ModelPricingCurrencyForPlatform(platform string) string {
+	switch strings.ToUpper(strings.TrimSpace(platform)) {
+	case "CN":
+		return "CNY"
+	case "OVERSEAS":
+		return "USD"
+	default:
+		return ""
+	}
+}
+
 var unsignedDecimal = regexp.MustCompile(`^[0-9]+(?:\.[0-9]+)?$`)
 var stableKey = regexp.MustCompile(`^[a-z][a-z0-9_]*$`)
 var currencyCode = regexp.MustCompile(`^[A-Z]{3}$`)

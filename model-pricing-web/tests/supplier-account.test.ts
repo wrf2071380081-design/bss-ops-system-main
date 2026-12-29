@@ -58,7 +58,7 @@ test("registration label follows the saved region even though the field is no lo
 });
 
 const emptyUpdate = {
-  name: "甲", registrationNo: "", contact: "", contactTitle: "", contactEmail: "",
+  name: "甲", registrationNo: "", contact: "吴安", contactTitle: "", contactEmail: "",
   defaultSettlement: "", defaultPayment: "", invoicePreference: "", minConsumption: "",
   dataTrainingPolicy: "", logRetentionPolicy: "", defaultSla: "",
 };

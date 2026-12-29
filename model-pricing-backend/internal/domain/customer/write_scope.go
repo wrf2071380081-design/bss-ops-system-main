@@ -32,6 +32,10 @@ func (s OwnerScope) Owns(ownerStaffID int64) bool {
 }
 
 // CanWriteOwner 按主体责任人 + 角色例外判定（不含"当前办理人"，那需要查流程表）。
+// 0.4.5 需求 3.1：新商机建档时尚未确定责任人（ownerStaffID == 0），内部成员均可维护。
 func (s OwnerScope) CanWriteOwner(ownerStaffID int64) bool {
+	if ownerStaffID <= 0 {
+		return s.StaffID > 0
+	}
 	return s.Owns(ownerStaffID) || s.CanWriteAny()
 }

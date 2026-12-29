@@ -93,7 +93,9 @@ type nativeFlowView struct {
 	Approver   string     `json:"approver,omitempty"`
 	// ApprovalResult 是逐模型决定的派生结论：通过 / 部分通过 / 不通过（未决定为空）。
 	// 原型列表直接显示「部分通过」，而 submission.status 只能表达 APPROVED/PROCESSING。
-	ApprovalResult string `json:"approval_result,omitempty"`
+	ApprovalResult        string `json:"approval_result,omitempty"`
+	InternalHandlingNote  string `json:"internal_handling_note,omitempty"`
+	PublicRejectionReason string `json:"public_rejection_reason,omitempty"`
 }
 type nativeFlowNode struct {
 	ID           string `json:"id"`
@@ -130,6 +132,20 @@ func (r *SupplyChainRuntime) nativeFlowView(ctx context.Context, id, actor strin
 		return nil, err
 	}
 	v.CanApprove = approver && v.Status == "PENDING_APPROVAL"
+	if v.Kind == "MODEL_NEW" {
+		if err := r.raw.QueryRowContext(ctx, `SELECT COALESCE(internal_handling_note,''),COALESCE(public_rejection_reason,'')
+FROM public.submission WHERE id=$1`, id).Scan(&v.InternalHandlingNote, &v.PublicRejectionReason); err != nil {
+			return nil, err
+		}
+		if v.CanApprove {
+			var coverage, assignee string
+			if err := r.raw.QueryRowContext(ctx, supply.SubjectBusinessCoverageSQL, "SUPPLIER", mustFlowInt(v.SupplierID), "SUPPLIER").
+				Scan(&coverage, &assignee); err != nil {
+				return nil, err
+			}
+			v.NeedsContract = supply.BusinessCoverageNeedsAssignee(coverage)
+		}
+	}
 	v.SelectedNodeID = selected
 	v.Nodes = []nativeFlowNode{}
 	var flowID, flowRevision string
@@ -247,7 +263,7 @@ LEFT JOIN LATERAL (
 			ORDER BY x.tested_at DESC NULLS LAST, x.id DESC LIMIT 1) AS stress_passed
 	FROM public.test_report t WHERE t.resource_id=r.id
 ) tr ON TRUE
-WHERE sr.submission_id=$1 ORDER BY sr.id`
+WHERE sr.submission_id=$1 ORDER BY sr.sort_order, sr.id`
 	rows, err := r.raw.QueryContext(ctx, query, queryArgs...)
 	if err != nil {
 		return nil, err
@@ -434,10 +450,12 @@ func RegisterNativeSupplyFlowRoutes(internal *gin.RouterGroup, runtime *SupplyCh
 			return
 		}
 		var body struct {
-			Expected string `json:"expected_revision"`
-			Test     string `json:"test_assignee_id"`
-			Contract string `json:"contract_assignee_id"`
-			Reason   string `json:"reason"`
+			Expected     string  `json:"expected_revision"`
+			Test         string  `json:"test_assignee_id"`
+			Contract     string  `json:"contract_assignee_id"`
+			Reason       string  `json:"reason"`
+			InternalNote *string `json:"internal_handling_note"`
+			PublicReason *string `json:"public_rejection_reason"`
 			// Rows 是逐模型决策（原型「决定」勾选）：不传则该行按不通过处理；
 			// 整个字段缺省时按整单通过处理，兼容尚未升级的调用方。
 			Rows []struct {
@@ -445,7 +463,7 @@ func RegisterNativeSupplyFlowRoutes(internal *gin.RouterGroup, runtime *SupplyCh
 				Decision string `json:"decision"`
 			} `json:"rows"`
 		}
-		if err := decodeSupplyRequest(c, &body, []string{"expected_revision", "test_assignee_id"}); err != nil {
+		if err := decodeSupplyRequest(c, &body, []string{"expected_revision"}); err != nil {
 			supplyHTTPError(c, err)
 			return
 		}
@@ -454,10 +472,13 @@ func RegisterNativeSupplyFlowRoutes(internal *gin.RouterGroup, runtime *SupplyCh
 			supplyHTTPError(c, err)
 			return
 		}
-		test, err := planPositiveID(body.Test)
-		if err != nil {
-			supplyHTTPError(c, err)
-			return
+		var test uint64
+		if strings.TrimSpace(body.Test) != "" {
+			test, err = planPositiveID(body.Test)
+			if err != nil {
+				supplyHTTPError(c, err)
+				return
+			}
 		}
 		// 商务办理人：**只有本次确实需要办商务时**才必填。
 		//
@@ -481,6 +502,17 @@ func RegisterNativeSupplyFlowRoutes(internal *gin.RouterGroup, runtime *SupplyCh
 			return
 		}
 		var decisions map[int64]bool
+		var notes *submissionReviewNotes
+		if body.InternalNote != nil || body.PublicReason != nil {
+			notes = &submissionReviewNotes{}
+			if body.InternalNote != nil {
+				notes.Internal = *body.InternalNote
+			}
+			if body.PublicReason != nil {
+				notes.Public = *body.PublicReason
+			}
+		}
+		hasApproval := false
 		if body.Rows != nil {
 			decisions = make(map[int64]bool, len(body.Rows))
 			for _, row := range body.Rows {
@@ -489,9 +521,14 @@ func RegisterNativeSupplyFlowRoutes(internal *gin.RouterGroup, runtime *SupplyCh
 					supplyHTTPError(c, err)
 					return
 				}
+				if _, duplicate := decisions[int64(rowID)]; duplicate {
+					supplyHTTPError(c, supplyRequestError("rows", "duplicate decision row"))
+					return
+				}
 				switch row.Decision {
 				case "APPROVED":
 					decisions[int64(rowID)] = true
+					hasApproval = true
 				case "REJECTED":
 					decisions[int64(rowID)] = false
 				default:
@@ -500,8 +537,11 @@ func RegisterNativeSupplyFlowRoutes(internal *gin.RouterGroup, runtime *SupplyCh
 				}
 			}
 		}
-		err = runtime.ApproveVersioned(c.Request.Context(), int64(id), int64(expected), mustFlowInt(meta.ActorID), int64(test), int64(contract), meta.Reason, meta.RequestID, decisions)
+		err = runtime.ApproveVersioned(c.Request.Context(), int64(id), int64(expected), mustFlowInt(meta.ActorID), int64(test), int64(contract), meta.Reason, meta.RequestID, decisions, notes)
 		if err != nil {
+			if writeSubmissionResourceConflict(c, err) {
+				return
+			}
 			// UAT-009：正式分派后办理人固定、不可转派（规则 16）。
 			// 撞 revision 冲突时可能正是「已经分派过了」，给一句能看懂的话，而不是通用幂等文案。
 			if errors.Is(err, supply.ErrRevisionConflict) {
@@ -518,6 +558,9 @@ func RegisterNativeSupplyFlowRoutes(internal *gin.RouterGroup, runtime *SupplyCh
 		// 直接按「审批必然发生的变化」构造回执：状态 PROCESSING、revision = expected+1。
 		revision := strconv.FormatUint(expected+1, 10)
 		status := "PROCESSING"
+		if notes != nil && !hasApproval {
+			status = "REJECTED"
+		}
 		receipt := gin.H{"submission_id": c.Param("id"), "revision": revision, "status": status}
 		middleware.SetIdempotencyResult(c, receipt)
 		response.Success(c, receipt)

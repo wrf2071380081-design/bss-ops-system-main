@@ -229,7 +229,7 @@ func TestF12ContractAllowsRenewAfterArchive(t *testing.T) {
 
 	// 最新版本已归档 → 允许新签。
 	fixture := &f12RecordServiceFixture{
-		subject: &F12RecordSubject{Type: "SUPPLIER", ID: "10"}, authorized: true, fileOwned: true, nextID: "900",
+		subject: &F12RecordSubject{Type: "SUPPLIER", ID: "10", DeploymentNode: "OVERSEAS"}, authorized: true, fileOwned: true, nextID: "900",
 		contracts: []*F12ContractVersion{archivedV1, archivedV2},
 	}
 	service := NewF12RecordService(f12RecordServiceUOW{fixture: fixture}, nil)
@@ -239,7 +239,7 @@ func TestF12ContractAllowsRenewAfterArchive(t *testing.T) {
 
 	// 最新版本仍在办理中 → 拒绝。
 	activeFixture := &f12RecordServiceFixture{
-		subject: &F12RecordSubject{Type: "SUPPLIER", ID: "10"}, authorized: true, fileOwned: true, nextID: "900",
+		subject: &F12RecordSubject{Type: "SUPPLIER", ID: "10", DeploymentNode: "OVERSEAS"}, authorized: true, fileOwned: true, nextID: "900",
 		contracts: []*F12ContractVersion{archivedV1},
 	}
 	activeService := NewF12RecordService(f12RecordServiceUOW{fixture: activeFixture}, nil)
@@ -250,22 +250,23 @@ func TestF12ContractAllowsRenewAfterArchive(t *testing.T) {
 
 func TestF12RecordServiceCreatesContractWithAuthorizedSubjectAndFile(t *testing.T) {
 	fixture := &f12RecordServiceFixture{
-		subject: &F12RecordSubject{Type: "SUPPLIER", ID: "10"}, authorized: true, fileOwned: true, nextID: "700",
+		subject: &F12RecordSubject{Type: "SUPPLIER", ID: "10", DeploymentNode: "OVERSEAS"}, authorized: true, fileOwned: true, nextID: "700",
 	}
 	service := NewF12RecordService(f12RecordServiceUOW{fixture: fixture}, func() time.Time {
 		return time.Date(2026, 10, 24, 8, 30, 0, 123456789, time.FixedZone("UTC+8", 8*60*60))
 	})
 	meta := WriteMeta{ActorID: "7", Reason: "供应商合同登记", RequestID: "f12-contract-create"}
+	amount := "39600"
 	command := F12ContractWriteCommand{
 		SubjectType: "SUPPLIER", SubjectID: "10", DocumentName: "采购合同", DocumentNo: "S-10",
-		FileID: "file-700", Reason: "首次登记",
+		FileID: "file-700", Reason: "首次登记", Amount: &amount,
 	}
 
 	got, err := service.CreateContract(context.Background(), meta, command)
 	if err != nil {
 		t.Fatalf("CreateContract() error = %v", err)
 	}
-	if got.ContractKey != "700" || got.ID != "700" || got.Version != 1 || got.Status != "PROCESSING" || got.CreatedBy != "7" {
+	if got.ContractKey != "700" || got.ID != "700" || got.Version != 1 || got.Status != "PROCESSING" || got.CreatedBy != "7" || got.SettlementCurrency != "USD" || got.Amount != "39600.00" {
 		t.Fatalf("created contract = %#v", got)
 	}
 	if len(fixture.contracts) != 1 || len(fixture.operations) != 1 {
@@ -277,9 +278,8 @@ func TestF12RecordServiceCreatesContractWithAuthorizedSubjectAndFile(t *testing.
 	if !reflect.DeepEqual(fixture.verifiedChains, []F12AttachmentChain{{Kind: "CONTRACT"}}) {
 		t.Fatalf("new contract attachment chain = %+v, want a new contract chain", fixture.verifiedChains)
 	}
-	// 第二次 "subject" 是 v2 任务 02 新增的显式主体行锁（CreateContract 在判「是否已有
-	// 未归档合同」前必须先锁主体，否则并发两个新建会同时通过）。
-	if want := []string{"subject", "authorize", "subject", "file", "id", "append", "operation"}; !reflect.DeepEqual(fixture.events, want) {
+	// The first subject read takes the lock before authorization and creation.
+	if want := []string{"subject", "authorize", "file", "id", "append", "operation"}; !reflect.DeepEqual(fixture.events, want) {
 		t.Fatalf("transaction call order = %v, want %v", fixture.events, want)
 	}
 }
@@ -291,7 +291,7 @@ func TestF12RecordServiceRejectsUnauthorizedAndRollsBackWhenAuditFails(t *testin
 	}
 	meta := WriteMeta{ActorID: "7", Reason: "供应商合同登记", RequestID: "f12-contract-create"}
 	newFixture := func() *f12RecordServiceFixture {
-		return &f12RecordServiceFixture{subject: &F12RecordSubject{Type: "SUPPLIER", ID: "10"}, authorized: true, fileOwned: true, nextID: "700"}
+		return &f12RecordServiceFixture{subject: &F12RecordSubject{Type: "SUPPLIER", ID: "10", DeploymentNode: "OVERSEAS"}, authorized: true, fileOwned: true, nextID: "700"}
 	}
 
 	unauthorized := newFixture()
@@ -322,7 +322,7 @@ func TestF12RecordServiceRevisesContractWithoutChangingPriorVersion(t *testing.T
 		CreatedAt: time.Date(2026, 10, 20, 0, 0, 0, 0, time.UTC),
 	}
 	fixture := &f12RecordServiceFixture{
-		subject: &F12RecordSubject{Type: "SUPPLIER", ID: "10"}, authorized: true, fileOwned: true, nextID: "702",
+		subject: &F12RecordSubject{Type: "SUPPLIER", ID: "10", DeploymentNode: "OVERSEAS"}, authorized: true, fileOwned: true, nextID: "702",
 		contracts: []*F12ContractVersion{first},
 	}
 	service := NewF12RecordService(f12RecordServiceUOW{fixture: fixture}, nil)
@@ -357,7 +357,7 @@ func TestF12RecordServiceAllowsReusingAttachmentFromSameContractChain(t *testing
 		CreatedAt: time.Date(2026, 10, 20, 0, 0, 0, 0, time.UTC),
 	}
 	fixture := &f12RecordServiceFixture{
-		subject: &F12RecordSubject{Type: "SUPPLIER", ID: "10"}, authorized: true, fileOwned: true, nextID: "702",
+		subject: &F12RecordSubject{Type: "SUPPLIER", ID: "10", DeploymentNode: "OVERSEAS"}, authorized: true, fileOwned: true, nextID: "702",
 		contracts: []*F12ContractVersion{first},
 	}
 	service := NewF12RecordService(f12RecordServiceUOW{fixture: fixture}, nil)
@@ -389,7 +389,7 @@ func TestF12CreditAllowsForeignCurrencyButOneFirstRegistrationPerPlatform(t *tes
 	}
 	fixture := &f12RecordServiceFixture{
 		// 主体历史结算币种是 CNY：USD 授信**不再**因此被拒（需求 10）。
-		subject: &F12RecordSubject{Type: "SUPPLIER", ID: "10"}, authorized: true, fileOwned: true, nextID: "902",
+		subject: &F12RecordSubject{Type: "SUPPLIER", ID: "10", DeploymentNode: "OVERSEAS"}, authorized: true, fileOwned: true, nextID: "902",
 		credits: []*F12CreditVersion{&base},
 	}
 	service := NewF12RecordService(f12RecordServiceUOW{fixture: fixture}, nil)
@@ -438,7 +438,7 @@ func TestF12CreditArchiveOnlyUpdatesCurrentVersion(t *testing.T) {
 	}
 	newFixture := func() *f12RecordServiceFixture {
 		return &f12RecordServiceFixture{
-			subject: &F12RecordSubject{Type: "SUPPLIER", ID: "10"}, authorized: true, fileOwned: true, nextID: "913",
+			subject: &F12RecordSubject{Type: "SUPPLIER", ID: "10", DeploymentNode: "OVERSEAS"}, authorized: true, fileOwned: true, nextID: "913",
 			credits: []*F12CreditVersion{v1, v2},
 		}
 	}
@@ -545,7 +545,7 @@ func TestF12RecordServiceArchivesContractWithTrustedFlowRevision(t *testing.T) {
 		CreatedBy: "7", Version: 1, CreatedAt: time.Date(2026, 10, 20, 0, 0, 0, 0, time.UTC),
 	}
 	fixture := &f12RecordServiceFixture{
-		subject: &F12RecordSubject{Type: "SUPPLIER", ID: "10"}, authorized: true, authorizedFlowRevision: 9, nextID: "812",
+		subject: &F12RecordSubject{Type: "SUPPLIER", ID: "10", DeploymentNode: "OVERSEAS"}, authorized: true, authorizedFlowRevision: 9, nextID: "812",
 		contracts: []*F12ContractVersion{contract},
 	}
 	service := NewF12RecordService(f12RecordServiceUOW{fixture: fixture}, nil)
@@ -571,7 +571,7 @@ func TestF12RecordServiceRejectsStaleFlowArchiveBeforeAppendingVersionOrLog(t *t
 		CreatedAt: time.Date(2026, 10, 20, 0, 0, 0, 0, time.UTC),
 	}
 	fixture := &f12RecordServiceFixture{
-		subject: &F12RecordSubject{Type: "SUPPLIER", ID: "10"}, authorized: true, authorizedFlowRevision: 9, nextID: "822",
+		subject: &F12RecordSubject{Type: "SUPPLIER", ID: "10", DeploymentNode: "OVERSEAS"}, authorized: true, authorizedFlowRevision: 9, nextID: "822",
 		contracts: []*F12ContractVersion{contract},
 	}
 	service := NewF12RecordService(f12RecordServiceUOW{fixture: fixture}, nil)
@@ -584,5 +584,47 @@ func TestF12RecordServiceRejectsStaleFlowArchiveBeforeAppendingVersionOrLog(t *t
 	}
 	if len(fixture.contracts) != 1 || len(fixture.operations) != 0 {
 		t.Fatalf("stale flow archive changed contract/log state: contracts=%d operations=%d", len(fixture.contracts), len(fixture.operations))
+	}
+}
+
+func TestNewF12ContractCurrencyUsesDeploymentOrExplicitAgreement(t *testing.T) {
+	for _, tt := range []struct {
+		subjectType, node, requested, want string
+	}{
+		{"SUPPLIER", "CN", "", "CNY"},
+		{"SUPPLIER", "OVERSEAS", "", "USD"},
+		{"SUPPLIER", "OVERSEAS", "CNY", ""},
+		{"SUPPLIER", "", "", ""},
+		{"CUSTOMER", "", "", ""},
+		{"CUSTOMER", "", "USD", "USD"},
+	} {
+		subject := &F12RecordSubject{Type: tt.subjectType, DeploymentNode: tt.node}
+		got, err := newF12ContractCurrency(subject, tt.requested)
+		if got != tt.want || (err != nil) != (tt.want == "") {
+			t.Errorf("%+v: currency=%q err=%v", tt, got, err)
+		}
+	}
+}
+
+func TestSupplierContractRevisionRetainsHistoricalAmountAndCurrency(t *testing.T) {
+	previous := &F12ContractVersion{
+		ID: "800", ContractKey: "800", SubjectType: "SUPPLIER", SubjectID: "10", Status: "PROCESSING",
+		DocumentName: "old", DocumentNo: "S-10", FileID: "file-800", CreatedBy: "7", Version: 1,
+		CreatedAt: time.Date(2026, 10, 20, 0, 0, 0, 0, time.UTC), Amount: "39600.00", SettlementCurrency: "CNY",
+	}
+	fixture := &f12RecordServiceFixture{
+		subject:    &F12RecordSubject{Type: "SUPPLIER", ID: "10", DeploymentNode: "OVERSEAS"},
+		authorized: true, fileOwned: true, nextID: "900", contracts: []*F12ContractVersion{previous},
+	}
+	service := NewF12RecordService(f12RecordServiceUOW{fixture: fixture}, nil)
+	command := F12ContractWriteCommand{
+		SubjectType: "SUPPLIER", SubjectID: "10", DocumentName: "revised", DocumentNo: "S-10",
+		FileID: previous.FileID, Reason: "update name",
+	}
+	meta := WriteMeta{ActorID: "7", Reason: "update name", RequestID: "contract-revise-amount"}
+	got, err := service.ReviseContract(t.Context(), meta, previous.ContractKey, 1, command)
+	if err != nil || got.Amount != previous.Amount || got.SettlementCurrency != "CNY" ||
+		previous.DocumentName != "old" || previous.Version != 1 {
+		t.Fatalf("revision changed historical amount/currency: got=%+v previous=%+v err=%v", got, previous, err)
 	}
 }

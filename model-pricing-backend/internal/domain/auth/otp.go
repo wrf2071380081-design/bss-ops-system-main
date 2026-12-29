@@ -28,11 +28,24 @@ var (
 	ErrCaptchaUnavailable = errors.New("captcha unavailable")
 )
 
-// 场景。登录与注册共用同一个发码通道，但缓存键分开，避免互相覆盖。
+// 场景。登录、自主注册、内部代开户与账号安全共用同一个发码通道，缓存键按场景隔离。
 const (
-	OTPSceneLogin    = "login"
-	OTPSceneRegister = "register"
+	OTPSceneLogin           = "login"
+	OTPSceneRegister        = "register"
+	OTPSceneInternalOnboard = "internal_onboard"
+	OTPSceneResetPassword   = "reset_password"
+	OTPSceneVerifyIdentity  = "verify_identity"
+	OTPSceneBindPhone       = "bind_phone"
 )
+
+func validOTPScene(scene string) bool {
+	return scene == OTPSceneLogin ||
+		scene == OTPSceneRegister ||
+		scene == OTPSceneInternalOnboard ||
+		scene == OTPSceneResetPassword ||
+		scene == OTPSceneVerifyIdentity ||
+		scene == OTPSceneBindPhone
+}
 
 const (
 	otpMaxTries      = 5               // 同一验证码允许输错的次数，超过即作废
@@ -112,7 +125,7 @@ func (s *OTPService) Send(ctx context.Context, mobile, scene, ip string) (time.D
 	if !otpMobileRE.MatchString(mobile) {
 		return 0, ErrInvalidRegister
 	}
-	if scene != OTPSceneLogin && scene != OTPSceneRegister {
+	if !validOTPScene(scene) {
 		return 0, ErrOTPSceneInvalid
 	}
 	// fixed 模式：不发短信，前端拿固定码即可通过（仅演示）。
@@ -180,7 +193,7 @@ func (s *OTPService) Verify(ctx context.Context, mobile, scene, code string) err
 	if !otpMobileRE.MatchString(mobile) || code == "" {
 		return ErrCodeInvalid
 	}
-	if scene != OTPSceneLogin && scene != OTPSceneRegister {
+	if !validOTPScene(scene) {
 		return ErrOTPSceneInvalid
 	}
 	if s.fixed() {
@@ -228,7 +241,7 @@ type otpRecord struct {
 // 用不了"——前端文案明确写着"用于登录或注册同一个手机号"，用户也会这样理解。
 // 验证码的语义是"证明你是这个手机号的机主"，与随后做登录还是注册无关。
 func otpCodeKey(_ string, mobile string) string { return "otp:code:" + mobile }
-func otpCooldownKey(mobile string) string    { return "otp:cd:" + mobile }
+func otpCooldownKey(mobile string) string       { return "otp:cd:" + mobile }
 
 // randomDigits 生成 n 位数字验证码（crypto/rand，左补零）。
 func randomDigits(n int) (string, error) {

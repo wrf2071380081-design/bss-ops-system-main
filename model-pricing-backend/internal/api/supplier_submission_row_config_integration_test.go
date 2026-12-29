@@ -5,6 +5,7 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"errors"
 
 	"net/http/httptest"
 	"strconv"
@@ -16,6 +17,7 @@ import (
 	"github.com/google/uuid"
 	"gorm.io/gorm"
 	"model_bss/internal/api/middleware"
+	"model_bss/internal/domain/supply"
 	tpdomain "model_bss/internal/domain/testplatform"
 	infradb "model_bss/internal/infra/db"
 	"model_bss/internal/infra/supplypg"
@@ -92,11 +94,13 @@ SELECT m.id, m.name FROM public.standard_model m
 	}
 	first := supplypg.SubmissionRowConfigInput{
 		ClientRowID: uuid.NewString(), StandardModelID: model, InterfaceModelID: "claude-fable-10.0",
-		BaseURL: "https://example.test", APIKey: "fixture-key-1", Coefficient: "0.7500",
+		BaseURL: "https://example.test", APIKey: "fixture-key-1", Coefficient: "0", ResourceType: "官 Key",
 	}
 	second := first
 	second.ClientRowID, second.APIKey = uuid.NewString(), "fixture-key-2"
 	second.InterfaceModelID = "vendor/custom-model"
+	second.ResourceType = "官转"
+	second.Coefficient = "0.75"
 	draftID, err := store.SaveConfiguredDraft(ctx, supplier, 0, 0, 0, "CN", "", []supplypg.SubmissionRowConfigInput{first, second})
 	if err != nil {
 		t.Fatal(err)
@@ -273,7 +277,46 @@ WHERE new_job.id=$1`, newJob, oldJobs[i]).Scan(&id, &region, &sameResource)
 	if _, err := db.Exec(`UPDATE standard_model SET status='ACTIVE' WHERE id=$1`, model); err != nil {
 		t.Fatal(err)
 	}
-	request("POST", "/submit", `{"expected_revision":"2"}`)
+	if _, err := db.Exec(`UPDATE submission_row_with_config SET resource_type=NULL WHERE id=$1`, second.ID); err != nil {
+		t.Fatal(err)
+	}
+	blocked = request("POST", "/submit", `{"expected_revision":"2"}`, 400)
+	if !strings.Contains(blocked.Body.String(), "资源类型") {
+		t.Fatalf("missing resource type was not reported: %s", blocked.Body)
+	}
+	if _, err := db.Exec(`UPDATE submission_row_with_config SET resource_type=$2 WHERE id=$1`, second.ID, second.ResourceType); err != nil {
+		t.Fatal(err)
+	}
+	blocked = request("POST", "/submit", `{"expected_revision":"2"}`, 400)
+	if !strings.Contains(blocked.Body.String(), "供货报价倍率") {
+		t.Fatalf("zero multiplier was not reported: %s", blocked.Body)
+	}
+	first.Coefficient = "0.7500"
+	if _, err := store.SaveConfiguredDraft(ctx, supplier, 0, draftID, 2, "OVERSEAS", "", []supplypg.SubmissionRowConfigInput{first, second}); err != nil {
+		t.Fatal(err)
+	}
+	request("POST", "/submit", `{"expected_revision":"3"}`, 400)
+	first.Coefficient = "0.750"
+	if _, err := store.SaveConfiguredDraft(ctx, supplier, 0, draftID, 3, "OVERSEAS", "", []supplypg.SubmissionRowConfigInput{first, second}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(`UPDATE submission_row_with_config SET resource_type=$2 WHERE id=$1`, second.ID, first.ResourceType); err != nil {
+		t.Fatal(err)
+	}
+	blocked = request("POST", "/submit", `{"expected_revision":"4"}`, 400)
+	if !strings.Contains(blocked.Body.String(), "本次申报有重复行") {
+		t.Fatalf("same model and resource type must be rejected even with different keys: %s", blocked.Body)
+	}
+	if _, err := db.Exec(`UPDATE submission_row_with_config SET resource_type=$2 WHERE id=$1`, second.ID, second.ResourceType); err != nil {
+		t.Fatal(err)
+	}
+	request("POST", "/submit", `{"expected_revision":"4"}`)
+	var resourcePrice, testJob string
+	if err := db.QueryRow(`SELECT res.coefficient::text,r.test_job_id::text
+FROM submission_row_with_config r JOIN resource res ON res.id=r.resource_id WHERE r.id=$1`, first.ID).
+		Scan(&resourcePrice, &testJob); err != nil || resourcePrice != "0.7500" || testJob != starter.jobs[first.APIKey] {
+		t.Fatalf("submit did not carry forward quote and test evidence: coefficient=%s job=%s err=%v", resourcePrice, testJob, err)
+	}
 	chain := NewSupplyChainRuntime(db, nil)
 	approvals, err := chain.ListApprovals(ctx)
 	if err != nil {
@@ -304,14 +347,85 @@ WHERE new_job.id=$1`, newJob, oldJobs[i]).Scan(&id, &region, &sameResource)
 	defer tx.Rollback()
 	gormTx := &gorm.DB{Config: &gorm.Config{ConnPool: tx}}
 	gormTx.Statement = &gorm.Statement{DB: gormTx, ConnPool: tx}
-	if err := chain.ApproveVersioned(infradb.WithDB(ctx, gormTx), draftID, 3, approver, approver, approver,
-		"partial approval", uuid.NewString(), map[int64]bool{rows[draftID][0].ID: true}); err != nil {
+	var otherSubmission int64
+	if err := tx.QueryRow(`INSERT INTO submission(supplier_id, kind, region, status)
+VALUES ($1,'MODEL_NEW','OVERSEAS','PENDING_APPROVAL') RETURNING id`, supplier).Scan(&otherSubmission); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := tx.Exec(`INSERT INTO submission_row_with_config
+	(submission_id, standard_model_id, supplier_model_name, coefficient, supplier_id, name, client_row_id, region, resource_type)
+VALUES ($1,$2,'other-model',0.75,$3,'other-model',$4,'OVERSEAS',$5)`,
+		otherSubmission, model, supplier, uuid.NewString(), first.ResourceType); err != nil {
+		t.Fatal(err)
+	}
+	notes := &submissionReviewNotes{Internal: "仅内部可见", Public: "需要补充材料"}
+	reviewCtx := infradb.WithDB(ctx, gormTx)
+	mixedDecisions := map[int64]bool{first.ID: true, second.ID: false}
+	err = chain.ApproveVersioned(reviewCtx, draftID, 5, approver, approver, approver,
+		"", uuid.NewString(), map[int64]bool{first.ID: true}, notes)
+	var field *supply.FieldError
+	if !errors.As(err, &field) || field.Path != "rows" {
+		t.Fatalf("approval must require an explicit decision for every row: %v", err)
+	}
+	err = chain.ApproveVersioned(reviewCtx, draftID, 5, approver, approver, approver,
+		"", uuid.NewString(), mixedDecisions, &submissionReviewNotes{Internal: notes.Internal})
+	if !errors.As(err, &field) || field.Path != "public_rejection_reason" {
+		t.Fatalf("partial approval must require a public rejection reason: %v", err)
+	}
+	err = chain.ApproveVersioned(reviewCtx, draftID, 5, approver, approver, approver,
+		"", uuid.NewString(), mixedDecisions, notes)
+	var conflict *supplypg.SubmissionResourceConflictsError
+	if !errors.As(err, &conflict) || len(conflict.Conflicts) != 1 || !strings.Contains(err.Error(), "已有待审批申报") {
+		t.Fatalf("approval must recheck other pending submissions: %v", err)
+	}
+	if _, err := tx.Exec(`UPDATE submission SET status='WITHDRAWN' WHERE id=$1`, otherSubmission); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := tx.Exec(`UPDATE submission_row_with_config SET resource_type=$2 WHERE id=$1`, second.ID, first.ResourceType); err != nil {
+		t.Fatal(err)
+	}
+	err = chain.ApproveVersioned(reviewCtx, draftID, 5, approver, approver, approver,
+		"", uuid.NewString(), map[int64]bool{first.ID: true, second.ID: true}, notes)
+	if !errors.As(err, &conflict) || len(conflict.Conflicts) != 2 {
+		t.Fatalf("approval must report both duplicate rows: %v", err)
+	}
+	var status string
+	var revision, written int
+	if err := tx.QueryRow(`SELECT s.status,s.revision,
+	(SELECT count(*) FROM submission_row_with_config r LEFT JOIN resource res ON res.id=r.resource_id
+	 WHERE r.submission_id=s.id AND (r.decision<>'PENDING' OR res.flow_id IS NOT NULL))
+FROM submission s WHERE s.id=$1`, draftID).Scan(&status, &revision, &written); err != nil ||
+		status != "PENDING_APPROVAL" || revision != 5 || written != 0 {
+		t.Fatalf("conflicting approval changed the draft: status=%s revision=%d writes=%d err=%v", status, revision, written, err)
+	}
+	if err := chain.ApproveVersioned(reviewCtx, draftID, 5, approver, approver, approver,
+		"", uuid.NewString(), mixedDecisions, notes); err != nil {
 		t.Fatal(err)
 	}
 	var approved, rejected int
 	if err := tx.QueryRow(`SELECT count(*) FILTER (WHERE decision='APPROVED'),count(*) FILTER (WHERE decision='REJECTED')
 FROM submission_row_with_config WHERE submission_id=$1`, draftID).Scan(&approved, &rejected); err != nil || approved != 1 || rejected != 1 {
 		t.Fatalf("partial approval: approved=%d rejected=%d err=%v", approved, rejected, err)
+	}
+	var savedNotes submissionReviewNotes
+	if err := tx.QueryRow(`SELECT internal_handling_note,public_rejection_reason FROM submission WHERE id=$1`, draftID).
+		Scan(&savedNotes.Internal, &savedNotes.Public); err != nil || savedNotes != *notes {
+		t.Fatalf("approval notes were not stored separately: %v", err)
+	}
+	if _, err := tx.Exec(`UPDATE submission SET status='PENDING_APPROVAL' WHERE id=$1 RETURNING revision`, otherSubmission); err != nil {
+		t.Fatal(err)
+	}
+	var otherRow int64
+	if err := tx.QueryRow(`SELECT id FROM submission_row_with_config WHERE submission_id=$1`, otherSubmission).Scan(&otherRow); err != nil {
+		t.Fatal(err)
+	}
+	if err := chain.ApproveVersioned(reviewCtx, otherSubmission, 1, approver, 0, 0, "", uuid.NewString(),
+		map[int64]bool{otherRow: false}, &submissionReviewNotes{Public: notes.Public}); err != nil {
+		t.Fatal(err)
+	}
+	if err := tx.QueryRow(`SELECT status,COALESCE(internal_handling_note,''),public_rejection_reason FROM submission WHERE id=$1`, otherSubmission).
+		Scan(&status, &savedNotes.Internal, &savedNotes.Public); err != nil || status != "REJECTED" || savedNotes.Internal != "" || savedNotes.Public != notes.Public {
+		t.Fatalf("fully rejected submission must store only the public reason: status=%s err=%v", status, err)
 	}
 }
 
@@ -421,6 +535,18 @@ func TestConfiguredSubmissionCRUD(t *testing.T) {
 	if err = db.QueryRow("SELECT (SELECT min(id) FROM supplier),(SELECT min(id) FROM standard_model)").Scan(&supplier, &model); err != nil {
 		t.Fatal(err)
 	}
+	var originalNode sql.NullString
+	if err = db.QueryRow("SELECT deployment_node FROM supplier WHERE id=$1", supplier).Scan(&originalNode); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if _, err := db.Exec("UPDATE supplier SET deployment_node=$2 WHERE id=$1", supplier, originalNode); err != nil {
+			t.Error(err)
+		}
+	})
+	if _, err = db.Exec("UPDATE supplier SET deployment_node='CN' WHERE id=$1", supplier); err != nil {
+		t.Fatal(err)
+	}
 	// No group service: a new submission must not need a group lookup.
 	h := supplierSubmissionHandler{svc: &SupplierSubmissionService{store: store}}
 	router := gin.New()
@@ -499,14 +625,18 @@ func TestConfiguredSubmissionCRUD(t *testing.T) {
 	request("DELETE", path, nil, 200)
 	op.OperatorID = supplier
 	request("GET", path, nil, 200)
-	a := submissionWriteRow{StandardModelID: mid, InterfaceModelID: "one", ClientRowID: key, TestBaseURL: url, TestAPIKey: "secret-one", Coefficient: "0.65", ResourceType: "官方直连"}
+	a := submissionWriteRow{StandardModelID: mid, InterfaceModelID: "one", ClientRowID: key, TestBaseURL: url, TestAPIKey: "secret-one", Coefficient: "0", ResourceType: "官 Key"}
 	b := a
 	b.ClientRowID = uuid.NewString()
 	b.InterfaceModelID = "two"
 	b.TestAPIKey = "secret-two"
-	data := submissionWrite{Kind: "MODEL_NEW", Reason: reason, Region: "CN", Rows: []submissionWriteRow{a, b}}
+	data := struct {
+		submissionWrite
+		Region string `json:"region"`
+	}{submissionWrite: submissionWrite{Kind: "MODEL_NEW", Reason: reason, Rows: []submissionWriteRow{a, b}}, Region: "OVERSEAS"}
 	dto := request("POST", "/sub", data, 200)
-	if len(dto.Rows) != 2 || dto.Rows[0].ID != first.ID || dto.Rows[0].ResourceType != a.ResourceType || !dto.Rows[0].APIKeyConfigured {
+	if dto.Region != "CN" || len(dto.Rows) != 2 || dto.Rows[0].ID != first.ID || dto.Rows[0].ResourceType != a.ResourceType ||
+		dto.Rows[0].Coefficient != "0" || !dto.Rows[0].APIKeyConfigured {
 		t.Fatalf("attachment: %+v", dto)
 	}
 	checkCopy(200, single.APIKey)
@@ -604,9 +734,8 @@ func TestConfiguredSubmissionCRUD(t *testing.T) {
 	c.TestAPIKey = "secret-new"
 	c.InterfaceModelID = "three"
 	data.Rows = []submissionWriteRow{a, c}
-	data.Region = "OVERSEAS"
 	result := request("PUT", pathSub, data, 200)
-	if result.Region != "OVERSEAS" || len(result.Rows) != 2 || result.Rows[1].ClientRowID != c.ClientRowID {
+	if result.Region != "CN" || len(result.Rows) != 2 || result.Rows[1].ClientRowID != c.ClientRowID {
 		t.Fatal("replacement")
 	}
 	var removed int
@@ -624,7 +753,7 @@ func TestConfiguredSubmissionCRUD(t *testing.T) {
 	deleted := request("DELETE", deletePath(a.ID, result.Revision), nil, 200)
 	last := request("DELETE", deletePath(result.Rows[1].ID, deleted.Revision), nil, 200)
 	empty := request("GET", pathSub, nil, 200)
-	if len(empty.Rows) != 0 || empty.Revision != last.Revision || empty.Region != "OVERSEAS" {
+	if len(empty.Rows) != 0 || empty.Revision != last.Revision || empty.Region != "CN" {
 		t.Fatalf("empty draft was not preserved: rows=%d revision=%s region=%s", len(empty.Rows), empty.Revision, empty.Region)
 	}
 	request("POST", pathSub+"/submit", nil, 400)

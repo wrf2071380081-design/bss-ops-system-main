@@ -29,7 +29,8 @@ func TestOwnerScopeCanWriteOwner(t *testing.T) {
 		{"技术不可改他人", OwnerScope{StaffID: 7, Roles: []string{perm.RoleTech}}, 8, false},
 		{"多角色里有领导也算", OwnerScope{StaffID: 7, Roles: []string{perm.RoleSales, perm.RoleLeader}}, 8, true},
 		{"门户角色不算内部例外", OwnerScope{StaffID: 7, Roles: []string{perm.RoleSupplier}}, 8, false},
-		{"未归属客户（owner=0）不被普通角色命中", OwnerScope{StaffID: 7, Roles: []string{perm.RoleSales}}, 0, false},
+		{"未归属商机（owner=0）可由已认证内部成员维护", OwnerScope{StaffID: 7, Roles: []string{perm.RoleSales}}, 0, true},
+		{"未认证上下文（staff=0）不可维护未归属商机", OwnerScope{StaffID: 0}, 0, false},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {

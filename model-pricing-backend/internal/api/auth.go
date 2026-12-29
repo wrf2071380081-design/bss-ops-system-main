@@ -213,51 +213,27 @@ func SupplierMobileLoginHandler(svc *auth.Service) gin.HandlerFunc {
 	}
 }
 
-// SupplierRegisterRequest 供应商注册（原型：手机号+验证码+企业信息）。
+// SupplierRegisterRequest 供应商自主注册（0.4.5 需求 2.1）。
 type SupplierRegisterRequest struct {
-	Mobile      string `json:"mobile"`
-	Code        string `json:"code"`
-	CompanyName string `json:"company_name"`
-	// SubjectAttribute：商务主体属性 DOMESTIC / OVERSEAS，必填且不预选
-	// （v0.2.3 版本变更说明 §3.2：不由平台、部署位置、税率或币种反推）。
+	Mobile              string               `json:"mobile"`
+	Code                string               `json:"code"`
+	Password            string               `json:"password"`
+	CompanyName         string               `json:"company_name"`
+	RegistrationCountry string               `json:"registration_country"`
+	DeploymentNode      string               `json:"deployment_node"`
+	CreditCode          string               `json:"credit_code"`
+	RegistrationNo      string               `json:"registration_no"` // 与 credit_code 互为别名
+	Contact             string               `json:"contact"`
+	ContactTitle        string               `json:"contact_title"`
+	Proofs              []supplierProofInput `json:"proofs"`
+	// 以下保留历史字段避免老客户端反序列化异常。
 	SubjectAttribute string `json:"subject_attribute"`
-	Region           string `json:"region"` // 历史 region 标记，仅用于一致性校验
-	CreditCode       string `json:"credit_code"`
-	Contact          string `json:"contact"`
+	Region           string `json:"region"`
 	LicenseName      string `json:"license_name"`
 	Agreement        bool   `json:"agreement"`
 }
 
-// SupplierRegisterHandler 返回 POST /api/supplier/auth/register 的处理函数。
+// SupplierRegisterHandler 返回 POST /api/supplier/auth/register 的处理函数（使用默认本地上传目录）。
 func SupplierRegisterHandler(svc *auth.Service) gin.HandlerFunc {
-	return func(c *gin.Context) {
-		var req SupplierRegisterRequest
-		if err := c.ShouldBindJSON(&req); err != nil {
-			response.Error(c, apperr.ErrInvalidParams)
-			return
-		}
-		if !req.Agreement {
-			response.Error(c, apperr.ErrInvalidParams)
-			return
-		}
-		res, err := svc.RegisterSupplier(c.Request.Context(), auth.SupplierRegisterInput{
-			Phone:            req.Mobile,
-			Code:             req.Code,
-			CompanyName:      req.CompanyName,
-			SubjectAttribute: req.SubjectAttribute,
-			Region:           req.Region,
-			CreditCode:       req.CreditCode,
-			Contact:          req.Contact,
-			LicenseName:      req.LicenseName,
-		})
-		if err != nil {
-			// 主体查重命中（v2 任务 02）：自助注册与内部新增同一套校验，返回 400 + 候选。
-			if writeSubjectDedupError(c, err) {
-				return
-			}
-			response.Error(c, auth.ToAppErr(err))
-			return
-		}
-		response.Success(c, res)
-	}
+	return SupplierRegisterHandlerWithStorage(svc, "", nil)
 }

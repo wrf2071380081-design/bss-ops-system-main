@@ -34,6 +34,45 @@ type fakeRegistryStore struct {
 	taxUpdates []UpdateTaxRateRecord
 	taxMeta    *TaxRateMeta
 	taxErr     error
+
+	ownerChanges []int64
+	ownerErr     error
+}
+
+func (f *fakeRegistryStore) ChangeCustomerOwner(_ context.Context, customerID, newOwnerStaffID, operatorID int64, requestID, reason string) (*ChangeCustomerOwnerResult, error) {
+	f.ownerChanges = append(f.ownerChanges, newOwnerStaffID)
+	if f.ownerErr != nil {
+		return nil, f.ownerErr
+	}
+	return &ChangeCustomerOwnerResult{
+		OwnerStaffID: newOwnerStaffID,
+		OwnerName:    "新责任人",
+		ChangedBy:    "超管",
+		ChangedAt:    time.Date(2026, 12, 28, 16, 0, 0, 0, time.UTC),
+	}, nil
+}
+
+func TestRegistryChangeOwnerRules(t *testing.T) {
+	store := &fakeRegistryStore{}
+	svc := NewRegistryService(store)
+
+	// 非超管必须被拒绝 403
+	if _, err := svc.ChangeOwner(context.Background(), 10, ChangeCustomerOwnerInput{OwnerStaffID: 5, Reason: "调岗"}, false, 1, "r1"); !errors.Is(err, ErrCustomerOwnerChangeForbidden) {
+		t.Fatalf("non-superadmin err = %v, want ErrCustomerOwnerChangeForbidden", err)
+	}
+	// 不可清空责任人
+	if _, err := svc.ChangeOwner(context.Background(), 10, ChangeCustomerOwnerInput{OwnerStaffID: 0, Reason: "清空"}, true, 1, "r2"); !errors.Is(err, ErrCustomerOwnerRequired) {
+		t.Fatalf("empty owner err = %v, want ErrCustomerOwnerRequired", err)
+	}
+	// 变更说明必填
+	if _, err := svc.ChangeOwner(context.Background(), 10, ChangeCustomerOwnerInput{OwnerStaffID: 5, Reason: "  "}, true, 1, "r3"); !errors.Is(err, ErrCustomerReasonRequired) {
+		t.Fatalf("empty reason err = %v, want ErrCustomerReasonRequired", err)
+	}
+	// 超管合法更换通过
+	res, err := svc.ChangeOwner(context.Background(), 10, ChangeCustomerOwnerInput{OwnerStaffID: 5, Reason: "业务交接"}, true, 1, "r4")
+	if err != nil || res.OwnerStaffID != 5 {
+		t.Fatalf("valid change owner failed: res=%+v err=%v", res, err)
+	}
 }
 
 // UpdateCustomerTaxRate 记录税率维护入参（需求 10）。
@@ -162,7 +201,7 @@ func TestRegistryCreateValidationMatrix(t *testing.T) {
 		{"税率大于 1", func(in *CreateCustomerInput) { in.TaxRate = "1.01" }, ErrCustomerTaxRateInvalid},
 		{"税率超过 4 位小数", func(in *CreateCustomerInput) { in.TaxRate = "0.12345" }, ErrCustomerTaxRateInvalid},
 		{"税率非数字", func(in *CreateCustomerInput) { in.TaxRate = "六个点" }, ErrCustomerTaxRateInvalid},
-		{"缺销售", func(in *CreateCustomerInput) { in.OwnerSalesOperatorID = 0 }, ErrCustomerOwnerRequired},
+		// 0.4.5 需求 3.1：新增商机允许不指定责任人（owner=0），仅拒绝负数。
 		{"销售为负", func(in *CreateCustomerInput) { in.OwnerSalesOperatorID = -3 }, ErrCustomerOwnerRequired},
 		{"结算方式非法", func(in *CreateCustomerInput) { in.PaymentType = "WEEKLY" }, ErrCustomerPaymentType},
 		{"账期 0 天", func(in *CreateCustomerInput) { in.BillingCycle = intPtr(0) }, ErrCustomerBillingCycle},
