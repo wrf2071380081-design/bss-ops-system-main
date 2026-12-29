@@ -253,6 +253,8 @@ export const internalRoutes: RouteRecordRaw = {
       // 不新增 routeKey —— 新增要同步 ROUTE_REQUIREMENTS，漏配会变成"无权限直接 403"。
       path: "customers/:id",
       component: CustomerDetail,
+      // 跳到另一客户时重建详情和办理弹窗，同一客户切换页签仍复用实例。
+      props: route => ({ key: route.params.id }),
       meta: {
         requiresAuth: true,
         portal: "internal",

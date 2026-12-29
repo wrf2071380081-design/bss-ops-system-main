@@ -16,6 +16,8 @@ import { assertContractId } from "../domain/contractId";
 
 /** 一条价目快照（原型审批详情右侧「报价明细」的一行）。 */
 export interface ApprovalPriceItemDTO {
+  label?: string;
+  condition?: string;
   key: string;
   price: string;
   currency: string;
@@ -60,6 +62,15 @@ export interface ApprovalDraftDTO {
 
 /** 审批单（含逐模型行）。`status` 取值 PENDING / APPROVED / PARTIAL / REJECTED / WITHDRAWN。 */
 export interface QuoteApprovalDTO {
+  quote_no?: string;
+  exported_at?: string;
+  submitted_name?: string;
+  decided_name?: string;
+  flow_id?: number;
+  reprice?: boolean;
+  tax_rate?: string;
+  subject_attribute?: string;
+  needs_business?: boolean;
   id: number;
   quote_id: number;
   status: string;
@@ -87,6 +98,9 @@ export interface QuoteApprovalDTO {
 }
 
 export interface QuoteApprovalSummaryDTO {
+  approved_count?: number;
+  reprice?: boolean;
+  flow_status?: string;
   id: number;
   quote_id: number;
   customer_id: number;
@@ -183,10 +197,13 @@ export const quoteApprovalApi = {
    * `previousApprovalId` 是关联重报（原型「关联驳回模型新申请」）：后端会只把
    * 上一张审批里被驳回的模型纳入本次审批，其余模型（已批准的）不再重复送审。
    */
-  submit: (quoteID: string | number, lifecycle: string, previousApprovalId?: number) => {
-    const payload = previousApprovalId && previousApprovalId > 0
-      ? { lifecycle, previous_approval_id: previousApprovalId }
-      : { lifecycle };
+  submit: (quoteID: string | number, lifecycle: string, previousApprovalId?: number, modelIds?: number[]) => {
+    if (modelIds && !modelIds.length) throw new Error("请选择客户确认的本次申请模型");
+    const payload = {
+      lifecycle,
+      ...(previousApprovalId ? { previous_approval_id: previousApprovalId } : {}),
+      ...(modelIds ? { model_ids: modelIds.map(quoteId) } : {}),
+    };
     return apiRequest<QuoteApprovalDTO>({
       url: `${base}/customer-quotes/${quoteId(quoteID)}/submit-approval`,
       method: "POST",

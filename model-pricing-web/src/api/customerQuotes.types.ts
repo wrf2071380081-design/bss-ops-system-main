@@ -29,10 +29,11 @@ export interface FloorViolationDTO {
 }
 
 export interface GeneratedCustomerQuoteDTO {
+  quoteNo?: string;
   id: string;
   customerId: string;
   versionNo: number;
-  status: "DRAFT";
+  status: "DRAFT" | "FORMAL";
   quoteType: CustomerQuoteType;
   itemCount: number;
   belowFloorCount: number;

@@ -860,18 +860,33 @@ func (r *CustomerRepo) LoadSKUCode(ctx context.Context, skuID int64) (string, er
 //   - tax_rate        ：主体税率，NULL 与 0 严格区分（null=未填写，0.0000=明确零税率）
 //
 // 金额链路完全不读这个 JSON，改它不会影响任何报价结果。
-func writeCustomerQuoteSnapshot(tx *gorm.DB, quoteID, customerID int64) error {
-	var subjectAttribute, settlementCurrency, taxRate, region string
+func writeCustomerQuoteSnapshot(tx *gorm.DB, quoteID int64, in customer.GenerateQuoteTxInput) error {
+	customerID := in.CustomerID
+	var subjectAttribute, settlementCurrency, taxRate, region, country string
 	if err := tx.Raw(`SELECT COALESCE(subject_attribute, ''), COALESCE(settlement_currency, ''),
-       COALESCE(tax_rate::text, ''), COALESCE(region, '')
+       COALESCE(tax_rate::text, ''), COALESCE(region, ''),COALESCE(registration_country,'')
   FROM customer_profile WHERE id = ?`, customerID).
-		Row().Scan(&subjectAttribute, &settlementCurrency, &taxRate, &region); err != nil {
+		Row().Scan(&subjectAttribute, &settlementCurrency, &taxRate, &region, &country); err != nil {
 		return fmt.Errorf("load customer subject snapshot: %w", err)
 	}
+	if taxRate == "" {
+		if rate := supply.DefaultTaxRateForCountry(country); rate != nil {
+			taxRate = *rate
+		}
+	}
+	subjectAttribute = supply.SubjectAttributeForCountry(country)
 	snapshot := map[string]any{
 		"subject_currency":  settlementCurrency,
 		"model_currency":    supply.ModelPricingCurrencyForPlatform(region),
 		"subject_attribute": subjectAttribute,
+	}
+	if in.ExportSource {
+		snapshot["export_source"] = true
+	}
+	if len(in.PricingBasis) > 0 {
+		snapshot["pricing_basis"] = in.PricingBasis
+		snapshot["commercial_terms"] = in.CommercialTerms
+		snapshot["model_currency"] = in.Items[0].Currency
 	}
 	if taxRate == "" {
 		snapshot["tax_rate"] = nil // 未填写：与 0 区分，不补造
@@ -941,7 +956,7 @@ func (r *CustomerRepo) GenerateQuoteTx(ctx context.Context, in customer.Generate
 		//     主体币种 / 模型计价币种 / 税率。**只留痕，不参与任何金额计算**。
 		//     主体币种读客户档案的 settlement_currency（由 subject_attribute 派生）；
 		//     模型计价币种由业务平台决定：国内平台 CNY、海外平台 USD（按客户区域取）。
-		if err := writeCustomerQuoteSnapshot(tx, quoteID, in.CustomerID); err != nil {
+		if err := writeCustomerQuoteSnapshot(tx, quoteID, in); err != nil {
 			return err
 		}
 

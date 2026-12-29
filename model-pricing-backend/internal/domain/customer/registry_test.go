@@ -176,6 +176,31 @@ func TestRegistryCreateNormalizesInput(t *testing.T) {
 	}
 }
 
+func TestOpportunityRegistrationNumber(t *testing.T) {
+	for _, tc := range []struct {
+		country, number, want string
+		wantErr               error
+	}{
+		{"SG", " 20261234A ", "20261234A", nil},
+		{"US", "12-3456789", "12-3456789", nil},
+		{"", "Local-321", "Local-321", nil},
+		{"CN", "12-3456789", "", ErrCustomerUSCCInvalid},
+		{"SG", strings.Repeat("1", 19), "", ErrCustomerRegistrationNumberTooLong},
+	} {
+		t.Run(tc.country+"-"+tc.number, func(t *testing.T) {
+			record, err := normalizeCreateInput(CreateCustomerInput{
+				LegalName: "商机建档测试", RegistrationCountry: tc.country, USCC: tc.number,
+			}, 42, "req")
+			if !errors.Is(err, tc.wantErr) {
+				t.Fatalf("want %v, got %v", tc.wantErr, err)
+			}
+			if err == nil && (record.USCC == nil || *record.USCC != tc.want) {
+				t.Fatalf("企业注册编号应为 %q", tc.want)
+			}
+		})
+	}
+}
+
 // TestRegistryCreateValidationMatrix 校验矩阵：每条一个用例，错误必须是可读中文。
 func TestRegistryCreateValidationMatrix(t *testing.T) {
 	cases := []struct {

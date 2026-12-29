@@ -46,6 +46,7 @@ type inboxRow struct {
 	// 落库的人只是「当前有审批权的某个人」。NULL = 没有角色，按人名显示。
 	AssigneeRole *string `gorm:"column:assignee_role"`
 	// CustomerProfileID 只对开通申请（CUSTOMER_QUOTE_APPROVAL）有值，用于拼跳转。
+	CustomerFlowID    int64  `gorm:"column:customer_flow_id"`
 	CustomerProfileID *int64 `gorm:"column:customer_profile_id"`
 }
 
@@ -74,7 +75,7 @@ SELECT assignee_id, item_type, state, biz_type, biz_id, title, biz_object, regio
        -- 其他类型「能取到就取」：TODO_TASK 行回查 todo_task.assignee_role，取不到保持 NULL。
        CASE WHEN biz_type = 'TODO_TASK'
             THEN (SELECT t.assignee_role FROM todo_task t WHERE t.id = v_work_item.biz_id)
-            ELSE NULL END::varchar(32) AS assignee_role
+            ELSE NULL END::varchar(32) AS assignee_role, NULL::bigint AS customer_flow_id
 FROM v_work_item
 WHERE biz_type <> 'PLAN'
   -- 2026-11-18：只排除 CONTRACT（商务在档案页办），CONFIG（技术接入）必须留在收件箱，
@@ -129,7 +130,7 @@ SELECT t.assignee_id,
            CASE
              WHEN EXISTS (
                SELECT 1 FROM onboarding_flow f
-                WHERE f.id = t.flow_id AND f.status = 'COMPLETED'
+                WHERE f.id = t.flow_id AND f.status IN ('COMPLETED','CANCELED')
              ) THEN 'DONE'
              WHEN EXISTS (
                SELECT 1 FROM onboarding_node n
@@ -163,7 +164,7 @@ SELECT t.assignee_id,
        t.priority::varchar(8) AS priority,
        t.created_at AS occurred_at,
        NULL::bigint AS plan_id,
-       t.assignee_role::varchar(32) AS assignee_role
+       t.assignee_role::varchar(32) AS assignee_role, t.flow_id AS customer_flow_id
 FROM todo_task t
 JOIN customer_profile cp ON cp.id = t.biz_id
 LEFT JOIN legal_subject ls ON ls.id = cp.subject_id
@@ -188,7 +189,7 @@ SELECT DISTINCT
             ELSE COALESCE(a.decided_at, a.submitted_at) END AS occurred_at,
        NULL::bigint AS plan_id,
        -- 审批类：责任是**角色**，不是具体人（产品 §4.4）。落库的 st 只是当前有审批权的人。
-       'LEADER'::varchar(32) AS assignee_role
+       'LEADER'::varchar(32) AS assignee_role, NULL::bigint
   FROM customer_quote_approval a
   JOIN customer_quote q ON q.id = a.customer_quote_id
   JOIN customer_profile cp ON cp.id = q.customer_id
@@ -215,7 +216,7 @@ SELECT st.id AS assignee_id,
        'MID'::varchar(8) AS priority,
        COALESCE(qs.submitted_at, qs.created_at) AS occurred_at,
        NULL::bigint AS plan_id,
-       'LEADER'::varchar(32) AS assignee_role
+       'LEADER'::varchar(32) AS assignee_role, NULL::bigint
 FROM quote_sheet qs
 JOIN supplier_profile sp ON sp.id = qs.supplier_id
 JOIN legal_subject ls ON ls.id = sp.subject_id
@@ -235,7 +236,7 @@ SELECT qs.tech_assignee_id,'TODO'::varchar(8),
        'QUOTE_TECH'::varchar(32), qs.id,'供应资源接入'::varchar(256),
        ls.legal_name||' · V'||qs.version_no::text,
        NULL::varchar(16),'MID'::varchar(8),COALESCE(qs.approved_at,qs.created_at),
-       NULL::bigint,'TECH'::varchar(32)
+       NULL::bigint,'TECH'::varchar(32), NULL::bigint
   FROM quote_sheet qs
   JOIN supplier_profile sp ON sp.id=qs.supplier_id
   JOIN legal_subject ls ON ls.id=sp.subject_id
@@ -254,14 +255,14 @@ SELECT qs.business_assignee_id,'TODO'::varchar(8),
        'QUOTE_CONTRACT'::varchar(32), qs.id,'合同与授信办理'::varchar(256),
        ls.legal_name||' · V'||qs.version_no::text,
        NULL::varchar(16),'MID'::varchar(8),COALESCE(qs.approved_at,qs.created_at),
-       NULL::bigint,'BUSINESS'::varchar(32)
+       NULL::bigint,'BUSINESS'::varchar(32), NULL::bigint
   FROM quote_sheet qs
   JOIN supplier_profile sp ON sp.id=qs.supplier_id
   JOIN legal_subject ls ON ls.id=sp.subject_id
  WHERE qs.business_assignee_id IS NOT NULL AND qs.status IN ('APPROVED_PENDING','EFFECTIVE')
 UNION ALL
 SELECT st.id,'TODO'::varchar(8),CASE WHEN s.status='PENDING_APPROVAL' THEN 'TODO' ELSE 'DONE' END::varchar(16),
- 'SUBMISSION_APPROVAL'::varchar(32),s.id,'供应商模型申报审批'::varchar(256),sp.name || ' · ' || s.submission_no,s.region,'MID'::varchar(8),coalesce(s.submitted_at,s.created_at),NULL::bigint,'LEADER'::varchar(32)
+ 'SUBMISSION_APPROVAL'::varchar(32),s.id,'供应商模型申报审批'::varchar(256),sp.name || ' · ' || s.submission_no,s.region,'MID'::varchar(8),coalesce(s.submitted_at,s.created_at),NULL::bigint,'LEADER'::varchar(32), NULL::bigint
  FROM submission s JOIN supplier sp ON sp.id=s.supplier_id JOIN internal_staff st ON st.status='ACTIVE' AND (st.can_approve_supplier = true OR EXISTS (
            SELECT 1 FROM role_grant g JOIN role r ON r.id = g.role_id
             WHERE g.staff_id = st.id AND (g.expires_at IS NULL OR g.expires_at > now())
@@ -279,14 +280,14 @@ UNION ALL
 SELECT n.assignee_id,'TODO'::varchar(8),CASE WHEN n.status IN('COMPLETED','DONE') THEN 'DONE' ELSE 'TODO' END::varchar(16),
  'SUBMISSION_HANDLING'::varchar(32),n.id,
  (CASE s.kind WHEN 'OFFLINE' THEN '供应资源下架' WHEN 'ONLINE' THEN '供应资源上架' ELSE '供应资源接入' END)::varchar(256),
- sp.name || ' · ' || s.submission_no,s.region,'MID'::varchar(8),coalesce(n.completed_at,f.created_at),NULL::bigint,NULL::varchar(32)
+ sp.name || ' · ' || s.submission_no,s.region,'MID'::varchar(8),coalesce(n.completed_at,f.created_at),NULL::bigint,NULL::varchar(32), NULL::bigint
  FROM onboarding_node n JOIN onboarding_flow f ON f.id=n.flow_id
  JOIN operation_log l ON l.entity_type='submission' AND l.action='APPROVE' AND l."after"->>'contract'='supply.handling_approval' AND l."after"->>'node_id'=n.id::text
  JOIN submission s ON s.id=l.entity_id JOIN supplier sp ON sp.id=s.supplier_id
  WHERE n.node_key='CONFIG' AND n.enabled AND n.assignee_id IS NOT NULL AND n.status IN('IN_PROGRESS','COMPLETED','DONE')
 UNION ALL
 SELECT n.assignee_id,'TODO'::varchar(8),CASE WHEN n.status IN('COMPLETED','DONE') THEN 'DONE' ELSE 'TODO' END::varchar(16),
- 'SUBMISSION_CONTRACT'::varchar(32),n.id,'合同与授信办理'::varchar(256),sp.name || ' · ' || s.submission_no,s.region,'MID'::varchar(8),coalesce(n.completed_at,f.created_at),NULL::bigint,NULL::varchar(32)
+ 'SUBMISSION_CONTRACT'::varchar(32),n.id,'合同与授信办理'::varchar(256),sp.name || ' · ' || s.submission_no,s.region,'MID'::varchar(8),coalesce(n.completed_at,f.created_at),NULL::bigint,NULL::varchar(32), NULL::bigint
  FROM onboarding_node n JOIN onboarding_flow f ON f.id=n.flow_id
  JOIN operation_log l ON l.entity_type='submission' AND l.action='APPROVE' AND l."after"->>'contract'='supply.handling_approval' AND l."after"->>'flow_id'=n.flow_id::text
  JOIN submission s ON s.id=l.entity_id JOIN supplier sp ON sp.id=s.supplier_id
@@ -303,7 +304,7 @@ SELECT CASE WHEN p.kind='PRICE_CHANGE' THEN NULLIF(p."after"->'plan'->>'assignee
        'MID'::varchar(8) AS priority,
        p.created_at AS occurred_at,
        p.id AS plan_id,
-       NULL::varchar(32) AS assignee_role
+       NULL::varchar(32) AS assignee_role, NULL::bigint
 FROM plan p
 JOIN resource r ON r.id = p.resource_id
 JOIN standard_model sm ON sm.id = r.standard_model_id
@@ -349,7 +350,7 @@ func (r *WorkbenchInboxRepo) ListInbox(ctx context.Context, q workbench.InboxQue
 	// 不再出现「最后一页空页」。
 	var rows []inboxRow
 	err := apply(source(r.txOf(ctx))).
-		Select("v_work_item.biz_type, v_work_item.biz_id, v_work_item.item_type, v_work_item.state, v_work_item.title, v_work_item.biz_object, v_work_item.region, v_work_item.priority, v_work_item.occurred_at, v_work_item.plan_id, v_work_item.assignee_id, v_work_item.assignee_role, v_work_item.customer_profile_id, st.name AS assignee_name").
+		Select("v_work_item.biz_type, v_work_item.biz_id, v_work_item.item_type, v_work_item.state, v_work_item.title, v_work_item.biz_object, v_work_item.region, v_work_item.priority, v_work_item.occurred_at, v_work_item.plan_id, v_work_item.assignee_id, v_work_item.assignee_role, v_work_item.customer_profile_id, v_work_item.customer_flow_id, st.name AS assignee_name").
 		Order("v_work_item.occurred_at DESC, v_work_item.biz_id DESC, v_work_item.plan_id DESC NULLS LAST").
 		Scan(&rows).Error
 	if err != nil {
@@ -383,6 +384,7 @@ func (r *WorkbenchInboxRepo) ListInbox(ctx context.Context, q workbench.InboxQue
 		if row.Priority != nil {
 			item.Priority = *row.Priority
 		}
+		item.CustomerFlowID = row.CustomerFlowID
 		if row.CustomerProfileID != nil {
 			item.CustomerProfileID = *row.CustomerProfileID
 		}
@@ -446,15 +448,18 @@ func dedupeTitle(item workbench.InboxItem) string {
 }
 
 type personRow struct {
-	ID   int64  `gorm:"column:id"`
-	Name string `gorm:"column:name"`
+	CustomerHandler bool   `gorm:"column:customer_handler"`
+	ID              int64  `gorm:"column:id"`
+	Name            string `gorm:"column:name"`
 }
 
 // ListPeople 人员选择器：所有在用内部人员。
 func (r *WorkbenchInboxRepo) ListPeople(ctx context.Context) ([]workbench.Person, error) {
 	var rows []personRow
 	err := r.txOf(ctx).Table("internal_staff").
-		Select("id, name").
+		Select(`id, name, EXISTS(SELECT 1 FROM role_grant g JOIN role r ON r.id=g.role_id
+             WHERE g.staff_id=internal_staff.id AND r.code IN ('OPS','BUSINESS')
+             AND (g.expires_at IS NULL OR g.expires_at>now())) AS customer_handler`).
 		Where("status = ?", "ACTIVE").
 		Order("name ASC, id ASC").
 		Scan(&rows).Error
@@ -463,7 +468,7 @@ func (r *WorkbenchInboxRepo) ListPeople(ctx context.Context) ([]workbench.Person
 	}
 	list := make([]workbench.Person, 0, len(rows))
 	for _, row := range rows {
-		list = append(list, workbench.Person{ID: row.ID, Name: row.Name})
+		list = append(list, workbench.Person{ID: row.ID, Name: row.Name, CustomerHandler: row.CustomerHandler})
 	}
 	return list, nil
 }

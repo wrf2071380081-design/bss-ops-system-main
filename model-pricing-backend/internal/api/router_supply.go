@@ -289,10 +289,11 @@ func RegisterSupplyRoutes(internal *gin.RouterGroup, deps SupplyDeps) {
 	f12Attachments := internal.Group("/f12/attachments")
 	f12Attachments.Use(requireSupplyInternalStaff)
 	f12ah := &supplyF12AttachmentHandler{service: deps.F12Attachments}
+	// 同一文件可分别用于不同平台的资料。仅重放同一次上传，避免新记录引用其他资料的附件。
 	f12Attachments.POST("", func(c *gin.Context) {
 		c.Request.Body = http.MaxBytesReader(c.Writer, c.Request.Body, f12AttachmentRequestMaxBytes)
 		c.Next()
-	}, idem, f12ah.upload)
+	}, idemCommand, f12ah.upload)
 	// file_id 现在是 path 式 key（contracts/YYYY/MM/<hex>.<ext>），含斜杠；
 	// :fileID 只能匹配单段，会 404 在路由层。用 *fileID 兜住整段，handler 里去掉前导 "/"。
 	f12Attachments.GET("/*fileID", f12ah.download)

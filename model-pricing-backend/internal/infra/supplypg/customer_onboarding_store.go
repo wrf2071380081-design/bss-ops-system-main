@@ -109,7 +109,7 @@ func (s *CustomerOnboardingStore) OpenCustomerTaskAssignees(ctx context.Context,
 SELECT COALESCE(MAX(assignee_id) FILTER (WHERE biz_type = 'CUSTOMER_MODELS'), 0)   AS models_assignee,
        COALESCE(MAX(assignee_id) FILTER (WHERE biz_type = 'CUSTOMER_CONTRACT'), 0) AS contract_assignee
   FROM %s
- WHERE biz_id = $1 AND status = 'OPEN'
+ WHERE biz_id = $1 AND status = 'OPEN' AND flow_id IS NULL
    AND biz_type IN ('CUSTOMER_MODELS', 'CUSTOMER_CONTRACT')`, s.table("todo_task"))
 	var modelsAssignee, contractAssignee int64
 	if err := s.db.QueryRowContext(ctx, query, customerProfileID).Scan(&modelsAssignee, &contractAssignee); err != nil {
@@ -130,43 +130,19 @@ func (s *CustomerOnboardingStore) CustomerRegion(ctx context.Context, customerPr
 	return region, nil
 }
 
-// CustomerBusinessDocsReady 判断客户合同与授信资料是否已齐（完成 CONTRACT 节点的前置条件）。
-//
-// 口径对齐原型（Token-Ops v0.1.0 里 `key==='business'` 的完成校验）：
-//   - 最新合同版本：资料编号非空 + 有附件；
-//   - 最新授信版本（我方→客户）：资料编号非空 + 有附件 + 额度 > 0。
-//
-// 原型**没有「归档」这个动作**，「合同状态：办理中 / 已归档」是节点状态与
-// 「是否存在带编号的合同」推导出来的展示标签。早先这里要求 contract.status='ARCHIVED'，
-// 于是商务在「合同与授信」卡片上传完资料（状态停在办理中）后，办理弹窗却提示
-// 「还差：合同资料」，与原型不一致。归档仍保留为档案维护动作，但不再是办理前置条件。
-//
-// 只认这两条事实，不看 customer_profile.contract_status（那个字段没有写入路径）。
-func (s *CustomerOnboardingStore) CustomerBusinessDocsReady(ctx context.Context, customerProfileID int64) (bool, error) {
-	query := fmt.Sprintf(`
-WITH latest_contract AS (
-    SELECT document_no, file_id
-      FROM %s
-     WHERE subject_type = 'CUSTOMER' AND subject_id = $1
-     ORDER BY created_at DESC, id DESC
-     LIMIT 1
-), latest_credit AS (
-    SELECT document_no, file_id, amount
-      FROM %s
-     WHERE subject_type = 'CUSTOMER' AND subject_id = $1 AND direction = 'US_TO_CUSTOMER'
-     ORDER BY created_at DESC, id DESC
-     LIMIT 1
-)
-SELECT
-  EXISTS (SELECT 1 FROM latest_contract
-           WHERE NULLIF(btrim(COALESCE(document_no, '')), '') IS NOT NULL
-             AND NULLIF(btrim(COALESCE(file_id, '')), '') IS NOT NULL)
-  AND EXISTS (SELECT 1 FROM latest_credit
-               WHERE NULLIF(btrim(COALESCE(document_no, '')), '') IS NOT NULL
-                 AND NULLIF(btrim(COALESCE(file_id, '')), '') IS NOT NULL
-                 AND amount > 0)`, s.table("contract"), s.table("credit_line"))
+// 同一报价按单一业务平台生成，旧手工流程从配置明细取平台。
+func (s *CustomerOnboardingStore) flowRegion(id string) string {
+	return fmt.Sprintf(`(SELECT r.region FROM %s m JOIN %s r ON r.id=m.resource_id WHERE m.flow_id=%s ORDER BY m.id LIMIT 1)`, s.table("customer_onboarding_model"), s.table("resource"), id)
+}
+
+func (s *CustomerOnboardingStore) docsQuery() string {
+	return "SELECT " + customer.BusinessCoverageSQL(s.table("contract"), s.table("credit_line"), "$1", s.flowRegion("$2"))
+}
+
+func (s *CustomerOnboardingStore) CustomerBusinessDocsReady(ctx context.Context, customerProfileID, flowID int64) (bool, error) {
+	query := s.docsQuery()
 	var ready bool
-	if err := s.db.QueryRowContext(ctx, query, customerProfileID).Scan(&ready); err != nil {
+	if err := s.db.QueryRowContext(ctx, query, customerProfileID, flowID).Scan(&ready); err != nil {
 		return false, mapOnboardingError(err)
 	}
 	return ready, nil
@@ -276,7 +252,7 @@ INSERT INTO %s (flow_id, standard_model_id, resource_id) VALUES ($1, $2, $3)`,
 	if err := tx.Commit(); err != nil {
 		return nil, mapOnboardingError(err)
 	}
-	return s.GetFlow(ctx, in.CustomerProfileID)
+	return s.GetFlow(ctx, in.CustomerProfileID, 0)
 }
 
 // AddFlowModels 给进行中的流程追加「模型 × 资源」（单事务 + 审计）。
@@ -599,6 +575,10 @@ SELECT owner_id, status, COALESCE(current_node, ''), customer_quote_id FROM %s W
 		return nil, customer.ErrOnboardingNodeCompleted
 	}
 
+	// 正式报价走逐模型确认，禁止旧整批接口用报价资源自动建立绑定。
+	if flowQuoteID.Valid {
+		return nil, customer.ErrOnboardingModelNotReady
+	}
 	var nodeID int64
 	var nodeStatus string
 	if err := tx.QueryRowContext(ctx, fmt.Sprintf(`
@@ -760,7 +740,7 @@ UPDATE %s SET status = 'CANCELED', current_node = NULL, updated_at = $2 WHERE id
 			s.table("onboarding_flow")), in.FlowID, time.Now().UTC()); err != nil {
 			return nil, mapOnboardingError(err)
 		}
-		return s.GetFlow(ctx, ownerID)
+		return s.GetFlow(ctx, ownerID, in.FlowID)
 	}
 
 	if _, err := tx.ExecContext(ctx, fmt.Sprintf(`
@@ -803,7 +783,22 @@ UPDATE %s SET status = 'IN_PROGRESS' WHERE flow_id = $1 AND enabled AND status =
 	if err := tx.Commit(); err != nil {
 		return nil, mapOnboardingError(err)
 	}
-	return s.GetFlow(ctx, ownerID)
+	return s.GetFlow(ctx, ownerID, in.FlowID)
+}
+
+// 多张单可共用一个在办商务节点。统一按客户、流程、明细的顺序加锁，避免
+// 商务完成读取待接续明细时漏掉另一张单并发提交的技术确认。
+func (s *CustomerOnboardingStore) lockFlowCustomer(ctx context.Context, tx *sql.Tx, flowID int64) error {
+	var ownerID int64
+	err := tx.QueryRowContext(ctx, fmt.Sprintf(`SELECT c.id FROM %s c JOIN %s f ON f.owner_id=c.id
+ WHERE f.id=$1 AND f.kind='CUSTOMER' FOR UPDATE OF c`, s.table("customer_profile"), s.table("onboarding_flow")), flowID).Scan(&ownerID)
+	if errors.Is(err, sql.ErrNoRows) {
+		return customer.ErrOnboardingFlowNotFound
+	}
+	if err != nil {
+		return mapOnboardingError(err)
+	}
+	return nil
 }
 
 // CompleteContract 完成 CONTRACT 并把 CONFIG 推到 IN_PROGRESS（单事务）。
@@ -814,6 +809,9 @@ func (s *CustomerOnboardingStore) CompleteContract(ctx context.Context, in custo
 	}
 	defer func() { _ = tx.Rollback() }()
 
+	if err := s.lockFlowCustomer(ctx, tx, in.FlowID); err != nil {
+		return nil, err
+	}
 	var ownerID int64
 	var flowStatus string
 	if err := tx.QueryRowContext(ctx, fmt.Sprintf(`
@@ -844,6 +842,13 @@ SELECT status FROM %s WHERE id = $1 AND flow_id = $2 AND node_key = 'CONTRACT' A
 		return nil, customer.ErrOnboardingNodeNotReady
 	}
 
+	var ready bool
+	if err := tx.QueryRowContext(ctx, s.docsQuery(), ownerID, in.FlowID).Scan(&ready); err != nil {
+		return nil, mapOnboardingError(err)
+	}
+	if !ready {
+		return nil, customer.ErrOnboardingContractDocs
+	}
 	now := time.Now().UTC()
 	// 节点 note 同时记录「当前是按办理人确认完成的」这件事：
 	// 客户版 F12 provider 尚未实现，若不写清楚，后来人会以为这里漏了就绪校验。
@@ -857,6 +862,38 @@ UPDATE %s SET status = 'COMPLETED', completed_at = $2, note = $3 WHERE id = $1`,
 UPDATE %s SET status = 'IN_PROGRESS' WHERE flow_id = $1 AND enabled AND node_key = 'CONFIG' AND status = 'WAITING_PREDECESSOR'`,
 		s.table("onboarding_node")), in.FlowID); err != nil {
 		return nil, mapOnboardingError(err)
+	}
+	// 先技术后商务：按明细读取确认事件，不触碰尚未确认或已经取消的行。
+	rows, err := tx.QueryContext(ctx, fmt.Sprintf(`SELECT m.id,ol.operator_id,COALESCE(ol.reason,'')
+    FROM %s m JOIN %s ol ON ol.entity_type='onboarding_flow' AND ol.entity_id=m.flow_id
+      AND ol.action='CONFIRM_TECH' AND ol."after"->>'onboarding_model_id'=m.id::text
+    JOIN %s f ON f.id=m.flow_id AND f.owner_id=$2 AND f.kind='CUSTOMER' AND f.status='PROCESSING'
+    WHERE m.status='PENDING' AND `+s.flowRegion("f.id")+` = `+s.flowRegion("$1")+` AND (m.flow_id=$1 OR NOT EXISTS(
+      SELECT 1 FROM %s n WHERE n.flow_id=f.id AND n.node_key='CONTRACT' AND n.enabled))
+    ORDER BY m.id`, s.table("customer_onboarding_model"), s.table("operation_log"), s.table("onboarding_flow"), s.table("onboarding_node")), in.FlowID, ownerID)
+	if err != nil {
+		return nil, mapOnboardingError(err)
+	}
+	var queued []customer.ConfirmModelRecord
+	for rows.Next() {
+		item := customer.ConfirmModelRecord{RequestID: in.RequestID}
+		if err := rows.Scan(&item.OnboardingModelID, &item.OperatorID, &item.Note); err != nil {
+			rows.Close()
+			return nil, mapOnboardingError(err)
+		}
+		queued = append(queued, item)
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return nil, mapOnboardingError(err)
+	}
+	for _, item := range queued {
+		if _, err := s.confirmDetail(ctx, tx, item, true, now); err != nil {
+			return nil, err
+		}
+	}
+	if err := s.finishConfirmedFlow(ctx, tx, in.FlowID, now); err != nil {
+		return nil, err
 	}
 	// 收口判断（2026-11-19 修）：CONFIG 与 CONTRACT 现在是并行办理，技术可能先办完 CONFIG。
 	// 此前这里无条件把 current_node 改回 'CONFIG'，于是「先 CONFIG 后 CONTRACT」时
@@ -900,7 +937,7 @@ UPDATE %s SET current_node = 'CONFIG', updated_at = $2 WHERE id = $1`,
 	if err := tx.Commit(); err != nil {
 		return nil, mapOnboardingError(err)
 	}
-	return s.GetFlow(ctx, ownerID)
+	return s.GetFlow(ctx, ownerID, in.FlowID)
 }
 
 // GetFlow 读该客户**当前**的一条开通流程（含节点、模型明细、绑定）。
@@ -908,14 +945,20 @@ UPDATE %s SET current_node = 'CONFIG', updated_at = $2 WHERE id = $1`,
 // 2026-11-20 起一个客户可以有多条流程（每张报价一条）。"当前"取法：
 // 先取进行中（PROCESSING），都没有再取最新一条历史流程——否则第二张报价一提交，
 // 第一张还在办的流程就从客户详情里消失，办理人点进去看不到自己在办的那一单。
-func (s *CustomerOnboardingStore) GetFlow(ctx context.Context, customerProfileID int64) (*customer.OnboardingFlow, error) {
+func (s *CustomerOnboardingStore) GetFlow(ctx context.Context, customerProfileID, flowID int64) (*customer.OnboardingFlow, error) {
 	flowQuery := fmt.Sprintf(`
-SELECT id, owner_id, status, COALESCE(current_node, ''), created_at, updated_at
-  FROM %s WHERE kind = 'CUSTOMER' AND owner_id = $1
- ORDER BY (status = 'PROCESSING') DESC, id DESC LIMIT 1`, s.table("onboarding_flow"))
+SELECT id, owner_id, status, COALESCE(current_node, ''), created_at, updated_at,
+ COALESCE((SELECT q.quote_no FROM %s q WHERE q.id=f.customer_quote_id AND q.customer_id=f.owner_id),''),
+ COALESCE((SELECT (ol."after"->>'approval_id')::bigint FROM %s ol WHERE ol.entity_type='onboarding_flow' AND ol.entity_id=f.id AND ol.action='START' ORDER BY ol.id DESC LIMIT 1),
+ (SELECT a.id FROM %s a WHERE a.customer_quote_id=f.customer_quote_id AND a.status IN ('APPROVED','PARTIAL')
+   AND a.submitted_at <= f.created_at ORDER BY a.id DESC LIMIT 1),0)
+  FROM %s f WHERE kind = 'CUSTOMER' AND owner_id = $1 AND ($2::bigint = 0 OR f.id = $2)
+ ORDER BY (status = 'PROCESSING') DESC,
+   EXISTS(SELECT 1 FROM %s n WHERE n.flow_id=f.id AND n.enabled AND n.node_key='CONTRACT' AND n.status='IN_PROGRESS') DESC,
+   id DESC LIMIT 1`, s.table("customer_quote"), s.table("operation_log"), s.table("customer_quote_approval"), s.table("onboarding_flow"), s.table("onboarding_node"))
 	flow := customer.OnboardingFlow{CustomerProfileID: customerProfileID}
-	if err := s.db.QueryRowContext(ctx, flowQuery, customerProfileID).Scan(
-		&flow.ID, &flow.CustomerProfileID, &flow.Status, &flow.CurrentNode, &flow.CreatedAt, &flow.UpdatedAt,
+	if err := s.db.QueryRowContext(ctx, flowQuery, customerProfileID, flowID).Scan(
+		&flow.ID, &flow.CustomerProfileID, &flow.Status, &flow.CurrentNode, &flow.CreatedAt, &flow.UpdatedAt, &flow.QuoteNo, &flow.ApprovalID,
 	); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return nil, nil // 由领域层翻译成 ErrOnboardingFlowNotFound
@@ -954,13 +997,22 @@ SELECT n.id, n.node_key, n.status, COALESCE(n.assignee_id, 0), COALESCE(st.name,
 	_ = rows.Close()
 
 	modelsQuery := fmt.Sprintf(`
-SELECT m.standard_model_id, COALESCE(sm.name, ''), m.resource_id, COALESCE(s.name, ''), COALESCE(r.region, '')
+SELECT m.id, m.standard_model_id, COALESCE(sm.name, ''), m.resource_id, COALESCE(s.name, ''), COALESCE(r.region, ''),
+ CASE WHEN m.status='PENDING' AND EXISTS (SELECT 1 FROM %s ol WHERE ol.entity_type='onboarding_flow' AND ol.entity_id=m.flow_id
+ AND ol.action='CONFIRM_TECH' AND ol."after"->>'onboarding_model_id'=m.id::text) THEN 'WAITING_BUSINESS' ELSE m.status END,
+ COALESCE(log."after"->'execution'->>'actual_at',''), COALESCE(log."after"->'execution'->>'actual_by',''),
+ log.created_at, COALESCE(log.operator_name_snapshot,'')
   FROM %s m
   JOIN %s sm ON sm.id = m.standard_model_id
   JOIN %s r ON r.id = m.resource_id
   JOIN %s s ON s.id = r.supplier_id
+  LEFT JOIN LATERAL (
+    SELECT ol."after", ol.created_at, ol.operator_name_snapshot FROM %s ol
+    WHERE ol.entity_type='onboarding_flow' AND ol.entity_id=m.flow_id AND ol.action='CONFIRM_REPRICE'
+      AND ol."after"->>'onboarding_model_id'=m.id::text ORDER BY ol.id DESC LIMIT 1
+  ) log ON true
  WHERE m.flow_id = $1 ORDER BY m.id`,
-		s.table("customer_onboarding_model"), s.table("standard_model"), s.table("resource"), s.table("supplier"))
+		s.table("operation_log"), s.table("customer_onboarding_model"), s.table("standard_model"), s.table("resource"), s.table("supplier"), s.table("operation_log"))
 	modelRows, err := s.db.QueryContext(ctx, modelsQuery, flow.ID)
 	if err != nil {
 		return nil, mapOnboardingError(err)
@@ -968,7 +1020,7 @@ SELECT m.standard_model_id, COALESCE(sm.name, ''), m.resource_id, COALESCE(s.nam
 	flow.Models = make([]customer.OnboardingModelRow, 0, 4)
 	for modelRows.Next() {
 		var row customer.OnboardingModelRow
-		if err := modelRows.Scan(&row.StandardModelID, &row.ModelName, &row.ResourceID, &row.SupplierName, &row.Region); err != nil {
+		if err := modelRows.Scan(&row.ID, &row.StandardModelID, &row.ModelName, &row.ResourceID, &row.SupplierName, &row.Region, &row.Status, &row.ActualAt, &row.ActualBy, &row.RecordedAt, &row.RecordedBy); err != nil {
 			_ = modelRows.Close()
 			return nil, mapOnboardingError(err)
 		}
@@ -1054,15 +1106,32 @@ func (s *CustomerOnboardingStore) ConfirmOnboardingModel(ctx context.Context, in
 	}
 	defer func() { _ = tx.Rollback() }()
 
+	linkID, err := s.confirmDetail(ctx, tx, in, false, at)
+	if err != nil {
+		return 0, err
+	}
+	if err := tx.Commit(); err != nil {
+		return 0, mapOnboardingError(err)
+	}
+	return linkID, nil
+}
+
+// 审批单必须逐明细确认。商务后办时，只接续已留存技术确认的明细。
+func (s *CustomerOnboardingStore) confirmDetail(ctx context.Context, tx *sql.Tx, in customer.ConfirmModelRecord, resume bool, at time.Time) (int64, error) {
 	var flowID, customerID, modelID, resourceID int64
 	var flowStatus string
 	if err := tx.QueryRowContext(ctx, fmt.Sprintf(`
-SELECT flow_id, status FROM %s WHERE id = $1 FOR UPDATE`,
+SELECT flow_id, status FROM %s WHERE id = $1`,
 		s.table("customer_onboarding_model")), in.OnboardingModelID).Scan(&flowID, &flowStatus); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return 0, customer.ErrOnboardingModelNotFound
 		}
 		return 0, mapOnboardingError(err)
+	}
+	if !resume {
+		if err := s.lockFlowCustomer(ctx, tx, flowID); err != nil {
+			return 0, err
+		}
 	}
 	var ownerID int64
 	var kind, flowRowStatus string
@@ -1121,34 +1190,83 @@ SELECT COALESCE(assignee_id, 0) FROM %s WHERE flow_id = $1 AND node_key = 'CONFI
 	if !strings.EqualFold(resState, "ADMITTED") {
 		return 0, customer.ErrOnboardingModelNotReady
 	}
-	// ④ 客户区域与资源区域一致（不一致是数据异常，不拿谁覆盖谁）
-	var customerRegion string
-	if err := tx.QueryRowContext(ctx, fmt.Sprintf(`
-SELECT COALESCE(region, '') FROM %s WHERE id = $1`, s.table("customer_profile")), customerID).Scan(&customerRegion); err != nil {
-		return 0, mapOnboardingError(err)
-	}
-	// 空值单独报：客户没填注册地区时，说"不一致"会让人去查资源，方向全错
-	// （2026-12-21 实测：运营看到"区域不一致"，其实只是客户没填地区）。
-	if customerRegion == "" {
-		return 0, customer.ErrCustomerRegionMissing
-	}
+	// 模型平台由正式单的资源确定，不以企业注册地推断。
 	if resRegion == "" {
 		return 0, customer.ErrOnboardingResourceRegionMissing
 	}
-	if !strings.EqualFold(customerRegion, resRegion) {
-		return 0, customer.ErrOnboardingRegionMismatch
+	if flowQuoteID.Valid {
+		if assignee <= 0 {
+			return 0, customer.ErrNotAssignee
+		}
+		var valid bool
+		if err := tx.QueryRowContext(ctx, fmt.Sprintf(`SELECT EXISTS(
+        SELECT 1 FROM %s qi JOIN %s q ON q.id=qi.customer_quote_id
+        WHERE q.id=$1 AND q.customer_id=$2 AND qi.resource_id=$3 AND q.exported_at IS NOT NULL)`,
+			s.table("customer_quote_item"), s.table("customer_quote")), flowQuoteID.Int64, customerID, resID).Scan(&valid); err != nil {
+			return 0, mapOnboardingError(err)
+		}
+		if !valid {
+			return 0, customer.ErrOnboardingModelMismatch
+		}
+		var confirmed, waiting bool
+		if err := tx.QueryRowContext(ctx, fmt.Sprintf(`
+        SELECT EXISTS(SELECT 1 FROM %s WHERE entity_type='onboarding_flow' AND entity_id=$1
+         AND action='CONFIRM_TECH' AND "after"->>'onboarding_model_id'=$2::bigint::text),
+         EXISTS(SELECT 1 FROM %s n JOIN %s f ON f.id=n.flow_id
+          WHERE n.node_key='CONTRACT' AND n.enabled AND n.status='IN_PROGRESS'
+            AND f.kind='CUSTOMER' AND f.owner_id=$3 AND f.status='PROCESSING'
+            AND `+s.flowRegion("f.id")+` = `+s.flowRegion("$1")+`
+            AND (f.id=$1 OR NOT EXISTS (SELECT 1 FROM %s own WHERE own.flow_id=$1 AND own.node_key='CONTRACT' AND own.enabled)))`,
+			s.table("operation_log"), s.table("onboarding_node"), s.table("onboarding_flow"), s.table("onboarding_node")), flowID, in.OnboardingModelID, customerID).Scan(&confirmed, &waiting); err != nil {
+			return 0, mapOnboardingError(err)
+		}
+		if confirmed != resume {
+			return 0, customer.ErrOnboardingModelAlreadyOpened
+		}
+		if !waiting {
+			var ready bool
+			if err := tx.QueryRowContext(ctx, s.docsQuery(), customerID, flowID).Scan(&ready); err != nil {
+				return 0, mapOnboardingError(err)
+			}
+			if !ready {
+				return 0, customer.ErrOnboardingContractDocs
+			}
+		}
+		if waiting {
+			err := s.auditFlow(ctx, tx, flowID, in.OperatorID, "CONFIRM_TECH", nil, map[string]any{"onboarding_model_id": in.OnboardingModelID, "status": "WAITING_BUSINESS"}, in.Note, in.RequestID)
+			if err != nil {
+				return 0, mapOnboardingError(err)
+			}
+			return 0, nil
+		}
+	} else {
+		var region string
+		if err := tx.QueryRowContext(ctx, fmt.Sprintf("SELECT COALESCE(region,'') FROM %s WHERE id=$1", s.table("customer_profile")), customerID).Scan(&region); err != nil {
+			return 0, mapOnboardingError(err)
+		}
+		if region == "" {
+			return 0, customer.ErrCustomerRegionMissing
+		}
+		if !strings.EqualFold(region, resRegion) {
+			return 0, customer.ErrOnboardingRegionMismatch
+		}
 	}
-	// ⑤ 该客户该模型不能已有生效绑定
-	var active int
-	if err := tx.QueryRowContext(ctx, fmt.Sprintf(`
-SELECT count(*) FROM %s WHERE customer_profile_id = $1 AND standard_model_id = $2 AND archived = FALSE AND state = 'ACTIVE'`,
-		s.table("customer_resource_link")), customerID, modelID).Scan(&active); err != nil {
+	// 同一平台已有服务时，本次操作只登记销售改价，不新建或恢复绑定。
+	var existing int64
+	var currentQuote sql.NullInt64
+	err := tx.QueryRowContext(ctx, fmt.Sprintf(`SELECT l.id,l.quote_id FROM %s l LEFT JOIN %s r ON r.id=l.resource_id
+        WHERE l.customer_profile_id=$1 AND l.standard_model_id=$2 AND NOT l.archived AND `+serviceRegionSQL(s.table("customer_quote"))+`=$3
+        AND l.state IN ('ACTIVE','DISABLED') ORDER BY (l.state='ACTIVE') DESC,l.id LIMIT 1 FOR UPDATE OF l`,
+		s.table("customer_resource_link"), s.table("resource")), customerID, modelID, resRegion).Scan(&existing, &currentQuote)
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
 		return 0, mapOnboardingError(err)
 	}
-	if active > 0 {
+	if (existing > 0) != (in.Execution != nil) {
+		return 0, customer.ErrRepriceExecution
+	}
+	if existing > 0 && (!flowQuoteID.Valid || currentQuote == flowQuoteID) {
 		return 0, customer.ErrOnboardingModelActive
 	}
-
 	// 写绑定：走同一套 createLinkWith（与完成节点一致的状态/字段口径）。
 	note := in.Note
 	if note == "" {
@@ -1159,21 +1277,35 @@ SELECT count(*) FROM %s WHERE customer_profile_id = $1 AND standard_model_id = $
 		q := flowQuoteID.Int64
 		quoteRef = &q
 	}
-	link, err := s.links.createLinkWith(ctx, tx, customer.CreateLinkRecord{
-		CustomerProfileID: customerID,
-		StandardModelID:   modelID,
-		ResourceID:        resourceID,
-		QuoteID:           quoteRef,
-		State:             customer.LinkStateActive,
-		ActivationNote:    note,
-		ActivatedAt:       &at,
-		CreatedBy:         in.OperatorID,
-		RequestID:         in.RequestID,
-	})
-	if err != nil {
-		return 0, err
-	}
+	linkID := existing
+	action := "CONFIRM_MODEL"
+	if existing > 0 {
+		action = "CONFIRM_REPRICE"
+		if _, err := tx.ExecContext(ctx, fmt.Sprintf("UPDATE %s SET quote_id=$2,revision=revision+1,updated_at=$3 WHERE id=$1", s.table("customer_resource_link")), existing, flowQuoteID.Int64, at); err != nil {
+			return 0, mapOnboardingError(err)
+		}
+	} else {
+		// 参考资源留在原报价和办理明细。没有生产供货证据时不建立实际供货关系。
+		if quoteRef != nil {
+			resourceID = 0
+		}
+		link, err := s.links.createLinkWith(ctx, tx, customer.CreateLinkRecord{
+			CustomerProfileID: customerID,
+			StandardModelID:   modelID,
+			ResourceID:        resourceID,
+			QuoteID:           quoteRef,
+			State:             customer.LinkStateActive,
+			ActivationNote:    note,
+			ActivatedAt:       &at,
+			CreatedBy:         in.OperatorID,
+			RequestID:         in.RequestID,
+		})
+		if err != nil {
+			return 0, err
+		}
 
+		linkID = link.ID
+	}
 	// 改明细状态：**按明细主键**，RowsAffected 必须恰好 1。
 	// 只写 link 不改这里的话，列表仍会把这行当"待开通"，与事实矛盾。
 	res, err := tx.ExecContext(ctx, fmt.Sprintf(`
@@ -1196,16 +1328,42 @@ UPDATE %s SET established = TRUE, updated_at = $2 WHERE id = $1 AND established 
 		return 0, mapOnboardingError(err)
 	}
 
-	if err := s.auditFlow(ctx, tx, flowID, in.OperatorID, "CONFIRM_MODEL",
+	after := map[string]any{"onboarding_model_id": in.OnboardingModelID, "status": "OPENED", "link_id": linkID, "quote_id": flowQuoteID.Int64, "previous_quote_id": currentQuote.Int64}
+	if in.Execution != nil {
+		after["execution"] = in.Execution
+	}
+	if err := s.auditFlow(ctx, tx, flowID, in.OperatorID, action,
 		map[string]any{"onboarding_model_id": in.OnboardingModelID, "status": modelStatus},
-		map[string]any{"onboarding_model_id": in.OnboardingModelID, "status": "OPENED", "link_id": link.ID},
+		after,
 		note, in.RequestID); err != nil {
 		return 0, mapOnboardingError(err)
 	}
-	if err := tx.Commit(); err != nil {
-		return 0, mapOnboardingError(err)
+	if err := s.finishConfirmedFlow(ctx, tx, flowID, at); err != nil {
+		return 0, err
 	}
-	return link.ID, nil
+	return linkID, nil
+}
+
+// 最后一条办理完成或取消时收口，不能让流程一直保持办理中。
+func (s *CustomerOnboardingStore) finishConfirmedFlow(ctx context.Context, tx *sql.Tx, flowID int64, at time.Time) error {
+	var done bool
+	err := tx.QueryRowContext(ctx, fmt.Sprintf(`SELECT NOT EXISTS (SELECT 1 FROM %s WHERE flow_id=$1 AND status='PENDING')
+ AND EXISTS(SELECT 1 FROM %s WHERE flow_id=$1 AND status='OPENED')`, s.table("customer_onboarding_model"), s.table("customer_onboarding_model")), flowID).Scan(&done)
+	if err != nil {
+		return mapOnboardingError(err)
+	}
+	if !done {
+		return nil
+	}
+	if _, err := tx.ExecContext(ctx, fmt.Sprintf(`UPDATE %s SET status='COMPLETED',completed_at=$2,note='已逐模型办理完成'
+ WHERE flow_id=$1 AND enabled AND node_key='CONFIG' AND status='IN_PROGRESS'`, s.table("onboarding_node")), flowID, at); err != nil {
+		return mapOnboardingError(err)
+	}
+	if _, err := tx.ExecContext(ctx, fmt.Sprintf(`UPDATE %s SET status='COMPLETED',current_node=NULL,updated_at=$2 WHERE id=$1 AND status='PROCESSING'
+ AND NOT EXISTS(SELECT 1 FROM %s WHERE flow_id=$1 AND enabled AND status NOT IN ('COMPLETED','DONE','CANCELED'))`, s.table("onboarding_flow"), s.table("onboarding_node")), flowID, at); err != nil {
+		return mapOnboardingError(err)
+	}
+	return nil
 }
 
 // CancelOnboardingModelDetail 按明细取消（需求 08 §4.3）。
@@ -1218,9 +1376,6 @@ func (s *CustomerOnboardingStore) CancelOnboardingModelDetail(ctx context.Contex
 	if in.OnboardingModelID <= 0 || in.OperatorID <= 0 {
 		return customer.ErrOnboardingModelNotFound
 	}
-	if !in.ProductionConfirmed {
-		return customer.ErrOnboardingProductionNotConfirmed
-	}
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return mapOnboardingError(err)
@@ -1230,18 +1385,26 @@ func (s *CustomerOnboardingStore) CancelOnboardingModelDetail(ctx context.Contex
 	var flowID, modelID int64
 	var modelStatus string
 	if err := tx.QueryRowContext(ctx, fmt.Sprintf(`
-SELECT flow_id, standard_model_id, status FROM %s WHERE id = $1 FOR UPDATE`,
+SELECT flow_id, standard_model_id, status FROM %s WHERE id = $1`,
 		s.table("customer_onboarding_model")), in.OnboardingModelID).Scan(&flowID, &modelID, &modelStatus); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return customer.ErrOnboardingModelNotFound
 		}
 		return mapOnboardingError(err)
 	}
+	if err := s.lockFlowCustomer(ctx, tx, flowID); err != nil {
+		return err
+	}
 	var flowStatus string
+	var assigned bool
 	if err := tx.QueryRowContext(ctx, fmt.Sprintf(`
-SELECT status FROM %s WHERE id = $1 AND kind = 'CUSTOMER' FOR UPDATE`,
-		s.table("onboarding_flow")), flowID).Scan(&flowStatus); err != nil {
+SELECT f.status, EXISTS(SELECT 1 FROM %s n WHERE n.flow_id=f.id AND n.enabled AND n.node_key='CONFIG' AND n.assignee_id=$2)
+ FROM %s f WHERE f.id=$1 AND f.kind='CUSTOMER' FOR UPDATE OF f`,
+		s.table("onboarding_node"), s.table("onboarding_flow")), flowID, in.OperatorID).Scan(&flowStatus, &assigned); err != nil {
 		return mapOnboardingError(err)
+	}
+	if !assigned {
+		return customer.ErrNotAssignee
 	}
 	if flowStatus != customer.OnboardingFlowProcessing {
 		return customer.ErrOnboardingConfigDone
@@ -1251,6 +1414,16 @@ SELECT status FROM %s WHERE id = $1 AND kind = 'CUSTOMER' FOR UPDATE`,
 		return nil // 幂等：已取消的直接返回成功，不报错
 	case customer.OnboardingModelOpened:
 		return customer.ErrOnboardingModelAlreadyOpened
+	}
+	if !in.ProductionConfirmed {
+		var configured bool
+		if err := tx.QueryRowContext(ctx, fmt.Sprintf(`SELECT EXISTS(SELECT 1 FROM %s WHERE entity_type='onboarding_flow'
+       AND entity_id=$1 AND action='CONFIRM_TECH' AND "after"->>'onboarding_model_id'=$2::bigint::text)`, s.table("operation_log")), flowID, in.OnboardingModelID).Scan(&configured); err != nil {
+			return mapOnboardingError(err)
+		}
+		if configured {
+			return customer.ErrOnboardingProductionNotConfirmed
+		}
 	}
 	res, err := tx.ExecContext(ctx, fmt.Sprintf(`
 UPDATE %s SET status = 'CANCELED', cancel_reason = $2 WHERE id = $1 AND status = 'PENDING'`,
@@ -1276,10 +1449,31 @@ SELECT count(*) FROM %s WHERE flow_id = $1 AND status IN ('PENDING','OPENED')`,
 		"production_confirmed": in.ProductionConfirmed,
 	}
 	if remaining == 0 {
+		// 若还有其他单共用本次未完成的商务节点，连同待办一起移交给最早的在办单。
+		// 保留原节点 id、办理人和进度，避免取消一张单导致其他单失去商务入口。
+		if _, err := tx.ExecContext(ctx, fmt.Sprintf(`WITH target AS (
+ SELECT other.id FROM %s f JOIN %s other ON other.owner_id=f.owner_id AND other.kind='CUSTOMER'
+ WHERE f.id=$1 AND other.id<>f.id AND other.status='PROCESSING' AND other.customer_quote_id IS NOT NULL
+ AND `+s.flowRegion("other.id")+` = `+s.flowRegion("f.id")+`
+ AND NOT EXISTS(SELECT 1 FROM %s n WHERE n.flow_id=other.id AND n.node_key='CONTRACT')
+ AND EXISTS(SELECT 1 FROM %s m WHERE m.flow_id=other.id AND m.status='PENDING')
+ ORDER BY other.id LIMIT 1
+), moved AS (
+ UPDATE %s n SET flow_id=target.id FROM target WHERE n.flow_id=$1 AND n.node_key='CONTRACT' AND n.enabled AND n.status='IN_PROGRESS'
+ RETURNING n.flow_id
+), updated AS (
+ UPDATE %s f SET current_node='CONTRACT',updated_at=now() FROM moved WHERE f.id=moved.flow_id
+)
+ UPDATE %s t SET flow_id=moved.flow_id,updated_at=now() FROM moved
+ WHERE t.flow_id=$1 AND t.biz_type='CUSTOMER_CONTRACT' AND t.status='OPEN'`,
+			s.table("onboarding_flow"), s.table("onboarding_flow"), s.table("onboarding_node"), s.table("customer_onboarding_model"),
+			s.table("onboarding_node"), s.table("onboarding_flow"), s.table("todo_task")), flowID); err != nil {
+			return mapOnboardingError(err)
+		}
 		now := time.Now().UTC()
 		if _, err := tx.ExecContext(ctx, fmt.Sprintf(`
 UPDATE %s SET status = 'CANCELED', completed_at = $2, note = $3
- WHERE flow_id = $1 AND node_key = 'CONFIG' AND enabled AND status <> 'COMPLETED'`,
+ WHERE flow_id = $1 AND node_key IN ('CONFIG','CONTRACT') AND enabled AND status <> 'COMPLETED'`,
 			s.table("onboarding_node")), flowID, now, in.Reason); err != nil {
 			return mapOnboardingError(err)
 		}
@@ -1289,6 +1483,9 @@ UPDATE %s SET status = 'CANCELED', current_node = NULL, updated_at = $2 WHERE id
 			return mapOnboardingError(err)
 		}
 		after["flow_status"] = "CANCELED"
+	}
+	if err := s.finishConfirmedFlow(ctx, tx, flowID, time.Now().UTC()); err != nil {
+		return err
 	}
 	if err := s.auditFlow(ctx, tx, flowID, in.OperatorID, "CANCEL_MODEL",
 		map[string]any{"onboarding_model_id": in.OnboardingModelID, "status": modelStatus},

@@ -4,12 +4,8 @@
  *   抬头进度摘要 → 本次开通的模型（只读）→ 上传合同资料 / 上传授信资料 →
  *   说明 → 勾选「已完成合同与授信并上传资料」→ 确认商务完成。
  *
- * 两个上传弹窗**逐字复用供应商模型申报那套**（F12SubjectPanel 的「上传合同资料 / 上传授信资料」）：
- * 两列四格（资料名称 / 资料编号 / 授信额度 / 附件上传）+ 备注整行 + 取消 / 保存资料。
- * 字段、文案、校验提示都与供应商侧一致，商务在这两处看到的界面不该是两套。
- *
- * 与供应商侧的差异只有一处：客户侧的合同状态按「是否已有带编号的合同 + 节点是否完成」
- * 推导显示，**没有单独的归档动作**（与原型一致，归档只是档案页的维护操作）。
+ * 合同按适用范围、金额和结算币种登记。授信按平台和币种区分版本。
+ * 归档、作废和历史查询保留在档案页。
  *
  * 模型清单来自客户「接入模型」投影（报价审批通过即出现），不是 flow.models——
  * 审批建流程时不写模型明细（那时还没有供应来源），从 flow 取会是空表。
@@ -18,13 +14,13 @@ import { computed, ref, watch } from "vue";
 import { ElMessage } from "element-plus";
 import {
   customerDetailApi,
-  type CustomerModelServiceRow,
+  type OnboardingModelRowDTO,
   type OnboardingFlowDTO,
   type OnboardingNodeDTO,
 } from "../../../api/customerDetail";
+import { normalizeF12CreditInput, type F12Platform } from "../../../api/f12SupplierRecords.contract";
 import { f12SubjectRecordsApi } from "../../../api/f12SupplierRecords";
 import { ApiError } from "../../../domain/common";
-import { formatDateTime } from "../../../domain/date";
 
 const props = defineProps<{
   visible: boolean;
@@ -37,9 +33,8 @@ const props = defineProps<{
   /** 只用来取「负责人」这一句，不再渲染节点表。 */
   nodes: OnboardingNodeDTO[];
   /** 本次开通的模型（客户「接入模型」投影：报价批准即出现）。 */
-  models: CustomerModelServiceRow[];
+  models: OnboardingModelRowDTO[];
   canManage: boolean;
-  currency?: string;
 }>();
 
 const emit = defineEmits<{
@@ -54,9 +49,6 @@ const busy = ref(false);
 const note = ref("");
 const attested = ref(false);
 const error = ref("");
-
-/** 与供应商面板同一句币种文案（授信额度标签用）。 */
-const currencyText = computed(() => (props.currency === "USD" ? "美元 USD" : "人民币 CNY"));
 
 /**
  * 合同与授信资料是否齐备。
@@ -78,22 +70,19 @@ const creditLabel = computed(() => (creditOk.value ? "已登记" : creditSeen.va
 const contractNode = computed(() => props.nodes.find(node => node.key === "CONTRACT"));
 const assigneeName = computed(() => contractNode.value?.assignee_name || "—");
 
-/** 本次开通的模型：进度按「是否已有未归档绑定」算，与「接入模型」页签同口径。 */
-const modelRows = computed(() => props.models.map(row => {
-  const link = (row.links ?? [])[0];
-  return {
-    standard_model_id: row.standard_model_id,
-    model_name: row.model_name || `标准模型 #${row.standard_model_id}`,
-    opened: (row.bound_count ?? 0) > 0,
-    supplier: link?.supplier_name || "",
-    updatedAt: link?.activated_at || "",
-  };
-}));
-const openedCount = computed(() => modelRows.value.filter(row => row.opened).length);
-/** 已取消：我们没有「取消开通」这个动作，恒为 0，不编数。 */
-const canceledCount = computed(() => 0);
+const modelRows = computed(() => props.models.map(row => ({
+  ...row,
+  progress: ({ PENDING: "待技术确认", OPENED: "已开通", CANCELED: "已取消", WAITING_BUSINESS: "待商务完成" } as Record<string, string>)[row.status || ""] || "待核对",
+})));
+const openedCount = computed(() => modelRows.value.filter(row => row.status === "OPENED").length);
+const canceledCount = computed(() => modelRows.value.filter(row => row.status === "CANCELED").length);
 
+const targetPlatform = computed<F12Platform | "">(() => {
+  const region = props.models.find(row => row.region)?.region;
+  return region === "CN" || region === "OVERSEAS" ? region : "";
+});
 async function checkDocs() {
+  error.value = "";
   if (!props.customerId) return;
   checking.value = true;
   try {
@@ -101,18 +90,13 @@ async function checkDocs() {
       f12SubjectRecordsApi.contracts("CUSTOMER", props.customerId),
       f12SubjectRecordsApi.credits("CUSTOMER", props.customerId),
     ]);
-    const latest = contracts.list.find(item => item.is_latest) ?? contracts.list[0];
-    const current = credits.current?.find(item => item.direction === "US_TO_CUSTOMER");
-    const record = current?.record;
-    contractSeen.value = Boolean(latest);
-    creditSeen.value = Boolean(record);
-    contractOk.value = Boolean(latest
-      && (latest.document_no ?? "").trim()
-      && (latest.has_attachment || (latest.file_id ?? "").trim()));
-    creditOk.value = Boolean(record
-      && (record.document_no ?? "").trim()
-      && (record.file_id ?? "").trim()
-      && Number(record.amount) > 0);
+    const latest = contracts.list.filter(item => item.is_latest && item.status !== "ARCHIVED" && (!targetPlatform.value || item.applies_to_platforms?.some(platform => platform === targetPlatform.value)));
+    const current = (credits.current ?? []).filter(item => item.direction === "US_TO_CUSTOMER" && (!targetPlatform.value || item.platform === targetPlatform.value));
+    contractSeen.value = latest.length > 0;
+    creditSeen.value = current.some(item => item.record);
+    contractOk.value = latest.some(item => item.document_no?.trim() && (item.has_attachment || item.file_id?.trim()));
+    creditOk.value = current.some(({ record, status }) => status === "AVAILABLE" && record && record.status !== "ARCHIVED"
+      && record.document_no?.trim() && record.file_id?.trim() && Number(record.amount) > 0);
   } catch {
     contractOk.value = false;
     creditOk.value = false;
@@ -143,12 +127,7 @@ watch(() => props.visible, visible => {
 const contractOpen = ref(false);
 const contractSaving = ref(false);
 const contractError = ref("");
-/**
- * `amount` 是原型「授信额度（人民币 CNY），合同可留空」那一格。
- * 供应商面板同样只收不落库（合同接口没有额度字段，授信走「上传授信资料」），
- * 这里保持同一形态，避免两处表单长得不一样。
- */
-const contractForm = ref({ amount: "", documentName: "", documentNo: "", reason: "", settlementCurrency: "CNY" as "CNY" | "USD" });
+const contractForm = ref({ amount: "", documentName: "", documentNo: "", reason: "", settlementCurrency: "", platforms: [] as F12Platform[] });
 const contractFile = ref<File | null>(null);
 
 function resetContractForm() {
@@ -157,7 +136,7 @@ function resetContractForm() {
     documentName: "",
     documentNo: "",
     reason: "",
-    settlementCurrency: props.currency === "USD" ? "USD" : "CNY",
+    settlementCurrency: "", platforms: targetPlatform.value ? [targetPlatform.value] : [],
   };
   contractFile.value = null;
   contractError.value = "";
@@ -189,13 +168,14 @@ function onContractFileChange(event: Event) {
   contractFile.value = file;
 }
 
-/** 上传 → 建/改版本 → 立即归档：三步合一，商务只看到「保存资料」。 */
+/** 同编号合同可修订，其他合同独立登记。 */
 async function saveContract() {
   if (contractSaving.value) return;
   if (!contractForm.value.documentName.trim() || !contractForm.value.documentNo.trim()) {
     contractError.value = "请填写资料名称和资料编号。";
     return;
   }
+  if (!contractForm.value.settlementCurrency) { contractError.value = "请选择合同结算币种。"; return; }
   if (!contractFile.value) { contractError.value = "首次登记必须上传附件（PDF / PNG / JPEG，≤2MB）。"; return; }
   contractSaving.value = true;
   contractError.value = "";
@@ -212,11 +192,12 @@ async function saveContract() {
       documentNo: contractForm.value.documentNo,
       fileID: uploaded.id,
       settlementCurrency: contractForm.value.settlementCurrency,
+      appliesToPlatforms: [...contractForm.value.platforms],
       ...(contractForm.value.amount.trim() ? { amount: contractForm.value.amount.trim() } : {}),
       reason,
     };
     const before = await f12SubjectRecordsApi.contracts("CUSTOMER", subjectID);
-    const latest = before.list.find(item => item.is_latest) ?? before.list[0];
+    const latest = before.list.find(item => item.is_latest && item.document_no?.trim() === input.documentNo.trim());
     if (latest?.contract_key) {
       await f12SubjectRecordsApi.reviseContract(latest.contract_key, latest.version, input, crypto.randomUUID());
     } else {
@@ -238,7 +219,7 @@ async function saveContract() {
 const creditOpen = ref(false);
 const creditSaving = ref(false);
 const creditError = ref("");
-const creditForm = ref({ amount: "", documentName: "", documentNo: "", reason: "", currency: "CNY" as "CNY" | "USD" });
+const creditForm = ref({ amount: "", documentName: "", documentNo: "", reason: "", currency: "", platform: "" as F12Platform | "" });
 const creditFile = ref<File | null>(null);
 
 function resetCreditForm() {
@@ -247,7 +228,7 @@ function resetCreditForm() {
     documentName: "",
     documentNo: "",
     reason: "",
-    currency: props.currency === "USD" ? "USD" : "CNY",
+    currency: "", platform: targetPlatform.value,
   };
   creditFile.value = null;
   creditError.value = "";
@@ -285,23 +266,26 @@ async function saveCredit() {
     creditError.value = "请填写资料名称、资料编号和授信额度。";
     return;
   }
+  const platform = creditForm.value.platform;
+  if (!platform || !creditForm.value.currency) { creditError.value = "请选择适用业务平台和授信币种。"; return; }
   if (!creditFile.value) { creditError.value = "每个授信版本都需提供对应依据附件。"; return; }
   creditSaving.value = true;
   creditError.value = "";
   try {
     const subjectID = props.customerId;
     const reason = creditForm.value.reason.trim() || "上传授信资料";
-    const currency = creditForm.value.currency;
+    const { amount, currency } = normalizeF12CreditInput(creditForm.value.amount, creditForm.value.currency);
     const uploaded = await f12SubjectRecordsApi.uploadAttachment(
       "CUSTOMER", subjectID, "CREDIT", creditFile.value, reason, crypto.randomUUID(),
     );
     const before = await f12SubjectRecordsApi.credits("CUSTOMER", subjectID);
-    const current = before.current?.find(item => item.direction === "US_TO_CUSTOMER" && item.record?.currency === currency);
+    const current = before.current?.find(item => item.direction === "US_TO_CUSTOMER" && item.currency === currency && item.platform === platform);
     await f12SubjectRecordsApi.addCreditVersion({
       subjectType: "CUSTOMER",
       subjectID,
       direction: "US_TO_CUSTOMER",
-      amount: creditForm.value.amount.trim(),
+      amount,
+      platform,
       currency,
       documentName: creditForm.value.documentName,
       documentNo: creditForm.value.documentNo,
@@ -365,13 +349,13 @@ async function submit() {
       <el-table :data="modelRows" size="small" class="grid" empty-text="本次开通还没有模型">
         <el-table-column label="模型" min-width="220" prop="model_name" />
         <el-table-column label="进度" width="120">
-          <template #default="{ row }">{{ row.opened ? "已开通" : "待配置" }}</template>
+          <template #default="{ row }">{{ row.progress }}</template>
         </el-table-column>
         <el-table-column label="供应来源" min-width="180">
-          <template #default="{ row }">{{ row.supplier || "未登记" }}</template>
+          <template #default="{ row }">{{ row.supplier_name || "未登记" }}</template>
         </el-table-column>
-        <el-table-column label="更新时间" width="180">
-          <template #default="{ row }">{{ row.updatedAt ? formatDateTime(row.updatedAt, "—", false) : "—" }}</template>
+        <el-table-column label="上架平台" width="125">
+          <template #default="{ row }">{{ row.region === "CN" ? "国内平台" : row.region === "OVERSEAS" ? "海外平台" : "待核对" }}</template>
         </el-table-column>
       </el-table>
 
@@ -420,13 +404,18 @@ async function submit() {
           <el-form-item label="资料编号">
             <el-input v-model="contractForm.documentNo" maxlength="128" :disabled="contractSaving" aria-label="资料编号" />
           </el-form-item>
-          <el-form-item label="合同币种" required>
-            <el-select v-model="contractForm.settlementCurrency" :disabled="contractSaving" aria-label="合同币种" style="width: 100%">
+          <el-form-item label="适用业务平台">
+            <el-select v-model="contractForm.platforms" multiple placeholder="可多选，不选表示未登记" :disabled="contractSaving || !!targetPlatform" aria-label="合同适用业务平台">
+              <el-option label="国内平台" value="CN" /><el-option label="海外平台" value="OVERSEAS" />
+            </el-select>
+          </el-form-item>
+          <el-form-item label="合同结算币种" required>
+            <el-select v-model="contractForm.settlementCurrency" :disabled="contractSaving" aria-label="合同结算币种" style="width: 100%">
               <el-option label="人民币 CNY" value="CNY" />
               <el-option label="美元 USD" value="USD" />
             </el-select>
           </el-form-item>
-          <el-form-item :label="`合同金额（${contractForm.settlementCurrency === 'USD' ? '美元 USD' : '人民币 CNY'}），选填`">
+          <el-form-item label="合同金额（选填）">
             <el-input v-model="contractForm.amount" inputmode="decimal" :disabled="contractSaving" aria-label="合同金额" />
           </el-form-item>
           <el-form-item label="附件上传">
@@ -464,13 +453,18 @@ async function submit() {
           <el-form-item label="资料编号">
             <el-input v-model="creditForm.documentNo" maxlength="128" :disabled="creditSaving" aria-label="资料编号" />
           </el-form-item>
+          <el-form-item label="适用业务平台" required>
+            <el-select v-model="creditForm.platform"  :disabled="creditSaving || !!targetPlatform" aria-label="授信适用业务平台">
+              <el-option label="国内平台" value="CN" /><el-option label="海外平台" value="OVERSEAS" />
+            </el-select>
+          </el-form-item>
           <el-form-item label="授信币种" required>
             <el-select v-model="creditForm.currency" :disabled="creditSaving" aria-label="授信币种" style="width: 100%">
               <el-option label="人民币 CNY" value="CNY" />
               <el-option label="美元 USD" value="USD" />
             </el-select>
           </el-form-item>
-          <el-form-item :label="`授信额度（${currencyText}）`">
+          <el-form-item :label="creditForm.currency ? '授信额度（' + creditForm.currency + '）' : '授信额度'" required>
             <el-input v-model="creditForm.amount" inputmode="decimal" placeholder="正数，最多两位小数" :disabled="creditSaving" aria-label="授信额度" />
           </el-form-item>
           <el-form-item label="附件上传">

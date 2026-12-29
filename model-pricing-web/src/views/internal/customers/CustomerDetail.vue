@@ -1,6 +1,9 @@
 <script setup lang="ts">
-import SubjectRegistrationFields from "../subjects/SubjectRegistrationFields.vue";
-import { registrationCountryLabel } from "../../../domain/registrationCountries";
+import Decimal from "decimal.js";
+import QuoteApprovalPanel from "./QuoteApprovalPanel.vue";
+import QuoteRecordDialog from "./QuoteRecordDialog.vue";
+import { quoteApprovalApi, APPROVAL_STATUS_LABELS, type QuoteApprovalSummaryDTO, type QuoteApprovalDTO } from "../../../api/customerQuoteApproval";
+import { customerCountries, registrationCountryLabel, registrationNumberLabel } from "../../../domain/registrationCountries";
 /**
  * 客户详情整页（B3b 第 1 项）。
  *
@@ -26,27 +29,23 @@ import {
   type OnboardingNodeDTO,
   type SaleBasisDTO,
 } from "../../../api/customerDetail";
-import { customerWorkspaceApi, type CustomerApprovalRow, type CustomerQuoteRow } from "../../../api/customerWorkspace";
-import { customerQuotesApi } from "../../../api/customerQuotes";
-import { customerOpeningApprovalApi, type OpeningApprovalDTO } from "../../../api/customerOpeningApproval";
+import { allWorkspaceRows, customerWorkspaceApi, type CustomerApprovalRow, type CustomerQuoteRow } from "../../../api/customerWorkspace";
+import { customerOpeningApprovalApi } from "../../../api/customerOpeningApproval";
 import { workbenchApi } from "../../../modules/workbench/api/workbench";
 import { changeRequestsApi } from "../../../api/changeRequests";
 import type { ChangeRequestDetailDTO } from "../../../api/changeRequests.types";
 import { modelTypeLabels } from "../../../api/standardModels.contract";
 import { ApiError } from "../../../domain/common";
 import { formatDateTime } from "../../../domain/date";
-import { formatSupplierTaxRate } from "../../../domain/supplierTax";
 import { SERVICE_SPEC, serviceBlockReason } from "../../../domain/customerLinkService";
-import { canConfirmOpen } from "../../../domain/customerOpeningActions";
 import { PERMISSIONS } from "../../../domain/permissions";
 import { usePermissionStore } from "../../../stores/permission";
 import { useSessionStore } from "../../../stores/session";
 import F12SubjectPanel from "../subjects/F12SubjectPanel.vue";
+import { platformLabelOf, type ProductionPlatform } from "../../../api/subjectPlatformAccounts";
 import SubjectPlatformAccountsCard from "../subjects/SubjectPlatformAccountsCard.vue";
-import ResourceReportsPanel from "../resources/ResourceReportsPanel.vue";
 import CustomerOnboardingStartForm from "./CustomerOnboardingStartForm.vue";
 import CustomerContractDialog from "./CustomerContractDialog.vue";
-import CustomerTransferDialog from "./CustomerTransferDialog.vue";
 
 const TABS = ["models", "onboarding", "quotes", "records"] as const;
 type TabKey = (typeof TABS)[number];
@@ -79,42 +78,21 @@ const isSuperAdmin = computed(() => {
   return roles.includes("LEADER") || roles.includes("PLATFORM_ADMIN");
 });
 
-// ---------------- 客户模型开通申请（2026-12-07 恢复） ----------------
-// 原型：勾选本次要开通的模型 → 「客户模型开通申请」→ 领导逐模型批准/调整办理人 → 审批后启动流程。
-// 这里没有「确认开通」：审批通过 + 技术配置 + 商务齐 → 节点完成即自动写绑定、置已开通。
-const openingApplyVisible = ref(false);
-const openingApplySubmitting = ref(false);
-const openingApplyError = ref("");
-const openingApproval = ref<OpeningApprovalDTO | null>(null);
+const openingApproval = ref<QuoteApprovalDTO | null>(null);
 const openingApprovalLoading = ref(false);
-/** 审批区：每行结论（默认全通过）+ 处理意见 + 两个办理人。 */
-const openingDecisions = ref<Record<string, "APPROVED" | "REJECTED">>({});
-const openingNote = ref("");
-const openingOpsAssignee = ref<number | undefined>();
-const openingBizAssignee = ref<number | undefined>();
-const openingDecideBusy = ref(false);
-const openingDecideError = ref("");
+const openingSubmitter = ref("");
 const openingStaff = ref<Array<{ id: number; name: string }>>([]);
-/** 本次勾选里「可申请开通」的行（待配置来源的行才需要申请）。 */
-const openingPicked = computed(() => batchSelected.value.filter(row => row.pending_config));
-
 async function loadOpeningApproval() {
-  if (!canQuoteApprove.value) { openingApproval.value = null; return; }
+  if (route.query.flow_id || !canQuoteApprove.value) { openingApproval.value = null; return; }
   openingApprovalLoading.value = true;
   try {
     const list = await customerOpeningApprovalApi.pending(customerId.value);
-    const pending = list.find(item => item.status === "PENDING");
+    const pending = list.find(item => item.status === "PENDING" && (!route.query.approval || String(item.id) === route.query.approval));
     if (!pending) { openingApproval.value = null; return; }
-    const detail = await customerOpeningApprovalApi.detail(String(pending.id));
-    openingApproval.value = detail;
-    openingDecisions.value = Object.fromEntries(detail.rows.map(row => [row.id, "APPROVED" as const]));
-    openingNote.value = "";
-    // 0.4.5 PRD 3.8：后续接入默认选中当前客户责任人（若无或资格失效则由审批人主动选择）。
-    openingOpsAssignee.value = profile.value?.owner_sales_operator_id ? Number(profile.value.owner_sales_operator_id) : undefined;
-    openingBizAssignee.value = undefined;
-    openingDecideError.value = "";
-    void loadOpeningStaff();
-  } catch {
+    openingSubmitter.value = pending.submitted_name || "";
+    openingApproval.value = await quoteApprovalApi.get(pending.id);
+  } catch (error) {
+    ElMessage.error(message(error));
     openingApproval.value = null;
   } finally {
     openingApprovalLoading.value = false;
@@ -129,71 +107,14 @@ async function loadOpeningStaff() {
   } catch { /* 下拉取不到就不显示人，不影响提交校验（后端还会拦） */ }
 }
 
-function openOpeningApply() {
-  if (!openingPicked.value.length) {
-    ElMessage.warning("请先勾选要申请开通的模型（只勾「待配置来源」的行）");
-    return;
-  }
-  openingApplyError.value = "";
-  openingApplyVisible.value = true;
+function afterDecision(result: QuoteApprovalDTO) {
+  void router.push({ path: "/internal/customers", query: { tab: "quote", view: "approvals", approval: String(result.id) } });
 }
 
-async function submitOpeningApply() {
-  if (openingApplySubmitting.value) return;
-  openingApplySubmitting.value = true;
-  openingApplyError.value = "";
-  try {
-    const ids = openingPicked.value.map(row => Number(row.standard_model_id));
-    await customerOpeningApprovalApi.submit(customerId.value, ids);
-    openingApplyVisible.value = false;
-    ElMessage.success("开通申请已提交，等待领导逐模型审批。");
-    batchSelected.value = [];
-    modelLoaded.value = false;
-    void loadModels();
-    void loadOpeningApproval();
-  } catch (value) {
-    openingApplyError.value = message(value);
-  } finally {
-    openingApplySubmitting.value = false;
-  }
-}
-
-// 审批决定：默认通过，点一下切「不通过」，再点切回（需求反馈 2026-12-21）。
-function toggleOpeningDecision(id: number | string) {
-  openingDecisions.value[id] = openingDecisions.value[id] === "REJECTED" ? "APPROVED" : "REJECTED";
-}
-
-async function submitOpeningDecision() {
-  const approval = openingApproval.value;
-  if (!approval || openingDecideBusy.value) return;
-  const rows = approval.rows.map(row => ({
-    row_id: Number(row.id),
-    result: openingDecisions.value[row.id] ?? "APPROVED",
-    ...(openingDecisions.value[row.id] === "REJECTED" ? { reason: "领导审批不通过" } : {}),
-  }));
-  if (!openingNote.value.trim()) { openingDecideError.value = "请填写处理意见。"; return; }
-  const approved = rows.filter(row => row.result === "APPROVED").length;
-  if (approved > 0 && !openingOpsAssignee.value) { openingDecideError.value = "有批准的模型时必须指定技术办理人。"; return; }
-  openingDecideBusy.value = true;
-  openingDecideError.value = "";
-  try {
-    await customerOpeningApprovalApi.decide(approval.id, {
-      rows,
-      note: openingNote.value.trim(),
-      ops_assignee_id: openingOpsAssignee.value,
-      business_assignee_id: openingBizAssignee.value,
-    }, crypto.randomUUID());
-    ElMessage.success(approved === 0 ? "已全部驳回，不会生成开通流程。" : `已批准 ${approved} 个模型，开通流程已启动。`);
-    openingApproval.value = null;
-    modelLoaded.value = false;
-    void loadModels();
-    void loadFlow();
-    void loadProfile();
-  } catch (value) {
-    openingDecideError.value = message(value);
-  } finally {
-    openingDecideBusy.value = false;
-  }
+async function viewOriginal(id: number) {
+  await loadQuotes();
+  quoteRecord.value = requestedQuote(id);
+  if (!quoteRecord.value) ElMessage.error("暂时无法读取原正式报价");
 }
 
 function resolveTab(value: unknown): TabKey {
@@ -312,7 +233,7 @@ const justArchivedModel = ref(false);
 const ARCHIVING_ACTIONS = new Set(["OFFLINE_CONFIRM"]);
 
 // 原型「接入模型」的筛选：模型公司 / 模型类型 / 搜索模型名称·官方 ID。
-const modelFilters = reactive({ company: "", modelType: "", keyword: "" });
+const modelFilters = reactive({ company: "", modelType: "", platform: "", keyword: "" });
 const modelCompanies = computed(() => [...new Set(modelRows.value.map(row => row.company).filter(Boolean))].sort((a, b) => a.localeCompare(b, "zh-CN")));
 /**
  * 关键字搜索口径与原型一致：模型名称 / 官方 ID（原型 `c4VisibleModelRows` 只搜这两个）。
@@ -321,65 +242,27 @@ const modelCompanies = computed(() => [...new Set(modelRows.value.map(row => row
 const filteredModelRows = computed(() => {
   const keyword = modelFilters.keyword.trim().toLowerCase();
   return modelRows.value.filter(row => {
+    if (route.query.flow_id && row.onboarding_model_id && String(row.flow_id) !== route.query.flow_id) return false;
     if (modelFilters.company && row.company !== modelFilters.company) return false;
     if (modelFilters.modelType && row.model_type !== modelFilters.modelType) return false;
+    if (modelFilters.platform && row.region !== modelFilters.platform) return false;
     if (!keyword) return true;
     return [row.model_name, row.official_id, row.standard_model_id]
       .some(value => Boolean(value) && String(value).toLowerCase().includes(keyword));
   });
 });
-function resetModelFilters() { Object.assign(modelFilters, { company: "", modelType: "", keyword: "" }); }
-
-/**
- * 筛选/搜索变化时清空已勾选。
- *
- * `reserve-selection` 会把「被筛掉的行」留在选择集里，批量禁用它就会作用到看不见的模型上。
- * 与其让用户在弹窗里才发现多出了几条，不如在筛选那一刻就清空——同屏所见即所选。
- */
-watch([() => modelFilters.company, () => modelFilters.modelType, () => modelFilters.keyword], () => {
-  if (!batchSelected.value.length) return;
-  modelTable.value?.clearSelection();
-  batchSelected.value = [];
-});
+function resetModelFilters() { Object.assign(modelFilters, { company: "", modelType: "", platform: "", keyword: "" }); }
 
 // 列排序：模板里的列都用了自定义 cell，没有 prop，所以显式给 sort-by。
 // 文案类统一转小写后比较；系数/计数按数值排，避免「0.9 < 0.52」这种字典序错。
 const byText = (pick: (row: CustomerModelServiceRow) => string | undefined) =>
   (row: CustomerModelServiceRow) => (pick(row) || "").toLowerCase();
-const sortByName = byText(row => row.model_name);
+
 const sortByOfficial = byText(row => row.official_id);
 const sortByCompany = byText(row => row.company);
 const sortByType = byText(row => row.model_type);
 const sortByRegion = byText(row => row.region);
-const sortByCoefficient = (row: CustomerModelServiceRow) => Number(row.coefficient) || 0;
-/**
- * 「最近测试」：原型在模型行直接给一条测试结论。
- * 取该模型绑定明细里第一条带连通结果的说；都没有就显示「暂无记录」，不编造。
- */
-function latestTestText(row: CustomerModelServiceRow) {
-  const hit = (row.links || []).find(link => link.test_connection_ms);
-  if (!hit) return "";
-  const parts = [`连通 ${hit.test_connection_ms} ms`];
-  if (hit.test_rps) parts.push(`RPS ${hit.test_rps}`);
-  return parts.join(" · ");
-}
-const sortByAvailable = (row: CustomerModelServiceRow) => row.available_count ?? 0;
-const sortByBound = (row: CustomerModelServiceRow) => row.bound_count ?? 0;
-const sortByRisk = (row: CustomerModelServiceRow) => (row.risk_flags?.length ? 1 : 0);
-// 系数按有效位展示（0.7200 → 0.72），与模型广场一致。
-const coefficientText = (raw: string) => raw && raw.includes(".") ? raw.replace(/0+$/, "").replace(/\.$/, "") : raw;
-
-/** 客户所在区域的派生币种（需求 10：不再读主体的历史 settlement_currency）。 */
-const derivedCurrency = computed(() => (profile.value?.region === "OVERSEAS" ? "USD" : "CNY"));
-
-/** 客户报价：审批快照里的价目区间，币种随客户区域（我们按单价报价，不是系数）。 */
-const quotePriceText = (row: CustomerModelServiceRow) => {
-  const symbol = derivedCurrency.value === "USD" ? "$" : "¥";
-  const min = coefficientText(row.quote_price_min || "");
-  const max = coefficientText(row.quote_price_max || "");
-  if (!min) return "—";
-  return min === max ? `${symbol}${min}` : `${symbol}${min} ~ ${max}`;
-};
+const sortByCoefficient = (row: CustomerModelServiceRow) => Number(row.quote_coefficient) || 0;
 const modelEmptyText = computed(() => {
   // 有数据但被筛没了 ≠ 客户没有模型：两种空态分开说，否则用户以为接入记录丢了。
   if (modelRows.value.length && !filteredModelRows.value.length) return "没有匹配的模型：可调整模型公司 / 类型筛选，或清空搜索关键字";
@@ -472,38 +355,56 @@ async function runLinkAction(link: CustomerLinkDetailDTO, action: string) {
   }
 }
 
-/**
- * 原型「接入模型」展开区的「测试与报告」：弹窗看该来源资源的历次测试。
- *
- * 这里直接复用模型广场那份 `ResourceReportsPanel`，不新写一套：
- * 测试报告只有一条证据链，两个入口各读一份必然漂移。
- * `/internal/resources/:id/test-reports` 的权限是「内部员工」，与客户管理同域，不需要额外权限点。
- */
-const reportsVisible = ref(false);
-const reportsTarget = ref<{ row: CustomerModelServiceRow; link: CustomerLinkDetailDTO }>();
-function openResourceReports(row: CustomerModelServiceRow, link: CustomerLinkDetailDTO) {
-  reportsTarget.value = { row, link };
-  reportsVisible.value = true;
+// 一次只确认同一审批批次的明细。改价在已有模型行办理，不参与批量开通。
+const openingGroups = computed(() => {
+  const groups = new Map<string, CustomerModelServiceRow[]>();
+  for (const row of filteredModelRows.value) {
+    if (!row.can_confirm || !row.onboarding_model_id || isReprice(row)) continue;
+    const key = String(row.flow_id || "");
+    if (!groups.has(key)) groups.set(key, []);
+    groups.get(key)!.push(row);
+  }
+  return [...groups.values()].filter(group => group.length > 1);
+});
+const serviceKey = (row: CustomerModelServiceRow) => [row.standard_model_id, row.region].join("-");
+const pendingChanges = computed(() => {
+  const changes = new Map<string, CustomerModelServiceRow>();
+  for (const row of filteredModelRows.value) if (isReprice(row)) changes.set(serviceKey(row), row);
+  return changes;
+});
+const displayedModels = computed(() => {
+  const services = new Set(filteredModelRows.value.filter(row => !row.onboarding_model_id).map(serviceKey));
+  return filteredModelRows.value.filter(row => !isReprice(row) || !services.has(serviceKey(row)));
+});
+function rowChange(row: CustomerModelServiceRow) {
+  if (row.onboarding_model_id) return undefined;
+  const change = pendingChanges.value.get(serviceKey(row));
+  return change?.can_confirm && change !== changeRow.value ? change : undefined;
 }
-
-// ---------------- Tab1 批量操作（原型「配置资源 / 禁用 / 启用」） ----------------
-//
-// 原型这一排按钮的含义分两类，落到我们的模型上是两件事：
-//   1. 配置资源 —— 给「已申请但还没配来源」的模型登记技术配置。我们的配置是**流程级节点**
-//      （CONFIG 一次确认整单），没有行级配置接口，所以这里不另造一套只改界面的表单，
-//      而是校验完所选模型确实在本次申请内后，直接落到「开通流程 → 完成节点 · 资源配置」。
-//   2. 禁用 / 启用 —— 对已绑定的来源做状态动作。后端是两步（REQUEST → CONFIRM），
-//      这里按状态机自动连做两步；每个模型独立提交，中途失败不吞掉已成功项。
-
-const batchSelected = ref<CustomerModelServiceRow[]>([]);
-const modelTable = ref<{ clearSelection: () => void }>();
-
-/** 可批量操作的行：有可提交动作的绑定，或属于进行中的申请（待配置）。 */
-function canBatchRow(row: CustomerModelServiceRow) {
-  if (!canEdit.value) return false;
-  if (row.pending_config) return true;
-  return row.links.some(link => link.available_actions.length > 0);
+const modelRowKey = (row: CustomerModelServiceRow) => row.onboarding_model_id
+  ? "onboarding-" + row.onboarding_model_id : [row.standard_model_id, row.region, row.links?.[0]?.id].join("-");
+const platformName = (region?: string) => region === "CN" ? "国内平台" : region === "OVERSEAS" ? "海外平台" : "待核对";
+function isReprice(row: CustomerModelServiceRow) {
+  return row.onboarding_status === "PENDING" && row.links.some(link => (!link.region || row.region === link.region)
+    && (link.state === "ACTIVE" || link.state === "DISABLED"));
 }
+const flowStatusLabel = (status?: string) => ({
+  WAITING_BUSINESS: "待商务完成", OPENED: "已开通", CANCELED: "已取消", PENDING: "待技术确认",
+} as Record<string, string>)[status || ""] || "待核对";
+const assignedToMe = (node: OnboardingNodeDTO) => canEdit.value && !!session.user?.staffId && String(node.assignee_id) === String(session.user.staffId);
+function modelStatus(row: CustomerModelServiceRow) {
+  if (row.onboarding_status === "CANCELED") return "已取消";
+  if (row.technical_confirmed) return "待商务完成";
+  if (row.onboarding_status === "PENDING") return isReprice(row) ? "待调整价格" : row.config_ready ? "待确认开通" : "待技术配置";
+  if (row.links.some(link => link.state === "DISABLE_PENDING")) return "停用办理中";
+  if (row.links.some(link => link.state === "RESTORE_PENDING")) return "恢复办理中";
+  if (row.service_state === "已禁用") return "已停用";
+  if (row.service_state === "服务中") return "已接入";
+  if (row.pending_config) return openingPendingFor(row) ? "待审批" : "待配置资源";
+  return row.service_state || (row.onboarding_status === "OPENED" ? "已接入" : "待核对");
+}
+const showLinkActions = computed(() => filteredModelRows.value.some(row =>
+  row.links?.some(link => link.available_actions?.includes("OFFLINE_CONFIRM"))));
 
 type BatchServiceKind = "disable" | "restore";
 
@@ -531,44 +432,37 @@ function linkServiceable(link: CustomerLinkDetailDTO, kind: BatchServiceKind) {
 }
 
 interface BatchServiceItem { model: string; state: string; link: CustomerLinkDetailDTO; }
-interface BatchResult { model: string; result: string; detail: string; }
+
 
 const batchServiceVisible = ref(false);
 const batchServiceKind = ref<BatchServiceKind>("disable");
 const batchServiceItems = ref<BatchServiceItem[]>([]);
-const batchServiceSkipped = ref<string[]>([]);
 const batchServiceReason = ref("");
 const batchServiceConfirmed = ref(false);
 const batchServiceBusy = ref(false);
 const batchServiceError = ref("");
-const batchResults = ref<BatchResult[]>([]);
-const batchResultVisible = ref(false);
+const actualServiceTime = ref("");
+const actualServiceBy = ref("");
 
-function openBatchService(kind: BatchServiceKind) {
+function openRowService(row: CustomerModelServiceRow, kind: BatchServiceKind) {
   if (!canEdit.value) return;
   const spec = BATCH_SERVICE_SPEC[kind];
-  if (!batchSelected.value.length) {
-    ElMessage.warning("请显式勾选要批量操作的客户模型");
-    return;
-  }
   const items: BatchServiceItem[] = [];
-  const skipped: string[] = [];
-  for (const row of batchSelected.value) {
-    const name = row.model_name || `标准模型 #${row.standard_model_id}`;
-    // 待配置行没有来源，禁用/启用对它没有意义；跳过并在弹窗里说明。
-    const links = row.links.filter(link => spec.from.includes(link.state)
-      && linkServiceable(link, kind)
-      && (link.available_actions.includes(spec.first) || link.available_actions.includes(spec.second)));
-    if (!links.length) { skipped.push(name); continue; }
-    for (const link of links) items.push({ model: name, state: link.state_label, link });
+  const name = row.model_name || row.official_id;
+  for (const link of row.links) {
+    if (link.region && row.region && link.region !== row.region) continue;
+    if (!spec.from.includes(link.state) || !linkServiceable(link, kind)) continue;
+    if (!link.available_actions.includes(spec.first) && !link.available_actions.includes(spec.second)) continue;
+    items.push({ model: name, state: link.state_label, link });
   }
   if (!items.length) {
     ElMessage.warning(`所选模型当前没有可${spec.label}的来源（只有「已接入」可停用、「已禁用」且上游可用时可恢复）`);
     return;
   }
+  actualServiceTime.value = "";
+  actualServiceBy.value = "";
   batchServiceKind.value = kind;
   batchServiceItems.value = items;
-  batchServiceSkipped.value = skipped;
   batchServiceReason.value = "";
   batchServiceConfirmed.value = false;
   batchServiceError.value = "";
@@ -596,105 +490,25 @@ async function submitBatchService() {
   if (!batchServiceConfirmed.value) { batchServiceError.value = "请勾选「已确认生产平台操作已完成」"; return; }
   const kind = batchServiceKind.value;
   const spec = BATCH_SERVICE_SPEC[kind];
-  const reason = batchServiceReason.value.trim();
+  const reason = [batchServiceReason.value.trim(), actualServiceTime.value && "BSS 实际执行时间 " + actualServiceTime.value.replace("T", " "),
+    actualServiceBy.value.trim() && "BSS 实际执行人 " + actualServiceBy.value.trim()].filter(Boolean).join(" · ");
   batchServiceBusy.value = true;
   batchServiceError.value = "";
-  const results: BatchResult[] = [];
-  for (const item of batchServiceItems.value) {
-    try {
-      await runServiceActions(item.link, kind, reason);
-      results.push({ model: item.model, result: `已${spec.label}`, detail: `绑定 #${item.link.id}` });
-    } catch (value) {
-      // 每个模型独立登记：失败只记录这一条，继续处理后面的（原型也是逐项报告）。
-      results.push({ model: item.model, result: "失败", detail: message(value) });
-    }
+  try {
+    for (const item of batchServiceItems.value) await runServiceActions(item.link, kind, reason);
+    ElMessage.success("已登记模型" + spec.label);
+    batchServiceVisible.value = false;
+  } catch (error) {
+    batchServiceError.value = message(error);
+  } finally {
+    batchServiceBusy.value = false;
   }
-  batchServiceBusy.value = false;
-  batchServiceVisible.value = false;
-  batchResults.value = results;
-  batchResultVisible.value = true;
   justArchivedModel.value = false;
-  modelTable.value?.clearSelection();
-  batchSelected.value = [];
   await loadModels(true);
   if (logLoaded.value) { logLoaded.value = false; void loadLogs(true); }
   void loadProfile();
 }
 
-/**
- * 原型「配置资源」：勾选同一申请里的待配置模型，登记技术配置完成。
- *
- * 我们的 CONFIG 是**流程级节点**，一次确认覆盖整单申请的全部模型；接口没有行级配置能力。
- * 所以这里先校验「所选模型都在当前申请内」，再打开真实的节点完成弹窗（同源、可审计），
- * 并把所选模型写进操作说明。不要在这里造一个只改状态的前端假动作。
- */
-async function prepareConfigAccess() {
-  if (!canEdit.value) return;
-  if (!batchSelected.value.length) {
-    ElMessage.warning("请先勾选要配置资源的模型");
-    return;
-  }
-  await loadFlow();
-  const current = flow.value;
-  const selectedModels = batchSelected.value.map(row => ({
-    standard_model_id: row.standard_model_id,
-    model_name: row.model_name,
-  }));
-  // 对齐原型「确认开通」：审批通过时供应来源已经确定（customer_quote_item.resource_id），
-  // 技术**不需要再选来源**——让他重选反而可能把客户接到另一家供应商的资源上，造成卖 A 接 B。
-  // 这里只负责把流程补齐（没有就按待办责任人补建），然后直接进入「完成资源配置」确认。
-  if (!current) {
-    try {
-      const ensured = await customerDetailApi.ensureOnboardingFlow(customerId.value);
-      flow.value = ensured;
-      flowMissing.value = false;
-      flowLoaded.value = true;
-    } catch (value) {
-      ElMessage.warning(message(value) || "补建开通流程失败，请先用「手工发起开通」。");
-      return;
-    }
-    const created = flow.value?.nodes.find(node => node.key === "CONFIG");
-    if (!created) { ElMessage.warning("开通流程里没有「资源配置」节点"); return; }
-    openComplete(created);
-    return;
-  }
-  const config = current.nodes.find(node => node.key === "CONFIG");
-  if (!config) {
-    ElMessage.warning("当前申请没有「资源配置」节点");
-    return;
-  }
-  if (config.status !== "IN_PROGRESS") {
-    ElMessage.warning(`「资源配置」节点当前为${nodeStatusText(config.status)}，不能再往本次开通里加模型`);
-    return;
-  }
-  openComplete(config);
-}
-
-/**
- * 行内「确认开通」（2026-12-07 恢复；a2c2271 误删过）。
- *
- * 它其实是**技术办理完成配置的入口**（原型 UI 上就叫「确认开通」，点开是
- * 勾模型 + 两个前置确认 + 操作说明的完成弹窗），不是"二次确认业务动作"。
- * 判定收在 domain/customerOpeningActions（有单测）：销售即使有 M8:E 也看不到，
- * 除非他正好是这一单 CONFIG 的办理人。
- */
-const isSalesRole = computed(() => (session.user?.roleCodes || []).includes("SALES"));
-function canConfirmOpenRow(row: CustomerModelServiceRow) {
-  return canConfirmOpen(row, {
-    canEdit: canEdit.value,
-    isSales: isSalesRole.value,
-    staffId: session.user?.staffId,
-    nodes: flow.value?.nodes,
-  });
-}
-/**
- * 行内「确认开通」（需求 08）：按**明细**确认一个模型。
- *
- * 与「配置资源 → 完成节点」那条链路的分工：
- *   · 节点完成是流程视角的整批操作，会把本次申请一次收口；
- *   · 这里只作用这一行：写 link(ACTIVE) + 明细改 OPENED，节点状态不动。
- * 所以不再借道 batchSelected + prepareConfigAccess（那会整批走）。
- */
 /**
  * 重新报价（需求 09）：调上下文接口拿三要素，再跳到报价编辑器。
  *
@@ -707,7 +521,7 @@ const repriceBusyModel = ref<number | null>(null);
 async function startReprice(row: CustomerModelServiceRow) {
   if (!row.can_reprice || repriceBusyModel.value !== null) return;
   // 绑定 id 取该行第一个可报价状态的绑定（ACTIVE 优先）。
-  const link = row.links.find(item => item.state === "ACTIVE" || item.state === "DISABLED");
+  const link = row.links.find(item => (!item.region || !row.region || item.region === row.region) && (item.state === "ACTIVE" || item.state === "DISABLED"));
   if (!link) {
     ElMessage.error("这一行没有可用的来源绑定，无法重新报价。");
     return;
@@ -734,116 +548,129 @@ async function startReprice(row: CustomerModelServiceRow) {
   }
 }
 
-async function confirmOpenRow(row: CustomerModelServiceRow) {
-  if (!row.onboarding_model_id) {
-    ElMessage.error("该行缺少开通明细 id，无法确认，请刷新后重试。");
-    return;
-  }
-  try {
-    await ElMessageBox.confirm(
-      `确认开通「${row.model_name || `标准模型 #${row.standard_model_id}`}」？\n只会把这一行置为已开通，不影响同批其它模型。`,
-      "确认开通", { confirmButtonText: "确认开通", cancelButtonText: "取消", type: "info" },
-    );
-  } catch { return; }
-  confirmRowBusy.value = String(row.onboarding_model_id);
-  try {
-    await customerDetailApi.confirmOnboardingModel(row.onboarding_model_id);
-    ElMessage.success("已确认开通该模型。");
-    modelLoaded.value = false;
-    void loadModels(true);
-    // 流程面板里的模型状态也跟着变了，标脏让它下次进入时重拉。
-    flowLoaded.value = false;
-    if (logLoaded.value) { logLoaded.value = false; void loadLogs(true); }
-  } catch (value) {
-    ElMessage.error(message(value));
-  } finally {
-    confirmRowBusy.value = "";
-  }
-}
-const confirmRowBusy = ref("");
-
-/**
- * 批量确认开通（需求 08）。
- *
- * 只处理**明确勾选且服务端 can_confirm** 的行——勾了但不能确认的（配置未登记、
- * 不是自己办理）不进请求，前端先说明，避免跑一趟拿到一堆 skipped。
- * 逐行独立事务，所以结果可能是"部分成功"，这里把 skipped 的原因原样展示。
- */
-const batchConfirmBusy = ref(false);
-async function batchConfirmOpen() {
-  const targets = batchSelected.value.filter(row => row.can_confirm && row.onboarding_model_id);
-  if (!targets.length) {
-    ElMessage.warning("请先勾选可以确认开通的模型（需要生产配置已登记，且你是该流程的办理人）");
-    return;
-  }
-  const names = targets.map(row => row.model_name || `标准模型 #${row.standard_model_id}`).join("、");
-  try {
-    await ElMessageBox.confirm(
-      `客户：${profile.value?.legal_name || customerId.value}\n将确认开通 ${targets.length} 个模型：${names}\n\n每个模型独立处理，失败的不会影响成功的。`,
-      "批量确认开通", { confirmButtonText: "确认开通", cancelButtonText: "取消", type: "info" },
-    );
-  } catch { return; }
-  batchConfirmBusy.value = true;
-  try {
-    const result = await customerDetailApi.batchConfirmOnboardingModels(
-      targets.map(row => row.onboarding_model_id as string),
-    );
-    const ok = result.succeeded.length;
-    const skipped = result.skipped.length;
-    if (!skipped) ElMessage.success(`已确认开通 ${ok} 个模型。`);
-    else {
-      const reason = result.skipped.map(item => {
-        const row = targets.find(candidate => candidate.onboarding_model_id === item.onboarding_model_id);
-        return `${row?.model_name || `#${item.onboarding_model_id}`}：${item.reason}`;
-      }).join("；");
-      ElMessage.warning(`成功 ${ok} 个，跳过 ${skipped} 个（${reason}）`);
+const confirmTargets = ref<CustomerModelServiceRow[]>([]);
+const openingOptions = ref<CustomerModelServiceRow[]>([]);
+const openingIds = ref<string[]>([]);
+const openingDraftKey = computed(() => {
+  const row = (openingOptions.value[0] || confirmTargets.value[0]);
+  return ["customer-opening", session.user?.staffId, customerId.value, row?.flow_id, openingOptions.value.length ? "batch" : row?.onboarding_model_id].join("/");
+});
+function closeOpening() {
+  if (confirmBusy.value) return;
+  if (!confirmingPrice.value) {
+    const draft = JSON.stringify({ basis: evidence.value, models: openingIds.value });
+    const previous = sessionStorage.getItem(openingDraftKey.value);
+    if (draft !== previous && (previous || evidence.value || openingIds.value.length)) {
+      sessionStorage.setItem(openingDraftKey.value, draft);
+      ElMessage.success("进度已保存，未完成技术登记");
     }
-    modelLoaded.value = false;
+  }
+  confirmVisible.value = false;
+}
+const confirmingPrice = computed(() => confirmTargets.value.some(isReprice));
+const changeTarget = computed(() => route.query.change_model && route.query.flow_id
+  ? flow.value?.models.find(m => String(m.standard_model_id) === route.query.change_model) : undefined);
+const changeRow = computed(() => changeTarget.value && modelRows.value.find(row =>
+  String(row.onboarding_model_id) === String(changeTarget.value?.id) && row.can_confirm && isReprice(row)));
+const actualAt = ref("");
+const actualBy = ref("");
+const notified = ref(false);
+const confirmVisible = ref(false);
+const confirmed = ref(false);
+const evidence = ref("");
+const confirmBusy = ref(false);
+const confirmError = ref("");
+function openConfirmation(rows: CustomerModelServiceRow[]) {
+  confirmTargets.value = rows.filter(row => row.can_confirm && row.onboarding_model_id && filteredModelRows.value.includes(row));
+  if (!confirmTargets.value.length) return;
+  actualAt.value = "";
+  actualBy.value = "";
+  notified.value = false;
+  openingOptions.value = rows.length > 1 ? confirmTargets.value : [];
+  openingIds.value = [];
+  evidence.value = "";
+  if (!confirmingPrice.value) {
+    const saved = sessionStorage.getItem(openingDraftKey.value);
+    if (saved) {
+      try {
+        const draft = JSON.parse(saved);
+        evidence.value = typeof draft.basis === "string" ? draft.basis : "";
+        openingIds.value = openingOptions.value.map(modelRowKey).filter(id => draft.models?.includes(id));
+      } catch { sessionStorage.removeItem(openingDraftKey.value); }
+    }
+  }
+  confirmError.value = "";
+  confirmed.value = false;
+  confirmVisible.value = true;
+}
+async function submitConfirmation() {
+  const targets = openingOptions.value.length
+    ? openingOptions.value.filter(row => openingIds.value.includes(modelRowKey(row))) : confirmTargets.value;
+  if (!confirmed.value || !targets.length || confirmBusy.value) return;
+  if (targets.some(row => !row.can_confirm || !row.onboarding_model_id || !filteredModelRows.value.includes(row))) {
+    confirmError.value = "办理范围发生变化，请关闭后重新选择。";
+    return;
+  }
+  const execution = confirmingPrice.value ? {
+    actual_at: actualAt.value + ":00+08:00", actual_by: actualBy.value.trim(), adjusted: confirmed.value, notified: notified.value,
+  } : undefined;
+  if (execution) {
+    const timestamp = Date.parse(execution.actual_at);
+    if (!Number.isFinite(timestamp)) { confirmError.value = "请填写实际执行时间（北京时间）"; return; }
+    if (timestamp > Date.now()) { confirmError.value = "实际执行时间不能在未来"; return; }
+    if (!execution.actual_by) { confirmError.value = "请填写实际执行人员"; return; }
+    if (!execution.notified) { confirmError.value = "请确认已通知客户"; return; }
+    if (!evidence.value.trim()) { confirmError.value = "请填写变更原因"; return; }
+  }
+  confirmBusy.value = true;
+  try {
+    if (targets.length === 1) {
+      await customerDetailApi.confirmOnboardingModel(targets[0].onboarding_model_id!, evidence.value, execution);
+      ElMessage.success(execution ? "已登记销售改价" : "已登记技术确认，接入状态以实际办理结果为准。");
+    } else {
+      const result = await customerDetailApi.batchConfirmOnboardingModels(targets.map(row => row.onboarding_model_id!), evidence.value);
+      const reasons = result.skipped.map(item => {
+        const row = targets.find(target => String(target.onboarding_model_id) === String(item.onboarding_model_id));
+        return (row?.official_id || item.onboarding_model_id) + "：" + item.reason;
+      });
+      if (reasons.length) ElMessage.warning("成功 " + result.succeeded.length + " 个，跳过 " + reasons.join("；"));
+      else ElMessage.success("已确认 " + result.succeeded.length + " 个模型。");
+    }
+    if (!execution) sessionStorage.removeItem(openingDraftKey.value);
+    confirmVisible.value = false;
     void loadModels(true);
+    void loadProfile();
     flowLoaded.value = false;
-  } catch (value) {
-    ElMessage.error(message(value));
+    void loadFlow();
+    if (logLoaded.value) void loadLogs(true);
+  } catch (error) {
+    confirmError.value = message(error);
   } finally {
-    batchConfirmBusy.value = false;
+    confirmBusy.value = false;
   }
 }
 
 /** 某行是否有可执行的服务动作（停用/恢复），判据与批量完全一致。 */
 function rowHasServiceState(row: CustomerModelServiceRow, kind: BatchServiceKind) {
   const spec = BATCH_SERVICE_SPEC[kind];
-  return row.links.some(link => spec.from.includes(link.state)
+  return !row.pending_config && row.links.some(link => (!link.region || !row.region || link.region === row.region) && spec.from.includes(link.state)
     && linkServiceable(link, kind)
     && (link.available_actions.includes(spec.first) || link.available_actions.includes(spec.second)));
 }
 const canDisableRow = (row: CustomerModelServiceRow) => canEdit.value && rowHasServiceState(row, "disable");
 
-/**
- * 操作列的空态提示（2026-12-07）：「未申请」的行原来四个条件都不满足 → 整格空白，
- * 看起来像坏了。这里按状态给一句灰字，**不新增可点按钮**（申请在上方卡片）。
- *
- * 判断「待领导审批」用页面已拉到的开通申请（超管可见）；看不到申请的账号（销售）
- * 只能拿 pending_config 判断，会显示「勾选后在上方提交」——提交后端会拦重复申请。
- */
 function openingPendingFor(row: CustomerModelServiceRow) {
   return Boolean(openingApproval.value?.rows.some(item =>
     Number(item.standard_model_id) === Number(row.standard_model_id) && item.result === "PENDING"));
 }
 function operationHint(row: CustomerModelServiceRow): string {
-  // 有按钮可点的行不给提示（避免文字和按钮堆在一起）。
+  // 审批卡片里已有的待决模型只显示状态。
   if (canDisableRow(row) || canRestoreRow(row)) return "";
   if (canEdit.value && row.onboarding_status === "PENDING") return "";
   if (openingPendingFor(row)) return "待领导审批";
-  if (row.pending_config && !row.onboarding_status) return "勾选后在上方提交开通申请";
-  return "展开查看来源";
+  return "";
 }
 const canRestoreRow = (row: CustomerModelServiceRow) => canEdit.value && rowHasServiceState(row, "restore");
-/** 行内「禁用模型 / 启用模型」：复用批量弹窗，保证与勾选批量是同一条路径。 */
-function openRowService(row: CustomerModelServiceRow, kind: BatchServiceKind) {
-  batchSelected.value = [row];
-  openBatchService(kind);
-}
-
-
 /**
  * 行内「取消办理」（15-ux §79「取消只针对未开通模型并留原因」）。
  *
@@ -853,22 +680,28 @@ function openRowService(row: CustomerModelServiceRow, kind: BatchServiceKind) {
  */
 const cancelModelVisible = ref(false);
 const cancelModelRow = ref<CustomerModelServiceRow>();
+const cancelOptions = ref<CustomerModelServiceRow[]>([]);
+const cancelIds = ref<string[]>([]);
+function openBatchCancel() {
+  const options = openingOptions.value.filter(row => row.can_cancel);
+  if (!options.length) return;
+  closeOpening();
+  openCancelModel(options[0]);
+  cancelOptions.value = options;
+}
 const cancelModelReason = ref("");
 const cancelModelSubmitting = ref(false);
 const cancelModelError = ref("");
-/**
- * 需求 08：取消办理前的生产平台确认。
- *
- * 产品文档：「已实际配置但尚未接入的资源，取消办理前须确认生产平台相应停用或清理」。
- * 而产品文档同一段又说「TOP 记录确认结果，不将内部登记视为生产平台已执行」——
- * 也就是 TOP 没有生产平台的状态数据、系统校验不了。所以只能把"须确认"做成**硬门槛**：
- * 不勾不许提交（原型只做了填原因，这一条原型落后于文档）。
- */
+const needsCleanup = computed(() => (cancelOptions.value.length
+  ? cancelOptions.value.filter(item => cancelIds.value.includes(modelRowKey(item))) : [cancelModelRow.value])
+  .some(item => item?.technical_confirmed || item?.onboarding_status === "WAITING_BUSINESS"));
 const cancelModelProductionConfirmed = ref(false);
 
 function openCancelModel(row: CustomerModelServiceRow) {
   // 服务端下发的 can_cancel 是权威判据（它已经算了明细状态与办理人），前端不再自己判。
   if (!canEdit.value || !row.can_cancel) return;
+  cancelOptions.value = [];
+  cancelIds.value = [];
   cancelModelRow.value = row;
   cancelModelReason.value = "";
   cancelModelProductionConfirmed.value = false;
@@ -885,27 +718,34 @@ async function submitCancelModel() {
     return;
   }
   // 硬门槛：不勾不给提交。后端也会再拦一次（400），前端这层只是让人少走一趟。
-  if (!cancelModelProductionConfirmed.value) {
+  if (needsCleanup.value && !cancelModelProductionConfirmed.value) {
     cancelModelError.value = "请先勾选「已确认生产平台停用或已清理」——取消办理前必须确认这一点。";
     return;
   }
-  if (!row.onboarding_model_id) {
-    cancelModelError.value = "该行缺少开通明细 id，无法按明细取消，请刷新后重试。";
+  const targets = cancelOptions.value.length ? cancelOptions.value.filter(item => cancelIds.value.includes(modelRowKey(item))) : [row];
+  if (!targets.length || targets.some(item => !item.can_cancel || !item.onboarding_model_id || !filteredModelRows.value.includes(item))) {
+    cancelModelError.value = "请重新选择需要取消办理的模型。";
     return;
   }
   cancelModelSubmitting.value = true;
   cancelModelError.value = "";
   try {
-    // 需求 08：按**明细**取消（按模型会在多资源场景误伤同一模型的其它来源）。
-    await customerDetailApi.cancelOnboardingModelByDetail(row.onboarding_model_id, reason, cancelModelProductionConfirmed.value);
+    const results = await Promise.allSettled(targets.map(item =>
+      customerDetailApi.cancelOnboardingModelByDetail(item.onboarding_model_id!, reason, cancelModelProductionConfirmed.value)));
+    const failures = results.flatMap((result, index) => result.status === "rejected"
+      ? [targets[index].official_id + "：" + message(result.reason)] : []);
+    if (failures.length === targets.length) {
+      cancelModelError.value = failures.join("；");
+      return;
+    }
+    if (failures.length) ElMessage.warning("部分模型未取消：" + failures.join("；"));
+    else ElMessage.success("已取消所选模型的本次办理。");
     cancelModelVisible.value = false;
-    ElMessage.success("已取消该模型的本次办理。");
-    // 行状态是投影（onboarding_status 来自开通流程明细），必须整表重拉，不能只改这一行。
-    modelLoaded.value = false;
+    flowLoaded.value = false;
+    void loadFlow();
+    void loadProfile();
     void loadModels(true);
-    if (logLoaded.value) { logLoaded.value = false; void loadLogs(true); }
-  } catch (value) {
-    cancelModelError.value = message(value);
+    if (logLoaded.value) void loadLogs(true);
   } finally {
     cancelModelSubmitting.value = false;
   }
@@ -919,24 +759,38 @@ const flowLoaded = ref(false);
 /** 没有流程是正常状态（后端返回 404），单独记一个标记，避免把 404 当错误展示。 */
 const flowMissing = ref(false);
 
+let flowRequest = 0;
+watch(() => route.query.flow_id, () => {
+  flowLoading.value = false;
+  flow.value = undefined;
+  flowLoaded.value = false;
+  openingApproval.value = null;
+  void loadFlow();
+});
 async function loadFlow() {
   if (flowLoaded.value || flowLoading.value) return;
+  const request = ++flowRequest;
   flowLoading.value = true;
   flowError.value = "";
   try {
-    flow.value = await customerDetailApi.onboarding(customerId.value);
+    const flowID = typeof route.query.flow_id === "string" ? route.query.flow_id : undefined;
+    const result = await customerDetailApi.onboarding(customerId.value, undefined, flowID);
+    if (request !== flowRequest) return;
+    flow.value = result;
     flowMissing.value = false;
     flowLoaded.value = true;
   } catch (value) {
+    if (request !== flowRequest) return;
     if (value instanceof ApiError && value.httpStatus === 404) {
       flow.value = undefined;
+      if (route.query.flow_id) { flowError.value = "原申请对应的办理批次已失效，请返回报价审批核对。"; return; }
       flowMissing.value = true;
       flowLoaded.value = true;
     } else {
       flowError.value = message(value);
     }
   } finally {
-    flowLoading.value = false;
+    if (request === flowRequest) flowLoading.value = false;
   }
 }
 
@@ -1012,6 +866,9 @@ const completeError = ref("");
 /** 合同与授信办理（对齐原型弹窗）：不走"完成节点"那句说明，而是登记合同/授信后一并完成。 */
 const contractVisible = ref(false);
 const contractNodeId = ref<number | null>(null);
+const pendingContract = computed(() => flow.value?.status === "PROCESSING"
+  ? flow.value.nodes.find(node => node.key === "CONTRACT" && node.status === "IN_PROGRESS" && assignedToMe(node))
+  : undefined);
 /** 兜底补建流程：审批已派活但没流程（000063 之前的单），按待办责任人建出来。 */
 const ensuringFlow = ref(false);
 async function ensureFlow() {
@@ -1044,7 +901,9 @@ function onContractCompleted(next: OnboardingFlowDTO) {
   modelLoaded.value = false;
   void loadModels();
   void loadProfile();
+  recordsRevision.value++;
 }
+const recordsRevision = ref(0);
 
 function openComplete(node: OnboardingNodeDTO) {
   completeNode.value = node;
@@ -1094,11 +953,9 @@ async function submitComplete() {
   }
 }
 
-/** 对外倍率统一三位小数并向上取整（12-page §188）。 */
+/** 与审批详情使用相同的三位展示精度，不影响计价和导出。 */
 function quoteCoefficientText(value: string) {
-  const amount = Number(value);
-  if (!Number.isFinite(amount) || amount <= 0) return "—";
-  return (Math.ceil(amount * 1000) / 1000).toFixed(3);
+  return value && Number.isFinite(Number(value)) ? Number(value).toFixed(3) : "—";
 }
 
 // ---------------- 销售计费明细（原型 d2OpenCustomerPrice） ----------------
@@ -1118,18 +975,13 @@ async function openSaleBasis(row: CustomerModelServiceRow) {
   saleBasisError.value = "";
   saleBasisData.value = undefined;
   try {
-    saleBasisData.value = await customerDetailApi.saleBasis(customerId.value, row.standard_model_id);
+    saleBasisData.value = await customerDetailApi.saleBasis(customerId.value, row.standard_model_id, undefined, row.region);
   } catch (value) {
     saleBasisError.value = message(value);
   } finally {
     saleBasisLoading.value = false;
   }
 }
-
-const onboardingStatusText = (status?: string) =>
-  ({ PENDING: "待开通", OPENED: "已开通", CANCELED: "已取消" } as Record<string, string>)[String(status || "")] || "未申请";
-const onboardingStatusType = (status?: string) =>
-  status === "OPENED" ? "success" : status === "CANCELED" ? "info" : status === "PENDING" ? "warning" : "info";
 
 const nodeStatusText = (status: string) =>
   ({ IN_PROGRESS: "办理中", WAITING_PREDECESSOR: "等待前序", COMPLETED: "已完成", CANCELED: "已取消", DISABLED: "已停用" } as Record<string, string>)[status] || status;
@@ -1138,27 +990,54 @@ const nodeStatusType = (status: string) =>
 const nodeKeyText = (key: string) => ({ CONTRACT: "合同与授信", CONFIG: "资源配置" } as Record<string, string>)[key] || key;
 
 // 原型「档案与办理 → 主体资料」的维护表单。
-const profileFormOpen = ref(false), profileSaving = ref(false), profileFormError = ref("");
-const profileForm = reactive({ contact: "", contactTitle: "", contactPhone: "", contactEmail: "", gateway: "", remark: "", internalRemark: "", registrationCountry: "", reason: "" });
-function openProfileForm() {
-  profileFormOpen.value = true;
+const fullRecords = ref(false);
+const linkedPlatforms = ref<ProductionPlatform[]>([]);
+const singlePlatform = computed(() => {
+  if (linkedPlatforms.value.length !== 1) return "";
+  if (linkedPlatforms.value[0] === "TOKENHUB_CN") return "CN";
+  if (linkedPlatforms.value[0] === "TOKENHUB_OVERSEAS") return "OVERSEAS";
+  return "";
+});
+const profileSaving = ref(false), profileFormError = ref("");
+const profileForm = reactive({ tax: "", contact: "", contactTitle: "", contactPhone: "", contactEmail: "", gateway: "", remark: "", internalRemark: "", registrationCountry: "", reason: "" });
+const moreProfile = ref(false);
+watch(moreProfile, expanded => {
+  if (!expanded) fullRecords.value = false;
+});
+const profileValues = computed(() => ({
+  tax: profile.value?.registered_tax_rate ? new Decimal(profile.value.registered_tax_rate).times(100).toFixed() : "",
+  contact: profile.value?.contact_name || "",
+  contactTitle: profile.value?.contact_title || "",
+  contactPhone: profile.value?.contact_phone || "",
+  contactEmail: profile.value?.contact_email || "",
+  gateway: profile.value?.gateway_username || "",
+  remark: profile.value?.remark || "",
+  internalRemark: profile.value?.internal_remark || "",
+  registrationCountry: profile.value?.registration_country || "",
+}));
+const profileBaseline = ref(profileValues.value);
+const profileDirty = computed(() => Object.entries(profileBaseline.value)
+  .some(([key, value]) => profileForm[key as keyof typeof profileBaseline.value] !== value));
+function resetProfileForm() {
   profileFormError.value = "";
-  profileForm.contact = profile.value?.contact_name || "";
-  profileForm.contactTitle = profile.value?.contact_title || "";
-  profileForm.contactPhone = profile.value?.contact_phone || "";
-  profileForm.contactEmail = profile.value?.contact_email || "";
-  profileForm.gateway = profile.value?.gateway_username || "";
-  profileForm.remark = profile.value?.remark || "";
-  profileForm.internalRemark = profile.value?.internal_remark || "";
-  profileForm.registrationCountry = profile.value?.registration_country || "";
-  profileForm.reason = "";
+  profileBaseline.value = profileValues.value;
+  Object.assign(profileForm, profileBaseline.value, { reason: "" });
 }
+watch(profile, (next, previous) => {
+  if (next?.id !== previous?.id || !profileDirty.value || profileSaving.value) resetProfileForm();
+});
 async function saveProfile() {
-  if (!profileForm.reason.trim()) { profileFormError.value = "请填写操作说明。"; return; }
+  if (!canEdit.value || !profileDirty.value) return;
   if (profileSaving.value) return;
   profileSaving.value = true; profileFormError.value = "";
   try {
+    const tax = profileForm.tax.trim();
+    if (tax && (!/^\d+(\.\d{1,2})?$/.test(tax) || new Decimal(tax).gt(100))) {
+      profileFormError.value = "税率应为 0 至 100 之间的百分数，最多两位小数";
+      return;
+    }
     profile.value = await customerDetailApi.updateProfile(customerId.value, {
+      ...(tax !== profileBaseline.value.tax ? { registered_tax_rate: tax ? new Decimal(tax).div(100).toFixed() : "" } : {}),
       contact_name: profileForm.contact.trim(),
       contact_title: profileForm.contactTitle.trim(),
       contact_phone: profileForm.contactPhone.trim(),
@@ -1167,10 +1046,10 @@ async function saveProfile() {
       remark: profileForm.remark.trim(),
       internal_remark: profileForm.internalRemark.trim(),
       registration_country: profileForm.registrationCountry || "",
-      reason: profileForm.reason.trim(),
+      reason: profileForm.reason.trim() || "更新客户基础资料",
     }, crypto.randomUUID());
-    profileFormOpen.value = false;
-    ElMessage.success("主体资料已更新");
+    resetProfileForm();
+    ElMessage.success("基础资料已保存");
   } catch (value) {
     profileFormError.value = message(value);
   } finally {
@@ -1216,6 +1095,36 @@ async function submitOwnerChange() {
 
 // ---------------- Tab3 该客户报价 ----------------
 const quoteRows = ref<CustomerQuoteRow[]>([]);
+const formalRows = computed(() => quoteRows.value.filter(row => row.quote_no || row.exported_at || row.status === "FORMAL"));
+const quoteRecord = ref<CustomerQuoteRow>();
+const applications = ref<QuoteApprovalSummaryDTO[]>([]);
+const approvedGroups = computed(() => {
+  const approved = applications.value.filter(row => ["APPROVED", "PARTIAL"].includes(row.status))
+    .sort((a, b) => (b.decided_at || "").localeCompare(a.decided_at || ""));
+  return [
+    { title: "已批准接入报价", column: "接入状态", list: approved.filter(row => !row.reprice) },
+    { title: "已批准销售改价", column: "销售改价进度", list: approved.filter(row => row.reprice) },
+  ].filter((group, index) => index === 0 || group.list.length);
+});
+const otherApplications = computed(() => applications.value.filter(row => !["APPROVED", "PARTIAL"].includes(row.status)));
+function handlingText(row: QuoteApprovalSummaryDTO) {
+  if (row.flow_status === "CANCELED") return "已取消";
+  if (row.flow_status === "COMPLETED") return row.reprice ? "已调价" : "已接入";
+  if (row.flow_status === "PROCESSING") return row.reprice ? "待调整价格" : "办理中";
+  return "关联办理待核对";
+}
+const approvedDetail = ref<QuoteApprovalDTO>();
+const activeApplication = computed(() => applications.value.find(item => item.id === approvedDetail.value?.id));
+const requestedQuote = (id: number) => quoteRows.value.find(row => row.id === id);
+async function openApplicationFlow(result: QuoteApprovalDTO, modelId?: number) {
+  approvedDetail.value = undefined;
+  const tab = !modelId && result.business_assignee_id ? "onboarding" : "models";
+  await router.push({ path: route.path, query: { tab, flow_id: String(result.flow_id), change_model: modelId ? String(modelId) : undefined } });
+}
+async function viewHandling(id: number) {
+  try { approvedDetail.value = await quoteApprovalApi.get(id); }
+  catch (error) { ElMessage.error(message(error)); }
+}
 const approvalRows = ref<CustomerApprovalRow[]>([]);
 const quoteLoading = ref(false);
 const quoteError = ref("");
@@ -1227,15 +1136,16 @@ async function loadQuotes(force = false) {
   quoteLoading.value = true;
   quoteError.value = "";
   try {
-    const result = await customerWorkspaceApi.quotes({ customer_id: Number(customerId.value), page: 1, size: 200 });
-    quoteRows.value = result.list;
+    const customer_id = Number(customerId.value);
+    quoteRows.value = await allWorkspaceRows((page, size) => customerWorkspaceApi.quotes({ customer_id, page, size }));
     // 原型「该客户报价」有「报价记录 + 报价审批」两张表；审批接口不带客户维度，
     // 用本客户的报价单号反查，避免把别人的审批显示出来。
     try {
       const all = await customerWorkspaceApi.approvals();
-      const ids = new Set(result.list.map(row => row.id));
+      const ids = new Set(quoteRows.value.map(row => row.id));
       approvalRows.value = all.filter(row => ids.has(row.quote_id));
     } catch { approvalRows.value = []; }
+    applications.value = await quoteApprovalApi.list({ customerID: customerId.value });
     quoteLoaded.value = true;
   } catch (value) {
     quoteError.value = message(value);
@@ -1244,54 +1154,10 @@ async function loadQuotes(force = false) {
   }
 }
 
-const quoteStatusText = (status: string) =>
-  ({ EFFECTIVE: "生效", DRAFT: "草稿", PENDING: "待审批", APPROVED: "已批准", EXPIRED: "已过期", REJECTED: "已驳回", FORMAL: "正式" } as Record<string, string>)[status] || status;
-const quoteTypeText = (type: string) =>
-  ({ APPLY: "套用价目表", CLONE: "克隆历史", TEMP: "临时报价", RESOURCE: "按资源报价", SPECIAL: "特价", CONTRACT: "合同" } as Record<string, string>)[type] || type;
-
 /** 新建报价：跳回列表页的报价 Tab，复用那边的编辑器（本页不搬 380 行编辑器）。 */
 function newQuote() {
   void router.push({ path: "/internal/customers", query: { tab: "quote", customer_id: customerId.value } });
 }
-
-/**
- * 下载一张已定稿的报价单（需求 07）。
- *
- * 后端读的是**定稿快照**：之后供应商改价、客户改名都不会影响这张单的内容。
- * 草稿没有快照，必须先「正式导出」成单（在客户报价单页点导出）。
- */
-async function downloadQuote(row: CustomerQuoteRow) {
-  if (downloadingQuoteId.value) return;
-  downloadingQuoteId.value = String(row.id);
-  try {
-    const blob = await customerQuotesApi.exportXlsx(String(row.id), "xlsx");
-    const url = URL.createObjectURL(blob);
-    const link = document.createElement("a");
-    link.href = url;
-    link.download = `${row.quote_no || `quote_${row.id}`}.xlsx`;
-    link.click();
-    URL.revokeObjectURL(url);
-  } catch (value) {
-    ElMessage.error(message(value));
-  } finally {
-    downloadingQuoteId.value = "";
-  }
-}
-const downloadingQuoteId = ref("");
-
-/** 继续编辑（原型）：带着单号去报价编辑器，编辑器会把模型与报价带出来，保存即生成新版本。 */
-function editQuote(row: CustomerQuoteRow) {
-  void router.push({
-    path: "/internal/customers",
-    query: { tab: "quote", customer_id: String(customerId.value), quote: String(row.id) },
-  });
-}
-
-/*
- * 需求 07：删除「历次版本」弹窗（`quoteVersionsVisible` / `quoteVersions`）。
- * 报价单不再有"同一张单的 v1/v2/v3"——每张正式单是独立一行、有独立单号，
- * 下面的表格本身就是全部单据列表，不需要再点开看版本。
- */
 
 // ---------------- Tab3 报价审批（特价审批链，可操作） ----------------
 //
@@ -1490,6 +1356,19 @@ function flattenLogValue(value: unknown, prefix = "", out: Record<string, string
   }
   return out;
 }
+const logFields: Record<string, string> = {
+  status: "状态", flow_status: "办理状态", cancel_reason: "取消原因", standard_model_id: "标准模型 ID",
+  production_confirmed: "生产操作已确认", onboarding_model_id: "办理明细 ID", customer_id: "客户 ID",
+  quote_id: "报价单 ID", previous_quote_id: "原报价单 ID", link_id: "接入绑定 ID", from: "来源",
+  current_node: "当前节点", first_order: "首次办理", node_key: "办理节点", node_status: "节点状态",
+  owner_sales_operator_id: "责任人 ID", legal_name: "客户名称", internal_remark: "备注名",
+  region: "区域", registration_country: "注册地", tax_rate: "税率", confirmation: "办理说明",
+};
+const logLabels: Record<string, string> = {
+  PENDING: "待办理", CANCELED: "已取消", OPENED: "已接入", COMPLETED: "已完成", PROCESSING: "办理中",
+  WAITING_BUSINESS: "待商务完成", CONFIG: "资源配置", CONTRACT: "合同与授信", IN_PROGRESS: "办理中",
+  true: "是", false: "否", "quote-approval": "报价审批",
+};
 const logChanges = computed<LogChange[]>(() => {
   const parse = (raw: string) => { try { return JSON.parse(raw || "null") as unknown; } catch { return null; } };
   const before = flattenLogValue(parse(logDetail.value?.before ?? ""));
@@ -1499,13 +1378,13 @@ const logChanges = computed<LogChange[]>(() => {
   for (const key of keys) {
     const from = before[key] ?? "—";
     const to = after[key] ?? "—";
-    if (from !== to) changes.push({ field: key, from, to });
+    if (from !== to) {
+      const display = (value: string) => /status|node|confirmed|first_order|from/.test(key) ? logLabels[value] || value : value;
+      changes.push({ field: logFields[key] || key, from: display(from), to: display(to) });
+    }
   }
   return changes;
 });
-
-// ---------------- 移交（共用弹窗） ----------------
-const transferVisible = ref(false);
 
 // ---------------- 首屏与 Tab 切换加载 ----------------
 void loadProfile();
@@ -1513,7 +1392,7 @@ void loadProfile();
 // 懒加载统一由下面的 watch(immediate) 驱动 —— 初始 Tab 是 models 时它会在首帧就触发。
 watch(activeTab, tab => {
   if (tab === "models") { void loadModels(); void loadFlow(); }
-  if (tab === "onboarding") void loadFlow();
+  if (tab === "onboarding") { void loadFlow(); void loadOpeningStaff(); }
   if (tab === "quotes") void loadQuotes();
   if (tab === "records") void loadLogs();
 }, { immediate: true });
@@ -1525,32 +1404,23 @@ function backToList() {
 
 <template>
   <section class="detail-page">
+    <div class="crumb"><el-button size="small" @click="backToList">客户列表</el-button> / {{ profile?.legal_name }}</div>
     <div class="page-head">
-      <el-button link @click="backToList">← 返回客户列表</el-button>
-      <div class="head-main">
-        <div class="head-title">
-          {{ profile?.legal_name || `客户 #${customerId}` }}
-          <el-tag v-if="profile?.internal_remark" size="small" type="info" effect="plain" class="head-tag">备注名：{{ profile.internal_remark }}</el-tag>
-          <el-tag v-if="profile?.registration_country" size="small" type="info" effect="plain" class="head-tag">{{ registrationCountryLabel(profile.registration_country) }}</el-tag>
-          <el-tag v-if="profile" size="small" :type="profile.established ? 'success' : 'info'" :effect="profile.established ? 'light' : 'plain'" class="head-tag">{{ profile.established ? "合作" : "商机" }}</el-tag>
-        </div>
-        <div class="head-sub" v-if="profile">
-          责任人 {{ profile.owner_sales_name || "未确定" }} · 税率 {{ profile.tax_rate ? formatSupplierTaxRate(profile.tax_rate) : "待核对" }} · 合同 {{ profile.contract_status }}
-        </div>
-        <div class="head-sub" v-else-if="profileLoading">加载中…</div>
+      <div class="head-title">{{ profile?.legal_name || "加载中…" }}</div>
+      <div v-if="profile" class="head-actions">
+        <el-tag v-if="profile.internal_remark" size="small" type="info">备注名：{{ profile.internal_remark }}</el-tag>
+        <template v-if="activeTab === 'onboarding'">
+          <span v-if="!linkedPlatforms.length" class="hint">暂无</span>
+          <el-tag v-for="platform in linkedPlatforms" :key="platform" size="small" type="info">{{ platformLabelOf(platform) }}</el-tag>
+          <el-tag size="small" type="info">{{ profile.established ? "合作" : "潜在" }}</el-tag>
+        </template>
+        <template v-else>
+          <el-tag v-if="profile.registration_country" size="small" type="info">{{ registrationCountryLabel(profile.registration_country) }}</el-tag>
+          <el-tag size="small" type="info">{{ profile.established ? "合作" : "商机" }}</el-tag>
+        </template>
+        <el-tag v-if="flow?.status === 'PROCESSING' || openingApproval" size="small" type="warning">有未完成事项</el-tag>
       </div>
-      <div class="head-actions"></div>
     </div>
-
-    <el-alert
-      v-if="flow?.status === 'PROCESSING' || openingApproval"
-      type="warning"
-      show-icon
-      :closable="false"
-      class="block-gap"
-      :title="openingApproval ? '当前存在待审批的客户模型开通申请，请前往「接入模型」页签处理。' : '当前存在进行中的客户开通办理事项，请前往「档案与办理」或「接入模型」页签继续办理。'"
-    />
-
     <el-alert v-if="profileError" :title="profileError" type="error" show-icon :closable="false" class="block-gap" />
 
     <div class="tabbar">
@@ -1569,101 +1439,57 @@ function backToList() {
       >
         {{ TAB_LABELS[tab] }}
       </button>
+      <el-button v-if="canQuoteEdit" size="small" class="new-quote" @click="newQuote">新建报价</el-button>
     </div>
 
     <!-- ============ Tab 1 · 接入模型 ============ -->
     <template v-if="activeTab === 'models'">
       <!-- 原型接入模型页没有这条进度摘要：逐模型进度在「档案与办理」里看，
            这里只保留列表本身，避免同一件事在两个地方各说一遍。 -->
+      <el-alert v-if="route.query.flow_id && flowError" :title="flowError" type="error" :closable="false" />
       <el-alert v-if="modelError" :title="modelError" type="error" show-icon :closable="false" class="block-gap" />
+      <section v-if="changeTarget" class="opening-card">
+        <h3>销售改价办理</h3>
+        <p>客户 {{ profile?.legal_name }} · 模型 {{ changeTarget.model_name }}</p>
+        <p>正式报价 {{ flow?.quote_no }} · 申请 {{ flow?.approval_id }} · 原接入批次 {{ flow?.id }}</p>
+        <p v-if="changeTarget.status === 'OPENED'">已执行 · 实际时间：{{ formatDateTime(changeTarget.actual_at) }} · 实际执行人员：{{ changeTarget.actual_by || "未记录" }} · 系统登记时间：{{ formatDateTime(changeTarget.recorded_at) }} · 登记人员：{{ changeTarget.recorded_by || "未记录" }}</p>
+        <p v-else-if="changeTarget.status === 'CANCELED'">已取消</p>
+        <p v-else>已批准 · 待执行 · 指定办理人 {{ flow?.nodes.find(n => n.key === "CONFIG")?.assignee_name }}</p>
+        <el-button v-if="changeRow" size="small" @click="openConfirmation([changeRow])">办理销售改价</el-button>
+      </section>
       <div class="model-filterbar">
-        <label>模型公司<el-select v-model="modelFilters.company" clearable placeholder="全部" aria-label="模型公司" style="width:150px"><el-option v-for="company in modelCompanies" :key="company" :label="company" :value="company" /></el-select></label>
-        <label>模型类型<el-select v-model="modelFilters.modelType" clearable placeholder="全部" aria-label="模型类型" style="width:130px"><el-option v-for="(name, key) in modelTypeLabels" :key="key" :label="name" :value="key" /></el-select></label>
+        <label>模型公司<el-select v-model="modelFilters.company" clearable placeholder="全部" aria-label="模型公司" style="width:90px"><el-option v-for="company in modelCompanies" :key="company" :label="company" :value="company" /></el-select></label>
+        <label>模型类型<el-select v-model="modelFilters.modelType" clearable placeholder="全部" aria-label="模型类型" style="width:90px"><el-option v-for="(name, key) in modelTypeLabels" :key="key" :label="name" :value="key" /></el-select></label>
+        <label>上架平台<el-select v-model="modelFilters.platform" clearable placeholder="全部" aria-label="上架平台" style="width:108px"><el-option value="CN" label="国内平台" /><el-option value="OVERSEAS" label="海外平台" /></el-select></label>
         <el-input
           v-model="modelFilters.keyword"
           clearable
           aria-label="搜索模型名称 / 官方 ID"
           placeholder="搜索模型名称 / 官方 ID"
-          style="width:230px"
+          style="width:320px"
         />
         <el-button @click="resetModelFilters">重置</el-button>
-        <span v-if="modelRows.length" class="hint">共 {{ filteredModelRows.length }} / {{ modelRows.length }} 条</span>
+
       </div>
-      <!-- 客户模型开通申请（2026-12-07 恢复，对齐原型 opCustomerForm）：
-           销售勾模型提交 → 领导逐模型批准/调整办理人 → 审批后启动流程。
-           原型里没有「确认开通」按钮；开通靠审批 + 技术配置 + 商务条件自动完成。 -->
       <section v-if="canQuoteApprove && openingApproval" v-loading="openingApprovalLoading" class="opening-card">
-        <div class="opening-head">
-          <h3>待审批：客户模型开通申请</h3>
-          <span class="hint">逐模型给结论；被拒的模型不建流程、不建绑定。</span>
-        </div>
-        <el-table :data="openingApproval.rows" size="small" class="grid">
-          <el-table-column label="模型" min-width="200">
-            <template #default="{ row }">
-              <div class="cell-main">{{ row.model_name }}</div>
-              <div class="cell-sub">{{ row.official_id || "官方 ID 待补齐" }}</div>
-            </template>
-          </el-table-column>
-          <el-table-column label="决定" width="220">
-            <template #default="{ row }">
-              <!-- 默认通过（绿色），点一下切不通过（红色），再点切回。
-                   原先是两个 radio：默认就选中「通过」，点它没有任何变化，
-                   审批人常以为没点上（2026-12-21 反馈）。 -->
-              <el-tag
-                :type="openingDecisions[row.id] === 'REJECTED' ? 'danger' : 'success'"
-                effect="dark"
-                class="decision-toggle"
-                :aria-label="openingDecisions[row.id] === 'REJECTED' ? '不通过，点击改为通过' : '通过，点击改为不通过'"
-                @click="toggleOpeningDecision(row.id)"
-              >{{ openingDecisions[row.id] === "REJECTED" ? "不通过" : "通过" }}</el-tag>
-              <span class="cell-sub decision-hint">点击切换</span>
-            </template>
-          </el-table-column>
-        </el-table>
-        <div class="opening-form">
-          <label>处理意见<el-input v-model="openingNote" placeholder="必填，进审批摘要" /></label>
-          <label>技术办理人<el-select v-model="openingOpsAssignee" clearable placeholder="有通过的模型时必填" style="width:180px">
-            <el-option v-for="person in openingStaff" :key="person.id" :label="person.name" :value="person.id" /></el-select></label>
-          <label>商务办理人<el-select v-model="openingBizAssignee" clearable placeholder="合同未归档时必填" style="width:180px">
-            <el-option v-for="person in openingStaff" :key="person.id" :label="person.name" :value="person.id" /></el-select></label>
-          <el-button type="primary" :loading="openingDecideBusy" @click="submitOpeningDecision">提交审批结论</el-button>
-        </div>
-        <el-alert v-if="openingDecideError" :title="openingDecideError" type="error" :closable="false" show-icon />
+        <QuoteApprovalPanel :key="openingApproval.id" :approval="openingApproval" :submitter="openingSubmitter"
+          @original="viewOriginal(openingApproval.quote_id)" @changed="afterDecision" />
       </section>
-      <section v-else-if="canEdit" class="opening-card">
-        <div class="opening-head">
-          <h3>客户模型开通申请</h3>
-          <span class="hint">勾选本次要开通的模型后提交，领导逐模型审批通过才会启动开通流程。</span>
-        </div>
-        <div class="opening-form">
-          <span class="hint">已勾选 {{ openingPicked.length }} 个待开通模型</span>
-          <el-button type="primary" :disabled="!openingPicked.length" @click="openOpeningApply">提交开通申请</el-button>
-        </div>
-      </section>
-      <!-- 需求 08：批量确认开通（只作用明确勾选的行）。
-           未勾选时禁用；勾了但 can_confirm=false 的行会被跳过并在结果里说明。 -->
-      <div class="batch-bar">
-        <span class="hint">已选 {{ batchSelected.length }} 个模型</span>
-        <el-button
-          type="primary"
-          :disabled="!batchSelected.some(row => row.can_confirm)"
-          :loading="batchConfirmBusy"
-          @click="batchConfirmOpen"
-        >批量确认开通</el-button>
+      <div v-if="openingGroups.length" class="batch-bar">
+        <el-button v-for="group in openingGroups" :key="modelRowKey(group[0])" size="small" @click="openConfirmation(group)">
+          批量确认开通{{ openingGroups.length > 1 ? " · " + group.map(item => item.model_name).join("、") : "" }}
+        </el-button>
       </div>
       <el-table
-        ref="modelTable"
         v-loading="modelLoading"
-        :data="filteredModelRows"
-        row-key="standard_model_id"
-        class="grid"
-        :row-class-name="({ row }: { row: CustomerModelServiceRow }) => row.service_state === '无可用来源' ? 'row-muted' : ''"
+        :data="displayedModels"
+        :row-key="modelRowKey"
+        class="grid model-table"
+        :row-class-name="({ row }: { row: CustomerModelServiceRow }) => modelStatus(row) === '已停用' ? 'row-muted' : row.can_confirm ? 'pending-row' : ''"
         :empty-text="modelEmptyText"
-        @selection-change="(rows: CustomerModelServiceRow[]) => batchSelected = rows"
       >
-        <el-table-column type="selection" width="44" :selectable="canBatchRow" reserve-selection />
         <!-- 展开区：该模型下的绑定明细 + 按状态机给出的动作（A2） -->
-        <el-table-column type="expand">
+        <el-table-column v-if="showLinkActions" type="expand">
           <template #default="{ row }: { row: CustomerModelServiceRow }">
             <div class="link-detail">
               <el-table :data="row.links" size="small" class="grid" empty-text="该模型暂无未归档的绑定">
@@ -1689,37 +1515,12 @@ function backToList() {
                     </el-tag>
                   </template>
                 </el-table-column>
-                <el-table-column label="连通 · ms" width="100" align="right">
-                  <template #default="{ row: link }: { row: CustomerLinkDetailDTO }">
-                    <span class="mono">{{ link.test_connection_ms || "未记录" }}</span>
-                  </template>
-                </el-table-column>
-                <el-table-column label="RPS" width="90" align="right">
-                  <template #default="{ row: link }: { row: CustomerLinkDetailDTO }">
-                    <span class="mono">{{ link.test_rps || "未记录" }}</span>
-                  </template>
-                </el-table-column>
-                <el-table-column label="TPS" width="90" align="right">
-                  <template #default="{ row: link }: { row: CustomerLinkDetailDTO }">
-                    <span class="mono">{{ link.test_tps || "未记录" }}</span>
-                  </template>
-                </el-table-column>
-                <el-table-column label="输入缓存命中率" width="130" align="right">
-                  <template #default="{ row: link }: { row: CustomerLinkDetailDTO }">
-                    <span class="mono">{{ link.test_cache_hit_rate ? link.test_cache_hit_rate + "%" : "未记录" }}</span>
-                  </template>
-                </el-table-column>
                 <el-table-column label="生效时间" width="170">
                   <template #default="{ row: link }: { row: CustomerLinkDetailDTO }">
                     <span class="mono">{{ link.activated_at ? formatDateTime(link.activated_at) : "—" }}</span>
                   </template>
                 </el-table-column>
                 <!-- 原型展开区有独立的「测试与报告」入口：报告是准入证据，不该只能从模型广场找。 -->
-                <el-table-column label="测试与报告" width="110">
-                  <template #default="{ row: link }: { row: CustomerLinkDetailDTO }">
-                    <el-button size="small" link type="primary" @click="openResourceReports(row, link)">测试与报告</el-button>
-                  </template>
-                </el-table-column>
                 <el-table-column label="操作" width="150">
                   <template #default="{ row: link }: { row: CustomerLinkDetailDTO }">
                     <template v-if="canEdit && link.available_actions.length">
@@ -1742,289 +1543,249 @@ function backToList() {
             </div>
           </template>
         </el-table-column>
-        <el-table-column label="模型 / 官方 ID" min-width="210" sortable :sort-by="sortByName">
+        <el-table-column label="官方模型 ID" min-width="184" sortable :sort-by="sortByOfficial">
           <template #default="{ row }">
-            <div class="cell-main">
-              {{ row.model_name || `标准模型 #${row.standard_model_id}` }}
-              <!-- 需求 08：人工补录的绑定要能一眼看出来（它没走「技术办理 → 确认开通」这条链）。 -->
-              <el-tag v-if="row.manual_entry" size="small" type="warning" disable-transitions class="manual-entry-tag">手工补录</el-tag>
-            </div>
-            <div class="cell-sub">{{ row.official_id || "官方 ID 待补齐" }}</div>
+            {{ row.official_id || "官方 ID 待补齐" }}
+            <el-tag v-if="row.manual_entry" size="small" type="warning">手工补录</el-tag>
           </template>
         </el-table-column>
         <el-table-column label="模型公司" width="130" sortable :sort-by="sortByCompany">
           <template #default="{ row }">{{ row.company || "待补齐" }}</template>
         </el-table-column>
-        <el-table-column label="模型类型" width="100" sortable :sort-by="sortByType">
+        <el-table-column label="模型类型" width="104" sortable :sort-by="sortByType">
           <template #default="{ row }">{{ modelTypeLabels[row.model_type] || "待补齐" }}</template>
         </el-table-column>
         <el-table-column label="上架平台" width="110" sortable :sort-by="sortByRegion">
-          <template #default="{ row }">{{ row.region === "OVERSEAS" ? "海外" : row.region === "CN" ? "国内" : "—" }}</template>
+          <template #default="{ row }"><el-tag type="info" size="small">{{ platformName(row.region) }}</el-tag></template>
         </el-table-column>
         <!-- 需求 08：报价系数列只放数字；「销售计费明细」独立成一列（原型把按钮嵌在系数格里，
              点错就是去看明细，点对才是看数字，两个意图混一个格子）。 -->
-        <el-table-column label="客户报价系数" width="130" sortable :sort-by="sortByCoefficient">
+        <el-table-column label="客户报价系数" width="130" align="right" sortable :sort-by="sortByCoefficient">
           <template #default="{ row }">
             <!-- 需求 08：系数列**只放数字**（计费明细已独立成列，不再在这里放按钮）。 -->
             <span v-if="row.quote_coefficient" class="mono">{{ quoteCoefficientText(row.quote_coefficient) }}</span>
             <span v-else class="hint">待核对</span>
           </template>
         </el-table-column>
-        <!-- 模型状态：开通到哪一步（待开通/已开通/已取消）。服务开关是另一个维度，
-             混用会让「已取消」的模型仍显示「服务中」。 -->
-        <el-table-column label="模型状态" width="120">
+        <el-table-column label="模型状态" min-width="115" sortable :sort-by="modelStatus">
           <template #default="{ row }">
-            <el-tag size="small" :type="onboardingStatusType(row.onboarding_status)">
-              {{ onboardingStatusText(row.onboarding_status) }}
-            </el-tag>
+            <el-tag size="small" :type="modelStatus(row) === '已接入' ? 'success' : row.onboarding_status === 'PENDING' ? 'warning' : 'info'">{{ modelStatus(row) }}</el-tag>
           </template>
         </el-table-column>
-        <el-table-column label="销售计费明细" width="120">
+        <el-table-column label="销售计费明细" width="124">
           <template #default="{ row }">
-            <!-- 有系数才谈得上明细；算不出来时显示「待核对」而不是 0（原型口径）。 -->
-            <el-button v-if="row.quote_coefficient" link type="primary" size="small" @click="openSaleBasis(row)">明细</el-button>
-            <span v-else class="hint">待核对</span>
+            <el-button v-if="row.quote_coefficient && row.onboarding_status !== 'PENDING' && row.onboarding_status !== 'CANCELED'" size="small" @click="openSaleBasis(row)">销售计费明细</el-button>
           </template>
         </el-table-column>
-        <!-- 客户报价系数＝对外倍率（12-page §188：实际对外价＝官方价×系数，三位小数向上取整）。
-             采购系数是内部成本口径，不在这张客户视图里出现，避免「卖价买价混为一谈」。 -->
-        <el-table-column label="操作" width="200" fixed="right">
+        <el-table-column label="模型操作" width="186" fixed="right">
           <template #default="{ row }">
-            <!-- 文案对齐原型：这一列对「待开通」的行叫「确认开通」。
-                 已取消的行不再给「确认开通」——本批次已收口，节点完成后再点必然报错，
-                 按 04 §82「一份已接受报价允许先后多次部分模型申请」，应走新的申请。 -->
-            <span v-if="row.onboarding_status === 'CANCELED'" class="hint">已取消，需重新申请</span>
-            <template v-else>
-              <!-- 2026-12-07：删掉「确认开通」——原型没有这个动作（cOpenModels 明确"无需二次开通确认"）。
-                   现在开通走审批：勾模型 → 提交开通申请 → 领导批准 → 技术配置完成即自动写绑定/置已开通。 -->
-              <!-- 取消办理：只给「已确认开通、还没真正开通」的行（PENDING）。已开通要走停用/下架。 -->
-              <!-- 确认开通：技术办理完成配置的入口（原型就在这一列）。销售看不到（判定在 domain）。 -->
-              <!-- 需求 08：两个按钮各自独立，判据用**服务端下发的 can_***（前端不按状态硬判）。
-                   确认开通只作用本行；取消办理 ≠ 停用，状态不进入 DISABLED。 -->
-              <el-button v-if="row.can_confirm" link type="primary" :loading="confirmRowBusy === row.onboarding_model_id" @click="confirmOpenRow(row)">确认开通</el-button>
-              <el-button v-if="row.can_cancel" link type="danger" @click="openCancelModel(row)">取消办理</el-button>
-              <!-- 需求 09：已接入 / 已停用的行可重新报价（can_reprice 由服务端算）。
-                   有进行中改价时按钮置灰，悬停说明原因——直接隐藏会让人以为功能没了。 -->
+            <template v-if="row.onboarding_status !== 'CANCELED'">
+              <el-button v-if="row.can_confirm && row !== changeRow" type="primary" size="small" @click="openConfirmation([row])">{{ isReprice(row) ? "办理销售改价" : "确认开通" }}</el-button>
+              <el-button v-if="rowChange(row)" size="small" @click="openConfirmation([rowChange(row)!])">办理销售改价</el-button>
+              <el-button v-if="row.can_cancel && canEdit" size="small" @click="openCancelModel(row)">取消办理</el-button>
+              <el-button v-if="canDisableRow(row)" size="small" @click="openRowService(row, 'disable')">停用模型</el-button>
+              <el-button v-if="canRestoreRow(row)" size="small" @click="openRowService(row, 'restore')">恢复模型</el-button>
               <el-tooltip
-                v-if="row.can_reprice || row.has_pending_reprice"
+                v-if="canQuoteEdit && !pendingChanges.has(serviceKey(row)) && !row.pending_config && (row.can_reprice || row.has_pending_reprice)"
                 :content="row.has_pending_reprice ? '该模型已有进行中的改价审批，完成后才能再次报价' : '带入客户/模型/平台到报价编辑器（来源仍需自己选）'"
                 placement="top"
               >
                 <span>
                   <el-button
-                    link type="primary"
-                    :disabled="!row.can_reprice"
+                    size="small"
+                    :disabled="!row.can_reprice || row.has_pending_reprice"
                     :loading="repriceBusyModel === row.standard_model_id"
                     @click="startReprice(row)"
                   >重新报价</el-button>
                 </span>
               </el-tooltip>
-              <!-- 停用 / 恢复模型：原型 v0.2.3 就在这一列（b7Form）。
-                   显示条件严格照原型：已接入 → 停用模型；已禁用且上游资源可用 → 恢复模型；
-                   待开通 / 已取消 / 来源已下架待处理 都不给入口。
-                   087ae5f 曾以"不属于接入办理"为由移除，用户要求按原型恢复。 -->
-              <el-button v-if="canDisableRow(row)" link type="danger" @click="openRowService(row, 'disable')">停用模型</el-button>
-              <el-button v-if="canRestoreRow(row)" link type="primary" @click="openRowService(row, 'restore')">恢复模型</el-button>
+              <el-button v-if="canQuoteView && canQuoteEdit && row.pending_config && !row.onboarding_status && !openingPendingFor(row)"
+                size="small" @click="selectTab('quotes')">选择报价单</el-button>
               <span v-if="operationHint(row)" class="hint">{{ operationHint(row) }}</span>
             </template>
           </template>
         </el-table-column>
       </el-table>
+      <div class="table-count">共 {{ displayedModels.length }} 条</div>
     </template>
 
     <!-- ============ Tab 2 · 档案与办理（deeplink 落点） ============ -->
     <template v-if="activeTab === 'onboarding'">
       <el-alert v-if="flowError" :title="flowError" type="error" show-icon :closable="false" class="block-gap" />
 
-      <div class="card">
-        <div class="card-head">
-          <div class="card-head-left"><h3 class="card-title">主体资料</h3></div>
-          <div class="card-head-right">
-            <el-button v-if="isSuperAdmin && profile" size="small" @click="openOwnerDialog">
-              {{ profile.owner_sales_operator_id ? "更换责任人" : "指定责任人" }}
-            </el-button>
-            <el-button v-if="canEdit && profile" type="primary" plain size="small" @click="openProfileForm">维护主体资料</el-button>
-          </div>
-        </div>
-        <el-descriptions v-if="profile" :column="3" border size="small">
-          <el-descriptions-item label="客户名称">{{ profile.legal_name }}</el-descriptions-item>
-          <el-descriptions-item label="内部备注名">{{ profile.internal_remark || "未填写" }}</el-descriptions-item>
-          <el-descriptions-item label="客户责任人">{{ profile.owner_sales_name || "未确定" }}</el-descriptions-item>
-          <el-descriptions-item label="联系人">{{ profile.contact_name || "未填写" }}</el-descriptions-item>
-          <el-descriptions-item label="联系人职务">{{ profile.contact_title || "未填写" }}</el-descriptions-item>
-          <el-descriptions-item label="联系电话">{{ profile.contact_phone || "未填写" }}</el-descriptions-item>
-          <el-descriptions-item label="联系邮箱">{{ profile.contact_email || "未填写" }}</el-descriptions-item>
-          <el-descriptions-item label="注册国家或地区">{{ registrationCountryLabel(profile.registration_country) }}</el-descriptions-item>
-          <el-descriptions-item label="主体分类">
-            <el-tag v-if="profile.subject_attribute" size="small" :type="profile.subject_attribute === 'OVERSEAS' ? 'warning' : 'success'">{{ profile.subject_attribute === 'OVERSEAS' ? '海外主体' : '国内主体' }}</el-tag>
-            <el-tag v-else size="small" type="info" effect="plain">待核对</el-tag>
-          </el-descriptions-item>
-          <el-descriptions-item label="企业默认结算币种">{{ profile.settlement_currency || "待核对" }}</el-descriptions-item>
-          <el-descriptions-item label="税率">{{ profile.tax_rate ? formatSupplierTaxRate(profile.tax_rate) : "待核对" }}</el-descriptions-item>
-          <el-descriptions-item label="网关用户名">{{ profile.gateway_username || "未填写" }}</el-descriptions-item>
-          <el-descriptions-item label="备注">{{ profile.remark || "未填写" }}</el-descriptions-item>
-        </el-descriptions>
-        <div v-else class="hint">加载客户档案后显示主体资料。</div>
+      <div v-if="profile" class="archive-card">
+        <section aria-label="基础资料">
+          <header class="archive-heading">
+            <h3>基础资料</h3>
+            <div>
+              <el-button v-if="isSuperAdmin" size="small" @click="openOwnerDialog">
+                {{ profile.owner_sales_operator_id ? "更换责任人" : "指定责任人" }}
+              </el-button>
+              <button class="profile-toggle" :aria-expanded="moreProfile" @click="moreProfile = !moreProfile">{{ moreProfile ? "收起" : "更多资料" }}</button>
+            </div>
+          </header>
+          <form class="archive-grid" @submit.prevent="saveProfile">
+            <label>企业名称<input :value="profile.legal_name" readonly /></label>
+            <label>注册国家或地区
+              <select v-model="profileForm.registrationCountry" :disabled="!canEdit || profileSaving">
+                <option value="">未记录</option>
+                <option v-for="country in customerCountries" :key="country.code" :value="country.code">{{ country.label }}</option>
+              </select>
+            </label>
+            <label class="registration-number">{{ registrationNumberLabel(profileForm.registrationCountry) }}<input :value="profile.uscc" readonly /></label>
+            <label>联系人<input v-model="profileForm.contact" maxlength="64" :readonly="!canEdit || profileSaving" /></label>
+            <label>税率 %<input v-model="profileForm.tax" inputmode="decimal" aria-label="税率 %" :placeholder="profileForm.registrationCountry ? (profileForm.registrationCountry === 'CN' ? '6%' : '0%') : '待核对'" :readonly="!canEdit || profileSaving" /></label>
+            <label class="span-all">备注<input v-model="profileForm.remark" maxlength="500" :readonly="!canEdit || profileSaving" /></label>
+            <template v-if="moreProfile">
+              <label>主体分类<input :value="profileForm.registrationCountry ? (profileForm.registrationCountry === 'CN' ? '国内主体' : '海外主体') : '待核对'" readonly /></label>
+              <label>企业默认结算币种<input :value="profileForm.registrationCountry ? (profileForm.registrationCountry === 'CN' ? 'CNY' : 'USD') : '待核对'" readonly /></label>
+              <label>客户责任人<input :value="profile.owner_sales_name || '未确定'" readonly /></label>
+              <label>内部备注名<input v-model="profileForm.internalRemark" maxlength="128" :readonly="!canEdit || profileSaving" /></label>
+              <label>联系人职务<input v-model="profileForm.contactTitle" maxlength="64" :readonly="!canEdit || profileSaving" /></label>
+              <label>联系电话<input v-model="profileForm.contactPhone" maxlength="32" :readonly="!canEdit || profileSaving" /></label>
+              <label>联系邮箱<input v-model="profileForm.contactEmail" maxlength="128" :readonly="!canEdit || profileSaving" /></label>
+              <label>网关用户名<input v-model="profileForm.gateway" maxlength="128" :readonly="!canEdit || profileSaving" /></label>
+              <label v-if="canEdit" class="span-all">操作说明<input v-model="profileForm.reason" maxlength="200" :readonly="profileSaving" /></label>
+              <div v-if="canEdit && flowMissing" class="span-all">
+                <el-button size="small" :loading="ensuringFlow" @click="ensureFlow">按审批补建流程</el-button>
+                <el-button size="small" @click="openStart()">手工发起开通</el-button>
+              </div>
+            </template>
+            <el-alert v-if="profileFormError" class="span-all" :title="profileFormError" type="error" :closable="false" />
+            <div v-if="canEdit && profileDirty" class="span-all">
+              <el-button type="primary" native-type="submit" :loading="profileSaving">保存资料</el-button>
+              <el-button :disabled="profileSaving" @click="resetProfileForm">取消修改</el-button>
+            </div>
+          </form>
+        </section>
+        <SubjectPlatformAccountsCard :key="customerId" compact :expanded="moreProfile" @platforms="linkedPlatforms = $event" subject-type="CUSTOMER" :subject-id="customerId" :can-manage="canEdit" />
+        <F12SubjectPanel :key="customerId + '-' + recordsRevision + '-' + fullRecords" :operators="openingStaff" :batch-platform="fullRecords ? '' : singlePlatform" :layout="fullRecords ? 'full' : 'merged'"
+          subject-type="CUSTOMER" :subject-id="customerId" :can-manage="canManageF12" @changed="loadProfile">
+          <template #actions>
+            <el-button v-if="moreProfile" size="small" @click="fullRecords = !fullRecords">{{ fullRecords ? "返回合同与授信" : "全部历史与维护" }}</el-button>
+            <el-button v-if="pendingContract" size="small" @click="openContract(pendingContract)">办理</el-button>
+          </template>
+        </F12SubjectPanel>
       </div>
 
-      <div class="card">
-        <SubjectPlatformAccountsCard
-          v-if="profile"
-          subject-type="CUSTOMER"
-          :subject-id="customerId"
-          :can-manage="canEdit"
-        />
-        <div v-else class="hint">加载客户档案后显示生产平台关联。</div>
-      </div>
-
-      <div class="card">
-        <div class="card-head">
-          <div class="card-head-left">
-            <h3 class="card-title">合同与授信</h3>
-            <span class="hint">独立办理线：合同／授信与模型接入互不阻塞，各自推进。</span>
-          </div>
-        </div>
-        <F12SubjectPanel
-          v-if="profile"
-          subject-type="CUSTOMER"
-          :subject-id="customerId"
-          :can-manage="canManageF12"
-          @changed="loadProfile"
-        />
-        <div v-else class="hint">加载客户档案后显示合同与授信记录。</div>
-      </div>
-
-      <div class="card">
+      <div v-if="moreProfile && flow" class="card">
         <div class="card-head">
           <div class="card-head-left">
             <h3 class="card-title">开通流程（模型接入）</h3>
-            <el-tag v-if="flow" size="small" :type="flow.status === 'COMPLETED' ? 'success' : 'warning'">
+            <el-tag size="small" :type="flow.status === 'COMPLETED' ? 'success' : 'warning'">
               {{ flow.status === "COMPLETED" ? "已完成" : "办理中" }}
             </el-tag>
-            <span class="hint">按模型逐条办理，不等待合同／授信完成。</span>
-          </div>
-          <div class="card-head-right">
-            <!-- 审批通过已经派了办理待办（合同与授信 / 客户模型开通）时，流程应该由系统补出来；
-                 让商务自己去「发起开通」还得先选供应来源，那不是他的活。 -->
-            <el-button v-if="canEdit && flowMissing" type="primary" :loading="ensuringFlow" @click="ensureFlow">按审批补建流程</el-button>
-            <el-button v-if="canEdit && flowMissing" link type="primary" @click="openStart">手工发起开通</el-button>
+            <span class="hint">技术与商务可并行办理，必要条件齐备后接入。</span>
           </div>
         </div>
 
         <div v-loading="flowLoading">
-          <el-empty v-if="flowMissing" description="尚未发起开通" :image-size="64" />
-          <template v-else-if="flow">
-            <el-table :data="flow.nodes" size="small" class="grid" row-key="id">
-              <el-table-column label="节点" width="150">
-                <template #default="{ row }">{{ nodeKeyText(row.key) }}</template>
-              </el-table-column>
-              <el-table-column label="状态" width="120">
+          <el-table :data="flow.nodes" size="small" class="grid" row-key="id">
+            <el-table-column label="节点" width="150">
+              <template #default="{ row }">{{ nodeKeyText(row.key) }}</template>
+            </el-table-column>
+            <el-table-column label="状态" width="120">
+              <template #default="{ row }">
+                <el-tag size="small" :type="nodeStatusType(row.status)">{{ nodeStatusText(row.status) }}</el-tag>
+              </template>
+            </el-table-column>
+            <el-table-column label="办理人" width="140" prop="assignee_name" />
+            <el-table-column label="完成时间" width="180">
+              <template #default="{ row }">{{ row.completed_at ? formatDateTime(row.completed_at) : "—" }}</template>
+            </el-table-column>
+            <el-table-column label="说明" min-width="260">
+              <template #default="{ row }">
+                <div class="note">{{ row.note?.replace(/\n?F12 就绪能力待客户版 provider 就绪后启用（当前按办理人确认完成）$/, "") || "—" }}</div>
+              </template>
+            </el-table-column>
+            <el-table-column label="操作" width="100" fixed="right">
+              <template #default="{ row }">
+                <!-- 合同与授信走专门弹窗（上传合同/授信资料 + 确认），其余节点仍是"完成节点" -->
+                <el-button
+                  v-if="assignedToMe(row) && row.key === 'CONTRACT' && row.status === 'IN_PROGRESS'"
+                  link
+                  type="primary"
+                  @click="openContract(row)"
+                >办理</el-button>
+                <el-button
+                  v-else-if="assignedToMe(row) && row.status === 'IN_PROGRESS' && flow.models.length"
+                  link type="primary" @click="selectTab('models')"
+                >接入模型</el-button>
+                <el-button
+                  v-else-if="assignedToMe(row) && row.status === 'IN_PROGRESS'"
+                  link
+                  type="primary"
+                  @click="openComplete(row)"
+                >完成节点</el-button>
+              </template>
+            </el-table-column>
+          </el-table>
+
+          <div class="sub-block">
+            <div class="selected-title">本次开通的模型（{{ flow.models.length }}）</div>
+            <el-table :data="flow.models" size="small" class="grid" empty-text="没有模型明细">
+              <el-table-column label="模型" min-width="180" prop="model_name" />
+              <el-table-column label="供应商" min-width="150" prop="supplier_name" />
+              <el-table-column label="节点" width="90" prop="region" />
+              <el-table-column label="绑定状态" width="120">
                 <template #default="{ row }">
-                  <el-tag size="small" :type="nodeStatusType(row.status)">{{ nodeStatusText(row.status) }}</el-tag>
-                </template>
-              </el-table-column>
-              <el-table-column label="办理人" width="140" prop="assignee_name" />
-              <el-table-column label="完成时间" width="180">
-                <template #default="{ row }">{{ row.completed_at ? formatDateTime(row.completed_at) : "—" }}</template>
-              </el-table-column>
-              <el-table-column label="说明" min-width="260">
-                <template #default="{ row }">
-                  <div class="note">{{ row.note || "—" }}</div>
-                </template>
-              </el-table-column>
-              <el-table-column label="操作" width="100" fixed="right">
-                <template #default="{ row }">
-                  <!-- 合同与授信走专门弹窗（上传合同/授信资料 + 确认），其余节点仍是"完成节点" -->
-                  <el-button
-                    v-if="canEdit && row.key === 'CONTRACT' && row.status === 'IN_PROGRESS'"
-                    link
-                    type="primary"
-                    @click="openContract(row)"
-                  >办理</el-button>
-                  <el-button
-                    v-else-if="canEdit && row.status === 'IN_PROGRESS'"
-                    link
-                    type="primary"
-                    @click="openComplete(row)"
-                  >完成节点</el-button>
+                  <el-tag size="small" :type="row.status === 'OPENED' ? 'success' : 'info'">{{ flowStatusLabel(row.status) }}</el-tag>
                 </template>
               </el-table-column>
             </el-table>
-
-            <div class="sub-block">
-              <div class="selected-title">本次开通的模型（{{ flow.models.length }}）</div>
-              <el-table :data="flow.models" size="small" class="grid" empty-text="没有模型明细">
-                <el-table-column label="模型" min-width="180" prop="model_name" />
-                <el-table-column label="供应商" min-width="150" prop="supplier_name" />
-                <el-table-column label="节点" width="90" prop="region" />
-                <el-table-column label="绑定状态" width="120">
-                  <template #default="{ row }">
-                    <el-tag size="small" type="success">已开通</el-tag>
-                  </template>
-                </el-table-column>
-              </el-table>
-            </div>
-          </template>
+          </div>
         </div>
       </div>
     </template>
 
     <!-- ============ Tab 3 · 该客户报价（只读） ============ -->
+    <QuoteRecordDialog v-if="quoteRecord" @approval="id => { quoteRecord = undefined; viewHandling(id); }" :row="quoteRecord" readonly @close="quoteRecord = undefined" @submitted="loadQuotes(true); loadModels(true); loadProfile()" />
     <template v-if="activeTab === 'quotes'">
       <div class="card">
-        <div class="card-head">
-          <div class="card-head-left"><h3 class="card-title">该客户报价</h3></div>
-          <div class="card-head-right">
-            <el-button type="primary" @click="canQuoteEdit ? newQuote() : ElMessage.warning('当前账号没有客户报价编辑权限，无法新建报价。')">新建报价</el-button>
-          </div>
-        </div>
-        <el-alert v-if="quoteError" :title="quoteError" type="error" show-icon :closable="false" class="block-gap" />
-        <el-table v-loading="quoteLoading" :data="quoteRows" size="small" class="grid" row-key="id" empty-text="该客户还没有报价">
-          <!-- 需求 07：对外身份是「报价单号」，不再用内部 id + 版本号。 -->
-          <el-table-column label="报价单号" width="180">
-            <template #default="{ row }">
-              <span v-if="row.quote_no" class="mono">{{ row.quote_no }}</span>
-              <span v-else class="hint">草稿（未导出）</span>
-            </template>
-          </el-table-column>
-          <el-table-column label="类型" width="130">
-            <template #default="{ row }">{{ quoteTypeText(row.quote_type) }}</template>
-          </el-table-column>
-          <!-- 原型口径「导出即定稿」：报价单不再有审批状态，只显示版本与最后导出时间 -->
-          <el-table-column label="最后导出时间" width="180">
-            <template #default="{ row }">
-              <span v-if="row.exported_at">{{ formatDateTime(row.exported_at) }}</span>
-              <span v-else class="hint">未导出</span>
-            </template>
-          </el-table-column>
-          <el-table-column label="价目表版本" width="110" align="right">
-            <template #default="{ row }"><span class="mono">{{ row.price_book_version }}</span></template>
-          </el-table-column>
-          <el-table-column label="有效期至" width="180">
-            <template #default="{ row }">{{ row.valid_until ? formatDateTime(row.valid_until) : "—" }}</template>
-          </el-table-column>
-          <el-table-column label="项数" width="90" align="right">
-            <template #default="{ row }"><span class="mono">{{ row.item_count }}</span></template>
-          </el-table-column>
-          <el-table-column label="操作人" width="130" prop="owner_name" />
-          <el-table-column label="创建时间" min-width="180">
-            <template #default="{ row }">{{ formatDateTime(row.created_at) }}</template>
-          </el-table-column>
-          <!-- 需求 07：草稿可继续编辑；已定稿的单内容不可变，只能下载。 -->
-          <el-table-column label="操作" width="150" fixed="right">
-            <template #default="{ row }">
-              <el-button v-if="!row.quote_no" link type="primary" @click="editQuote(row)">继续编辑</el-button>
-              <el-button v-else link type="primary" @click="downloadQuote(row)">下载</el-button>
-            </template>
-          </el-table-column>
+        <el-alert v-if="quoteError" :title="quoteError" type="error" show-icon :closable="false" />
+        <section v-for="group in approvedGroups" :key="group.title" class="quote-group">
+          <h3 class="card-title">{{ group.title }}</h3>
+          <el-table v-loading="quoteLoading" :data="group.list" row-key="id" empty-text="暂无已批准并进入接入的报价">
+            <el-table-column label="报价单编号" min-width="190"><template #default="{ row }">{{ requestedQuote(row.quote_id)?.quote_no || "#" + row.quote_id }}</template></el-table-column>
+            <el-table-column label="报价日期" min-width="120"><template #default="{ row }">{{ formatDateTime(requestedQuote(row.quote_id)?.exported_at).slice(0,10) }}</template></el-table-column>
+            <el-table-column label="审批通过时间" min-width="180"><template #default="{ row }">{{ formatDateTime(row.decided_at, "—", true) }}</template></el-table-column>
+            <el-table-column label="模型数量" width="100" align="right"><template #default="{ row }">{{ row.approved_count ?? row.model_count }}</template></el-table-column>
+            <el-table-column :label="group.column" min-width="140"><template #default="{ row }"><el-tag type="info">{{ handlingText(row) }}</el-tag></template></el-table-column>
+            <el-table-column label="操作" width="170"><template #default="{ row }"><el-button size="small" @click="viewHandling(row.id)">查看审批与办理</el-button></template></el-table-column>
+          </el-table>
+        </section>
+        <section v-if="otherApplications.length" class="quote-group">
+          <h3 class="card-title">其他报价与审批</h3>
+          <el-table :data="otherApplications" row-key="id">
+            <el-table-column label="报价单编号" min-width="190"><template #default="{ row }">{{ requestedQuote(row.quote_id)?.quote_no || "#" + row.quote_id }}</template></el-table-column>
+            <el-table-column label="报价记录时间" min-width="165"><template #default="{ row }">{{ formatDateTime(requestedQuote(row.quote_id)?.exported_at) }}</template></el-table-column>
+            <el-table-column label="提交人" prop="submitted_name" />
+            <el-table-column label="模型数量" prop="model_count" align="right" />
+            <el-table-column label="审批状态"><template #default="{ row }">{{ APPROVAL_STATUS_LABELS[row.status] }}</template></el-table-column>
+            <el-table-column label="操作"><template #default="{ row }"><el-button size="small" @click="viewHandling(row.id)">查看详情</el-button></template></el-table-column>
+          </el-table>
+        </section>
+        <h3 class="card-title sub-block">正式报价单</h3>
+        <el-table v-loading="quoteLoading" :data="formalRows" row-key="id" empty-text="暂无正式报价单">
+          <el-table-column label="报价单编号" min-width="190"><template #default="{ row }">{{ row.quote_no || "#" + row.id }}</template></el-table-column>
+          <el-table-column label="正式导出时间" min-width="180"><template #default="{ row }">{{ formatDateTime(row.exported_at, "—", true) }}</template></el-table-column>
+          <el-table-column label="导出人" min-width="120"><template #default="{ row }">{{ row.exported_by_name || row.owner_name || "未记录" }}</template></el-table-column>
+          <el-table-column label="模型数" prop="item_count" width="100" align="right" />
+          <el-table-column label="操作" width="170"><template #default="{ row }"><el-button size="small" @click="quoteRecord = row">查看报价单</el-button></template></el-table-column>
         </el-table>
-        <div class="hint foot">报价编辑器在「客户管理 → 客户报价单」，这里点「新建报价」会带着本客户跳过去。</div>
 
+        <el-dialog :model-value="!!approvedDetail" title="审批与办理" width="min(1100px,94vw)" align-center @close="approvedDetail = undefined">
+          <QuoteApprovalPanel v-if="approvedDetail" :key="approvedDetail.id" :approval="approvedDetail"
+            :submitter="activeApplication?.submitted_name" :reviewer="activeApplication?.decided_name"
+            :quote-date="requestedQuote(approvedDetail.quote_id)?.exported_at"
+            @original="viewOriginal(approvedDetail.quote_id)" @handling="openApplicationFlow" @changed="afterDecision" />
+        </el-dialog>
+        <template v-if="approvalRows.length">
         <!-- 特价审批（破线）：与上面的报价审批不是同一件事，单独一块 -->
         <div class="card-head sub-block">
           <div class="card-head-left">
             <h3 class="card-title">特价审批（破线）</h3>
-            <span class="hint">破线报价走 change_request[SPECIAL_PRICE]，两步：定价运营 → 财务</span>
+
           </div>
         </div>
         <!-- 列按原型：报价单 ID / 销售与提交时间 / 状态；申请原因是我们多出来的判断依据，保留。 -->
@@ -2049,6 +1810,7 @@ function backToList() {
             </template>
           </el-table-column>
         </el-table>
+        </template>
       </div>
     </template>
 
@@ -2084,51 +1846,87 @@ function backToList() {
       <div class="hint foot" v-if="logTotal > logRows.length">仅显示最近 {{ logRows.length }} 条（共 {{ logTotal }} 条）。</div>
     </template>
 
-    <!-- 销售计费明细（原型 d2OpenCustomerPrice，第一期：倍率 + 价格表，计价基准用官方计费占位） -->
-    <el-dialog v-model="saleBasisVisible" :title="`客户销售计费明细 · ${saleBasisData?.model_name || saleBasisRow?.model_name || ''}`" width="min(880px, 96vw)">
+    <el-dialog v-model="saleBasisVisible" :title="'客户销售计费明细 · ' + (saleBasisRow?.model_name || saleBasisRow?.official_id || '')" width="min(1050px, 96vw)" align-center>
       <div v-loading="saleBasisLoading">
-        <el-alert v-if="saleBasisError" :title="saleBasisError" type="error" show-icon :closable="false" />
+        <el-alert v-if="saleBasisError" :title="saleBasisError" type="error" :closable="false" />
         <template v-else-if="saleBasisData">
-          <el-alert v-if="!saleBasisData.available" type="info" show-icon :closable="false"
-            :title="`这个模型暂时没有可展示的销售计费依据${saleBasisData.reason ? `（${saleBasisData.reason}）` : ''}`" />
+          <el-alert v-if="!saleBasisData.available" type="info" :title="saleBasisData.reason || '暂无销售计费依据'" :closable="false" />
           <template v-else>
-            <h4 class="detail-title">当前销售倍率</h4>
-            <p class="sale-coefficient">{{ quoteCoefficientText(saleBasisData.coefficient) }}</p>
-            <p class="hint">
-              来自报价单 #{{ saleBasisData.quote_id }} V{{ saleBasisData.quote_version_no }}<span v-if="saleBasisData.quote_exported_at">（已导出 {{ formatDateTime(saleBasisData.quote_exported_at) }}）</span>
-              ｜{{ saleBasisData.price_source === "QUOTE_FROZEN" ? "单价为报价时冻结值" : "单价取标准模型当前官方计费（该报价单没有逐项明细）" }}
-            </p>
-
-            <h4 class="detail-title">计价依据</h4>
-            <p class="hint">
-              {{ saleBasisData.basis_note }}<template v-if="saleBasisData.checked_at">｜官方资料核验日期 {{ saleBasisData.checked_at }}</template>
-              <span v-if="saleBasisData.currency">｜币种 {{ saleBasisData.currency }}</span>
-            </p>
-            <p v-if="saleBasisData.sources.length" class="sale-sources">
-              <a v-for="(source, index) in saleBasisData.sources" :key="source.url" :href="source.url" target="_blank" rel="noopener noreferrer">{{ source.label || `官方来源${index + 1}` }} ↗</a>
-            </p>
-            <p v-else class="hint">官方来源尚未采集</p>
-
-            <h4 class="detail-title">价格表</h4>
-            <el-table :data="saleBasisData.items" size="small" row-key="usage_key" empty-text="没有可展示的计费项">
-              <el-table-column label="计费项目" min-width="150"><template #default="{ row }">{{ row.label || "—" }}</template></el-table-column>
-              <el-table-column label="Usage Key" min-width="200"><template #default="{ row }"><span class="mono">{{ row.usage_key }}</span></template></el-table-column>
-              <el-table-column label="计量/计价基数" width="150"><template #default="{ row }">{{ row.measure || "—" }}</template></el-table-column>
-              <el-table-column label="币种" width="80"><template #default="{ row }">{{ row.currency || "—" }}</template></el-table-column>
-              <el-table-column label="适用规则" min-width="160"><template #default="{ row }">{{ row.condition || "—" }}</template></el-table-column>
-              <el-table-column label="单价" width="130" align="right"><template #default="{ row }"><span class="mono">{{ row.unit_price }}</span></template></el-table-column>
+            <p>当前销售倍率 {{ quoteCoefficientText(saleBasisData.coefficient) }}</p>
+            <div class="hint">适用平台：{{ platformName(saleBasisRow?.region) }}</div>
+            <div class="hint">适用区域：{{ saleBasisRow?.region === "CN" ? "国内" : saleBasisRow?.region === "OVERSEAS" ? "海外" : "待核对" }}</div>
+            <p v-if="saleBasisData.price_source !== 'QUOTE_FROZEN'" class="hint">当前官方计费参考，原报价未留存逐项单价。</p>
+            <el-table :data="saleBasisData.items" empty-text="没有可展示的计费项">
+              <el-table-column label="计费项目" min-width="170"><template #default="{ row }">{{ row.label || row.usage_key || "未记录" }}</template></el-table-column>
+              <el-table-column label="适用条件" min-width="175"><template #default="{ row }">{{ row.condition || "—" }}</template></el-table-column>
+              <el-table-column label="销售单价" min-width="215" align="right">
+                <template #default="{ row }">{{ row.unit_price || "未披露" }} {{ row.currency || saleBasisData.currency || "币种待核对" }} / {{ row.measure || "单位待核对" }}</template>
+              </el-table-column>
             </el-table>
+            <details v-if="saleBasisData.basis_note || saleBasisData.sources?.length" class="hint">
+              <summary>计价依据</summary>
+              {{ saleBasisData.basis_note }} {{ saleBasisData.checked_at }}
+              <a v-for="source in saleBasisData.sources" :key="source.url" :href="source.url" target="_blank" rel="noopener noreferrer">{{ source.label || "官方来源" }} ↗</a>
+            </details>
           </template>
         </template>
       </div>
+      <template #footer><el-button @click="saleBasisVisible = false">关闭</el-button></template>
     </el-dialog>
 
-    <!-- 取消办理（只针对还没开通的模型，15-ux §79） -->
-    <el-dialog v-model="cancelModelVisible" title="取消办理" width="min(560px, 94vw)" :close-on-click-modal="false">
-      <p class="hint">
-        模型：{{ cancelModelRow?.model_name || `标准模型 #${cancelModelRow?.standard_model_id ?? ""}` }}
-        · 当前状态：待开通。取消后本次不再开通该模型，需重新申请才可再次接入。
-      </p>
+    <el-dialog v-model="confirmVisible" :before-close="closeOpening" :title="confirmingPrice ? '销售改价办理 · ' + confirmTargets[0]?.model_name : '确认开通 · ' + profile?.legal_name" width="min(1050px, 96vw)" align-center :close-on-click-modal="false" :show-close="!confirmBusy" :close-on-press-escape="!confirmBusy">
+      <el-form v-if="confirmingPrice" label-position="top" :disabled="confirmBusy" @submit.prevent>
+        <p>客户 {{ profile?.legal_name }} · 模型 {{ confirmTargets[0]?.model_name }}</p>
+        <p v-if="String(flow?.id) === String(confirmTargets[0]?.flow_id)">正式报价 {{ flow?.quote_no }} · 申请 {{ flow?.approval_id }} · 原接入批次 {{ flow?.id }}</p>
+        <p>获批销售系数 {{ Number(confirmTargets[0]?.quote_coefficient).toFixed(3) }}。请登记已在生产平台实际执行的销售改价。</p>
+        <el-form-item label="实际执行时间（北京时间，必填）"><el-input v-model="actualAt" type="datetime-local" /></el-form-item>
+        <el-form-item label="实际执行人员（必填）"><el-input v-model="actualBy" maxlength="64" placeholder="填写实际操作人员，不默认登记人" /></el-form-item>
+        <el-checkbox v-model="confirmed">已在生产平台完成价格调整</el-checkbox>
+        <el-checkbox v-model="notified">已通知客户</el-checkbox>
+        <el-form-item label="变更原因（必填）"><el-input v-model="evidence" maxlength="200" /></el-form-item>
+      </el-form>
+      <template v-else>
+      <div class="handling-context">
+        <div><small>客户</small>{{ profile?.legal_name }}</div>
+        <div><small>指定办理人</small>{{ session.user?.name || "待核对" }}</div>
+        <div><small>必要商务</small>{{ onboardingSummary?.contractDone ? "已完成" : flow?.nodes.some(n => n.key === "CONTRACT") ? "办理中" : "无需办理" }}</div>
+        <div><small>接入平台</small>{{ [...new Set(confirmTargets.map(row => platformName(row.region)))].join("、") }}</div>
+      </div>
+      <div v-if="openingOptions.length" class="opening-options">
+        <b>选择本次确认开通的模型</b>
+        <el-checkbox-group v-model="openingIds" :disabled="confirmBusy">
+          <el-checkbox v-for="item in openingOptions" :key="modelRowKey(item)" :value="modelRowKey(item)">{{ item.model_name || item.official_id }}</el-checkbox>
+        </el-checkbox-group>
+      </div>
+      <p v-else><b>模型</b> · {{ confirmTargets[0]?.model_name || confirmTargets[0]?.official_id }}</p>
+      <el-form label-position="top" :disabled="confirmBusy">
+        <el-form-item label="生产配置完成依据">
+          <el-input v-model="evidence" type="textarea" :rows="3" maxlength="200" aria-label="生产配置完成依据" />
+        </el-form-item>
+        <el-checkbox v-model="confirmed" class="check-line">{{ confirmTargets.length > 1 ? "所选模型已在生产平台完成配置" : "该模型已在生产平台完成配置" }}</el-checkbox>
+      </el-form>
+      </template>
+      <el-alert v-if="confirmError" type="error" :title="confirmError" :closable="false" />
+      <template #footer>
+        <el-button :disabled="confirmBusy" @click="closeOpening">{{ confirmingPrice ? "取消" : "关闭" }}</el-button>
+        <el-button v-if="canEdit && openingOptions.some(item => item.can_cancel)" :disabled="confirmBusy" @click="openBatchCancel">取消办理</el-button>
+        <el-button type="primary" :loading="confirmBusy" :disabled="!confirmed || (!!openingOptions.length && !openingIds.length)" @click="submitConfirmation">{{ confirmingPrice ? "确认销售改价" : "确认开通" }}</el-button>
+      </template>
+    </el-dialog>
+    <el-dialog v-model="cancelModelVisible" :title="'取消办理 · ' + profile?.legal_name" width="min(1050px, 96vw)" align-center :close-on-click-modal="false">
+      <div class="handling-context">
+        <div><small>客户</small>{{ profile?.legal_name }}</div>
+        <div><small>指定办理人</small>{{ session.user?.name || "待核对" }}</div>
+        <div><small>必要商务</small>{{ onboardingSummary?.contractDone ? "已完成" : flow?.nodes.some(n => n.key === "CONTRACT") ? "办理中" : "无需办理" }}</div>
+        <div><small>接入平台</small>{{ platformName(cancelModelRow?.region) }}</div>
+      </div>
+      <div v-if="cancelOptions.length" class="opening-options">
+        <b>选择本次取消办理的模型</b>
+        <el-checkbox-group v-model="cancelIds" :disabled="cancelModelSubmitting" @change="cancelModelProductionConfirmed = false">
+          <el-checkbox v-for="item in cancelOptions" :key="modelRowKey(item)" :value="modelRowKey(item)">{{ item.model_name || item.official_id }}</el-checkbox>
+        </el-checkbox-group>
+      </div>
+      <p v-else><b>模型</b> · {{ cancelModelRow?.model_name || cancelModelRow?.official_id }}</p>
       <el-form label-position="top" :disabled="cancelModelSubmitting">
         <el-form-item label="取消原因（必填）">
           <el-input
@@ -2141,84 +1939,39 @@ function backToList() {
             placeholder="例如：客户暂缓该模型 / 需求变更 / 报价未达成一致（会写入操作记录与审计）"
           />
         </el-form-item>
-        <el-form-item>
-          <el-checkbox v-model="cancelModelProductionConfirmed" aria-label="已确认生产平台停用或已清理">
-            已确认生产平台停用或已清理
+        <el-form-item v-if="needsCleanup">
+          <el-checkbox v-model="cancelModelProductionConfirmed" class="check-line" aria-label="已确认生产平台停用或已清理">
+            {{ cancelModelRow && isReprice(cancelModelRow) ? "已在生产平台撤销本次调价并保留原服务" : "已在生产平台停用或清理所选已配置模型" }}
           </el-checkbox>
-          <div class="hint">
-            取消办理不会改动生产平台。系统没有生产平台的状态数据，无法替你校验，
-            所以必须由人确认：该资源在生产平台已停用或已清理，否则会留下"内部已取消、外部还在跑"的账单风险。
-          </div>
         </el-form-item>
       </el-form>
       <el-alert v-if="cancelModelError" :title="cancelModelError" type="error" :closable="false" />
       <template #footer>
         <el-button :disabled="cancelModelSubmitting" @click="cancelModelVisible = false">关闭</el-button>
-        <el-button type="danger" :loading="cancelModelSubmitting" @click="submitCancelModel">确认取消办理</el-button>
+        <el-button type="primary" :loading="cancelModelSubmitting" :disabled="(needsCleanup && !cancelModelProductionConfirmed) || !cancelModelReason.trim() || (!!cancelOptions.length && !cancelIds.length)" @click="submitCancelModel">取消办理</el-button>
       </template>
     </el-dialog>
 
     <!-- 批量禁用 / 启用（原型「禁用 / 启用」） -->
-    <el-dialog v-model="batchServiceVisible" :title="`批量${BATCH_SERVICE_SPEC[batchServiceKind].label}客户模型`" width="min(680px, 94vw)" :close-on-click-modal="false">
-      <p class="hint">
-        客户：{{ profile?.legal_name || "—" }} · 本次 {{ batchServiceItems.length }} 个来源。
-        每个来源独立登记，中途失败只影响该条，已成功项保留。
-      </p>
-      <el-alert v-if="batchServiceSkipped.length" type="warning" :closable="false" show-icon class="block-gap"
-        :title="`以下模型已跳过（当前状态不可${BATCH_SERVICE_SPEC[batchServiceKind].label}）：${batchServiceSkipped.join('、')}`" />
-      <el-table :data="batchServiceItems" size="small" class="grid">
-        <el-table-column prop="model" label="模型" min-width="180" />
-        <el-table-column prop="state" label="当前状态" width="120" />
-        <el-table-column label="登记动作" width="110">
-          <template #default>{{ BATCH_SERVICE_SPEC[batchServiceKind].label }}</template>
-        </el-table-column>
-      </el-table>
-      <el-form label-position="top" class="batch-form">
-        <el-form-item label="原因 / 依据（必填）">
-          <el-input v-model="batchServiceReason" type="textarea" :rows="2" maxlength="200" aria-label="批量操作原因" placeholder="请先在外部平台完成对应操作，再在此登记；原因会写入审计" />
-        </el-form-item>
+    <el-dialog v-model="batchServiceVisible" :title="'登记模型' + BATCH_SERVICE_SPEC[batchServiceKind].label + ' · ' + profile?.legal_name + ' / ' + batchServiceItems[0]?.model" width="min(680px, 94vw)" :close-on-click-modal="false">
+      <p>本次仅登记真实生产平台已经完成的操作，不执行网关或 API。登记人 {{ session.user?.name }}，登记时间由提交时自动记录。</p>
+      <p>客户 {{ customerId }} · 模型 {{ batchServiceItems[0]?.model }} · {{ batchServiceItems[0]?.link.region === "CN" ? "国内平台" : "海外平台" }}</p>
+      <p>当前服务状态 {{ batchServiceKind === "disable" ? "已接入 → 已停用" : "已停用 → 已接入" }}</p>
+      <el-form label-position="top">
+        <el-form-item label="BSS 实际执行时间（有可信来源时填写）"><input v-model="actualServiceTime" type="datetime-local" aria-label="BSS 实际执行时间" /></el-form-item>
+        <el-form-item label="BSS 实际执行人（有可信来源时填写）"><el-input v-model="actualServiceBy" maxlength="64" /></el-form-item>
+        <el-form-item label="原因 / 依据（必填）"><el-input v-model="batchServiceReason" type="textarea" :rows="2" maxlength="200" aria-label="原因 / 依据" /></el-form-item>
       </el-form>
-      <el-checkbox v-model="batchServiceConfirmed">确认上述 {{ batchServiceItems.length }} 个来源的生产平台操作均已实际完成</el-checkbox>
+      <el-checkbox v-model="batchServiceConfirmed">确认生产平台已实际完成本次模型{{ BATCH_SERVICE_SPEC[batchServiceKind].label }}</el-checkbox>
       <el-alert v-if="batchServiceError" :title="batchServiceError" type="error" :closable="false" class="block-gap" />
       <template #footer>
         <el-button :disabled="batchServiceBusy" @click="batchServiceVisible = false">关闭</el-button>
-        <el-button type="primary" :loading="batchServiceBusy" @click="submitBatchService">逐项提交登记</el-button>
+        <el-button type="primary" :loading="batchServiceBusy" @click="submitBatchService">提交登记</el-button>
       </template>
-    </el-dialog>
-
-    <!-- 批量登记结果 -->
-    <el-dialog v-model="batchResultVisible" title="批量登记结果" width="min(680px, 94vw)">
-      <el-table :data="batchResults" size="small" class="grid">
-        <el-table-column prop="model" label="模型" min-width="180" />
-        <el-table-column label="结果" width="110">
-          <template #default="{ row }">
-            <el-tag size="small" :type="row.result === '失败' ? 'danger' : 'success'">{{ row.result }}</el-tag>
-          </template>
-        </el-table-column>
-        <el-table-column prop="detail" label="说明" min-width="240" />
-      </el-table>
-      <template #footer><el-button type="primary" @click="batchResultVisible = false">知道了</el-button></template>
     </el-dialog>
 
     <!-- 主体资料维护 -->
-    <el-dialog v-model="profileFormOpen" title="维护主体资料" width="min(620px, 94vw)" :close-on-click-modal="false">
-      <el-form label-position="top" :disabled="profileSaving">
-        <el-form-item label="内部备注名"><el-input v-model="profileForm.internalRemark" maxlength="128" clearable aria-label="内部备注名" placeholder="选填，仅内部查找与区分使用，可清空" /></el-form-item>
-        <el-form-item label="联系人"><el-input v-model="profileForm.contact" maxlength="64" aria-label="联系人" placeholder="客户侧对接人" /></el-form-item>
-        <el-form-item label="联系人职务"><el-input v-model="profileForm.contactTitle" maxlength="64" aria-label="联系人职务" placeholder="选填，例如技术负责人 / 商务经理" /></el-form-item>
-        <el-form-item label="联系电话"><el-input v-model="profileForm.contactPhone" maxlength="32" aria-label="联系电话" placeholder="选填，客户联系人手机号或座机" /></el-form-item>
-        <el-form-item label="联系邮箱"><el-input v-model="profileForm.contactEmail" maxlength="128" aria-label="联系邮箱" placeholder="选填，客户联系人邮箱" /></el-form-item>
-        <SubjectRegistrationFields v-model="profileForm.registrationCountry" />
-        <el-form-item label="网关用户名"><el-input v-model="profileForm.gateway" maxlength="128" aria-label="网关用户名" placeholder="客户调用侧账号" /></el-form-item>
-        <el-form-item label="备注"><el-input v-model="profileForm.remark" type="textarea" :rows="3" maxlength="500" show-word-limit aria-label="备注" /></el-form-item>
-        <el-form-item label="操作说明 *"><el-input v-model="profileForm.reason" maxlength="200" aria-label="操作说明" placeholder="说明本次资料调整原因（落审计）" /></el-form-item>
-      </el-form>
-      <el-alert v-if="profileFormError" :title="profileFormError" type="error" :closable="false" />
-      <template #footer>
-        <el-button :disabled="profileSaving" @click="profileFormOpen = false">取消</el-button>
-        <el-button type="primary" :loading="profileSaving" @click="saveProfile">保存主体资料</el-button>
-      </template>
-    </el-dialog>
+
 
     <!-- 超级管理员指定/更换客户责任人（0.4.5 PRD 3.8） -->
     <el-dialog v-model="ownerDialogOpen" :title="profile?.owner_sales_operator_id ? '更换客户责任人' : '指定客户责任人'" width="min(520px, 94vw)" :close-on-click-modal="false">
@@ -2273,32 +2026,10 @@ function backToList() {
       :flow-id="flow?.id"
       :node-id="contractNodeId"
       :nodes="flow?.nodes ?? []"
-      :models="modelRows"
-      :currency="derivedCurrency"
+      :models="flow?.models ?? []"
       :can-manage="canEdit"
       @completed="onContractCompleted"
     />
-
-    <!-- 客户模型开通申请（原型 opCustomerForm 文案） -->
-    <el-dialog v-model="openingApplyVisible" :title="`客户模型开通申请 · ${profile?.legal_name || ''}`" width="min(560px, 94vw)" :close-on-click-modal="false">
-      <p class="hint">申请人／销售：{{ session.user?.name || "当前账号" }}。领导确认或调整下一节点办理人，审批后启动流程。</p>
-      <el-table :data="openingPicked" size="small" class="grid">
-        <el-table-column label="本次要开通的模型" min-width="200">
-          <template #default="{ row }">
-            <div class="cell-main">{{ row.model_name }}</div>
-            <div class="cell-sub">{{ row.official_id || "官方 ID 待补齐" }}</div>
-          </template>
-        </el-table-column>
-        <el-table-column label="上架平台" width="100">
-          <template #default="{ row }">{{ row.region === "OVERSEAS" ? "海外" : "国内" }}</template>
-        </el-table-column>
-      </el-table>
-      <el-alert v-if="openingApplyError" :title="openingApplyError" type="error" :closable="false" show-icon class="block-gap" />
-      <template #footer>
-        <el-button :disabled="openingApplySubmitting" @click="openingApplyVisible = false">取消</el-button>
-        <el-button type="primary" :loading="openingApplySubmitting" @click="submitOpeningApply">提交开通申请</el-button>
-      </template>
-    </el-dialog>
 
     <!-- 完成节点弹窗 -->
     <el-dialog
@@ -2365,14 +2096,12 @@ function backToList() {
     </el-dialog>
 
     <!-- 操作记录详情 -->
-    <el-dialog v-model="logDetail" :title="logDetail ? (logDetail.action_label || logDetail.action) : '操作详情'" width="min(760px, 96vw)">
+    <el-dialog :model-value="!!logDetail" align-center @close="logDetail = undefined" :title="logDetail ? (logDetail.action_label || logDetail.action) : '操作详情'" width="min(760px, 96vw)">
       <template v-if="logDetail">
         <el-descriptions :column="2" border>
           <el-descriptions-item label="时间">{{ formatDateTime(logDetail.created_at) }}</el-descriptions-item>
           <el-descriptions-item label="操作人">{{ logDetail.operator_name || "—" }}</el-descriptions-item>
-          <el-descriptions-item label="动作码">{{ logDetail.action }}</el-descriptions-item>
-          <el-descriptions-item label="对象">{{ logDetail.entity_type }} #{{ logDetail.entity_id }}</el-descriptions-item>
-          <el-descriptions-item label="请求号">{{ logDetail.request_id || "—" }}</el-descriptions-item>
+          <el-descriptions-item label="对象">{{ logObjectText(logDetail) }}</el-descriptions-item>
           <el-descriptions-item label="说明">{{ logDetail.reason || "—" }}</el-descriptions-item>
         </el-descriptions>
         <div class="json-block">
@@ -2467,38 +2196,52 @@ function backToList() {
       </template>
     </el-dialog>
 
-    <!-- 测试与报告：复用模型广场那份面板，同一份证据链 -->
-    <el-dialog
-      v-model="reportsVisible"
-      :title="`${reportsTarget?.row.model_name || '模型'} · 资源 #${reportsTarget?.link.resource_id ?? ''}`"
-      width="min(1120px, 96vw)"
-      append-to-body
-    >
-      <p v-if="reportsTarget" class="hint">
-        {{ reportsTarget.link.supplier_name || "来源待核对" }} · 资源 #{{ reportsTarget.link.resource_id }} · 每次测试单独留档
-      </p>
-      <ResourceReportsPanel
-        v-if="reportsVisible && reportsTarget"
-        :key="reportsTarget.link.resource_id"
-        :resource-i-d="String(reportsTarget.link.resource_id)"
-        :model-name="reportsTarget.row.model_name"
-      />
-      <template #footer><el-button @click="reportsVisible = false">关闭</el-button></template>
-    </el-dialog>
-
-    <!-- 移交客户（共用弹窗） -->
-    <CustomerTransferDialog
-      v-model:visible="transferVisible"
-      :customer-id="customerId"
-      :customer-name="profile?.legal_name || ''"
-      :owner-name="profile?.owner_sales_name || ''"
-      @transferred="loadProfile"
-    />
   </section>
 </template>
 
+<style src="./customer.css"></style>
 <style scoped>
-.detail-page { padding: 18px 22px 32px; }
+.detail-page:has(.archive-card) { margin-inline: -6px; padding-bottom: 0; }
+.detail-page:has(.archive-card) .tab { font-size: 12px; font-weight: 400; padding-inline: 9px; }
+.archive-card { border: 1px solid var(--app-border); border-radius: 8px; overflow: hidden; background: var(--app-surface); }
+.archive-heading { padding: 0 22px; height: 55px; display: flex; align-items: center; justify-content: space-between; border-bottom: 1px solid var(--app-border); }
+.archive-heading h3 { font-size: 15px; margin: 0; }
+.profile-toggle { border: 0; color: var(--app-text-secondary); background: transparent; font-size: 12px; cursor: pointer; }
+.archive-grid { display: grid; grid-template-columns: repeat(2,minmax(0,1fr)); gap: 16px; padding: 16px; }
+.archive-grid label { display: flex; flex-direction: column; gap: 6px; line-height: 19.5px; }
+.archive-grid :is(input,select) { width: 100%; height: 34px; border-radius: 6px; padding: 6px 10px; font: inherit; color: inherit; border: 1px solid var(--el-border-color); background: var(--app-surface); }
+.archive-grid :is(input,select):focus { outline: 2px solid #728aff; outline-offset: 2px; }
+.archive-grid input::placeholder { color: var(--app-text-muted); }
+.archive-grid .registration-number { padding-bottom: 9px; }
+.archive-grid .span-all { grid-column: 1 / -1; }
+@media(max-width: 720px) { .archive-grid { grid-template-columns: minmax(0,1fr); } }
+.detail-page { padding: 0 0 24px; min-width: 0; font-size: 13px; }
+.crumb { display: flex; align-items: center; gap: 10px; margin: 4px 0 20px; }
+.detail-page .page-head { justify-content: space-between; align-items: center; margin-bottom: 22px; }
+.detail-page .head-title { font-size: 20px; }
+.detail-page .tabbar { align-items: center; gap: 4px; border: 0; flex-wrap: wrap; }
+.detail-page .tab { padding: 10px; font-size: 13px; }
+.detail-page .new-quote { margin-left: auto; }
+.detail-page .model-filterbar { padding: 10px 16px; border-bottom: 1px solid var(--el-border-color-light); margin-bottom: 16px; }
+.model-filterbar label { padding-left: 10px; border: 1px solid var(--el-border-color); border-radius: 6px; background: var(--el-bg-color); }
+.model-filterbar :deep(.el-select__wrapper) { box-shadow: none; font-size: 13px; }
+.model-filterbar :deep(.el-select__placeholder) { text-align: right; }
+.detail-page :deep(.el-table) { font-size: 13px; --el-table-header-bg-color: var(--el-fill-color-lighter); }
+.model-table :deep(.cell) { padding: 0 8px; }
+.model-table :deep(td.el-table__cell) { padding: 12px 0; }
+.model-table :deep(.el-button) { margin: 0 4px 0 0; }
+.detail-page :deep(.el-button--small) { font-size: 12px; height: 28px; padding: 0 9px; }
+.detail-page :deep(.el-tag) { border: 0; }
+.model-table :deep(.row-muted) { --el-table-tr-bg-color: var(--el-fill-color-lighter); }
+.model-table :deep(.pending-row) { --el-table-tr-bg-color: var(--el-color-warning-light-9); }
+.table-count { padding: 12px 16px; color: var(--app-text-muted); font-size: 12px; }
+.opening-options { margin: 16px 0; }
+.batch-bar { display: flex; align-items: center; gap: 12px; margin-bottom: 12px; }
+.handling-context { display: grid; grid-template-columns: 1fr 1fr; gap: 14px; }
+.handling-context small { display: block; margin-bottom: 6px; font-size: 12px; color: var(--app-text-muted); }
+.check-line { padding: 8px 14px; border: 1px solid var(--el-border-color); border-radius: 6px; width: 100%; height: auto; }
+details { margin-top: 12px; }
+summary { cursor: pointer; }
 .page-head { display: flex; align-items: flex-start; gap: 16px; margin-bottom: 14px; }
 .head-main { flex: 1; min-width: 0; }
 .head-title { font-size: 18px; font-weight: 600; display: flex; align-items: center; gap: 8px; }
@@ -2546,15 +2289,8 @@ function backToList() {
 .link-detail :deep(.el-table) { background: transparent; }
 :deep(.row-muted) { color: var(--app-text-muted); }
 /* 开通申请卡片：轻量分隔，不抢表格的视觉层级 */
+.quote-group + .quote-group { margin-top: 20px; }
 .opening-card { margin: 10px 0 14px; padding: 12px 14px; border: 1px solid var(--app-border); border-radius: 8px; }
-.opening-head { display: flex; align-items: baseline; gap: 10px; margin-bottom: 8px; }
-.opening-head h3 { margin: 0; font-size: 15px; }
-.opening-form { display: flex; flex-wrap: wrap; gap: 10px; align-items: center; margin-top: 10px; }
-.opening-form label { display: flex; align-items: center; gap: 6px; font-size: 13px; }
-
 /* 需求 08：「手工补录」角标——贴在模型名右侧，不换行挤掉官方 ID。 */
 .manual-entry-tag{margin-left:6px;vertical-align:middle}
-/* 审批决定：整块可点，鼠标手型，避免"点了没反应"的误解。 */
-.decision-toggle{cursor:pointer;user-select:none}
-.decision-hint{margin-left:8px;font-size:12px}
 </style>

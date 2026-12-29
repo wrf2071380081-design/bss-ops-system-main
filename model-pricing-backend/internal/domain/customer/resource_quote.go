@@ -42,17 +42,19 @@ var (
 
 // ResourceQuoteCandidate 是报价候选资源（一行一条可报价资源）。
 type ResourceQuoteCandidate struct {
-	ResourceID     int64    `json:"resource_id"`
-	ModelName      string   `json:"model_name"`
-	OfficialID     string   `json:"official_id"`
-	Company        string   `json:"company"`
-	ModelType      string   `json:"model_type"`
-	SupplierID     int64    `json:"supplier_id"`
-	SupplierName   string   `json:"supplier_name"`
-	Region         string   `json:"region"`
-	SupplierModel  string   `json:"supplier_model_id"`
-	Coefficient    string   `json:"coefficient"`
-	BlockedReasons []string `json:"blocked_reasons,omitempty"`
+	StandardModelID string   `json:"standard_model_id"`
+	ResourceType    string   `json:"resource_type"`
+	ResourceID      int64    `json:"resource_id"`
+	ModelName       string   `json:"model_name"`
+	OfficialID      string   `json:"official_id"`
+	Company         string   `json:"company"`
+	ModelType       string   `json:"model_type"`
+	SupplierID      int64    `json:"supplier_id"`
+	SupplierName    string   `json:"supplier_name"`
+	Region          string   `json:"region"`
+	SupplierModel   string   `json:"supplier_model_id"`
+	Coefficient     string   `json:"coefficient"`
+	BlockedReasons  []string `json:"blocked_reasons,omitempty"`
 	// PriceItems 是该资源的官方价项（键 + 金额 + 单位量），供前端按分项报价。
 	PriceItems []ResourcePriceItem `json:"price_items"`
 	// 来源最近一次测试结果：原型报价行里直接摆出 连通/RPS/TPS/缓存命中率，
@@ -72,6 +74,7 @@ type ResourceQuoteConnectivity struct {
 
 // ResourcePriceItem 是候选资源上的一个官方价项。
 type ResourcePriceItem struct {
+	Condition    string `json:"condition"`
 	ItemKey      string `json:"item_key"`
 	Label        string `json:"label"`
 	TaskType     string `json:"task_type"`
@@ -124,16 +127,21 @@ type ResourceQuoteStore interface {
 
 // ResourceQuoteItem 是资源口径明细的成本口径快照。
 type ResourceQuoteItem struct {
-	UnitCode     string
-	UnitQuantity string
-	ResourceID   int64  `json:"resource_id"`
-	PriceItemKey string `json:"price_item_key"`
-	Amount       string `json:"amount"`      // 官方价
-	Coefficient  string `json:"coefficient"` // 采购系数
-	UnitCost     string `json:"unit_cost"`   // Amount × Coefficient
-	Currency     string `json:"currency"`
-	ModelName    string `json:"model_name"`
-	SupplierName string `json:"supplier_name"`
+	ModelVersion     uint64 `json:"model_version,omitempty"`
+	ResourceRevision uint64 `json:"resource_revision,omitempty"`
+	OfficialID       string `json:"official_id,omitempty"`
+	Label            string `json:"label"`
+	Condition        string `json:"condition"`
+	UnitCode         string `json:"unit_code"`
+	UnitQuantity     string `json:"unit_quantity"`
+	ResourceID       int64  `json:"resource_id"`
+	PriceItemKey     string `json:"price_item_key"`
+	Amount           string `json:"amount"`      // 官方价
+	Coefficient      string `json:"coefficient"` // 采购系数
+	UnitCost         string `json:"unit_cost"`   // Amount × Coefficient
+	Currency         string `json:"currency"`
+	ModelName        string `json:"model_name"`
+	SupplierName     string `json:"supplier_name"`
 	// Region 资源部署区域（CN / OVERSEAS），用于校验「报价与客户同区域」。
 	Region string `json:"region"`
 }
@@ -266,11 +274,16 @@ func (s *Service) prepareResourceQuote(ctx context.Context, in GenerateResourceQ
 		return nil, fmt.Errorf("load customer level: %w", err)
 	}
 	_ = levelCode
-	// 报价必须与客户同区域：前端已在候选列表里过滤，这里再兜一道，
-	// 防止绕过界面直接调接口把「海外客户 + 国内节点」组合写进库里。
-	customerRegion, err := s.store.LoadCustomerRegion(ctx, in.CustomerID)
-	if err != nil {
-		return nil, fmt.Errorf("load customer region: %w", err)
+	// 以本次报价的业务平台校验每条资源，主体注册地不限制计价平台。
+	customerRegion := strings.ToUpper(strings.TrimSpace(in.Platform))
+	if customerRegion == "" {
+		// 旧调用未传业务平台时沿用原规则。
+		customerRegion, err = s.store.LoadCustomerRegion(ctx, in.CustomerID)
+		if err != nil {
+			return nil, fmt.Errorf("load customer region: %w", err)
+		}
+	} else if customerRegion != "CN" && customerRegion != "OVERSEAS" {
+		return nil, ErrResourceRegionMismatch
 	}
 
 	// 去重：同一 (resource_id, price_item_key) 只能出现一次。
@@ -306,7 +319,7 @@ func (s *Service) prepareResourceQuote(ctx context.Context, in GenerateResourceQ
 		if !ok {
 			return nil, ErrResourceNotQuotable
 		}
-		if customerRegion != "" && base.Region != "" && !strings.EqualFold(customerRegion, base.Region) {
+		if customerRegion != "" && (in.Platform != "" || base.Region != "") && !strings.EqualFold(customerRegion, base.Region) {
 			return nil, fmt.Errorf("%w：资源 %d 在 %s，客户在 %s",
 				ErrResourceRegionMismatch, it.ResourceID, base.Region, customerRegion)
 		}
@@ -349,9 +362,13 @@ func (s *Service) prepareResourceQuote(ctx context.Context, in GenerateResourceQ
 		} else {
 			// 系数模式沿用既有口径：系数与单价必须大致自洽（容差 1% 吸收前端取整误差），
 			// 挡住"系数填 0.7、单价却按 3 倍给"这类错配——否则导出按系数、收钱按单价。
-			if official, aerr := decimal.NewFromString(strings.TrimSpace(base.Amount)); aerr == nil && official.IsPositive() {
+			official, aerr := decimal.NewFromString(strings.TrimSpace(base.Amount))
+			if aerr != nil || official.IsNegative() || (official.IsZero() && !unitPrice.IsZero()) {
+				return nil, fmt.Errorf("%w：resource=%d 缺少有效官方价或零价项被改价", ErrInvalidQuoteType, it.ResourceID)
+			}
+			if official.IsPositive() {
 				expected := official.Mul(coef)
-				if unitPrice.Sub(expected).Abs().Div(expected).GreaterThan(decimal.NewFromFloat(0.01)) {
+				if unitPrice.Sub(expected).Abs().Div(expected).GreaterThan(decimal.New(1, -2)) {
 					return nil, fmt.Errorf("%w：resource=%d 单价与报价系数不一致（单价 %s，官方价 %s × 系数 %s = %s）",
 						ErrInvalidQuoteType, it.ResourceID, unitPrice.String(),
 						base.Amount, coef.String(), expected.StringFixed(8))
@@ -377,19 +394,25 @@ func (s *Service) prepareResourceQuote(ctx context.Context, in GenerateResourceQ
 		})
 	}
 	return &preparedResourceQuote{lines: lines, violations: violations, tx: GenerateQuoteTxInput{
-		CustomerID:   in.CustomerID,
-		QuoteType:    QuoteTypeResource,
-		ValidUntil:   in.ValidTo,
-		OwnerSalesID: ownerSalesID,
-		OurCompany:   strings.TrimSpace(in.OurCompany),
-		Items:        rows,
+		CustomerID:      in.CustomerID,
+		QuoteType:       QuoteTypeResource,
+		ValidUntil:      in.ValidTo,
+		OwnerSalesID:    ownerSalesID,
+		OurCompany:      strings.TrimSpace(in.OurCompany),
+		ExportSource:    in.ExportSource,
+		CommercialTerms: strings.TrimSpace(in.CommercialTerms),
+		PricingBasis:    bases,
+		Items:           rows,
 	}}, nil
 }
 
 // GenerateResourceQuoteInput 是资源口径报价的输入。
 type GenerateResourceQuoteInput struct {
-	CustomerID int64      `json:"customer_id"`
-	ValidTo    *time.Time `json:"valid_to,omitempty"`
+	ExportSource    bool       `json:"export_source,omitempty"`
+	CommercialTerms string     `json:"commercial_terms,omitempty"`
+	Platform        string     `json:"platform,omitempty"`
+	CustomerID      int64      `json:"customer_id"`
+	ValidTo         *time.Time `json:"valid_to,omitempty"`
 	// OurCompany 我方签约主体：报价信息里手填，随单落库。
 	OurCompany string                   `json:"our_company,omitempty"`
 	Items      []ResourceQuoteItemInput `json:"items"`

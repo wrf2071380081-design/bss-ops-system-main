@@ -18,7 +18,7 @@ func registrationTaxText(taxRate *string) string {
 }
 
 // customerProfileView 把客户档案转成对外形状：
-//   - subject_attribute、税率和默认币种由有效注册国家或地区派生
+//   - 主体分类、默认税率和默认币种由有效注册地区派生，已登记的税率优先
 //   - settle_currency 是 settlement_currency 的同值别名
 func customerProfileView(profile *customer.CustomerProfile) *customer.CustomerProfile {
 	if profile == nil {
@@ -27,7 +27,11 @@ func customerProfileView(profile *customer.CustomerProfile) *customer.CustomerPr
 	view := *profile
 	view.RegistrationCountry = supply.NormalizeRegistrationCountry(view.RegistrationCountry)
 	attribute, currency, rate := registrationDefaults(view.RegistrationCountry)
-	view.SubjectAttribute, view.SettlementCurrency, view.TaxRate = attribute, currency, registrationTaxText(rate)
+	view.SubjectAttribute, view.SettlementCurrency = attribute, currency
+	view.RegisteredTaxRate = profile.TaxRate
+	if view.TaxRate == "" {
+		view.TaxRate = registrationTaxText(rate)
+	}
 	view.SettleCurrency = view.SettlementCurrency
 	return &view
 }

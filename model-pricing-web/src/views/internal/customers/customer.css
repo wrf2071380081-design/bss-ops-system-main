@@ -1,0 +1,35 @@
+/* 客户管理两页共用的内容区，保留门户导航和深色主题。 */
+.app-main:has(> .customer-page, > .detail-page) {
+  padding: 16px 24px 30px;
+  min-height: calc(100vh - 68px);
+  background: var(--app-surface);
+  --el-border-radius-base: 6px;
+  --el-font-size-base: 13px;
+}
+html:not(.dark) .app-main:has(> .customer-page, > .detail-page) {
+  --el-color-primary: #3159ef;
+  --el-text-color-regular: #192744;
+  --el-text-color-secondary: #64728a;
+  --el-border-color: #dfe5ee;
+  --el-border-color-light: #e3e9f1;
+  --el-fill-color-lighter: #f6f8fb;
+}
+:is(.customer-page, .detail-page) .el-table .cell { font-size: 13px; }
+:is(.customer-page, .detail-page) .el-table th.el-table__cell { padding-block: 7px; }
+:is(.customer-page, .detail-page) .el-table th .cell { font-size: 12px; font-weight: 600; color: var(--el-text-color-secondary); }
+:is(.customer-page, .detail-page) .el-table .caret-wrapper { width: 13px; }
+:is(.customer-page, .detail-page) .el-table .sort-caret { left: 2px; }
+:is(.customer-page, .detail-page) .el-dialog { border-radius: 10px; padding: 0; }
+:is(.customer-page, .detail-page) .el-dialog__header { border-bottom: 1px solid var(--app-border); padding: 20px; }
+:is(.customer-page, .detail-page) .el-dialog__title { font-size: 16px; font-weight: 600; }
+:is(.customer-page, .detail-page) .el-dialog__body { padding: 20px; }
+:is(.customer-page, .detail-page) .el-dialog__footer { display: flex; justify-content: flex-end; gap: 10px; padding: 12px 20px; border-top: 1px solid var(--app-border); }
+:is(.customer-page, .detail-page) .el-dialog__headerbtn { top: 13px; right: 20px; width: 34px; height: 34px; border: 1px solid var(--app-border); border-radius: 6px; }
+:is(.customer-page, .detail-page) .el-overlay { background: rgb(20 32 50 / 22%); }
+:is(.customer-page, .detail-page) .el-button--primary:not(.is-plain,.is-link,.is-text,.is-disabled) {
+  --el-button-bg-color: var(--el-color-primary);
+  --el-button-border-color: var(--el-color-primary);
+}
+@media (max-width: 760px) {
+  .app-main:has(> .customer-page, > .detail-page) { padding-inline: 12px; }
+}

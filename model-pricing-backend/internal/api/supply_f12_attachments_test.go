@@ -59,3 +59,19 @@ func TestF12AttachmentUploadForwardsExpectedFlowCAS(t *testing.T) {
 		t.Fatalf("flow attachment context was not forwarded: status=%d body=%s calls=%d actor=%s command=%+v", rec.Code, rec.Body, service.calls, service.actorID, service.command)
 	}
 }
+
+func TestF12IndependentUploadsDoNotReuseAttachmentAcrossCreditChains(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	router := gin.New()
+	router.Use(infra.RequestID())
+	router.Use(func(c *gin.Context) { c.Set("auth.operator", supplyHTTPStaff()); c.Next() })
+	service := &f12AttachmentHTTPServiceFake{}
+	RegisterSupplyRoutes(router.Group("/api/internal"), SupplyDeps{IdemStore: newSupplyHTTPIdemStore(), F12Attachments: service})
+	body := `{"subject_type":"CUSTOMER","subject_id":"10","purpose":"CREDIT","file_name":"credit.pdf","content_base64":"Zm9v","reason":"上传授信资料"}`
+	for i, key := range []string{"credit-upload-cn", "credit-upload-cn", "credit-upload-usd"} {
+		rec := supplyHTTPCall(router, "POST", "/api/internal/f12/attachments", body, key, "trace")
+		if rec.Code != 200 || service.calls != []int{1, 1, 2}[i] {
+			t.Fatalf("attempt %d status=%d uploads=%d", i, rec.Code, service.calls)
+		}
+	}
+}

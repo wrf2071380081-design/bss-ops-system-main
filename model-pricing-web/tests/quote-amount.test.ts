@@ -37,3 +37,10 @@ test("computeAmountReprice 对非法输入返回 null（不返回 0）", () => {
   assert.equal(computeAmountReprice("1", "0"), null);
   assert.equal(computeAmountReprice("abc", "1.2"), null);
 });
+
+test("金额报价预览与保存一致，销售单价按第九位四舍五入", () => {
+  const got = computeAmountReprice("1", "1.20000001");
+  assert.equal(got?.coefficient, "0.834");
+  assert.equal(got?.salePrice, "1.00080001");
+  assert.equal(got?.roundingDiff, "0.00080001");
+});

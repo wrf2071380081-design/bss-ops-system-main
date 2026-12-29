@@ -68,7 +68,9 @@ export function computeAmountReprice(amountText: string, officialPriceText: stri
   const k = numerator / official;
   if (k <= 0n) return null;
   const coefficient = k; // 单位：1e-3
-  const salePriceScaled = (official * coefficient) / BigInt(COEFFICIENT_SCALE);
+  // 与服务端 StringFixed(8) 一致，正数乘积按第九位四舍五入。
+  const scale = BigInt(COEFFICIENT_SCALE);
+  const salePriceScaled = (official * coefficient + scale / 2n) / scale;
   const diffScaled = salePriceScaled - amount;
 
   // 未取整倍率（4 位）：amount / official 用整数域算 4 位

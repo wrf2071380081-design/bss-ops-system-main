@@ -5,6 +5,7 @@ import (
 	"errors"
 	"strings"
 	"testing"
+	"time"
 )
 
 // 客户开通流程的领域测试（G4-B2）。
@@ -118,7 +119,7 @@ func (f *fakeOnboardingStore) CancelOnboardingModelDetail(context.Context, Cance
 	return errors.New("not implemented")
 }
 
-func (f *fakeOnboardingStore) CustomerBusinessDocsReady(_ context.Context, _ int64) (bool, error) {
+func (f *fakeOnboardingStore) CustomerBusinessDocsReady(_ context.Context, _ int64, _ int64) (bool, error) {
 	if f.docsErr != nil {
 		return false, f.docsErr
 	}
@@ -162,7 +163,7 @@ func (f *fakeOnboardingStore) CompleteContract(_ context.Context, in CompleteCon
 	return &OnboardingFlow{ID: in.FlowID, Status: OnboardingFlowProcessing, CurrentNode: OnboardingNodeConfig}, nil
 }
 
-func (f *fakeOnboardingStore) GetFlow(_ context.Context, _ int64) (*OnboardingFlow, error) {
+func (f *fakeOnboardingStore) GetFlow(_ context.Context, _, _ int64) (*OnboardingFlow, error) {
 	if f.flowErr != nil {
 		return nil, f.flowErr
 	}
@@ -810,5 +811,26 @@ func TestEnsureFlowFromTasksRejectsEmptyQuote(t *testing.T) {
 	}
 	if len(store.started) != 0 {
 		t.Fatal("没有报价明细时不得建空流程")
+	}
+}
+
+func TestRepriceRequiresExecutionFacts(t *testing.T) {
+	svc := newOnboardingServiceWith(&fakeOnboardingStore{}, nil)
+	valid := RepriceExecution{ActualAt: time.Now().Add(-time.Minute), ActualBy: "运营", Adjusted: true, Notified: true}
+	for _, alter := range []func(*RepriceExecution){
+		func(e *RepriceExecution) { e.ActualAt = time.Time{} },
+		func(e *RepriceExecution) { e.ActualAt = time.Now().Add(time.Hour) },
+		func(e *RepriceExecution) { e.ActualBy = "  " },
+		func(e *RepriceExecution) { e.Adjusted = false },
+		func(e *RepriceExecution) { e.Notified = false },
+	} {
+		execution := valid
+		alter(&execution)
+		if _, err := svc.ConfirmModel(context.Background(), 1, "核对", 1, "req", &execution); !errors.Is(err, ErrRepriceExecution) {
+			t.Fatalf("未拦截不完整的销售改价登记 %+v: %v", execution, err)
+		}
+	}
+	if _, err := svc.ConfirmModel(context.Background(), 1, " ", 1, "req", &valid); !errors.Is(err, ErrRepriceExecution) {
+		t.Fatalf("未拦截空变更原因: %v", err)
 	}
 }

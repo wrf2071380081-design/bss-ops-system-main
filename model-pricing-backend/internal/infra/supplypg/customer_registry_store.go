@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"model_bss/internal/infra/db"
 
 	"github.com/jackc/pgx/v5/pgconn"
 
@@ -90,12 +91,28 @@ func mapCustomerRegistryError(err error) error {
 
 // CreateCustomer 单事务创建主体 + 客户档案 + 审计。
 func (s *CustomerRegistryStore) CreateCustomer(ctx context.Context, in customer.CreateCustomerRecord) (*customer.CustomerProfile, error) {
+	if outer := db.FromContext(ctx); outer != nil {
+		if tx, ok := outer.Statement.ConnPool.(*sql.Tx); ok {
+			return s.createInTx(ctx, tx, in)
+		}
+	}
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return nil, mapCustomerRegistryError(err)
 	}
 	defer func() { _ = tx.Rollback() }()
 
+	profile, err := s.createInTx(ctx, tx, in)
+	if err != nil {
+		return nil, err
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, mapCustomerRegistryError(err)
+	}
+	return profile, nil
+}
+
+func (s *CustomerRegistryStore) createInTx(ctx context.Context, tx *sql.Tx, in customer.CreateCustomerRecord) (*customer.CustomerProfile, error) {
 	// 1) 池内查重（名称 + 企业注册编号），与供应商侧共用 subjectpg.CheckUnique。
 	//    只和「已经是客户」的主体比：同一家公司既做供应商又做客户是允许的，
 	//    拿 supplier 池来挡会让合法客户建不出来，提示文案也对不上。
@@ -214,9 +231,6 @@ VALUES ('customer_profile', $1, 'CREATE', $2,
 		}
 	}
 
-	if err := tx.Commit(); err != nil {
-		return nil, mapCustomerRegistryError(err)
-	}
 	return &profile, nil
 }
 
@@ -289,21 +303,22 @@ func (s *CustomerRegistryStore) UpdateCustomerProfile(ctx context.Context, in cu
    SET contact_name=$2, contact_title=$3, contact_phone=$4, contact_email=$5, gateway_username=$6, remark=$7, internal_remark=$8,
        registration_country=CASE WHEN $9::text IS NULL THEN registration_country ELSE NULLIF($9,'') END,
        region=COALESCE(NULLIF(region,''),NULLIF($10,'')),
+       tax_rate=CASE WHEN $13::text IS NULL THEN tax_rate ELSE NULLIF($13,'')::numeric END,
        updated_at=now(), updated_by=$11, request_id=$12
  WHERE id=$1
- RETURNING registration_country`, s.table("customer_profile"))
-	var registrationCountry *string
+ RETURNING registration_country,tax_rate::text`, s.table("customer_profile"))
+	var registrationCountry, registeredTax *string
 	err = tx.QueryRowContext(ctx, query, in.CustomerID, in.ContactName, in.ContactTitle, in.ContactPhone, in.ContactEmail,
-		in.GatewayUsername, in.Remark, in.InternalRemark, in.RegistrationCountry, in.InitialBusinessRegion, in.OperatorID, in.RequestID).Scan(&registrationCountry)
+		in.GatewayUsername, in.Remark, in.InternalRemark, in.RegistrationCountry, in.InitialBusinessRegion, in.OperatorID, in.RequestID, in.RegisteredTaxRate).Scan(&registrationCountry, &registeredTax)
 	if errors.Is(err, sql.ErrNoRows) {
 		return customer.ErrCustomerProfileNotFound
 	}
 	if err != nil {
 		return mapCustomerRegistryError(err)
 	}
-	after := fmt.Sprintf(`{"contact_name":%s,"contact_title":%s,"contact_phone":%s,"contact_email":%s,"gateway_username":%s,"remark":%s,"internal_remark":%s,"registration_country":%s}`,
+	after := fmt.Sprintf(`{"contact_name":%s,"contact_title":%s,"contact_phone":%s,"contact_email":%s,"gateway_username":%s,"remark":%s,"internal_remark":%s,"registration_country":%s,"tax_rate":%s}`,
 		jsonText(in.ContactName), jsonText(in.ContactTitle), jsonText(in.ContactPhone), jsonText(in.ContactEmail),
-		jsonText(in.GatewayUsername), jsonText(in.Remark), jsonText(in.InternalRemark), jsonText(registrationCountry))
+		jsonText(in.GatewayUsername), jsonText(in.Remark), jsonText(in.InternalRemark), jsonText(registrationCountry), jsonText(registeredTax))
 	logQuery := fmt.Sprintf(`INSERT INTO %s (entity_type, entity_id, action, operator_id, operator_name_snapshot, reason, after, request_id)
 SELECT 'customer_profile', $1, 'UPDATE', $2, COALESCE(st.name, ''), $3, $4::jsonb, $5
   FROM (SELECT 1) seed LEFT JOIN %s st ON st.id = $2`, s.table("operation_log"), s.table("internal_staff"))

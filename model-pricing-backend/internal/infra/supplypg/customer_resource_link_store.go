@@ -45,8 +45,15 @@ func NewCustomerResourceLinkStore(db *sql.DB, schema string) (*CustomerResourceL
 
 func (s *CustomerResourceLinkStore) table(name string) string { return s.schema + "." + name }
 
+// 新增客户服务的上架平台取自不可变的正式报价。旧绑定继续读取实际资源的平台。
+// 调用方的服务别名为 l，实际供货资源别名为 r，后者可为空。
+func serviceRegionSQL(quotes string) string {
+	return `COALESCE(r.region,(SELECT frozen.exported_snapshot->'lines'->0->>'region' FROM ` + quotes + ` frozen
+ WHERE frozen.id=l.quote_id AND frozen.customer_id=l.customer_profile_id))`
+}
+
 // linkColumns 是 RETURNING / SELECT 的统一列顺序，供 scanLink 消费。
-const linkColumns = `id, customer_profile_id, standard_model_id, resource_id, quote_id, state,
+const linkColumns = `id, customer_profile_id, standard_model_id, COALESCE(resource_id,0) AS resource_id, quote_id, state,
        COALESCE(state_before_offline, ''), COALESCE(activation_note, ''), activated_at, archived,
        created_by, created_at, updated_at, revision, COALESCE(request_id, '')`
 
@@ -144,7 +151,7 @@ func (s *CustomerResourceLinkStore) createLinkWith(ctx context.Context, q linkQu
 	query := fmt.Sprintf(`
 INSERT INTO %s (customer_profile_id, standard_model_id, resource_id, quote_id, state,
                 activation_note, activated_at, created_by, request_id, manual_entry)
-VALUES ($1, $2, $3, $4, $5, NULLIF($6, ''), $7, $8, NULLIF($9, ''), $10)
+VALUES ($1, $2, NULLIF($3::bigint,0), $4, $5, NULLIF($6, ''), $7, $8, NULLIF($9, ''), $10)
 RETURNING %s`, s.table("customer_resource_link"), linkColumns)
 	row := q.QueryRowContext(ctx, query,
 		in.CustomerProfileID, in.StandardModelID, in.ResourceID, nullableLinkInt64(in.QuoteID),
@@ -305,7 +312,7 @@ UPDATE %s
        updated_at = now(),
        request_id = COALESCE(NULLIF($4, ''), request_id)
  WHERE id = $1 AND revision = $2 AND archived = FALSE
-RETURNING id, resource_id, state`, s.table("customer_resource_link"))
+RETURNING id, COALESCE(resource_id,0), state`, s.table("customer_resource_link"))
 	var archivedID, oldResourceID int64
 	var oldState string
 	if err := tx.QueryRowContext(ctx, archiveQuery, in.ArchiveID, in.ExpectedRevision, in.Note, in.RequestID).
@@ -398,118 +405,37 @@ func (s *CustomerResourceLinkStore) LoadResourceFacts(ctx context.Context, resou
 // 因为 uk_crl_customer_model 保证同一客户同一模型最多一条 ACTIVE，
 // 所以有 ACTIVE 时 region 是唯一的、不会含糊。
 func (s *CustomerResourceLinkStore) ListCustomerModelServices(ctx context.Context, customerProfileID int64) ([]customer.CustomerModelServiceRow, error) {
-	// 投影由两部分合成：
-	//   1. bound —— 已经落库的未归档绑定（现状，服务中/已禁用/来源待处理都从这里来）；
-	//   2. pending —— **还没配来源**的模型，两个来源取并集：
-	//      a) 进行中的开通申请里已纳入、但还没绑定的模型；
-	//      b) **报价审批已批准、但还没有任何未归档绑定的模型**。
-	//
-	// 为什么 b 必须有：审批通过只是「这批模型可以对外卖」，配源是后面技术的事。
-	// 只按开通申请投影时，审批完到发起开通之间这段时间，接入模型是空表——
-	// 工作台派出去的「客户模型开通」待办点进来没东西可配，等于死链。
-	// 补上 b 之后，批准即出现在待配置列表（与原型一致：有效可用资源 0 / 已绑定 0）。
-	//
-	// 口径仍然收得很紧：同客户、未归档绑定不存在的模型才补一行，不碰历史归档
-	// （那会把客户所有用过的模型翻出来）；被驳回的模型不会出现（只取 result='APPROVED'）。
+	// 只投影实际绑定和已分派的办理明细。仅导出报价不产生接入记录。
 	query := fmt.Sprintf(`
 WITH bound AS (
     SELECT l.standard_model_id,
-           count(*)                                                     AS bound_count,
+           (array_agg(l.quote_id ORDER BY (l.state = 'ACTIVE') DESC, l.id ASC))[1] AS quote_id,
+           count(*) AS bound_count,
            count(*) FILTER (WHERE l.state = 'ACTIVE')                    AS active_count,
            count(*) FILTER (WHERE l.state = 'DISABLED')                  AS disabled_count,
            count(*) FILTER (WHERE l.state = 'SUPPLY_OFFLINE_PENDING')    AS offline_pending_count,
            (array_agg(l.state  ORDER BY (l.state = 'ACTIVE') DESC, l.id ASC))[1] AS primary_state,
-           (array_agg(r.region ORDER BY (l.state = 'ACTIVE') DESC, l.id ASC))[1] AS region,
+           `+serviceRegionSQL(s.table("customer_quote"))+` AS region,
            (array_agg(r.coefficient::text ORDER BY (l.state = 'ACTIVE') DESC, l.id ASC))[1] AS coefficient
       FROM %s l
-      JOIN %s r ON r.id = l.resource_id
+      LEFT JOIN %s r ON r.id = l.resource_id
      WHERE l.customer_profile_id = $1 AND l.archived = FALSE
-     GROUP BY l.standard_model_id
-),
-pending_raw AS (
-    -- a) 进行中的开通申请：已选模型、资源还没落绑定
-    SELECT m.standard_model_id,
-           COALESCE(r2.region, '')            AS region,
-           COALESCE(r2.coefficient::text, '') AS coefficient,
-           NULL::text                         AS quote_price_min,
-           NULL::text                         AS quote_price_max,
-           m.id                               AS onboarding_model_id,
-           m.flow_id                          AS flow_id,
-           m.resource_id                      AS detail_resource_id
-      FROM %s m
-      JOIN %s f ON f.id = m.flow_id
-      LEFT JOIN %s r2 ON r2.id = m.resource_id
-     WHERE f.kind = 'CUSTOMER' AND f.owner_id = $1 AND f.status = 'PROCESSING'
-       -- 需求 08（审核指出）：必须过滤明细状态。
-       -- 不加这一条，已 CANCELED 的明细只要没建 link 就仍会出现在"待配置"里，
-       -- 用户明明取消过、列表还显示待开通。
-       AND m.status = 'PENDING'
-       -- 判据落到「资源」而不是「模型」：多通道下同模型可有第二条来源，
-       -- 按模型判会把它当成"已经配过"，第二个通道就永远不出现在待配置列表里。
-       AND NOT EXISTS (SELECT 1 FROM %s l2
-                        WHERE l2.customer_profile_id = $1
-                          AND l2.resource_id = m.resource_id
-                          AND l2.archived = FALSE)
-    UNION ALL
-    -- b1) 已定稿报价（导出过）的明细行：这是 2026-12-07 之后的主路径。
-    --     原型「导出即定稿」：不再有报价审批，所以候选来自"外发过的那一版"。
-    SELECT lq.standard_model_id,
-           COALESCE((SELECT cp.region FROM %s cp WHERE cp.id = $1), '') AS region,
-           ''::text                          AS coefficient,
-           min(qi.unit_price)::text          AS quote_price_min,
-           max(qi.unit_price)::text          AS quote_price_max,
-           NULL::bigint                      AS onboarding_model_id,
-           NULL::bigint                      AS flow_id,
-           NULL::bigint                      AS detail_resource_id
-      FROM (SELECT DISTINCT ON (res.standard_model_id)
-                   res.standard_model_id,
-                   q.id AS quote_id
-              FROM %s q
-              JOIN %s qi0 ON qi0.customer_quote_id = q.id
-              JOIN %s res ON res.id = qi0.resource_id
-             WHERE q.customer_id = $1
-               AND q.exported_at IS NOT NULL
-               AND qi0.resource_id IS NOT NULL
-               AND res.standard_model_id > 0
-             -- 同一模型多次报价，取**最近导出**的那一单。
-             -- 需求 07 起报价单不再有版本概念（version_no 恒为 1），按它排序等于没排；
-             -- 语义本来也是「最近导出的报价」，exported_at 直接表达这个意思。
-             ORDER BY res.standard_model_id, q.exported_at DESC, q.id DESC) lq
-      JOIN %s qi ON qi.customer_quote_id = lq.quote_id AND qi.resource_id IS NOT NULL
-      JOIN %s res2 ON res2.id = qi.resource_id
-     WHERE res2.standard_model_id = lq.standard_model_id
-       AND NOT EXISTS (SELECT 1 FROM %s l3
-                        WHERE l3.customer_profile_id = $1
-                          AND l3.standard_model_id = lq.standard_model_id
-                          AND l3.archived = FALSE)
-     GROUP BY lq.standard_model_id
-),
-pending AS (
-    SELECT standard_model_id,
-           max(region)              AS region,
-           max(coefficient)         AS coefficient,
-           min(quote_price_min)     AS quote_price_min,
-           max(quote_price_max)     AS quote_price_max,
-           -- 同一模型可能有多条待开通明细（不同来源）；这里取最早那条作为
-           -- 「确认/取消」的定位点（前端一次只处理一行，勾选行也带自己的 id）。
-           min(onboarding_model_id) AS onboarding_model_id,
-           min(flow_id)             AS flow_id,
-           min(detail_resource_id)  AS detail_resource_id
-      FROM pending_raw
-     GROUP BY standard_model_id
+     GROUP BY l.standard_model_id, 8
 ),
 merged AS (
     SELECT standard_model_id, region, coefficient, primary_state,
            bound_count, active_count, disabled_count, offline_pending_count, FALSE AS pending_config,
            NULL::text AS quote_price_min, NULL::text AS quote_price_max,
-           NULL::bigint AS onboarding_model_id, NULL::bigint AS flow_id, NULL::bigint AS detail_resource_id
+           NULL::bigint AS onboarding_model_id, NULL::bigint AS flow_id, NULL::bigint AS detail_resource_id,
+           quote_id
       FROM bound
     UNION ALL
-    SELECT standard_model_id, region, coefficient, NULL::text,
-           0, 0, 0, 0, TRUE,
-           quote_price_min, quote_price_max,
-           onboarding_model_id, flow_id, detail_resource_id
-      FROM pending
+    SELECT m.standard_model_id, r2.region, r2.coefficient::text, NULL::text,
+           0, 0, 0, 0, TRUE, NULL::text, NULL::text, m.id, m.flow_id, m.resource_id, f.customer_quote_id
+      FROM %s m
+      JOIN %s f ON f.id = m.flow_id
+      JOIN %s r2 ON r2.id = m.resource_id
+     WHERE f.kind='CUSTOMER' AND f.owner_id=$1 AND f.status='PROCESSING' AND m.status='PENDING'
 )
 SELECT b.standard_model_id,
        COALESCE(sm.name, '')        AS model_name,
@@ -528,32 +454,23 @@ SELECT b.standard_model_id,
            AND r3.state = 'ADMITTED') AS available_count,
        COALESCE(b.quote_price_min, '') AS quote_price_min,
        COALESCE(b.quote_price_max, '') AS quote_price_max,
-       -- 开通状态：取该客户最近一条开通流程里这个模型的状态（PENDING/OPENED/CANCELED）。
-       -- 原型「模型状态」要表达的是"这个模型开通到哪一步"，不是服务开关（service_state），
-       -- 两者混用会让「已取消」的模型仍显示「服务中」。
-       COALESCE((
-         SELECT m2.status
-           FROM %s m2
-           JOIN %s f2 ON f2.id = m2.flow_id
-          WHERE f2.kind = 'CUSTOMER' AND f2.owner_id = $1
-            AND m2.standard_model_id = b.standard_model_id
-          ORDER BY m2.id DESC
-          LIMIT 1), '') AS onboarding_status,
-       -- 客户报价系数（原型「客户报价系数」列）：对外倍率 saleCoefficient，
-       -- 实际对外价＝官方价×系数（12-page §188）。取该客户最近一条把该模型报出去的价目行。
+       CASE WHEN b.pending_config THEN 'PENDING' ELSE 'OPENED' END AS onboarding_status,
+       -- 已接入取绑定生效单，待办理取流程引用单。不回退到最新草稿或其他正式报价。
        COALESCE((
          SELECT qi.quotation_coefficient::text
            FROM %s qi
            JOIN %s q2 ON q2.id = qi.customer_quote_id
            JOIN %s r4 ON r4.id = qi.resource_id
-          WHERE q2.customer_id = $1
-            AND r4.standard_model_id = b.standard_model_id
+          WHERE q2.customer_id = $1 AND q2.id = b.quote_id
+            AND r4.standard_model_id = b.standard_model_id AND r4.region=b.region
             AND qi.quotation_coefficient IS NOT NULL
           ORDER BY qi.id DESC
           LIMIT 1), '') AS quote_coefficient,
        b.onboarding_model_id,
        b.flow_id,
        b.detail_resource_id,
+       EXISTS (SELECT 1 FROM %s ol WHERE ol.entity_type='onboarding_flow' AND ol.entity_id=b.flow_id
+                 AND ol.action='CONFIRM_TECH' AND ol."after"->>'onboarding_model_id'=b.onboarding_model_id::text),
        -- 生产配置是否已登记：待开通行看它自己那条明细的资源；
        -- 已绑定行看主绑定的资源（用来解释「为什么这行不能再次确认」）。
        --
@@ -596,18 +513,10 @@ SELECT b.standard_model_id,
   JOIN %s sm ON sm.id = b.standard_model_id
  ORDER BY COALESCE(sm.name, '') ASC, b.standard_model_id ASC`,
 		s.table("customer_resource_link"), s.table("resource"),
-		s.table("customer_onboarding_model"), s.table("onboarding_flow"), s.table("resource"), s.table("customer_resource_link"),
-		// pending 的唯一来源（2026-12-07 删掉 b2 之后的顺序，务必与上面 %s 出现顺序一致）：
-		// customer_profile / customer_quote / customer_quote_item(取最新版) / resource(定位标准模型) /
-		// customer_quote_item / resource(过滤同模型明细) / customer_resource_link
-		s.table("customer_profile"), s.table("customer_quote"), s.table("customer_quote_item"), s.table("resource"),
-		s.table("customer_quote_item"), s.table("resource"), s.table("customer_resource_link"),
-		// 顺序必须与 SQL 里 %s 的出现顺序一致：
-		// available_count 的 resource → onboarding_status 的 m2/f2 →
-		// quote_coefficient 的 qi/q2/r4 → 最后才是 LEFT JOIN 的 standard_model。
+		s.table("customer_onboarding_model"), s.table("onboarding_flow"), s.table("resource"),
 		s.table("resource"),
-		s.table("customer_onboarding_model"), s.table("onboarding_flow"),
 		s.table("customer_quote_item"), s.table("customer_quote"), s.table("resource"),
+		s.table("operation_log"),
 		// 需求 08 新增的 %s：config_ready 的 submission_row_with_config / resource / link，
 		// 然后 manual_entry 的 link、config_assignee 的 onboarding_node。
 		//
@@ -642,7 +551,7 @@ SELECT b.standard_model_id,
 			&row.QuotePriceMin, &row.QuotePriceMax,
 			&row.OnboardingStatus, &row.QuoteCoefficient,
 			&onboardingModelID, &flowID, &detailResourceID,
-			&row.ConfigReady, &row.ManualEntry, &row.ConfigAssigneeID,
+			&row.TechnicalConfirmed, &row.ConfigReady, &row.ManualEntry, &row.ConfigAssigneeID,
 		); err != nil {
 			return nil, mapLinkStorageError(err)
 		}
@@ -673,11 +582,11 @@ func (s *CustomerResourceLinkStore) ListCustomerLinkDetails(ctx context.Context,
 	query := fmt.Sprintf(`
 SELECT l.id,
        l.standard_model_id,
-       l.resource_id,
+       COALESCE(l.resource_id,0),
        COALESCE(r.supplier_id, 0)  AS supplier_id,
        COALESCE(sp.name, '')       AS supplier_name,
-       COALESCE(r.region, '')      AS region,
-       COALESCE(r.state, '')       AS resource_state,
+       COALESCE(`+serviceRegionSQL(s.table("customer_quote"))+`, '') AS region,
+       CASE WHEN l.resource_id IS NULL THEN 'UNBOUND' ELSE COALESCE(r.state,'') END AS resource_state,
        l.state,
        l.revision,
        l.activated_at,
@@ -792,16 +701,17 @@ func (s *CustomerResourceLinkStore) LoadRepriceFacts(ctx context.Context, linkID
 SELECT l.id, l.customer_profile_id, COALESCE(ls.legal_name, ''),
        l.standard_model_id, COALESCE(sm.name, ''),
        COALESCE(l.resource_id, 0), COALESCE(sp.name, ''),
-       COALESCE(r.region, ''), COALESCE(r.coefficient::text, ''),
+       COALESCE(r.region,cq.exported_snapshot->'lines'->0->>'region',''), COALESCE(r.coefficient::text, ''),
        COALESCE(cq.id, 0), COALESCE(cq.quote_no, ''),
        COALESCE((
          SELECT qi.quotation_coefficient::text
            FROM %s qi
-          WHERE qi.customer_quote_id = cq.id AND qi.resource_id = l.resource_id
+          JOIN %s priced ON priced.id=qi.resource_id
+          WHERE qi.customer_quote_id = cq.id AND priced.standard_model_id = l.standard_model_id AND priced.region=COALESCE(r.region,cq.exported_snapshot->'lines'->0->>'region')
             AND qi.quotation_coefficient IS NOT NULL
           ORDER BY qi.id DESC LIMIT 1), ''),
        l.state, l.archived,
-       cp.owner_sales_operator_id,
+       COALESCE(cp.owner_sales_operator_id,0),
        EXISTS (SELECT 1 FROM %s f
                  JOIN %s nd ON nd.flow_id = f.id
                 WHERE f.kind = 'CUSTOMER' AND f.owner_id = l.customer_profile_id
@@ -814,7 +724,7 @@ SELECT l.id, l.customer_profile_id, COALESCE(ls.legal_name, ''),
   LEFT JOIN %s sp ON sp.id = r.supplier_id
   LEFT JOIN %s cq ON cq.id = l.quote_id
  WHERE l.id = $1`,
-		s.table("customer_quote_item"),
+		s.table("customer_quote_item"), s.table("resource"),
 		s.table("onboarding_flow"), s.table("onboarding_node"),
 		s.table("customer_resource_link"), s.table("customer_profile"), s.table("legal_subject"),
 		s.table("standard_model"), s.table("resource"), s.table("supplier"), s.table("customer_quote"))
@@ -850,8 +760,10 @@ SELECT DISTINCT arow.standard_model_id
   FROM %s a
   JOIN %s q ON q.id = a.customer_quote_id
   JOIN %s arow ON arow.approval_id = a.id
- WHERE q.customer_id = $1 AND a.status = 'PENDING'`,
-		s.table("customer_quote_approval"), s.table("customer_quote"), s.table("customer_quote_approval_row"))
+ WHERE q.customer_id = $1 AND a.status = 'PENDING'
+ UNION SELECT m.standard_model_id FROM %s m JOIN %s f ON f.id=m.flow_id
+ WHERE f.kind='CUSTOMER' AND f.owner_id=$1 AND f.status='PROCESSING' AND m.status='PENDING'`,
+		s.table("customer_quote_approval"), s.table("customer_quote"), s.table("customer_quote_approval_row"), s.table("customer_onboarding_model"), s.table("onboarding_flow"))
 	rows, err := s.db.QueryContext(ctx, query, customerProfileID)
 	if err != nil {
 		return nil, mapLinkStorageError(err)

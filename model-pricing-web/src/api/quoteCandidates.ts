@@ -8,6 +8,7 @@ export interface ResourceQuotePriceItem {
   item_key: string;
   label: string;
   task_type: string;
+  condition: string;
   amount: string;
   currency: string;
   unit_code: string;
@@ -16,6 +17,9 @@ export interface ResourceQuotePriceItem {
 }
 
 export interface ResourceQuoteCandidate {
+  standard_model_id: string;
+  resource_type: string;
+  rating?: string;
   resource_id: number;
   model_name: string;
   official_id: string;
@@ -87,6 +91,9 @@ function validateCandidate(value: unknown): ResourceQuoteCandidate {
     ? row.connectivity as Record<string, unknown>
     : undefined;
   return {
+    standard_model_id: String(row.standard_model_id ?? ""),
+    resource_type: String(row.resource_type ?? ""),
+    rating: optionalText(row.rating),
     resource_id: num(row.resource_id),
     model_name: String(row.model_name ?? ""),
     official_id: String(row.official_id ?? ""),
@@ -114,6 +121,7 @@ function validateCandidate(value: unknown): ResourceQuoteCandidate {
       return {
         item_key: String(price.item_key ?? ""),
         label: String(price.label ?? ""),
+        condition: String(price.condition ?? ""),
         task_type: String(price.task_type ?? ""),
         amount: String(price.amount ?? ""),
         currency: String(price.currency ?? ""),
@@ -168,3 +176,13 @@ export const quoteCandidatesApi = {
     })),
   })),
 };
+
+// 先跨页收齐同一平台的来源，再按模型分组。否则筛选、全选和系数范围都只覆盖第一页。
+export async function listQuoteSources(keyword: string, region: string) {
+  const sources: ResourceQuoteCandidate[] = [];
+  for (let page = 1; ; page++) {
+    const result = await quoteCandidatesApi.list(keyword, page, 200, region);
+    sources.push(...result.list);
+    if (!result.list.length || sources.length >= result.total) return sources;
+  }
+}

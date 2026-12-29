@@ -39,7 +39,7 @@ export const SERVICE_SPEC: Record<ServiceKind, ServiceSpec> = {
 
 /** 上游资源是否可用：只有 ADMITTED 才算"没被供应商下架"。 */
 export function linkResourceAvailable(link: LinkServiceFacts) {
-  return link.resource_state === "ADMITTED";
+  return link.resource_state === "UNBOUND" || link.resource_state === "ADMITTED";
 }
 
 /**

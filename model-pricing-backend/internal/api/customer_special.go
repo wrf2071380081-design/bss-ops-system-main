@@ -58,7 +58,7 @@ func specialErrToAppErr(err error) apperr.Error {
 		return apperr.New(apperr.ErrForbidden.Code, err.Error(), apperr.ErrForbidden.Status) // 403
 	case errors.Is(err, customer.ErrReasonRequired),
 		errors.Is(err, customer.ErrExpectedMarginInvalid),
-		errors.Is(err, customer.ErrExportFormatUnsupported),
+		errors.Is(err, customer.ErrQuoteApprovalEvidence), errors.Is(err, customer.ErrMissingExportSnapshot), errors.Is(err, customer.ErrExportFormatUnsupported),
 		// 需求 07：单号格式不合法 / 空单导出。
 		errors.Is(err, customer.ErrQuoteNoInvalid),
 		errors.Is(err, customer.ErrQuoteHasNoLines):

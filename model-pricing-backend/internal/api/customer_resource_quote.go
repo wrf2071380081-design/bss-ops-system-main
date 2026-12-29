@@ -18,6 +18,8 @@ import (
 	"time"
 
 	"github.com/gin-gonic/gin"
+	"gorm.io/gorm"
+	"model_bss/internal/infra/db"
 
 	"model_bss/internal/api/middleware"
 	"model_bss/internal/domain/customer"
@@ -42,11 +44,16 @@ type resourceQuoteItemBody struct {
 
 // resourceQuoteBody 是资源口径报价请求体。
 type resourceQuoteBody struct {
-	CustomerID int64      `json:"customer_id" binding:"required"`
-	ValidTo    *time.Time `json:"valid_to,omitempty"`
+	CommercialTerms string     `json:"commercial_terms" binding:"max=200"`
+	Platform        string     `json:"platform,omitempty" binding:"omitempty,oneof=CN OVERSEAS"`
+	CustomerID      int64      `json:"customer_id"`
+	CustomerName    string     `json:"customer_name" binding:"max=128"`
+	Formal          bool       `json:"formal"`
+	ValidTo         *time.Time `json:"valid_to,omitempty"`
 	// OurCompany 我方签约主体：报价信息里手填，随单存下来（老单可为空）。
-	OurCompany string                  `json:"our_company,omitempty"`
-	Items      []resourceQuoteItemBody `json:"items" binding:"required"`
+	ExportSource bool                    `json:"export_source,omitempty"`
+	OurCompany   string                  `json:"our_company,omitempty"`
+	Items        []resourceQuoteItemBody `json:"items" binding:"required"`
 }
 
 // ListResourceQuoteCandidates 报价候选资源（可报价的资源）。
@@ -105,14 +112,18 @@ func (h *CustomerHandler) ListResourceQuoteCandidates(c *gin.Context) {
 // @Failure 409 {object} response.Body "code=10005 低于 floor（含 floor_violations[]）"
 // @Router /api/internal/customer-quotes/resource [post]
 func (h *CustomerHandler) GenerateResourceQuote(c *gin.Context) {
-	h.resourceQuote(c, false)
+	h.resourceQuote(c, false, false)
+}
+
+func (h *CustomerHandler) FirstCustomerQuote(c *gin.Context) {
+	h.resourceQuote(c, false, true)
 }
 
 func (h *CustomerHandler) PreviewResourceQuote(c *gin.Context) {
-	h.resourceQuote(c, true)
+	h.resourceQuote(c, true, false)
 }
 
-func (h *CustomerHandler) resourceQuote(c *gin.Context, preview bool) {
+func (h *CustomerHandler) resourceQuote(c *gin.Context, preview, first bool) {
 	op := middleware.OperatorFrom(c)
 	if op == nil {
 		response.Error(c, apperr.ErrUnauthorized)
@@ -121,6 +132,10 @@ func (h *CustomerHandler) resourceQuote(c *gin.Context, preview bool) {
 	var body resourceQuoteBody
 	if err := c.ShouldBindJSON(&body); err != nil {
 		response.Error(c, apperr.New(apperr.ErrInvalidParams.Code, fmt.Sprintf("JSON 解析失败：%s", err.Error()), apperr.ErrInvalidParams.Status))
+		return
+	}
+	if first && (body.CustomerID != 0 || !body.Formal || strings.TrimSpace(body.CustomerName) == "") || !first && body.CustomerID <= 0 {
+		response.Error(c, apperr.ErrInvalidParams)
 		return
 	}
 	items := make([]customer.ResourceQuoteItemInput, 0, len(body.Items))
@@ -132,7 +147,8 @@ func (h *CustomerHandler) resourceQuote(c *gin.Context, preview bool) {
 		})
 	}
 	input := customer.GenerateResourceQuoteInput{
-		CustomerID: body.CustomerID, ValidTo: body.ValidTo, OurCompany: body.OurCompany, Items: items,
+		CommercialTerms: body.CommercialTerms, Platform: body.Platform,
+		CustomerID: body.CustomerID, ValidTo: body.ValidTo, OurCompany: body.OurCompany, ExportSource: body.ExportSource, Items: items,
 	}
 	if preview {
 		lines, err := h.svc.PreviewResourceQuote(c.Request.Context(), input, scopeOf(op))
@@ -141,6 +157,55 @@ func (h *CustomerHandler) resourceQuote(c *gin.Context, preview bool) {
 			return
 		}
 		response.Success(c, gin.H{"customer_id": body.CustomerID, "items": lines})
+		return
+	}
+	if body.Formal {
+		outer := db.FromContext(c.Request.Context())
+		if outer == nil || h.exporter == nil || (first && h.registry == nil) {
+			response.Error(c, apperr.ErrInvalidParams)
+			return
+		}
+		var result gin.H
+		stage := "customer"
+		// 幂等中间件也会记录失败结果。保存点确保建档、草稿、正式单一起撤销。
+		err := outer.Transaction(func(tx *gorm.DB) error {
+			ctx := db.WithDB(c.Request.Context(), tx)
+			if first {
+				profile, err := h.registry.Create(ctx, customer.CreateCustomerInput{LegalName: strings.TrimSpace(body.CustomerName), OwnerSalesOperatorID: op.StaffID, Reason: "首次正式报价建档"}, op.StaffID, requestIDOf(c))
+				if err != nil {
+					return err
+				}
+				input.CustomerID = profile.ID
+			}
+			stage = "quote"
+			input.ExportSource = true
+			draft, err := h.svc.GenerateResourceQuote(ctx, input, scopeOf(op), op.OperatorID, requestIDOf(c))
+			if err != nil {
+				return err
+			}
+			stage = "export"
+			exported, err := h.exporter.ExportNewQuote(ctx, scopeOf(op), draft.ID, "xlsx", "", op.OperatorID, requestIDOf(c))
+			if err != nil {
+				return err
+			}
+			result = gin.H{"owner_sales_operator_id": draft.OwnerSalesID, "created_at": exported.ExportedAt, "version_no": 1, "price_book_version": draft.PriceBookVersion, "id": exported.QuoteID, "quote_no": exported.QuoteNo, "customer_id": input.CustomerID, "status": customer.QuoteStatusFormal, "quote_type": "RESOURCE", "item_count": draft.ItemCount, "below_floor_count": draft.BelowFloorCount}
+			return nil
+		})
+		if err != nil {
+			switch stage {
+			case "customer":
+				if !writeSubjectDedupError(c, err) {
+					response.Error(c, customerRegistryErrToAppErr(err))
+				}
+			case "export":
+				response.Error(c, specialErrToAppErr(err))
+			default:
+				response.Error(c, customerErrToAppErr(err))
+			}
+			return
+		}
+		middleware.SetIdempotencyResult(c, result)
+		response.Success(c, result)
 		return
 	}
 	res, err := h.svc.GenerateResourceQuote(c.Request.Context(), input, scopeOf(op), op.OperatorID, requestIDOf(c))

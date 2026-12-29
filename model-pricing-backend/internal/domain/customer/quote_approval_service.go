@@ -40,6 +40,8 @@ const (
 
 // 领域错误。
 var (
+	ErrQuoteApprovalSubmitter  = errors.New("仅普通内部成员可以提交报价审批")
+	ErrQuoteApprovalEvidence   = errors.New("原正式单计费依据缺失或冲突，仅可查看")
 	ErrQuoteApprovalNotFound   = errors.New("报价单审批不存在")
 	ErrQuoteApprovalNotPending = errors.New("该审批单已结束，不能重复处理")
 	ErrQuoteApprovalSelfReview = errors.New("不能审批自己提交的报价单")
@@ -53,6 +55,8 @@ var (
 	// 原型「处理意见必填」：整单一句结论说明，写进审批摘要。
 	ErrQuoteApprovalNoteRequired = errors.New("请填写处理意见")
 	// 原型「有批准模型时的技术办理人」必填：批准即派发，必须知道派给谁。
+	ErrQuoteApprovalAssignee    = errors.New("请选择在职的运营或商务办理人")
+	ErrQuoteApprovalMixed       = errors.New("新增接入和销售改价须分别申请")
 	ErrQuoteApprovalOpsAssignee = errors.New("请选择技术办理人（有批准模型时必填）")
 	// 原型「必要商务办理人」：客户合同未归档时必须指定，否则批完没人办合同。
 	ErrQuoteApprovalBizAssignee  = errors.New("请选择商务办理人（客户合同与授信尚未归档）")
@@ -63,7 +67,7 @@ var (
 	// ErrQuoteApprovalOnboardingBusy 报价里的模型还在办理接入（开通流程未结束）。
 	// 同一客户同一模型不能同时挂两条接入事项，否则工作台会出现两条一样的待办、
 	// 两条流程互相打架；所以拦在"提交审批"这一步，而不是审批通过后再去重。
-	ErrQuoteApprovalOnboardingBusy = errors.New("同模型接入办理尚未结束，当前不能另行提交报价变更")
+	ErrQuoteApprovalOnboardingBusy = errors.New("该模型已使用此报价单，或已有待审批、待办理的报价变更")
 	// 关联重报（原型「关联驳回模型新申请」）：新一版报价只对被驳回的模型再走一次审批。
 	ErrQuoteApprovalReapplyStatus = errors.New("只有部分批准或已驳回的审批才能作为重报来源")
 	ErrQuoteApprovalReapplyOther  = errors.New("重报来源不属于同一个客户")
@@ -81,9 +85,11 @@ var (
 // 带官方价与计价单位：审批人看到「输入 2.2667 USD」并不知道贵不贵，
 // 要能对上「官方价 3 USD 的 0.7556」才知道这次批的是几折。
 type ApprovalPriceItem struct {
-	Key      string `json:"key"`
-	Price    string `json:"price"`
-	Currency string `json:"currency"`
+	Label     string `json:"label"`
+	Condition string `json:"condition"`
+	Key       string `json:"key"`
+	Price     string `json:"price"`
+	Currency  string `json:"currency"`
 	// Amount 是官方价（与 Price 同 unit_quantity 口径）；官方价缺失时为空。
 	Amount string `json:"amount"`
 	// UnitCode / UnitQuantity 用于把「/ 百万 tokens」这类量纲说清楚。
@@ -129,19 +135,28 @@ type ApprovalDraft struct {
 
 // QuoteApproval 是一张审批单（含逐模型行）。
 type QuoteApproval struct {
-	ID           int64      `json:"id"`
-	QuoteID      int64      `json:"quote_id"`
-	Status       string     `json:"status"`
-	ModelCount   int        `json:"model_count"`
-	Note         string     `json:"note"`
-	SubmittedBy  int64      `json:"submitted_by"`
-	SubmittedAt  time.Time  `json:"submitted_at"`
-	DecidedBy    *int64     `json:"decided_by"`
-	DecidedAt    *time.Time `json:"decided_at"`
-	CustomerID   int64      `json:"customer_id"`
-	CustomerName string     `json:"customer_name"`
-	QuoteVersion int        `json:"quote_version"`
-	QuoteStatus  string     `json:"quote_status"`
+	Reprice          bool       `json:"reprice"`
+	FlowID           int64      `json:"flow_id,omitempty"`
+	QuoteNo          string     `json:"quote_no"`
+	ExportedAt       *time.Time `json:"exported_at,omitempty"`
+	SubmittedName    string     `json:"submitted_name"`
+	DecidedName      string     `json:"decided_name"`
+	TaxRate          string     `json:"tax_rate"`
+	SubjectAttribute string     `json:"subject_attribute"`
+	NeedsBusiness    bool       `json:"needs_business"`
+	ID               int64      `json:"id"`
+	QuoteID          int64      `json:"quote_id"`
+	Status           string     `json:"status"`
+	ModelCount       int        `json:"model_count"`
+	Note             string     `json:"note"`
+	SubmittedBy      int64      `json:"submitted_by"`
+	SubmittedAt      time.Time  `json:"submitted_at"`
+	DecidedBy        *int64     `json:"decided_by"`
+	DecidedAt        *time.Time `json:"decided_at"`
+	CustomerID       int64      `json:"customer_id"`
+	CustomerName     string     `json:"customer_name"`
+	QuoteVersion     int        `json:"quote_version"`
+	QuoteStatus      string     `json:"quote_status"`
 	// 原型「技术办理人 / 必要商务办理人」：审批通过后「客户模型开通」「合同与授信」待办的负责人。
 	OpsAssigneeID      *int64 `json:"ops_assignee_id"`
 	BusinessAssigneeID *int64 `json:"business_assignee_id"`
@@ -159,6 +174,9 @@ type QuoteApproval struct {
 // 原型「报价审批」列表的列是「报价单 ID / 客户 / 销售 / 提交时间 / 模型数 / 状态」，
 // 所以这里带上客户名与销售名，避免前端显示成「员工 #12」。
 type QuoteApprovalSummary struct {
+	ApprovedCount int        `json:"approved_count"`
+	Reprice       bool       `json:"reprice"`
+	FlowStatus    string     `json:"flow_status"`
 	ID            int64      `json:"id"`
 	QuoteID       int64      `json:"quote_id"`
 	CustomerID    int64      `json:"customer_id"`
@@ -345,6 +363,9 @@ func (s *QuoteApprovalService) Decide(ctx context.Context, approvalID int64, in 
 		if needsBusiness && in.BusinessAssigneeID <= 0 {
 			return nil, ErrQuoteApprovalBizAssignee
 		}
+		if !needsBusiness {
+			in.BusinessAssigneeID = 0
+		}
 	}
 	record := DecideRecord{
 		Decisions:          normalized,
@@ -385,7 +406,12 @@ func (s *QuoteApprovalService) Get(ctx context.Context, approvalID int64, scope 
 	if s == nil || s.store == nil {
 		return nil, ErrApprovalStoreUnavailable
 	}
-	return s.loadInScope(ctx, approvalID, scope)
+	current, err := s.loadInScope(ctx, approvalID, scope)
+	if err != nil || current.Status != QuoteApprovalPending {
+		return current, err
+	}
+	current.NeedsBusiness, err = s.store.CustomerNeedsBusiness(ctx, current.QuoteID)
+	return current, err
 }
 
 // QuoteApprovalQuery 是「报价审批」列表的筛选条件（对齐原型 3.10 的四项筛选）。
@@ -454,6 +480,13 @@ func (s *QuoteApprovalService) SaveDraft(ctx context.Context, approvalID int64, 
 	}
 	if current.SubmittedBy == operatorID {
 		return nil, ErrQuoteApprovalSelfReview
+	}
+	allowed, err := s.store.StaffCanApproveCustomerQuote(ctx, operatorID)
+	if err != nil {
+		return nil, err
+	}
+	if !allowed {
+		return nil, ErrQuoteApprovalNotApprover
 	}
 	// 只保留属于本单的待决行，避免前端带着别的单的 row_id 把草稿写脏。
 	valid := make(map[int64]bool, len(current.Rows))

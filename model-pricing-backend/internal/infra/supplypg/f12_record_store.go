@@ -556,7 +556,7 @@ func validF12SourceStorage(flowID, moduleKey string, revision uint64) bool {
 // 这里把同主体的 NULL key 行当作「同一份合同」比较版本，避免老数据被判成没有合同。
 //
 // 「有效」= 最新版本未归档。合同字典只有 PROCESSING/ARCHIVED（000033），不新造 ACTIVE。
-func (t *f12RecordTransaction) ActiveContractExists(ctx context.Context, subjectType, subjectID string) (bool, error) {
+func (t *f12RecordTransaction) ActiveContractExists(ctx context.Context, subjectType, subjectID string, platforms []string, exceptKey string) (bool, error) {
 	if t == nil || t.store == nil || t.tx == nil || !modelIdentity(subjectID) {
 		return false, supply.ErrReadContract
 	}
@@ -571,9 +571,17 @@ func (t *f12RecordTransaction) ActiveContractExists(ctx context.Context, subject
                OR (x.contract_key IS NULL AND c.contract_key IS NULL))
      )
      AND c.status <> 'ARCHIVED'
+     AND ($3='' OR c.contract_key::text IS DISTINCT FROM $3)
+     AND ($1 <> 'CUSTOMER' OR $4::jsonb='[]'::jsonb OR
+          EXISTS (SELECT FROM jsonb_array_elements_text($4::jsonb) AS p(platform)
+                   WHERE c.applies_to_platforms @> jsonb_build_array(p.platform)))
 )`
+	scope, err := json.Marshal(append([]string{}, platforms...))
+	if err != nil {
+		return false, err
+	}
 	var exists bool
-	if err := t.tx.QueryRowContext(ctx, query, subjectType, subjectID).Scan(&exists); err != nil {
+	if err := t.tx.QueryRowContext(ctx, query, subjectType, subjectID, exceptKey, string(scope)).Scan(&exists); err != nil {
 		return false, mapF12StorageError(err)
 	}
 	return exists, nil

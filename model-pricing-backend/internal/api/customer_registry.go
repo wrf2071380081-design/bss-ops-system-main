@@ -56,6 +56,7 @@ func customerRegistryErrToAppErr(err error) apperr.Error {
 		errors.Is(err, customer.ErrCustomerSubjectType),
 		errors.Is(err, customer.ErrCustomerIndividualUnsupported),
 		errors.Is(err, customer.ErrCustomerUSCCInvalid),
+		errors.Is(err, customer.ErrCustomerRegistrationNumberTooLong),
 		errors.Is(err, customer.ErrCustomerRegionInvalid),
 		errors.Is(err, customer.ErrCustomerRegistrationCountryInvalid),
 		errors.Is(err, customer.ErrCustomerCurrencyInvalid),
@@ -170,6 +171,7 @@ func (h *CustomerRegistryHandler) CreateCustomer(c *gin.Context) {
 
 // updateCustomerProfileBody 主体资料维护请求体（原型「档案与办理 → 主体资料」）。
 type updateCustomerProfileBody struct {
+	RegisteredTaxRate   *string `json:"registered_tax_rate"`
 	RegistrationCountry *string `json:"registration_country"`
 	ContactName         string  `json:"contact_name"`
 	ContactTitle        string  `json:"contact_title"`
@@ -227,6 +229,7 @@ func (h *CustomerRegistryHandler) UpdateCustomerProfile(c *gin.Context) {
 		return
 	}
 	profile, err := h.svc.UpdateProfile(c.Request.Context(), id, customer.UpdateCustomerProfileInput{
+		RegisteredTaxRate:   body.RegisteredTaxRate,
 		ContactName:         body.ContactName,
 		ContactTitle:        body.ContactTitle,
 		ContactPhone:        body.ContactPhone,

@@ -48,7 +48,7 @@ type f12RecordServiceTx struct {
 
 // ActiveContractExists 与 store 同口径：只看「每个 contract_key 的最新版本」是否未归档。
 // 归档是插新行（version+1、ARCHIVED），旧行仍是 PROCESSING，扫全表会把已归档当成有效。
-func (tx *f12RecordServiceTx) ActiveContractExists(_ context.Context, subjectType, subjectID string) (bool, error) {
+func (tx *f12RecordServiceTx) ActiveContractExists(_ context.Context, subjectType, subjectID string, platforms []string, exceptKey string) (bool, error) {
 	latest := map[string]*F12ContractVersion{}
 	for _, row := range append(append([]*F12ContractVersion{}, tx.fixture.contracts...), tx.pendingContracts...) {
 		if row == nil || row.SubjectType != subjectType || row.SubjectID != subjectID {
@@ -60,7 +60,17 @@ func (tx *f12RecordServiceTx) ActiveContractExists(_ context.Context, subjectTyp
 		}
 	}
 	for _, row := range latest {
-		if row.Status != "ARCHIVED" {
+		if row.Status != "ARCHIVED" && (exceptKey == "" || row.ContractKey != exceptKey) {
+			if subjectType == "CUSTOMER" && len(platforms) > 0 {
+				for _, platform := range platforms {
+					for _, old := range row.AppliesToPlatforms {
+						if old == platform {
+							return true, nil
+						}
+					}
+				}
+				continue
+			}
 			return true, nil
 		}
 	}
@@ -626,5 +636,20 @@ func TestSupplierContractRevisionRetainsHistoricalAmountAndCurrency(t *testing.T
 	if err != nil || got.Amount != previous.Amount || got.SettlementCurrency != "CNY" ||
 		previous.DocumentName != "old" || previous.Version != 1 {
 		t.Fatalf("revision changed historical amount/currency: got=%+v previous=%+v err=%v", got, previous, err)
+	}
+}
+
+func TestCustomerContractsSeparatePlatforms(t *testing.T) {
+	current := &F12ContractVersion{ID: "800", ContractKey: "800", SubjectType: "CUSTOMER", SubjectID: "10", Status: "PROCESSING", Version: 1, AppliesToPlatforms: []string{"OVERSEAS"}}
+	for _, tc := range []struct {
+		scope    []string
+		conflict bool
+	}{{[]string{"CN"}, false}, {[]string{"OVERSEAS"}, true}, {[]string{"CN", "OVERSEAS"}, true}} {
+		fixture := &f12RecordServiceFixture{subject: &F12RecordSubject{Type: "CUSTOMER", ID: "10"}, authorized: true, fileOwned: true, nextID: "901", contracts: []*F12ContractVersion{current}}
+		svc := NewF12RecordService(f12RecordServiceUOW{fixture: fixture}, nil)
+		_, err := svc.CreateContract(context.Background(), WriteMeta{ActorID: "7", Reason: "登记", RequestID: "contract-qa"}, F12ContractWriteCommand{SubjectType: "CUSTOMER", SubjectID: "10", DocumentName: "合同", DocumentNo: "QA-1", FileID: "file-901", Reason: "登记", SettlementCurrency: "CNY", AppliesToPlatforms: tc.scope})
+		if tc.conflict && err != ErrContractActiveExists || !tc.conflict && err != nil {
+			t.Fatalf("scope %v: %v", tc.scope, err)
+		}
 	}
 }

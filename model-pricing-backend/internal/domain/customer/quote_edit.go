@@ -17,13 +17,17 @@ import (
 // 口径：明细按「供应来源（resource）」分组，一组就是编辑器里的一行；
 // 行内价项带官方价（amount）与已存单价（unit_price），前端据此反算报价系数与毛利率。
 type QuoteForEdit struct {
-	ID           int64      `json:"id"`
-	CustomerID   int64      `json:"customer_id"`
-	CustomerName string     `json:"customer_name"`
-	VersionNo    int        `json:"version_no"`
-	Status       string     `json:"status"`
-	OurCompany   string     `json:"our_company"`
-	ValidUntil   *time.Time `json:"valid_until"`
+	QuoteNo          string     `json:"quote_no,omitempty"`
+	CommercialTerms  string     `json:"commercial_terms"`
+	SnapshotConflict bool       `json:"snapshot_conflict,omitempty"`
+	HasSnapshot      bool       `json:"has_snapshot"`
+	ID               int64      `json:"id"`
+	CustomerID       int64      `json:"customer_id"`
+	CustomerName     string     `json:"customer_name"`
+	VersionNo        int        `json:"version_no"`
+	Status           string     `json:"status"`
+	OurCompany       string     `json:"our_company"`
+	ValidUntil       *time.Time `json:"valid_until"`
 	// Lines 只含资源口径明细；SKU 口径的老单没有 resource_id，无法回填到资源口径编辑器，
 	// 会进 SkippedItems（前端据此提示「有 N 条老口径明细未带出」）。
 	Lines        []QuoteForEditLine `json:"lines"`
@@ -32,6 +36,9 @@ type QuoteForEdit struct {
 
 // QuoteForEditLine 是编辑器里的一行：一个模型 + 一个供应来源。
 type QuoteForEditLine struct {
+	EvidenceInvalid bool   `json:"evidence_invalid,omitempty"`
+	ApprovalBusy    bool   `json:"approval_busy,omitempty"`
+	AmountBaseKey   string `json:"amount_base_key,omitempty"`
 	ResourceID      int64  `json:"resource_id"`
 	StandardModelID int64  `json:"standard_model_id"`
 	ModelName       string `json:"model_name"`
@@ -62,6 +69,7 @@ type QuoteForEditLine struct {
 
 // QuoteForEditPriceItem 是行内的一个价项：官方价 + 这张单已经报的单价。
 type QuoteForEditPriceItem struct {
+	Condition    string `json:"condition"`
 	ItemKey      string `json:"item_key"`
 	Label        string `json:"label"`
 	Amount       string `json:"amount"`
@@ -146,7 +154,14 @@ func DecorateQuoteForEditPricing(quote *QuoteForEdit) {
 				continue
 			}
 			var purchase decimal.Decimal
-			if purchaseOK {
+			if item.PurchasePrice != "" {
+				cost, err := decimal.NewFromString(item.PurchasePrice)
+				if err != nil || cost.IsNegative() {
+					item.MarginBasis = MarginBasisPending
+					continue
+				}
+				purchase = cost
+			} else if purchaseOK {
 				purchase = PurchasePrice(official, purchaseCoef)
 				item.PurchasePrice = trimDecimalText(purchase.StringFixed(priceScale))
 			}
@@ -160,7 +175,7 @@ func DecorateQuoteForEditPricing(quote *QuoteForEdit) {
 			if sale.IsPositive() {
 				item.SalePrice = trimDecimalText(sale.StringFixed(priceScale))
 			}
-			margin, ok := GrossMarginPercent(sale, purchase, purchaseOK && sale.IsPositive())
+			margin, ok := GrossMarginPercent(sale, purchase, (purchaseOK || item.PurchasePrice != "") && sale.IsPositive())
 			if !ok {
 				item.MarginBasis = MarginBasisPending
 				continue

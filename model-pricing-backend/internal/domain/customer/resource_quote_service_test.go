@@ -246,3 +246,46 @@ func TestCustomerQuoteCandidatesRequiresCustomerScopeAndRegion(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func TestResourceQuoteExplicitPlatformAndTerms(t *testing.T) {
+	store := resourceStoreFixture()
+	store.customerRegion = "OVERSEAS"
+	base := store.bases["16:image_generation"]
+	base.Currency = "CNY"
+	base.Condition = "通用"
+	store.bases["16:image_generation"] = base
+	svc := NewService(store, nil).WithResourceQuoteStore(store)
+	in := GenerateResourceQuoteInput{CustomerID: 3, Platform: "CN", CommercialTerms: " 月结 ", Items: []ResourceQuoteItemInput{{ResourceID: 16, PriceItemKey: "image_generation", UnitPrice: "0.04000000", Coefficient: "1"}}}
+	scope := OwnerScope{StaffID: 51}
+	if _, err := svc.GenerateResourceQuote(context.Background(), in, scope, 51, "platform"); err != nil {
+		t.Fatal(err)
+	}
+	tx := store.lastGenInput
+	if tx.CommercialTerms != "月结" || tx.PricingBasis["16:image_generation"] != base {
+		t.Fatalf("未保存商务条款或资源计费依据: %+v", tx)
+	}
+	for _, platform := range []string{"OVERSEAS", "OTHER"} {
+		in.Platform = platform
+		if _, err := svc.GenerateResourceQuote(context.Background(), in, scope, 51, "bad-platform"); !errors.Is(err, ErrResourceRegionMismatch) {
+			t.Fatalf("平台 %q 与资源不匹配，应拒绝，实际 err=%v", platform, err)
+		}
+	}
+}
+
+func TestResourceQuoteExplicitZeroIsNotMissing(t *testing.T) {
+	for _, tc := range []struct {
+		official, sale string
+		valid          bool
+	}{{"0", "0", true}, {"0", "1", false}, {"", "0", false}} {
+		store := resourceStoreFixture()
+		item := store.bases["16:image_generation"]
+		item.Amount = tc.official
+		item.UnitCost = "0"
+		store.bases["16:image_generation"] = item
+		svc := NewService(store, nil).WithResourceQuoteStore(store)
+		_, err := svc.GenerateResourceQuote(context.Background(), GenerateResourceQuoteInput{CustomerID: 3, Items: []ResourceQuoteItemInput{{ResourceID: 16, PriceItemKey: "image_generation", UnitPrice: tc.sale, Coefficient: "0.8"}}}, OwnerScope{StaffID: 51}, 51, "zero-price")
+		if tc.valid != (err == nil) {
+			t.Fatalf("official=%q sale=%q: %v", tc.official, tc.sale, err)
+		}
+	}
+}
