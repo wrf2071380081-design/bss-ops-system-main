@@ -195,18 +195,20 @@ func (t *f12RecordTransaction) SubjectForUpdate(ctx context.Context, subjectType
 	if err != nil {
 		return nil, err
 	}
-	var id string
-	// 锁住主体行（v2 任务 02）：合同/授信新建在同一主体上串行，
-	// 避免「两个请求同时查到没有有效记录」都通过。
-	// 需求 10 起不再读主体结算币种：授信币种由凭证自己登记，与主体历史币种无关。
-	err = t.tx.QueryRowContext(ctx, `SELECT id::text FROM `+t.store.table(name)+` WHERE id=$1 FOR UPDATE`, subjectID).Scan(&id)
+	var subject supply.F12RecordSubject
+	subject.Type = subjectType
+	selectFields := `id::text,''::text`
+	if subjectType == "SUPPLIER" {
+		selectFields = `id::text,COALESCE(to_jsonb(s)->>'deployment_node','')`
+	}
+	err = t.tx.QueryRowContext(ctx, `SELECT `+selectFields+` FROM `+t.store.table(name)+` s WHERE id=$1 FOR UPDATE`, subjectID).Scan(&subject.ID, &subject.DeploymentNode)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, supply.ErrNotFound
 	}
 	if err != nil {
 		return nil, mapF12StorageError(err)
 	}
-	return &supply.F12RecordSubject{Type: subjectType, ID: id}, nil
+	return &subject, nil
 }
 
 func (t *f12RecordTransaction) AuthorizeF12Write(ctx context.Context, actorID, subjectType, subjectID, flowID, moduleKey string, expectedFlowRevision uint64) (uint64, error) {
@@ -404,7 +406,7 @@ func (t *f12RecordTransaction) ContractVersionsForUpdate(ctx context.Context, co
 	if t == nil || t.store == nil || t.tx == nil || !modelIdentity(contractKey) {
 		return nil, supply.ErrReadContract
 	}
-	rows, err := t.tx.QueryContext(ctx, `SELECT id::text,contract_key::text,subject_type,subject_id::text,status,COALESCE(document_name,''),COALESCE(document_no,''),COALESCE(file_id::text,''),COALESCE(source_flow_id::text,''),COALESCE(source_module_key,''),COALESCE(source_flow_revision,0)::bigint,COALESCE(reason,''),COALESCE(created_by::text,''),version,created_at,COALESCE(applies_to_platforms::text,'[]'),COALESCE(settlement_currency,'') FROM `+t.store.table("contract")+` WHERE contract_key=$1 ORDER BY version,id FOR UPDATE`, contractKey)
+	rows, err := t.tx.QueryContext(ctx, `SELECT id::text,contract_key::text,subject_type,subject_id::text,status,COALESCE(document_name,''),COALESCE(document_no,''),COALESCE(file_id::text,''),COALESCE(source_flow_id::text,''),COALESCE(source_module_key,''),COALESCE(source_flow_revision,0)::bigint,COALESCE(reason,''),COALESCE(created_by::text,''),version,created_at,COALESCE(applies_to_platforms::text,'[]'),COALESCE(settlement_currency,''),COALESCE(amount::text,'') FROM `+t.store.table("contract")+` WHERE contract_key=$1 ORDER BY version,id FOR UPDATE`, contractKey)
 	if err != nil {
 		return nil, mapF12StorageError(err)
 	}
@@ -414,7 +416,7 @@ func (t *f12RecordTransaction) ContractVersionsForUpdate(ctx context.Context, co
 		var row supply.F12ContractVersion
 		var version, sourceFlowRevision int64
 		var platformsJSON string
-		if err := rows.Scan(&row.ID, &row.ContractKey, &row.SubjectType, &row.SubjectID, &row.Status, &row.DocumentName, &row.DocumentNo, &row.FileID, &row.SourceFlowID, &row.SourceModuleKey, &sourceFlowRevision, &row.Reason, &row.CreatedBy, &version, &row.CreatedAt, &platformsJSON, &row.SettlementCurrency); err != nil {
+		if err := rows.Scan(&row.ID, &row.ContractKey, &row.SubjectType, &row.SubjectID, &row.Status, &row.DocumentName, &row.DocumentNo, &row.FileID, &row.SourceFlowID, &row.SourceModuleKey, &sourceFlowRevision, &row.Reason, &row.CreatedBy, &version, &row.CreatedAt, &platformsJSON, &row.SettlementCurrency, &row.Amount); err != nil {
 			return nil, mapF12StorageError(err)
 		}
 		if err := json.Unmarshal([]byte(platformsJSON), &row.AppliesToPlatforms); err != nil {
@@ -497,7 +499,7 @@ func (t *f12RecordTransaction) AppendF12ContractVersion(ctx context.Context, row
 	if err != nil {
 		return supply.ErrReadContract
 	}
-	_, err = t.tx.ExecContext(ctx, `INSERT INTO `+t.store.table("contract")+` (id,contract_key,subject_type,subject_id,status,version,document_name,document_no,file_id,source_flow_id,source_module_key,source_flow_revision,reason,created_by,created_at,updated_at,applies_to_platforms,settlement_currency) OVERRIDING SYSTEM VALUE VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,NULLIF($12,0),$13,$14,$15,$15,NULLIF($16,'')::jsonb,NULLIF($17,''))`, row.ID, row.ContractKey, row.SubjectType, row.SubjectID, row.Status, row.Version, nullableF12Text(row.DocumentName), nullableF12Text(row.DocumentNo), nullableF12Text(row.FileID), nullableF12Text(row.SourceFlowID), nullableF12Text(row.SourceModuleKey), int64(row.SourceFlowRevision), nullableF12Text(row.Reason), row.CreatedBy, row.CreatedAt.UTC(), platforms, row.SettlementCurrency)
+	_, err = t.tx.ExecContext(ctx, `INSERT INTO `+t.store.table("contract")+` (id,contract_key,subject_type,subject_id,status,version,document_name,document_no,file_id,source_flow_id,source_module_key,source_flow_revision,reason,created_by,created_at,updated_at,applies_to_platforms,settlement_currency,amount) OVERRIDING SYSTEM VALUE VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,NULLIF($12,0),$13,$14,$15,$15,NULLIF($16,'')::jsonb,NULLIF($17,''),NULLIF($18,'')::numeric)`, row.ID, row.ContractKey, row.SubjectType, row.SubjectID, row.Status, row.Version, nullableF12Text(row.DocumentName), nullableF12Text(row.DocumentNo), nullableF12Text(row.FileID), nullableF12Text(row.SourceFlowID), nullableF12Text(row.SourceModuleKey), int64(row.SourceFlowRevision), nullableF12Text(row.Reason), row.CreatedBy, row.CreatedAt.UTC(), platforms, row.SettlementCurrency, row.Amount)
 	return mapF12StorageError(err)
 }
 

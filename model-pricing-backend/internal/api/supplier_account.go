@@ -14,8 +14,11 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"mime"
+	"net/http"
 	"os"
 	"path"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"time"
@@ -32,13 +35,14 @@ import (
 
 // 账户设置的业务错误（复用通用错误码，只改 message，前端直接展示）。
 var (
-	errAccountNameRequired = apperr.New(apperr.ErrInvalidParams.Code, "企业资料必填", 400)
-	errAccountFieldTooLong = apperr.New(apperr.ErrInvalidParams.Code, "字段长度超出上限", 400)
-	errAccountRegionLocked = apperr.New(apperr.ErrIdempotency.Code, "主体属性变更前须无资源、无申报", 409)
-	errAccountNotFound     = apperr.New(apperr.ErrNotFound.Code, "账户档案不存在", 404)
-	errLicenseMissing      = apperr.New(apperr.ErrInvalidParams.Code, "请选择企业证明文件", 400)
-	errLicenseTooLarge     = apperr.New(apperr.ErrInvalidParams.Code, "企业证明不能超过 10 MB", 400)
-	errLicenseType         = apperr.New(apperr.ErrInvalidParams.Code, "企业证明仅支持 pdf / png / jpg / jpeg / txt", 400)
+	errAccountNameRequired    = apperr.New(apperr.ErrInvalidParams.Code, "企业资料必填", 400)
+	errAccountContactRequired = apperr.New(apperr.ErrInvalidParams.Code, "请填写联系人姓名", 400)
+	errAccountFieldTooLong    = apperr.New(apperr.ErrInvalidParams.Code, "字段长度超出上限", 400)
+	errAccountRegionLocked    = apperr.New(apperr.ErrIdempotency.Code, "主体属性变更前须无资源、无申报", 409)
+	errAccountNotFound        = apperr.New(apperr.ErrNotFound.Code, "账户档案不存在", 404)
+	errLicenseMissing         = apperr.New(apperr.ErrInvalidParams.Code, "请选择企业证明文件", 400)
+	errLicenseTooLarge        = apperr.New(apperr.ErrInvalidParams.Code, "企业证明不能超过 10 MB", 400)
+	errLicenseType            = apperr.New(apperr.ErrInvalidParams.Code, "企业证明仅支持 pdf / png / jpg / jpeg / txt", 400)
 )
 
 // 字段上限与列宽一致（supplier.name varchar(128) 等），超长在应用层拦掉，别等数据库报错。
@@ -75,34 +79,42 @@ func (s *SupplierAccountService) Resolve(ctx context.Context, accountID, operato
 	return supplierID, nil
 }
 
-// supplierLicenseDTO 企业证明。license 为 null 表示还没上传。
+// supplierLicenseDTO 企业证明。license 为 null 表示还没上传；licenses 为全部已上传证明（最新在前）。
 type supplierLicenseDTO struct {
+	ID         string `json:"id,omitempty"`
 	Name       string `json:"name"`
 	FileRef    string `json:"fileRef"`
+	UploadedBy string `json:"uploadedBy,omitempty"`
 	UploadedAt string `json:"uploadedAt,omitempty"`
 }
 
 // supplierAccountDTO 是 GET/PUT 的统一响应体（camelCase，与前端 SupplierAccountDTO 逐字一致）。
 type supplierAccountDTO struct {
-	ID               string `json:"id"`
-	Name             string `json:"name"`
-	RegistrationNo   string `json:"registrationNo"`
-	Contact          string `json:"contact"`
-	Phone            string `json:"phone"`
-	Region           string `json:"region"`
-	RegionLocked     bool   `json:"regionLocked"`
-	RegionLockReason string `json:"regionLockReason,omitempty"`
+	ID                  string  `json:"id"`
+	Name                string  `json:"name"`
+	RegistrationNo      string  `json:"registrationNo"`
+	RegistrationCountry string  `json:"registrationCountry"`
+	DeploymentNode      string  `json:"deploymentNode"`
+	SubjectAttribute    string  `json:"subjectAttribute"`
+	SettlementCurrency  string  `json:"settlementCurrency"`
+	TaxRate             *string `json:"taxRate"`
+	Contact             string  `json:"contact"`
+	Phone               string  `json:"phone"`
+	Region              string  `json:"region"`
+	RegionLocked        bool    `json:"regionLocked"`
+	RegionLockReason    string  `json:"regionLockReason,omitempty"`
 	// 联系人职务/邮箱 + 主体默认商务与合规条款（迁移 000083），全部可选自由文本。
-	ContactTitle       string              `json:"contactTitle"`
-	ContactEmail       string              `json:"contactEmail"`
-	DefaultSettlement  string              `json:"defaultSettlement"`
-	DefaultPayment     string              `json:"defaultPayment"`
-	InvoicePreference  string              `json:"invoicePreference"`
-	MinConsumption     string              `json:"minConsumption"`
-	DataTrainingPolicy string              `json:"dataTrainingPolicy"`
-	LogRetentionPolicy string              `json:"logRetentionPolicy"`
-	DefaultSLA         string              `json:"defaultSla"`
-	License            *supplierLicenseDTO `json:"license"`
+	ContactTitle       string               `json:"contactTitle"`
+	ContactEmail       string               `json:"contactEmail"`
+	DefaultSettlement  string               `json:"defaultSettlement"`
+	DefaultPayment     string               `json:"defaultPayment"`
+	InvoicePreference  string               `json:"invoicePreference"`
+	MinConsumption     string               `json:"minConsumption"`
+	DataTrainingPolicy string               `json:"dataTrainingPolicy"`
+	LogRetentionPolicy string               `json:"logRetentionPolicy"`
+	DefaultSLA         string               `json:"defaultSla"`
+	License            *supplierLicenseDTO  `json:"license"`
+	Licenses           []supplierLicenseDTO `json:"licenses"`
 	// PendingClaim：平台还没认领这家企业（自助注册后的初始状态）。
 	// 门户据此显示引导、禁用暂时不能用的入口，而不是让人撞「记录不存在」。
 	PendingClaim bool   `json:"pendingClaim"`
@@ -145,8 +157,11 @@ type supplierOperationLogPage struct {
 // actionLabels 把 operation_log 里的动作码翻成原型文案。
 // 未知码原样返回——宁可露出英文码，也不要让前端空白。
 var actionLabels = map[string]string{
-	"UPDATE_PROFILE": "维护企业资料",
-	"UPDATE_LICENSE": "更换企业证明",
+	"UPDATE_PROFILE":  "维护企业资料",
+	"UPDATE_LICENSE":  "上传企业证明",
+	"CHANGE_PASSWORD": "修改登录密码",
+	"RESET_PASSWORD":  "找回并重设密码",
+	"REBIND_PHONE":    "更换绑定手机号",
 }
 
 // normalizeAccountUpdate 做入场校验与裁剪，返回可直接落库的结构。
@@ -164,6 +179,9 @@ func normalizeAccountUpdate(in supplierAccountUpdateRequest) (supplypg.AccountUp
 		return supplypg.AccountUpdate{}, errAccountFieldTooLong
 	}
 	contact := strings.TrimSpace(in.Contact)
+	if contact == "" {
+		return supplypg.AccountUpdate{}, errAccountContactRequired
+	}
 	if utf8.RuneCountInString(contact) > accountContactMaxLen {
 		return supplypg.AccountUpdate{}, errAccountFieldTooLong
 	}
@@ -210,26 +228,32 @@ func regionLockReason(rec *supplypg.AccountRecord) string {
 }
 
 func buildSupplierAccountDTO(rec *supplypg.AccountRecord) supplierAccountDTO {
+	attribute, currency, taxRate := registrationDefaults(rec.RegistrationCountry)
 	dto := supplierAccountDTO{
-		PendingClaim:       rec.PendingClaim,
-		ID:                 fmt.Sprintf("%d", rec.ID),
-		Name:               rec.Name,
-		RegistrationNo:     rec.RegistrationNo,
-		Contact:            rec.Contact,
-		Phone:              rec.Phone,
-		Region:             rec.Region,
-		RegionLocked:       supplypg.CurrentRegionLocked(rec),
-		RegionLockReason:   regionLockReason(rec),
-		ContactTitle:       rec.ContactTitle,
-		ContactEmail:       rec.ContactEmail,
-		DefaultSettlement:  rec.DefaultSettlement,
-		DefaultPayment:     rec.DefaultPayment,
-		InvoicePreference:  rec.InvoicePreference,
-		MinConsumption:     rec.MinConsumption,
-		DataTrainingPolicy: rec.DataTrainingPolicy,
-		LogRetentionPolicy: rec.LogRetentionPolicy,
-		DefaultSLA:         rec.DefaultSLA,
-		UpdatedAt:          rec.UpdatedAt.Format(time.RFC3339),
+		PendingClaim:        rec.PendingClaim,
+		ID:                  fmt.Sprintf("%d", rec.ID),
+		Name:                rec.Name,
+		RegistrationNo:      rec.RegistrationNo,
+		RegistrationCountry: rec.RegistrationCountry,
+		DeploymentNode:      rec.DeploymentNode,
+		SubjectAttribute:    attribute,
+		SettlementCurrency:  currency,
+		TaxRate:             taxRate,
+		Contact:             rec.Contact,
+		Phone:               rec.Phone,
+		Region:              rec.Region,
+		RegionLocked:        supplypg.CurrentRegionLocked(rec),
+		RegionLockReason:    regionLockReason(rec),
+		ContactTitle:        rec.ContactTitle,
+		ContactEmail:        rec.ContactEmail,
+		DefaultSettlement:   rec.DefaultSettlement,
+		DefaultPayment:      rec.DefaultPayment,
+		InvoicePreference:   rec.InvoicePreference,
+		MinConsumption:      rec.MinConsumption,
+		DataTrainingPolicy:  rec.DataTrainingPolicy,
+		LogRetentionPolicy:  rec.LogRetentionPolicy,
+		DefaultSLA:          rec.DefaultSLA,
+		UpdatedAt:           rec.UpdatedAt.Format(time.RFC3339),
 	}
 	if rec.LicenseName != "" || rec.LicenseRef != "" {
 		license := &supplierLicenseDTO{Name: rec.LicenseName, FileRef: rec.LicenseRef}
@@ -238,6 +262,20 @@ func buildSupplierAccountDTO(rec *supplypg.AccountRecord) supplierAccountDTO {
 		}
 		dto.License = license
 	}
+	licenses := make([]supplierLicenseDTO, 0, len(rec.Licenses))
+	for _, item := range rec.Licenses {
+		row := supplierLicenseDTO{
+			ID:         fmt.Sprintf("%d", item.ID),
+			Name:       item.Name,
+			FileRef:    item.FileRef,
+			UploadedBy: item.UploadedBy,
+		}
+		if item.UploadedAt != nil {
+			row.UploadedAt = item.UploadedAt.Format(time.RFC3339)
+		}
+		licenses = append(licenses, row)
+	}
+	dto.Licenses = licenses
 	return dto
 }
 
@@ -294,20 +332,37 @@ func (s *SupplierAccountService) Logs(ctx context.Context, supplierID int64, pag
 	return &supplierOperationLogPage{List: list, Total: total, Page: page, Size: size}, nil
 }
 
-// SaveLicense 登记企业证明（文件已由 handler 落盘）。
+// SaveLicense 追加登记企业证明（文件已由 handler 落盘）。
 func (s *SupplierAccountService) SaveLicense(ctx context.Context, supplierID int64, name, fileRef, operatorName, requestID string) (*supplierLicenseDTO, error) {
-	if err := s.store.SaveLicense(ctx, supplierID, name, fileRef, operatorName, requestID); err != nil {
+	row, err := s.store.SaveLicense(ctx, supplierID, name, fileRef, operatorName, requestID)
+	if err != nil {
 		return nil, err
 	}
+	result := &supplierLicenseDTO{
+		ID:         fmt.Sprintf("%d", row.ID),
+		Name:       row.Name,
+		FileRef:    row.FileRef,
+		UploadedBy: row.UploadedBy,
+	}
+	if row.UploadedAt != nil {
+		result.UploadedAt = row.UploadedAt.Format(time.RFC3339)
+	}
+	return result, nil
+}
+
+// GetLicense 读取单份企业证明元数据（用于查看/下载原件）。
+func (s *SupplierAccountService) GetLicense(ctx context.Context, supplierID, licenseID int64) (*supplypg.AccountLicenseRow, error) {
+	return s.store.GetLicense(ctx, supplierID, licenseID)
+}
+
+// ListLicenses 列出供应商全部企业证明（最新在前），供供应商门户与内部详情页共用。
+func (s *SupplierAccountService) ListLicenses(ctx context.Context, supplierID int64) ([]supplierLicenseDTO, error) {
 	rec, err := s.store.Load(ctx, supplierID)
 	if err != nil {
 		return nil, err
 	}
-	result := &supplierLicenseDTO{Name: rec.LicenseName, FileRef: rec.LicenseRef}
-	if rec.LicenseUploadedAt != nil {
-		result.UploadedAt = rec.LicenseUploadedAt.Format(time.RFC3339)
-	}
-	return result, nil
+	dto := buildSupplierAccountDTO(rec)
+	return dto.Licenses, nil
 }
 
 // ---- handler ----
@@ -544,6 +599,132 @@ func (h *SupplierAccountHandler) uploadLicense(c *gin.Context) {
 		return
 	}
 	response.Success(c, result)
+}
+
+// downloadLicense 查看或下载企业证明原件（GET /api/supplier/account/licenses/:licenseId/file）。
+// 默认 attachment 下载；带 ?inline=1 时返回 inline 便于浏览器预览。
+func (h *SupplierAccountHandler) downloadLicense(c *gin.Context) {
+	op, ok := supplierOperator(c)
+	if !ok {
+		return
+	}
+	licenseID, err := strconv.ParseInt(c.Param("licenseId"), 10, 64)
+	if err != nil || licenseID <= 0 {
+		response.Error(c, apperr.ErrInvalidParams)
+		return
+	}
+	supplierID, ok := h.resolveSupplier(c, op)
+	if !ok {
+		return
+	}
+	serveSupplierLicenseFile(c, h.svc, h.uploadDir, h.objects, supplierID, licenseID)
+}
+
+// InternalListSupplierLicensesHandler 内部人员只读查看供应商全部企业证明（GET /api/internal/supplier-entities/:id/licenses）。
+func InternalListSupplierLicensesHandler(svc *SupplierAccountService) gin.HandlerFunc {
+	return func(c *gin.Context) {
+		if svc == nil {
+			response.Error(c, apperr.ErrSystem)
+			return
+		}
+		supplierID, err := strconv.ParseInt(c.Param("id"), 10, 64)
+		if err != nil || supplierID <= 0 {
+			response.Error(c, apperr.ErrInvalidParams)
+			return
+		}
+		list, err := svc.ListLicenses(c.Request.Context(), supplierID)
+		if err != nil {
+			writeAccountError(c, err)
+			return
+		}
+		response.Success(c, gin.H{"list": list})
+	}
+}
+
+// InternalDownloadSupplierLicenseHandler 内部人员查看/下载供应商企业证明原件（GET /api/internal/supplier-entities/:id/licenses/:licenseId/file）。
+func InternalDownloadSupplierLicenseHandler(svc *SupplierAccountService, uploadDir string, objects *supplyfiles.COSObjectStore) gin.HandlerFunc {
+	return func(c *gin.Context) {
+		if svc == nil {
+			response.Error(c, apperr.ErrSystem)
+			return
+		}
+		supplierID, err := strconv.ParseInt(c.Param("id"), 10, 64)
+		if err != nil || supplierID <= 0 {
+			response.Error(c, apperr.ErrInvalidParams)
+			return
+		}
+		licenseID, err := strconv.ParseInt(c.Param("licenseId"), 10, 64)
+		if err != nil || licenseID <= 0 {
+			response.Error(c, apperr.ErrInvalidParams)
+			return
+		}
+		serveSupplierLicenseFile(c, svc, uploadDir, objects, supplierID, licenseID)
+	}
+}
+
+// serveSupplierLicenseFile 供应商门户与内部详情页共用的企业证明原件读取与输出。
+func serveSupplierLicenseFile(c *gin.Context, svc *SupplierAccountService, uploadDir string, objects *supplyfiles.COSObjectStore, supplierID, licenseID int64) {
+	row, err := svc.GetLicense(c.Request.Context(), supplierID, licenseID)
+	if err != nil {
+		writeAccountError(c, err)
+		return
+	}
+	if strings.TrimSpace(row.FileRef) == "" {
+		response.Error(c, apperr.ErrNotFound)
+		return
+	}
+
+	var body []byte
+	if objects != nil {
+		body, err = objects.Get(c.Request.Context(), row.FileRef)
+		if err != nil {
+			response.Error(c, apperr.ErrNotFound)
+			return
+		}
+	} else {
+		baseDir := uploadDir
+		if strings.TrimSpace(baseDir) == "" {
+			baseDir = "var/uploads"
+		}
+		absBase, baseErr := filepath.Abs(baseDir)
+		if baseErr != nil {
+			response.Error(c, apperr.ErrSystem)
+			return
+		}
+		absTarget, targetErr := filepath.Abs(filepath.Join(absBase, filepath.FromSlash(row.FileRef)))
+		if targetErr != nil || !strings.HasPrefix(absTarget, absBase+string(os.PathSeparator)) {
+			response.Error(c, apperr.ErrNotFound)
+			return
+		}
+		body, err = os.ReadFile(absTarget)
+		if err != nil {
+			response.Error(c, apperr.ErrNotFound)
+			return
+		}
+	}
+
+	ext := strings.ToLower(path.Ext(row.Name))
+	if ext == "" {
+		ext = strings.ToLower(path.Ext(row.FileRef))
+	}
+	contentType := licenseContentTypes[ext]
+	if contentType == "" {
+		contentType = "application/octet-stream"
+	}
+	dispType := "attachment"
+	if c.Query("inline") == "1" {
+		dispType = "inline"
+	}
+	fileName := filepath.Base(strings.TrimSpace(row.Name))
+	if fileName == "" || fileName == "." {
+		fileName = fmt.Sprintf("license-%d%s", row.ID, ext)
+	}
+	if disp := mime.FormatMediaType(dispType, map[string]string{"filename": fileName}); disp != "" {
+		c.Header("Content-Disposition", disp)
+	}
+	c.Header("Cache-Control", "no-store")
+	c.Header("X-Content-Type-Options", "nosniff")
+	c.Data(http.StatusOK, contentType, body)
 }
 
 // positiveIntQuery 读正整数查询参数；缺省用 def，越界直接判非法（不静默截断）。

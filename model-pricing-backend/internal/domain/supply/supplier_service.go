@@ -309,6 +309,16 @@ func (s *SupplierService) ChangeBuyer(ctx context.Context, meta WriteMeta, id, s
 }
 
 func (s *SupplierService) Update(ctx context.Context, meta WriteMeta, id string, expected uint64, data SupplierData) (*Supplier, error) {
+	return s.update(ctx, meta, id, expected, data, false, nil)
+}
+
+// UpdateProfile uses the internal profile contract and keeps the legacy business
+// region and supplier-owned contacts from the same locked row.
+func (s *SupplierService) UpdateProfile(ctx context.Context, meta WriteMeta, id string, expected uint64, data SupplierData, registrationCountry *string) (*Supplier, error) {
+	return s.update(ctx, meta, id, expected, data, true, registrationCountry)
+}
+
+func (s *SupplierService) update(ctx context.Context, meta WriteMeta, id string, expected uint64, data SupplierData, profileEdit bool, registrationCountry *string) (*Supplier, error) {
 	if err := s.checkWrite(meta); err != nil {
 		return nil, err
 	}
@@ -351,6 +361,21 @@ func (s *SupplierService) Update(ctx context.Context, meta WriteMeta, id string,
 		} else if expected == 0 || expected != current.Revision {
 			return ErrRevisionConflict
 		}
+		data.RegistrationCountry = current.Data.RegistrationCountry
+		if profileEdit {
+			data.Region = current.Data.Region
+			data.SubjectAttribute = current.Data.SubjectAttribute
+			data.SettlementCurrency = current.Data.SettlementCurrency
+			data.TaxRate = current.Data.TaxRate
+			data.Contact, data.Phone = current.Data.Contact, current.Data.Phone
+			data.ContactTitle, data.ContactEmail = current.Data.ContactTitle, current.Data.ContactEmail
+			if registrationCountry != nil {
+				data.RegistrationCountry = NormalizeRegistrationCountry(*registrationCountry)
+				if data.RegistrationCountry == "" && strings.TrimSpace(*registrationCountry) != "" {
+					return invalid("registration_country", "expected a valid registration country or territory")
+				}
+			}
+		}
 		canonical, err := canonicalSupplierData(data)
 		if err != nil {
 			return err
@@ -375,7 +400,9 @@ func (s *SupplierService) Update(ctx context.Context, meta WriteMeta, id string,
 				return ErrRevisionConflict
 			}
 			next.Data = canonical
-			next.Aliases = SupplierAliasesAfterRename(current.Aliases, current.Data.Name, canonical.Name)
+			// 0.4.5 需求 3.2：曾用名退出维护、自动积累、展示、搜索和匹配；
+			// 更名记录保留在 operation_log，不再向 supplier_alias 积累。
+			next.Aliases = nil
 			if baseline {
 				// 断链档案：用 rev=1 的 BASELINE 重建基线（verify 只接受 BASELINE rev>=1，
 				// 而 UPDATE 要求 rev>=2，这里没有可比的前序版本）。

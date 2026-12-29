@@ -1,11 +1,16 @@
+import type { SubjectCreditTotal, SubjectCreditUnrecorded } from "./subjectCreditLine";
 import { apiRequest } from "./http";
 
 // 客户管理合并页（客户列表 / 报价 / 审批记录）的只读接口。
 // 后端实现：internal/api/customer_workspace.go（纯只读 SQL，不写库）。
 
 export interface CustomerWorkspaceRow {
+  credit_totals?: SubjectCreditTotal[];
+  credit_unrecorded?: SubjectCreditUnrecorded[];
+  credit_needs_review?: boolean;
   id: number;
   name: string;
+  internal_remark?: string;
   level_code: string;
   /** customer_profile 无来源列，后端恒返回空串，前端显示「—」 */
   source: string;
@@ -13,6 +18,7 @@ export interface CustomerWorkspaceRow {
   owner_sales_operator_id: number;
   region: "CN" | "OVERSEAS" | string;
   /** 商务主体属性；历史 NULL 时后端已按 region 回退，两者都空才是空串（前端显示「待核对」）。 */
+  registration_country?: string;
   subject_attribute: "" | "DOMESTIC" | "OVERSEAS" | string;
   settlement_currency: "CNY" | "USD" | string;
   /** settlement_currency 的同值别名（v2 契约名）。 */
@@ -37,6 +43,10 @@ export interface CustomerWorkspaceRow {
    * 无绑定是合法值 `0`（不是 null），展示时不要用 `?? "—"`。
    */
   opened_model_count: number;
+  /** 0.4.5 PRD 3.10：当前有效开通记录涉及的实际生产平台去重列表（TOKENHUB_CN / TOKENHUB_OVERSEAS / TOKENMALL / SUPERTOKEN）。 */
+  opened_platforms?: string[];
+  /** 是否存在缺少 actual_platform 的当前有效开通记录（前端在保留已知平台的同时标「待核对」）。 */
+  has_unrecorded_platform?: boolean;
 }
 
 export interface CustomerQuoteRow {

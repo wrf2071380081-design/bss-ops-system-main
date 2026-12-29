@@ -62,12 +62,13 @@ func TestNormalizeAccountUpdateRejects(t *testing.T) {
 		want  apperr.Error
 		label string
 	}{
-		{"empty-name", supplierAccountUpdateRequest{Name: "   "}, errAccountNameRequired, "企业资料必填"},
-		{"long-name", supplierAccountUpdateRequest{Name: strings.Repeat("长", accountNameMaxLen+1)}, errAccountFieldTooLong, "字段长度超出上限"},
-		{"long-reg-no", supplierAccountUpdateRequest{Name: "甲", RegistrationNo: strings.Repeat("A", accountRegNoMaxLen+1)}, errAccountFieldTooLong, "字段长度超出上限"},
-		{"long-contact-title", supplierAccountUpdateRequest{Name: "甲", ContactTitle: strings.Repeat("职", accountTitleMaxLen+1)}, errAccountFieldTooLong, "字段长度超出上限"},
-		{"long-contact-email", supplierAccountUpdateRequest{Name: "甲", ContactEmail: strings.Repeat("a", accountEmailMaxLen+1)}, errAccountFieldTooLong, "字段长度超出上限"},
-		{"long-default-sla", supplierAccountUpdateRequest{Name: "甲", DefaultSLA: strings.Repeat("S", accountTermMaxLen+1)}, errAccountFieldTooLong, "字段长度超出上限"},
+		{"empty-name", supplierAccountUpdateRequest{Name: "   ", Contact: "张三"}, errAccountNameRequired, "企业资料必填"},
+		{"empty-contact", supplierAccountUpdateRequest{Name: "甲", Contact: "   "}, errAccountContactRequired, "请填写联系人姓名"},
+		{"long-name", supplierAccountUpdateRequest{Name: strings.Repeat("长", accountNameMaxLen+1), Contact: "张三"}, errAccountFieldTooLong, "字段长度超出上限"},
+		{"long-reg-no", supplierAccountUpdateRequest{Name: "甲", Contact: "张三", RegistrationNo: strings.Repeat("A", accountRegNoMaxLen+1)}, errAccountFieldTooLong, "字段长度超出上限"},
+		{"long-contact-title", supplierAccountUpdateRequest{Name: "甲", Contact: "张三", ContactTitle: strings.Repeat("职", accountTitleMaxLen+1)}, errAccountFieldTooLong, "字段长度超出上限"},
+		{"long-contact-email", supplierAccountUpdateRequest{Name: "甲", Contact: "张三", ContactEmail: strings.Repeat("a", accountEmailMaxLen+1)}, errAccountFieldTooLong, "字段长度超出上限"},
+		{"long-default-sla", supplierAccountUpdateRequest{Name: "甲", Contact: "张三", DefaultSLA: strings.Repeat("S", accountTermMaxLen+1)}, errAccountFieldTooLong, "字段长度超出上限"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -86,7 +87,7 @@ func TestNormalizeAccountUpdateRejects(t *testing.T) {
 // 邮箱自由文本：格式非法也必须放行（业务口径：先不校验，暂定自由文本）。
 func TestNormalizeAccountUpdateAcceptsAnyEmailText(t *testing.T) {
 	for _, raw := range []string{"not-an-email", "a@b", "@", "  中文邮箱 ", ""} {
-		if _, err := normalizeAccountUpdate(supplierAccountUpdateRequest{Name: "甲", ContactEmail: raw}); err != nil {
+		if _, err := normalizeAccountUpdate(supplierAccountUpdateRequest{Name: "甲", Contact: "张三", ContactEmail: raw}); err != nil {
 			t.Fatalf("email %q should be accepted as free text, got %v", raw, err)
 		}
 	}

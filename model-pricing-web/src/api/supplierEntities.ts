@@ -1,8 +1,47 @@
 import { apiFileRequest, apiRequest } from "./http";
+import type { SupplierProofUploadPayload } from "./auth";
+import type { SupplierLicenseDTO } from "./supplierAccount.types";
 import { buildSupplierEntitySave, normalizeSupplierEntity, normalizeSupplierEntityPage, normalizeSupplierQualification, normalizeSupplierQualificationPage, normalizeSupplierTestConfig, type SupplierEntityDTO, type SupplierEntityForm, type SupplierQualificationDTO, type SupplierQualificationMetadata, type SupplierTestConfigDTO } from "./supplierEntities.contract";
 import { normalizeSupplierMergePreview } from "./supplierMerge.contract";
 
 const base = "/internal/supplier-entities";
+
+export interface InternalSupplierOnboardPayload {
+  name: string;
+  registration_country: string;
+  registration_no: string;
+  deployment_node: "CN" | "OVERSEAS";
+  internal_remark?: string;
+  contact: string;
+  contact_title?: string;
+  phone: string;
+  code: string;
+  proofs: SupplierProofUploadPayload[];
+  auth_confirmed: boolean;
+}
+
+export interface InternalSupplierOnboardResult {
+  id: string;
+  account_id: string;
+  name: string;
+  registration_country: string;
+  registration_no: string;
+  deployment_node: "CN" | "OVERSEAS";
+  subject_attribute: string;
+  settlement_currency: string;
+  tax_rate: string | null;
+  internal_remark: string;
+  contact: string;
+  contact_title: string;
+  login_id: string;
+  phone: string;
+  initial_password: string;
+  must_change_password: boolean;
+  auth_confirmed: boolean;
+  auth_operator_id: string;
+  auth_operator_name: string;
+  auth_confirmed_at: string;
+}
 
 async function qualificationFileBase64(file: File): Promise<string> {
   const bytes = new Uint8Array(await file.arrayBuffer());
@@ -15,7 +54,7 @@ async function qualificationFileBase64(file: File): Promise<string> {
 }
 
 export const supplierEntitiesApi = {
-  async list(params: { page: number; size: number; keyword?: string; region?: string; pendingClaim?: boolean; sortBy?: "region" | "subject_attribute" | "name" | "id"; sortOrder?: "asc" | "desc" }, signal?: AbortSignal) {
+  async list(params: { page: number; size: number; keyword?: string; region?: string; pendingClaim?: boolean; sortBy?: "region" | "registration_country" | "subject_attribute" | "name" | "id"; sortOrder?: "asc" | "desc" }, signal?: AbortSignal) {
     // 待认领筛选走服务端（pending_claim=1），不在前端过滤整页。
     // 需求 11：组合列两个排序键也走服务端——本列表是分页的，前端排序只排得到当前页。
     const { pendingClaim, sortBy, sortOrder, ...rest } = params;
@@ -74,20 +113,34 @@ export const supplierEntitiesApi = {
   async qualificationFile(id: string, qualificationID: string) {
     return apiFileRequest({ url: `${base}/${id}/qualifications/${qualificationID}/file` });
   },
+  async licenses(id: string, signal?: AbortSignal): Promise<SupplierLicenseDTO[]> {
+    const res = await apiRequest<{ list?: SupplierLicenseDTO[] }>({ url: `${base}/${id}/licenses`, signal });
+    return Array.isArray(res?.list) ? res.list : [];
+  },
+  async fetchLicenseFile(id: string, licenseID: string, inline = false): Promise<Blob> {
+    return apiFileRequest({
+      url: `${base}/${id}/licenses/${encodeURIComponent(licenseID)}/file`,
+      params: inline ? { inline: 1 } : undefined,
+    });
+  },
   async mergePreview(sourceID: string, targetID: string, signal?: AbortSignal) {
     const value = await apiRequest<unknown>({ method: "POST", url: `${base}/${sourceID}/merge-preview`, data: { target_supplier_id: targetID }, signal });
     return normalizeSupplierMergePreview(value, sourceID, targetID);
   },
-  /**
-   * 维护税率（需求 10 §4.3）：留空=未登记（落 NULL），填 0=明确零税率，两者不能合并。
-   *
-   * taxRate 传 null 表示清空；带 expected_revision 做乐观锁（供应商档案是版本化实体）。
-   */
-  async updateTaxRate(id: string, input: { taxRate: string | null; note: string; expectedRevision: string }, lifecycle: string) {
-    const url = `${base}/${id}/tax-rate`;
-    const body = { tax_rate: input.taxRate, expected_revision: input.expectedRevision, note: input.note.trim() };
-    return apiRequest<{ tax_rate: string; tax_meta: { by: string; at: string } }>({
-      method: "PUT", url, data: body, idempotency: { scope: url, payload: body, lifecycle },
+  async sendOnboardOtp(phone: string) {
+    return apiRequest<{ expires_in: number; retry_after: number }>({
+      method: "POST",
+      url: `${base}/otp/send`,
+      data: { phone: phone.trim() },
+    });
+  },
+
+  async onboard(payload: InternalSupplierOnboardPayload, lifecycle: string) {
+    return apiRequest<InternalSupplierOnboardResult>({
+      method: "POST",
+      url: base,
+      data: payload,
+      idempotency: { scope: base, payload, lifecycle },
     });
   },
 

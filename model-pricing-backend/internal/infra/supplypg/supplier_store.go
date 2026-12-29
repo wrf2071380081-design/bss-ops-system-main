@@ -248,8 +248,8 @@ func (t *supplierTransaction) CreateSupplier(ctx context.Context, input *supply.
 	if err := t.store.dedupe.CheckUnique(ctx, t.tx, subject.PoolSupplier, profile.Data.Name, profile.Data.RegistrationNo, ""); err != nil {
 		return err
 	}
-	_, err = t.tx.ExecContext(ctx, `INSERT INTO `+t.store.table("supplier")+` (id,name,region,registration_no,contact,phone,established,tax_rate,settlement_currency,remark,contact_title,contact_email,default_settlement,default_payment,invoice_preference,min_consumption,data_training_policy,log_retention_policy,default_sla,status,created_at,updated_at,created_by,updated_by,subject_attribute) OVERRIDING SYSTEM VALUE VALUES($1,$2,$3,$4,$5,$6,false,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,'ACTIVE',$19,$19,$20,$20,NULLIF($21,''))`,
-		profile.ID, profile.Data.Name, profile.Data.Region, nullableSupplierText(profile.Data.RegistrationNo), nullableSupplierText(profile.Data.Contact), nullableSupplierText(profile.Data.Phone), taxRate, profile.Data.SettlementCurrency, nullableSupplierText(profile.Data.Remark),
+	_, err = t.tx.ExecContext(ctx, `INSERT INTO `+t.store.table("supplier")+` (id,name,region,registration_no,contact,phone,established,tax_rate,settlement_currency,remark,internal_remark,contact_title,contact_email,default_settlement,default_payment,invoice_preference,min_consumption,data_training_policy,log_retention_policy,default_sla,status,created_at,updated_at,created_by,updated_by,subject_attribute) OVERRIDING SYSTEM VALUE VALUES($1,$2,$3,$4,$5,$6,false,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,'ACTIVE',$20,$20,$21,$21,NULLIF($22,''))`,
+		profile.ID, profile.Data.Name, profile.Data.Region, nullableSupplierText(profile.Data.RegistrationNo), nullableSupplierText(profile.Data.Contact), nullableSupplierText(profile.Data.Phone), taxRate, profile.Data.SettlementCurrency, nullableSupplierText(profile.Data.Remark), nullableSupplierText(profile.Data.InternalRemark),
 		nullableSupplierText(profile.Data.ContactTitle), nullableSupplierText(profile.Data.ContactEmail), nullableSupplierText(profile.Data.DefaultSettlement), nullableSupplierText(profile.Data.DefaultPayment), nullableSupplierText(profile.Data.InvoicePreference), nullableSupplierText(profile.Data.MinConsumption), nullableSupplierText(profile.Data.DataTrainingPolicy), nullableSupplierText(profile.Data.LogRetentionPolicy), nullableSupplierText(profile.Data.DefaultSLA),
 		profile.CreatedAt, profile.BuyerID, profile.Data.SubjectAttribute)
 	if err != nil {
@@ -309,10 +309,7 @@ func (t *supplierTransaction) UpdateSupplier(ctx context.Context, input *supply.
 	if !reflect.DeepEqual(canonical.Data, input.Data) || input.UpdatedAt.Before(t.current.UpdatedAt) || reflect.DeepEqual(input.Data, t.current.Data) {
 		return supply.ErrReadContract
 	}
-	wantAliases := supply.SupplierAliasesAfterRename(t.current.Aliases, t.current.Data.Name, input.Data.Name)
-	if !reflect.DeepEqual(input.Aliases, wantAliases) {
-		return supply.ErrReadContract
-	}
+	// 0.4.5 需求 3.2：曾用名已退出维护与自动积累，不再校验或改写 supplier_alias（历史记录原样保留）。
 	// 改名/换编号要和新建走同一套池内查重（v2 任务 02），排除自身行。
 	if subject.NormalizeName(input.Data.Name) != subject.NormalizeName(t.current.Data.Name) ||
 		subject.NormalizeRegistrationNo(input.Data.RegistrationNo) != subject.NormalizeRegistrationNo(t.current.Data.RegistrationNo) {
@@ -326,10 +323,10 @@ func (t *supplierTransaction) UpdateSupplier(ctx context.Context, input *supply.
 	}
 	result, err := t.tx.ExecContext(ctx, `UPDATE `+t.store.table("supplier")+` SET name=$2,region=$3,registration_no=$4,contact=$5,phone=$6,tax_rate=$7,settlement_currency=$8,remark=$9,`+
 		`contact_title=$10,contact_email=$11,default_settlement=$12,default_payment=$13,invoice_preference=$14,min_consumption=$15,data_training_policy=$16,log_retention_policy=$17,default_sla=$18,`+
-		`updated_at=$19,updated_by=$20,subject_attribute=NULLIF($22,'') WHERE id=$1 AND updated_at=$21`,
+		`updated_at=$19,updated_by=$20,subject_attribute=NULLIF($22,''),internal_remark=$23,registration_country=NULLIF($24,'') WHERE id=$1 AND updated_at=$21`,
 		input.ID, input.Data.Name, input.Data.Region, nullableSupplierText(input.Data.RegistrationNo), nullableSupplierText(input.Data.Contact), nullableSupplierText(input.Data.Phone), taxRate, input.Data.SettlementCurrency, nullableSupplierText(input.Data.Remark),
 		nullableSupplierText(input.Data.ContactTitle), nullableSupplierText(input.Data.ContactEmail), nullableSupplierText(input.Data.DefaultSettlement), nullableSupplierText(input.Data.DefaultPayment), nullableSupplierText(input.Data.InvoicePreference), nullableSupplierText(input.Data.MinConsumption), nullableSupplierText(input.Data.DataTrainingPolicy), nullableSupplierText(input.Data.LogRetentionPolicy), nullableSupplierText(input.Data.DefaultSLA),
-		input.UpdatedAt, nullableSupplierText(input.BuyerID), t.current.UpdatedAt, input.Data.SubjectAttribute)
+		input.UpdatedAt, nullableSupplierText(input.BuyerID), t.current.UpdatedAt, input.Data.SubjectAttribute, nullableSupplierText(input.Data.InternalRemark), input.Data.RegistrationCountry)
 	if err != nil {
 		return supplierUniqueError(err)
 	}
@@ -339,9 +336,6 @@ func (t *supplierTransaction) UpdateSupplier(ctx context.Context, input *supply.
 	}
 	if n != 1 {
 		return supply.ErrRevisionConflict
-	}
-	if err := t.store.replaceSupplierAliases(ctx, t.tx, input.ID, input.Data.Name, input.Aliases); err != nil {
-		return err
 	}
 	t.staged = input.Clone()
 	return nil
@@ -662,14 +656,8 @@ func (s *SupplierStore) List(ctx context.Context, query supply.SupplierListQuery
 		return nil, err
 	}
 	defer tx.Rollback()
-	aliasTableAvailable, err := s.supplierAliasStructureAvailable(ctx, tx)
-	if err != nil {
-		return nil, err
-	}
-	nameMatch := `name ILIKE '%'||$2||'%'`
-	if aliasTableAvailable {
-		nameMatch += ` OR EXISTS (SELECT 1 FROM ` + s.table("supplier_alias") + ` sa WHERE sa.supplier_id=` + s.table("supplier") + `.id AND sa.alias_name ILIKE '%'||$2||'%')`
-	}
+	// 0.4.5 需求 3.2：仅按当前名称与内部备注名搜索，曾用名退出搜索与匹配。
+	nameMatch := `name ILIKE '%'||$2||'%' OR COALESCE(internal_remark,'') ILIKE '%'||$2||'%'`
 	where := ` WHERE ($1='' OR region=$1) AND ($2='' OR (` + nameMatch + `))`
 	// 2026-12-03：「待认领」概念整体取消（文档与原型均无此流程，见 account_store 同处说明）。
 	// 筛选参数保留只为不破坏旧调用，但不再产生过滤条件——否则会筛出一批
@@ -684,8 +672,10 @@ func (s *SupplierStore) List(ctx context.Context, query supply.SupplierListQuery
 	switch query.SortBy {
 	case "region":
 		orderBy = fmt.Sprintf("region %s NULLS LAST,id ASC", sortOrderOf(query.SortOrder))
+	case "registration_country":
+		orderBy = fmt.Sprintf("registration_country %s NULLS LAST,id ASC", sortOrderOf(query.SortOrder))
 	case "subject_attribute":
-		orderBy = fmt.Sprintf("subject_attribute %s NULLS LAST,id ASC", sortOrderOf(query.SortOrder))
+		orderBy = fmt.Sprintf("CASE WHEN registration_country='CN' THEN 1 WHEN registration_country IS NOT NULL THEN 2 END %s NULLS LAST,id ASC", sortOrderOf(query.SortOrder))
 	case "name":
 		orderBy = fmt.Sprintf("lower(name) %s,id ASC", sortOrderOf(query.SortOrder))
 	case "id":
@@ -727,21 +717,21 @@ func (s *SupplierStore) loadSupplier(ctx context.Context, tx *sql.Tx, id string,
 	if s == nil || tx == nil || !modelIdentity(id) {
 		return nil, supply.ErrDependencyUnavailable
 	}
-	query := `SELECT id::text,name,region,registration_no,contact,phone,established,tax_rate::text,settlement_currency,remark,` +
+	query := `SELECT id::text,name,region,registration_no,contact,phone,established,tax_rate::text,settlement_currency,remark,internal_remark,` +
 		`contact_title,contact_email,default_settlement,default_payment,invoice_preference,min_consumption,data_training_policy,log_retention_policy,default_sla,` +
-		`status,created_at,updated_at,subject_attribute FROM ` + s.table("supplier") + ` WHERE id=$1`
+		`status,created_at,updated_at,subject_attribute,COALESCE(registration_country,''),COALESCE(deployment_node,'') FROM ` + s.table("supplier") + ` WHERE id=$1`
 	if lock {
 		query += ` FOR UPDATE`
 	}
 	var profile supply.Supplier
-	var registration, contact, phone, taxRate, currency, remark sql.NullString
+	var registration, contact, phone, taxRate, currency, remark, internalRemark sql.NullString
 	var contactTitle, contactEmail, defaultSettlement, defaultPayment, invoicePreference sql.NullString
 	var minConsumption, dataTrainingPolicy, logRetentionPolicy, defaultSLA sql.NullString
 	var subjectAttribute sql.NullString
 	var createdAt, updatedAt time.Time
-	err := tx.QueryRowContext(ctx, query, id).Scan(&profile.ID, &profile.Data.Name, &profile.Data.Region, &registration, &contact, &phone, &profile.Established, &taxRate, &currency, &remark,
+	err := tx.QueryRowContext(ctx, query, id).Scan(&profile.ID, &profile.Data.Name, &profile.Data.Region, &registration, &contact, &phone, &profile.Established, &taxRate, &currency, &remark, &internalRemark,
 		&contactTitle, &contactEmail, &defaultSettlement, &defaultPayment, &invoicePreference, &minConsumption, &dataTrainingPolicy, &logRetentionPolicy, &defaultSLA,
-		&profile.Status, &createdAt, &updatedAt, &subjectAttribute)
+		&profile.Status, &createdAt, &updatedAt, &subjectAttribute, &profile.Data.RegistrationCountry, &profile.DeploymentNode)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, supply.ErrNotFound
 	}
@@ -753,6 +743,7 @@ func (s *SupplierStore) loadSupplier(ctx context.Context, tx *sql.Tx, id string,
 	auditIncomplete := false
 	profile.Data.RegistrationNo, profile.Data.Contact, profile.Data.Phone = registration.String, contact.String, phone.String
 	profile.Data.Remark = remark.String
+	profile.Data.InternalRemark = internalRemark.String
 	// 9 个可选自由文本字段：库里 NULL 与快照里「键不存在」都表达同一件事（未填写），
 	// 统一读成空串，才能与旧快照解码出的零值相等。
 	profile.Data.ContactTitle = contactTitle.String
@@ -777,10 +768,8 @@ func (s *SupplierStore) loadSupplier(ctx context.Context, tx *sql.Tx, id string,
 	// 老档案（快照里没有这个键）就会被判成 audit_status=INCOMPLETE、整页只读。
 	// 「待核对」的回退展示放在 API 的 DTO 层做。
 	profile.Data.SubjectAttribute = subjectAttribute.String
-	profile.Aliases, err = s.supplierAliases(ctx, tx, id, profile.Data.Name)
-	if err != nil {
-		return nil, err
-	}
+	// 0.4.5 需求 3.2：曾用名退出展示与匹配（历史 supplier_alias 表数据原样保留，不再加载透出）。
+	profile.Aliases = nil
 	profile.CreatedAt, profile.UpdatedAt = createdAt.UTC().Truncate(time.Microsecond), updatedAt.UTC().Truncate(time.Microsecond)
 	if (profile.Status != "ACTIVE" && profile.Status != "FROZEN") || (profile.Data.Region != "CN" && profile.Data.Region != "OVERSEAS") {
 		auditIncomplete = true
@@ -853,7 +842,23 @@ func (s *SupplierStore) verifySupplierAuditSnapshot(ctx context.Context, tx *sql
 	if snapshot.ID != id || snapshot.Revision == 0 || snapshot.Revision > math.MaxInt64 {
 		return supply.ErrReadContract
 	}
-	if snapshot.Established != profile.Established || snapshot.Status != profile.Status || !supplierDataEqual(snapshot.Data, profile.Data) || !supplierAliasesEqual(snapshot.Aliases, profile.Aliases) || !snapshot.CreatedAt.UTC().Truncate(time.Microsecond).Equal(profile.CreatedAt) || !snapshot.UpdatedAt.UTC().Truncate(time.Microsecond).Equal(profile.UpdatedAt) {
+	// 0.4.5 需求 3.2：曾用名退出维护与展示，不再比对 snapshot.Aliases，避免旧快照中残留 aliases 导致误判审计不完整。
+	// Suppliers registered before this field was included in the audit snapshot
+	// already had a registration country on the supplier row.
+	if snapshot.Data.RegistrationCountry == "" && profile.Data.RegistrationCountry != "" {
+		var fields struct {
+			Data struct {
+				RegistrationCountry *string `json:"registration_country"`
+			} `json:"data"`
+		}
+		if err := json.Unmarshal(raw, &fields); err != nil {
+			return supply.ErrReadContract
+		}
+		if fields.Data.RegistrationCountry == nil {
+			snapshot.Data.RegistrationCountry = profile.Data.RegistrationCountry
+		}
+	}
+	if snapshot.Established != profile.Established || snapshot.Status != profile.Status || !supplierDataEqual(snapshot.Data, profile.Data) || !snapshot.CreatedAt.UTC().Truncate(time.Microsecond).Equal(profile.CreatedAt) || !snapshot.UpdatedAt.UTC().Truncate(time.Microsecond).Equal(profile.UpdatedAt) {
 		return supply.ErrReadContract
 	}
 	// 操作人两条来源：内部员工建档记 internal_staff.id；供应商自助注册没有

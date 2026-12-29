@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -26,18 +27,19 @@ type SubmissionStore struct {
 
 // SubmissionHeader 是申报单头。
 type SubmissionHeader struct {
-	ID            int64
-	SubmissionNo  string
-	SubmitterName string
-	SupplierID    int64
-	Kind          string
-	Region        string
-	Status        string
-	Reason        string
-	Revision      int64
-	CreatedAt     time.Time
-	UpdatedAt     time.Time
-	SubmittedAt   *time.Time
+	ID                    int64
+	SubmissionNo          string
+	SubmitterName         string
+	SupplierID            int64
+	Kind                  string
+	Region                string
+	Status                string
+	Reason                string
+	PublicRejectionReason string
+	Revision              int64
+	CreatedAt             time.Time
+	UpdatedAt             time.Time
+	SubmittedAt           *time.Time
 }
 
 // SubmissionRowRecord 是申报行及其测试产物（只读投影）。
@@ -270,9 +272,9 @@ func (s *SubmissionStore) Get(ctx context.Context, supplierID, id int64) (*Submi
 	var item SubmissionHeader
 	var submitted sql.NullTime
 	err := s.db.QueryRowContext(ctx, `SELECT id, COALESCE(submission_no,''), COALESCE(submitter_name,''), supplier_id, kind, region, status, COALESCE(reason,''), revision,
-created_at, updated_at, submitted_at FROM `+s.table("submission")+` WHERE id=$1 AND supplier_id=$2`, id, supplierID).
+created_at, updated_at, submitted_at, COALESCE(public_rejection_reason,'') FROM `+s.table("submission")+` WHERE id=$1 AND supplier_id=$2`, id, supplierID).
 		Scan(&item.ID, &item.SubmissionNo, &item.SubmitterName, &item.SupplierID, &item.Kind, &item.Region, &item.Status, &item.Reason,
-			&item.Revision, &item.CreatedAt, &item.UpdatedAt, &submitted)
+			&item.Revision, &item.CreatedAt, &item.UpdatedAt, &submitted, &item.PublicRejectionReason)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, supply.ErrNotFound
 	}
@@ -502,6 +504,41 @@ func (s *SubmissionStore) ensureNoRunningTests(ctx context.Context, q rowQuerier
 	return nil
 }
 
+var submissionResourceTypes = []string{"官 Key", "官转", "号池", "自部署"}
+
+var ErrInvalidSubmissionResourceType = errors.New("invalid submission resource type")
+var ErrInvalidSubmissionQuoteMultiplier = errors.New("invalid submission quote multiplier")
+var ErrDuplicateSubmissionRows = errors.New("duplicate standard model and resource type in submission")
+
+func ValidSubmissionResourceType(resourceType string) bool {
+	return slices.Contains(submissionResourceTypes, resourceType)
+}
+
+func (s *SubmissionStore) checkSubmissionRowInputs(ctx context.Context, tx *sql.Tx, supplierID, id, revision int64) error {
+	var invalidType, invalidMultiplier, duplicate bool
+	err := tx.QueryRowContext(ctx, `
+SELECT COALESCE(bool_or(NOT (COALESCE(r.resource_type,'') = ANY($4))),false),
+       COALESCE(bool_or(r.coefficient <= 0 OR r.coefficient > 1 OR scale(r.coefficient) > 3),false),
+       count(*) <> count(DISTINCT (r.standard_model_id, r.resource_type))
+FROM `+s.table("submission_row_with_config")+` r
+JOIN `+s.table("submission")+` h ON h.id=r.submission_id
+WHERE h.id=$1 AND h.supplier_id=$2 AND h.revision=$3 AND h.kind='MODEL_NEW'
+  AND r.client_row_id IS NOT NULL AND r.row_status<>'CANCELED'`, id, supplierID, revision, submissionResourceTypes).Scan(&invalidType, &invalidMultiplier, &duplicate)
+	if err != nil {
+		return err
+	}
+	if invalidType {
+		return ErrInvalidSubmissionResourceType
+	}
+	if duplicate {
+		return ErrDuplicateSubmissionRows
+	}
+	if invalidMultiplier {
+		return ErrInvalidSubmissionQuoteMultiplier
+	}
+	return nil
+}
+
 type InactiveSubmissionModelsError struct {
 	Names []string
 }
@@ -563,8 +600,35 @@ func (s *SubmissionStore) transition(ctx context.Context, supplierID, id, expect
 			return 0, err
 		}
 		defer tx.Rollback()
+		var lockedSupplier int64
+		if err := tx.QueryRowContext(ctx, `SELECT id FROM `+s.table("supplier")+` WHERE id=$1 FOR NO KEY UPDATE`, supplierID).Scan(&lockedSupplier); err != nil {
+			if errors.Is(err, sql.ErrNoRows) {
+				return 0, supply.ErrRevisionConflict
+			}
+			return 0, err
+		}
+		var status, kind string
+		err = tx.QueryRowContext(ctx, `SELECT status,kind FROM `+s.table("submission")+`
+WHERE id=$1 AND supplier_id=$2 AND revision=$3 FOR UPDATE`, id, supplierID, expectedRevision).Scan(&status, &kind)
+		if errors.Is(err, sql.ErrNoRows) {
+			return 0, supply.ErrRevisionConflict
+		}
+		if err != nil {
+			return 0, err
+		}
+		if len(fromStatuses) > 0 && !slices.Contains(fromStatuses, status) {
+			return 0, supply.ErrRevisionConflict
+		}
 		if err := s.checkActiveSubmissionModels(ctx, tx, supplierID, id, expectedRevision); err != nil {
 			return 0, err
+		}
+		if err := s.checkSubmissionRowInputs(ctx, tx, supplierID, id, expectedRevision); err != nil {
+			return 0, err
+		}
+		if kind == "MODEL_NEW" {
+			if err := CheckSubmissionResourceConflicts(ctx, tx, s.schema, supplierID, id, nil); err != nil {
+				return 0, err
+			}
 		}
 		q = tx
 	}
@@ -576,6 +640,9 @@ func (s *SubmissionStore) transition(ctx context.Context, supplierID, id, expect
 		return 0, err
 	}
 	if tx, ok := q.(*sql.Tx); ok {
+		if err := s.syncSubmittedTestResourceCoefficients(ctx, tx, supplierID, id); err != nil {
+			return 0, err
+		}
 		if beforeCommit != nil {
 			if err := beforeCommit(tx, revision); err != nil {
 				return 0, err
@@ -586,6 +653,23 @@ func (s *SubmissionStore) transition(ctx context.Context, supplierID, id, expect
 		}
 	}
 	return revision, nil
+}
+
+// Publish the submitted multiplier to the temporary resource without changing
+// the tested configuration or its report. Managed resources keep their price.
+func (s *SubmissionStore) syncSubmittedTestResourceCoefficients(ctx context.Context, tx *sql.Tx, supplierID, id int64) error {
+	_, err := tx.ExecContext(ctx, `
+UPDATE `+s.table("resource")+` res
+SET coefficient=r.coefficient,updated_at=now()
+FROM `+s.table("submission_row_with_config")+` r
+JOIN `+s.table("submission")+` h ON h.id=r.submission_id
+WHERE h.id=$1 AND h.supplier_id=$2 AND h.kind='MODEL_NEW'
+  AND r.client_row_id IS NOT NULL AND r.row_status<>'CANCELED'
+  AND res.id=r.resource_id AND res.supplier_id=$2 AND res.state='PENDING_TEST'
+  AND NOT res.ever_admitted AND res.flow_id IS NULL AND res.coefficient<>r.coefficient
+  AND NOT EXISTS (SELECT 1 FROM `+s.table("operation_log")+` l
+                  WHERE l.entity_type='resource' AND l.entity_id=res.id AND l.action='RESOURCE_REVISION')`, id, supplierID)
+	return err
 }
 
 func (s *SubmissionStore) checkActiveSubmissionModels(ctx context.Context, tx *sql.Tx, supplierID, id, revision int64) error {
@@ -775,10 +859,10 @@ func (s *SubmissionStore) ApprovalExpectedRevisions(ctx context.Context, submiss
 	return out, nil
 }
 
-// SupplierRegion 取供应商主体区域（申报单的 region 由主体决定）。
-func (s *SubmissionStore) SupplierRegion(ctx context.Context, supplierID int64) (string, error) {
+// SupplierDeploymentNode 读取供应商开户时锁定的部署节点。
+func (s *SubmissionStore) SupplierDeploymentNode(ctx context.Context, supplierID int64) (string, error) {
 	var region string
-	err := s.db.QueryRowContext(ctx, `SELECT region FROM `+s.table("supplier")+` WHERE id=$1`, supplierID).Scan(&region)
+	err := s.db.QueryRowContext(ctx, `SELECT COALESCE(deployment_node, '') FROM `+s.table("supplier")+` WHERE id=$1`, supplierID).Scan(&region)
 	if errors.Is(err, sql.ErrNoRows) {
 		return "", supply.ErrNotFound
 	}

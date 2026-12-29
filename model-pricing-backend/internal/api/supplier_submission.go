@@ -174,16 +174,17 @@ type submissionDTO struct {
 	// UntestedModelCount 是「还没有连通结果」的行数：提交放行时给审批侧看覆盖有多薄。
 	UntestedModelCount int `json:"untested_model_count"`
 	// PendingRowCount 是「提交后仍未通过」的行数，前端用于显示"待补 N 个"。
-	PendingRowCount int                      `json:"pending_row_count"`
-	Kind            string                   `json:"kind"`
-	Status          string                   `json:"status"`
-	Revision        string                   `json:"revision"`
-	Reason          string                   `json:"reason"`
-	Rows            []submissionRowDTO       `json:"rows"`
-	Permissions     submissionPermissionsDTO `json:"permissions"`
-	CreatedAt       time.Time                `json:"created_at"`
-	UpdatedAt       time.Time                `json:"updated_at"`
-	SubmittedAt     *time.Time               `json:"submitted_at"`
+	PendingRowCount       int                      `json:"pending_row_count"`
+	Kind                  string                   `json:"kind"`
+	Status                string                   `json:"status"`
+	Revision              string                   `json:"revision"`
+	Reason                string                   `json:"reason"`
+	PublicRejectionReason string                   `json:"public_rejection_reason,omitempty"`
+	Rows                  []submissionRowDTO       `json:"rows"`
+	Permissions           submissionPermissionsDTO `json:"permissions"`
+	CreatedAt             time.Time                `json:"created_at"`
+	UpdatedAt             time.Time                `json:"updated_at"`
+	SubmittedAt           *time.Time               `json:"submitted_at"`
 }
 
 type submissionWriteRow struct {
@@ -207,9 +208,7 @@ type submissionWriteRow struct {
 }
 
 type submissionWrite struct {
-	Kind string `json:"kind"`
-	// Region 是本次申报的部署节点（2026-11）：不再由供应商主体决定，缺省时回落到主体历史区域。
-	Region           string               `json:"region"`
+	Kind             string               `json:"kind"`
 	ExpectedRevision string               `json:"expected_revision"`
 	Reason           string               `json:"reason"`
 	Rows             []submissionWriteRow `json:"rows"`
@@ -387,8 +386,7 @@ func (h *supplierSubmissionHandler) create(c *gin.Context) {
 		response.Error(c, apperr.New(apperr.ErrInvalidParams.Code, "kind 只支持 MODEL_NEW / PRICE_CHANGE / OFFLINE / ONLINE", 400))
 		return
 	}
-	// 部署节点由本次申报决定；没传才回落到主体区域（历史数据兼容）。
-	region := strings.ToUpper(strings.TrimSpace(body.Region))
+	var region string
 	var rows []supplypg.SubmissionRowInput
 	if appliedSubmissionKinds(kind) {
 		// 改价 / 上下架：行是「已接入资源」，节点由资源决定（同一申请必须同节点）。
@@ -399,13 +397,10 @@ func (h *supplierSubmissionHandler) create(c *gin.Context) {
 		}
 		region = builtRegion
 	} else {
-		if region == "" {
-			fallback, err := h.svc.store.SupplierRegion(c.Request.Context(), supplierID)
-			if err != nil {
-				writeSubmissionError(c, err)
-				return
-			}
-			region = fallback
+		var ready bool
+		region, ready = h.modelSubmissionDeploymentNode(c, supplierID)
+		if !ready {
+			return
 		}
 	}
 	if region != "CN" && region != "OVERSEAS" {
@@ -613,11 +608,20 @@ func (h *supplierSubmissionHandler) update(c *gin.Context) {
 		response.Error(c, apperr.New(apperr.ErrInvalidParams.Code, "expected_revision 必填", 400))
 		return
 	}
-	region := strings.ToUpper(strings.TrimSpace(body.Region))
-	if region == "" {
-		region = header.Region
+	h.saveConfiguredDraft(c, supplierID, id, expected, header.Region, body)
+}
+
+func (h *supplierSubmissionHandler) modelSubmissionDeploymentNode(c *gin.Context, supplierID int64) (string, bool) {
+	node, err := h.svc.store.SupplierDeploymentNode(c.Request.Context(), supplierID)
+	if err != nil {
+		writeSubmissionError(c, err)
+		return "", false
 	}
-	h.saveConfiguredDraft(c, supplierID, id, expected, region, body)
+	if node != "CN" && node != "OVERSEAS" {
+		rowConfigInvalid(c, "开户部署节点待核对，确认后才能发起模型新增申报。")
+		return "", false
+	}
+	return node, true
 }
 
 func (h *supplierSubmissionHandler) submit(c *gin.Context) {
@@ -1611,6 +1615,7 @@ func buildSubmissionDTO(header supplypg.SubmissionHeader, rows []supplypg.Submis
 		ModelNames: make([]string, 0, len(rows)),
 	}
 	dto.RowCount = len(rows)
+	dto.PublicRejectionReason = header.PublicRejectionReason
 	dto.Result = deriveSubmissionResult(header.Status, rows)
 	dto.UntestedModelCount = untestedRowCount(rows)
 	for _, row := range rows {
@@ -1767,14 +1772,31 @@ func positiveID(raw string) (int64, error) {
 	return id, nil
 }
 
+func writeSubmissionResourceConflict(c *gin.Context, err error) bool {
+	var conflict *supplypg.SubmissionResourceConflictsError
+	if !errors.As(err, &conflict) {
+		return false
+	}
+	response.ErrorData(c, apperr.New(apperr.ErrConflict.Code, conflict.Error(), 409), gin.H{"conflicting_rows": conflict.Conflicts})
+	return true
+}
+
 // writeSubmissionError 把领域错误翻译成 HTTP 状态。
 func writeSubmissionError(c *gin.Context, err error) {
 	var appErr apperr.Error
 	var inactiveModels *supplypg.InactiveSubmissionModelsError
 	switch {
+	case writeSubmissionResourceConflict(c, err):
+		return
 	case errors.As(err, &inactiveModels):
 		response.ErrorData(c, apperr.New(apperr.ErrIdempotency.Code, inactiveModels.Error(), 409),
 			gin.H{"inactive_standard_models": inactiveModels.Names})
+	case errors.Is(err, supplypg.ErrInvalidSubmissionResourceType):
+		rowConfigInvalid(c, "请选择每行的资源类型：官 Key、官转、号池或自部署。")
+	case errors.Is(err, supplypg.ErrDuplicateSubmissionRows):
+		rowConfigInvalid(c, "本次申报有重复行：同一标准模型的同一资源类型只能申报一行，请删除重复行或修改资源类型。")
+	case errors.Is(err, supplypg.ErrInvalidSubmissionQuoteMultiplier):
+		rowConfigInvalid(c, "供货报价倍率须大于 0 且不超过 1，最多三位小数。")
 	case errors.Is(err, supply.ErrNotFound):
 		response.Error(c, apperr.ErrNotFound)
 	case errors.Is(err, supply.ErrRevisionConflict), errors.Is(err, supply.ErrInactive):

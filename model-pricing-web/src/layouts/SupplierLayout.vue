@@ -1,8 +1,10 @@
 <script setup lang="ts">
 import BrandLogo from "../components/BrandLogo.vue";
-import { onMounted, ref } from "vue";
+import { computed, onMounted, reactive, ref } from "vue";
 import { useRoute, useRouter } from "vue-router";
+import { ElMessage } from "element-plus";
 import { logout } from "../api/auth";
+import { ApiError } from "../domain/common";
 import { useSessionStore } from "../stores/session";
 import { supplierAccountApi } from "../api/supplierAccount";
 
@@ -16,10 +18,47 @@ const pendingClaim = ref(false);
 // 认领前只有「账户设置」可用（它读 supplier 表本身，不依赖主体档案）。
 const lockedPaths = ["/supplier/home", "/supplier/models"];
 const isLocked = (path: string) => pendingClaim.value && lockedPaths.includes(path);
+
+// 0.4.5 需求 2.2：内部开户账号首次登录强制改密（直接输入新密码和确认密码，确定即完成）。
+const mustChangePassword = computed(() => Boolean(session.user?.mustChangePassword));
+const firstPwdForm = reactive({ password: "", confirm: "" });
+const firstPwdSaving = ref(false);
+const firstPwdError = ref("");
+
+async function submitFirstPasswordChange() {
+  if (firstPwdSaving.value) return;
+  firstPwdError.value = "";
+  const pwd = firstPwdForm.password;
+  if (pwd.length < 8 || pwd.length > 64 || !/[A-Za-z]/.test(pwd) || !/\d/.test(pwd)) {
+    firstPwdError.value = "新密码须为 8～64 位，且同时包含字母和数字。";
+    return;
+  }
+  if (pwd !== firstPwdForm.confirm) {
+    firstPwdError.value = "两次输入的密码不一致。";
+    return;
+  }
+  firstPwdSaving.value = true;
+  try {
+    await supplierAccountApi.changePassword({ new_password: pwd });
+    session.setMustChangePassword(false);
+    firstPwdForm.password = "";
+    firstPwdForm.confirm = "";
+    ElMessage.success("密码修改成功，请继续使用系统");
+  } catch (cause) {
+    firstPwdError.value = cause instanceof ApiError ? cause.message : cause instanceof Error ? cause.message : "密码修改失败，请重试。";
+  } finally {
+    firstPwdSaving.value = false;
+  }
+}
+
 onMounted(async () => {
   try {
     pendingClaim.value = (await supplierAccountApi.getAccount()).pendingClaim;
   } catch { /* 读不到账户就不打扰用户 */ }
+  try {
+    const sec = await supplierAccountApi.getSecurity();
+    session.setMustChangePassword(Boolean(sec.must_change_password));
+  } catch { /* 兜底同步失败保留本地登录态标记 */ }
   // 认领前「申报 / 模型管理」会撞 404 记录不存在：直接把人送到账户设置页，
   // 配合顶部提示说清原因，而不是让他在报错页里打转。
   if (pendingClaim.value && lockedPaths.includes(route.path)) {
@@ -38,6 +77,20 @@ const menu = [
 function isActive(path: string) {
   if (path === "/supplier/home") return route.path === path;
   return route.path === path || route.path.startsWith(`${path}/`);
+}
+
+function goBack() {
+  const prev = typeof window !== "undefined" && typeof window.history.state?.back === "string"
+    ? window.history.state.back
+    : "";
+  const isSupplierPortalPage = prev.startsWith("/supplier/") && !prev.startsWith("/supplier/login");
+  if (isSupplierPortalPage) {
+    router.back();
+    return;
+  }
+  if (route.path !== "/supplier/home") {
+    void router.push("/supplier/home");
+  }
 }
 
 async function signOut() {
@@ -89,7 +142,7 @@ async function signOut() {
 
     <div class="supplier-main">
       <header class="supplier-topbar">
-        <button type="button" class="supplier-back" @click="router.back()">← 返回上一页</button>
+        <button type="button" class="supplier-back" @click="goBack">← 返回上一页</button>
         <span class="supplier-topbar__title">供应商报价系统</span>
       </header>
       <main class="supplier-content">
@@ -105,12 +158,36 @@ async function signOut() {
         <router-view />
       </main>
     </div>
+
+    <!-- 首次登录强制改密弹窗：不可关闭，输入新密码与确认密码点确定即完成 -->
+    <el-dialog
+      :model-value="mustChangePassword"
+      title="首次登录请修改初始密码"
+      width="min(440px, 92vw)"
+      :close-on-click-modal="false"
+      :close-on-press-escape="false"
+      :show-close="false"
+    >
+      <p class="first-pwd-hint">当前账号使用内部开户生成的一次性初始密码，为保障账号安全，请设置新的登录密码后继续使用。</p>
+      <el-alert v-if="firstPwdError" :title="firstPwdError" type="error" show-icon :closable="false" class="first-pwd-err" />
+      <el-form label-position="top" :disabled="firstPwdSaving" @submit.prevent="submitFirstPasswordChange">
+        <el-form-item label="新密码" required>
+          <el-input v-model="firstPwdForm.password" type="password" show-password autocomplete="new-password" placeholder="8～64 位，同时包含字母和数字" />
+        </el-form-item>
+        <el-form-item label="确认新密码" required>
+          <el-input v-model="firstPwdForm.confirm" type="password" show-password autocomplete="new-password" placeholder="请再次输入新密码" @keyup.enter="submitFirstPasswordChange" />
+        </el-form-item>
+      </el-form>
+      <template #footer>
+        <el-button type="primary" :loading="firstPwdSaving" @click="submitFirstPasswordChange">确定</el-button>
+      </template>
+    </el-dialog>
   </div>
 </template>
 
 <style scoped>
 .supplier-shell { display: flex; min-height: 100vh; background: var(--app-bg); }
-.supplier-sidebar { display: flex; flex-direction: column; width: 232px; padding: 22px 16px; border-right: 1px solid var(--app-border); background: var(--app-surface); }
+.supplier-sidebar { position: sticky; top: 0; align-self: flex-start; display: flex; flex-direction: column; width: 232px; height: 100vh; box-sizing: border-box; padding: 22px 16px; border-right: 1px solid var(--app-border); background: var(--app-surface); overflow-y: auto; }
 .supplier-brand { display: flex; align-items: center; gap: 10px; padding: 0 8px; color: var(--app-text-primary); text-decoration: none; }
 .supplier-brand__mark { display: grid; width: 38px; height: 38px; place-items: center; border-radius: 10px; background: var(--app-hover-bg); color: var(--app-accent); font-size: 21px; font-weight: 800; }
 .supplier-brand b { display: block; font-size: 19px; letter-spacing: -.02em; }
@@ -135,5 +212,7 @@ async function signOut() {
 .supplier-back:hover { border-color: var(--app-accent); color: var(--app-accent); }
 .supplier-topbar__title { color: var(--app-text-muted); font-size: 13px; }
 .supplier-content { max-width: 1120px; padding: 28px 32px 40px; }
+.first-pwd-hint { margin: 0 0 14px; color: var(--app-text-muted); font-size: 13px; line-height: 1.5; }
+.first-pwd-err { margin-bottom: 12px; }
 @media (max-width: 760px) { .supplier-sidebar { width: 190px; }.supplier-content { padding: 22px 18px; } }
 </style>

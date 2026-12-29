@@ -278,12 +278,12 @@ watch(() => [props.modelValue, props.submissionId], ([open]) => {
               </template>
             </el-table-column>
             <el-table-column label="原因" min-width="180">
-              <template #default="{ row }">{{ row.decision === 'APPROVED' ? '—' : (detail.reason || '—') }}</template>
+              <template #default="{ row }">{{ row.decision === 'APPROVED' ? '—' : ((detail.kind === 'MODEL_NEW' ? detail.public_rejection_reason : detail.reason) || '—') }}</template>
             </el-table-column>
           </el-table>
           <p v-else class="muted">本次尚无审核结果。</p>
           <p v-if="decidedRows.length" class="muted decision-foot">
-            审批意见：{{ detail.reason || '—' }} · 审批人：{{ decidedRows[0]?.decided_by_name || '—' }} · 审批时间：{{ formatTime(decidedRows[0]?.decided_at) }}
+            <template v-if="detail.kind !== 'MODEL_NEW'">审批意见：{{ detail.reason || '—' }} · </template>审批人：{{ decidedRows[0]?.decided_by_name || '—' }} · 审批时间：{{ formatTime(decidedRows[0]?.decided_at) }}
           </p>
 
           <h4 class="section-title">本次申报配置与模型关系</h4>

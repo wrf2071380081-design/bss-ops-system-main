@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { reactive, ref, watch } from "vue";
-import Decimal from "decimal.js";
+import SubjectRegistrationFields from "../subjects/SubjectRegistrationFields.vue";
 import { buildSupplierEntitySave, type SupplierEntityDTO, type SupplierEntityForm } from "../../../api/supplierEntities.contract";
 
 const props = withDefaults(defineProps<{
@@ -21,8 +21,8 @@ const emit = defineEmits<{
 }>();
 
 const emptyForm = (): SupplierEntityForm => ({
-  // 新建时主体属性**不预选**（不能默认国内）；region/结算币种由后端按它派生，表单不再维护币种（需求 10）。
-  name: "", subject_attribute: "", region: "CN", registration_no: "", contact: "", phone: "", tax_rate_percent: "", remark: "",
+  registration_country: "",
+  name: "", subject_attribute: "", region: "CN", registration_no: "", contact: "", phone: "", tax_rate_percent: "", remark: "", internal_remark: "",
   contact_title: "", contact_email: "", default_settlement: "", default_payment: "", invoice_preference: "",
   min_consumption: "", data_training_policy: "", log_retention_policy: "", default_sla: "",
 });
@@ -30,28 +30,18 @@ const form = reactive<SupplierEntityForm>(emptyForm());
 const reason = ref("");
 const validationError = ref("");
 
-/**
- * 用户是否手动改过税率（照抄原型的 taxEdited）。
- *
- * 预填只在**新建**且用户没碰过时跟随主体属性：国内预填 6、海外留空。
- * 编辑已有档案时一律带库里的值（reset 负责），绝不预填覆盖。
- */
-const taxEdited = ref(false);
-function prefillTaxRate(attribute: string) {
-  if (props.profile || taxEdited.value) return;
-  form.tax_rate_percent = attribute === "DOMESTIC" ? "6" : "";
-}
-
 function reset() {
   Object.assign(form, props.profile ? {
     name: props.profile.name,
+    registration_country: props.profile.registration_country || "",
     subject_attribute: props.profile.subject_attribute,
     region: props.profile.region,
     registration_no: props.profile.registration_no,
     contact: props.profile.contact,
     phone: props.profile.phone,
-    tax_rate_percent: props.profile.tax_rate === null ? "" : new Decimal(props.profile.tax_rate).mul(100).toFixed(),
+    tax_rate_percent: "",
     remark: props.profile.remark,
+    internal_remark: props.profile.internal_remark ?? "",
     contact_title: props.profile.contact_title ?? "",
     contact_email: props.profile.contact_email ?? "",
     default_settlement: props.profile.default_settlement ?? "",
@@ -64,7 +54,6 @@ function reset() {
   } : emptyForm());
   reason.value = "";
   validationError.value = "";
-  taxEdited.value = false;
 }
 
 watch(() => props.modelValue, open => { if (open) reset(); });
@@ -73,28 +62,16 @@ function close() { if (!props.saving && !props.reloading) emit("update:modelValu
 function submit() {
   if (props.saving || props.reloading || props.conflict) return;
   validationError.value = "";
-  // 新建走原型「内部主动引入」的极简表单：只有 4 个字段，没有操作说明，
-  // 因此用固定文案作为建档原因（原型对应的事件也叫「内部主动引入供应商」）。
-  const saveReason = props.profile ? reason.value : "内部主动引入";
+  if (!props.profile) return;
   try {
-    if (!props.profile) validateInternalIntake();
-    buildSupplierEntitySave(form, saveReason, props.profile?.revision);
-    emit("save", { ...form }, saveReason);
+    buildSupplierEntitySave(form, reason.value, props.profile.revision);
+    emit("save", { ...form }, reason.value);
   } catch (value) { validationError.value = value instanceof Error ? value.message : "请检查主体资料。"; }
-}
-
-/** 原型口径：名称 / 企业注册编号（=统一社会信用代码）/ 联系人为必填；电话选填但填了要合法。 */
-function validateInternalIntake() {
-  if (!form.name.trim() || !form.registration_no.trim() || !form.contact.trim()) {
-    throw new Error("请填写供应商名称、注册编号和联系人");
-  }
-  const phone = form.phone.trim();
-  if (phone && !/^\+?[0-9][0-9 -]{5,19}$/.test(phone)) throw new Error("联系电话格式无效");
 }
 </script>
 
 <template>
-  <el-dialog :model-value="modelValue" :title="profile ? '维护供应商主体' : '新增供应商 · 内部主动引入'" :width="profile ? 'min(760px, 94vw)' : 'min(560px, 94vw)'" destroy-on-close :close-on-click-modal="false" :close-on-press-escape="!saving && !reloading" :show-close="!saving && !reloading" @update:model-value="close">
+  <el-dialog :model-value="modelValue" title="维护供应商主体" width="min(760px, 94vw)" destroy-on-close :close-on-click-modal="false" :close-on-press-escape="!saving && !reloading" :show-close="!saving && !reloading" @update:model-value="close">
     <el-alert v-if="validationError" :title="validationError" type="error" show-icon :closable="false" />
     <el-alert v-if="error" :title="error" type="error" show-icon :closable="false">
       <template v-if="conflict && profile">
@@ -102,45 +79,16 @@ function validateInternalIntake() {
         <el-button text :loading="reloading" :disabled="saving" @click="emit('reload')">载入最新资料</el-button>
       </template>
     </el-alert>
-    <el-alert v-if="profile && aliasesSupported === false" title="当前数据库尚未提供供应商曾用名结构，暂不能修改主体名称；其他资料仍可维护。" type="warning" show-icon :closable="false" />
-
-    <!-- 新建：完全按原型「新增供应商 · 内部主动引入」——只有 4 个字段，无区域/税率/币种/条款。 -->
-    <el-form v-if="!profile" label-position="top" class="supplier-entity-form" :disabled="saving || reloading" @submit.prevent="submit">
-      <p class="entity-form-hint">创建潜在供应商档案；不生成供应商自主申请或审批记录。后续内部测试、合同授信与接入分别办理。</p>
+    <el-form v-if="profile" label-position="top" class="supplier-entity-form" :disabled="saving || reloading" @submit.prevent="submit">
       <div class="entity-form-grid">
         <el-form-item label="供应商名称" required><el-input v-model="form.name" maxlength="128" /></el-form-item>
-        <el-form-item label="企业注册编号" required><el-input v-model="form.registration_no" maxlength="64" /></el-form-item>
-        <el-form-item label="联系人" required><el-input v-model="form.contact" maxlength="64" /></el-form-item>
-        <el-form-item label="联系电话"><el-input v-model="form.phone" maxlength="32" /></el-form-item>
-        <el-form-item label="商务主体属性" required>
-          <el-radio-group v-model="form.subject_attribute" aria-label="商务主体属性" @change="prefillTaxRate">
-            <el-radio value="DOMESTIC">国内主体</el-radio>
-            <el-radio value="OVERSEAS">海外主体</el-radio>
-          </el-radio-group>
-          <div class="muted">决定结算币种（国内 CNY / 海外 USD）；国内会预填 6% 税率，在下方可改可清空。</div>
-        </el-form-item>
-        <el-form-item label="税率（%）" class="span-2">
-          <el-input v-model="form.tax_rate_percent" inputmode="decimal" placeholder="留空=未登记；国内默认预填 6" @input="taxEdited = true" />
-          <div class="muted">国内预填 6%，可改可清空；清空保存为「未登记」，填 0 才是明确零税率。</div>
-        </el-form-item>
-      </div>
-    </el-form>
-
-    <el-form v-else label-position="top" class="supplier-entity-form" :disabled="saving || reloading" @submit.prevent="submit">
-      <div class="entity-form-grid">
-        <el-form-item label="供应商名称" required><el-input v-model="form.name" maxlength="128" :disabled="aliasesSupported === false" /></el-form-item>
+        <el-form-item label="内部备注名"><el-input v-model="form.internal_remark" maxlength="128" clearable placeholder="选填，仅内部查找与区分使用，门户不可见，可清空" /></el-form-item>
         <el-form-item label="统一社会信用代码"><el-input v-model="form.registration_no" maxlength="64" /></el-form-item>
-        <el-form-item label="联系人"><el-input v-model="form.contact" maxlength="64" /></el-form-item>
-        <el-form-item label="联系人职务"><el-input v-model="form.contact_title" maxlength="64" /></el-form-item>
-        <el-form-item label="联系人邮箱"><el-input v-model="form.contact_email" maxlength="128" /></el-form-item>
-        <el-form-item label="联系电话"><el-input v-model="form.phone" maxlength="32" /></el-form-item>
-        <el-form-item label="商务主体属性" required>
-          <el-select v-model="form.subject_attribute" aria-label="商务主体属性">
-            <el-option label="国内主体" value="DOMESTIC" />
-            <el-option label="海外主体" value="OVERSEAS" />
-          </el-select>
-        </el-form-item>
-        <el-form-item label="税率（百分比）"><el-input v-model="form.tax_rate_percent" inputmode="decimal" placeholder="留空表示未登记；例如 6 或 6.25" @input="taxEdited = true" /></el-form-item>
+        <el-form-item label="联系人（仅只读查看）"><el-input :model-value="form.contact || '未填写'" disabled /></el-form-item>
+        <el-form-item label="联系人职务（仅只读查看）"><el-input :model-value="form.contact_title || '未填写'" disabled /></el-form-item>
+        <el-form-item label="联系人邮箱（仅只读查看）"><el-input :model-value="form.contact_email || '未绑定'" disabled /></el-form-item>
+        <el-form-item label="联系电话（仅只读查看）"><el-input :model-value="form.phone || '未绑定'" disabled /></el-form-item>
+        <SubjectRegistrationFields v-model="form.registration_country" :deployment-node="profile.deployment_node || ''" />
         <el-form-item label="备注" class="span-2"><el-input v-model="form.remark" type="textarea" :rows="2" maxlength="500" placeholder="选填，例如合作背景或特殊约定" /></el-form-item>
       </div>
 
@@ -163,7 +111,7 @@ function validateInternalIntake() {
 
     <template #footer>
       <el-button :disabled="saving || reloading" @click="close">取消</el-button>
-      <el-button type="primary" :loading="saving" :disabled="saving || reloading || conflict" @click="submit">{{ profile ? "保存" : "创建档案" }}</el-button>
+      <el-button type="primary" :loading="saving" :disabled="saving || reloading || conflict" @click="submit">保存</el-button>
     </template>
   </el-dialog>
 </template>

@@ -32,6 +32,11 @@ export interface SubjectCreditTotal {
   amount: string;
 }
 
+export interface SubjectCreditUnrecorded {
+  id: string;
+  amount: string;
+}
+
 export interface SubjectCreditPage {
   list: F12CreditRecord[];
   current: F12CurrentCredit[];

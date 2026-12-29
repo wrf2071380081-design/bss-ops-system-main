@@ -3,7 +3,10 @@ package api
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"net/url"
 	"os"
 	"reflect"
@@ -11,6 +14,9 @@ import (
 	"testing"
 	"time"
 
+	"model_bss/internal/api/middleware"
+
+	"github.com/gin-gonic/gin"
 	_ "github.com/jackc/pgx/v5/stdlib"
 )
 
@@ -21,13 +27,8 @@ func TestSupplierWorkspaceListQueryUsesV36BusinessFacts(t *testing.T) {
 		"ELSE '未登记'",
 		"public.onboarding_node",
 		"public.contract c",
-		"public.credit_line c",
-		"c.direction='SUPPLIER_TO_US'",
-		"max(latest.version)",
 		"p.kind='PRICE_CHANGE'",
 		"p.status IN ('PENDING','EXECUTING','BLOCKED')",
-		"'AMBIGUOUS_VERSION'",
-		"'INVALID_LEGACY_AMOUNT'",
 	} {
 		if !strings.Contains(query, fragment) {
 			t.Fatalf("supplier workspace query missing native fact %q", fragment)
@@ -48,30 +49,36 @@ func TestSupplierWorkspaceListQueryUsesV36BusinessFacts(t *testing.T) {
 	}
 }
 
-func TestSupplierWorkspaceListQueryIncludesFormerNamesOnlyWhenStructureExists(t *testing.T) {
+func TestSupplierWorkspaceListQueryExcludesFormerNames(t *testing.T) {
 	query := supplierWorkspaceListQuery(true)
-	if !strings.Contains(query, "public.supplier_alias") || !strings.Contains(query, "json_agg(sa.alias_name ORDER BY sa.id)") {
-		t.Fatal("supplier alias projection must be included when its shared structure is available")
+	if strings.Contains(query, "public.supplier_alias") {
+		t.Fatal("0.4.5 3.2: supplier alias projection must not be included")
+	}
+	if !strings.Contains(query, "COALESCE(s.internal_remark,'')") {
+		t.Fatal("0.4.5 3.2: supplier workspace list query must project internal_remark")
 	}
 }
 
 func TestSupplierWorkspacePageQueryFiltersAndSortsOnServer(t *testing.T) {
 	countSQL, pageSQL, countArgs, pageArgs, err := supplierWorkspacePageQueries(true, SupplierWorkspaceQuery{
-		Keyword: "Acme", Region: "CN", ContractStatus: "未登记", CooperationStage: "已有",
+		Keyword: "Acme", Region: "CN", DeploymentNode: "OVERSEAS", ContractStatus: "未登记", CooperationStage: "已有",
 		HandlingStatus: "无未完成事项", SortBy: "name", SortOrder: "desc", Page: 2, Size: 10,
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, fragment := range []string{"public.supplier_alias", "p.region=$2", "p.contract_status=$3", "p.cooperation_stage=$4", "p.handling_status=$5"} {
+	if strings.Contains(countSQL, "public.supplier_alias") || strings.Contains(pageSQL, "public.supplier_alias") {
+		t.Fatal("0.4.5 3.2: former names must not participate in keyword search")
+	}
+	for _, fragment := range []string{"p.internal_remark", "p.region=$2", "p.contract_status=$3", "p.cooperation_stage=$4", "p.handling_status=$5", "p.deployment_node=$6"} {
 		if !strings.Contains(countSQL, fragment) || !strings.Contains(pageSQL, fragment) {
 			t.Fatalf("page query must apply filter %q to count and data queries", fragment)
 		}
 	}
-	if !strings.Contains(pageSQL, "ORDER BY lower(p.name) DESC,p.id ASC LIMIT $6 OFFSET $7") {
+	if !strings.Contains(pageSQL, "ORDER BY lower(p.name) DESC,p.id ASC LIMIT $7 OFFSET $8") {
 		t.Fatalf("page query must use a whitelisted stable sort and bound pagination: %s", pageSQL)
 	}
-	want := []any{"Acme", "CN", "未登记", "已有", "无未完成事项"}
+	want := []any{"Acme", "CN", "未登记", "已有", "无未完成事项", "OVERSEAS"}
 	if !reflect.DeepEqual(countArgs, want) {
 		t.Fatalf("count args = %#v, want %#v", countArgs, want)
 	}
@@ -102,6 +109,131 @@ func TestParseSupplierWorkspaceQueryDefaultsAndRejectsUnknownSort(t *testing.T) 
 	query, err = parseSupplierWorkspaceQuery(url.Values{"contract_status": {"未登记"}})
 	if err != nil || query.ContractStatus != "未登记" {
 		t.Fatalf("contract status filter must support unrecorded contracts, query=%+v err=%v", query, err)
+	}
+	query, err = parseSupplierWorkspaceQuery(url.Values{"deployment_node": {"OVERSEAS"}, "sort_by": {"deployment_node"}})
+	if err != nil || query.DeploymentNode != "OVERSEAS" || query.SortBy != "deployment_node" {
+		t.Fatalf("deployment node filter and sort must be supported, query=%+v err=%v", query, err)
+	}
+	if _, err := parseSupplierWorkspaceQuery(url.Values{"deployment_node": {"US"}}); err == nil {
+		t.Fatal("deployment node filter must reject a registration country")
+	}
+}
+
+func TestSupplierWorkspaceFirstAdmissionOperatorsPostgres(t *testing.T) {
+	dsn := os.Getenv("SUPPLIER_ADMISSION_WORKSPACE_TEST_DSN")
+	if dsn == "" {
+		t.Skip("set SUPPLIER_ADMISSION_WORKSPACE_TEST_DSN to a migrated test snapshot")
+	}
+	db, err := sql.Open("pgx", dsn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	ctx := t.Context()
+	router := gin.New()
+	router.Use(func(c *gin.Context) {
+		c.Set("auth.operator", &middleware.Operator{PortalType: "INTERNAL", OperatorType: "STAFF", StaffID: 1})
+	})
+	const path = "/api/internal/supply/suppliers"
+	router.GET(path, NewSupplyChainHandler(NewSupplyChainRuntime(db, nil)).ListSuppliers)
+	for _, node := range []string{"", "CN", "OVERSEAS"} {
+		rec := httptest.NewRecorder()
+		router.ServeHTTP(rec, httptest.NewRequest(http.MethodGet,
+			path+"?page=1&size=20&sort_by=deployment_node&sort_order=asc&deployment_node="+node, nil))
+		var result struct {
+			Code int                   `json:"code"`
+			Data SupplierWorkspacePage `json:"data"`
+		}
+		if rec.Code != http.StatusOK {
+			t.Fatalf("deployment node %q: HTTP %d: %s", node, rec.Code, rec.Body.String())
+		}
+		if err := json.Unmarshal(rec.Body.Bytes(), &result); err != nil || result.Code != 0 || result.Data.Page != 1 {
+			t.Fatalf("deployment node %q: invalid page %s (error: %v)", node, rec.Body.String(), err)
+		}
+		for _, row := range result.Data.List {
+			if row.AccessOperators == nil || (node != "" && row.DeploymentNode != node) {
+				t.Fatalf("supplier %d: missing operators or mismatched deployment node %q", row.ID, row.DeploymentNode)
+			}
+		}
+	}
+	tx, err := db.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback()
+
+	staff, err := tx.QueryContext(ctx, `SELECT id FROM public.internal_staff ORDER BY id LIMIT 2`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var actors []int64
+	for staff.Next() {
+		var id int64
+		if err := staff.Scan(&id); err != nil {
+			staff.Close()
+			t.Fatal(err)
+		}
+		actors = append(actors, id)
+	}
+	if err := staff.Err(); err != nil {
+		t.Fatal(err)
+	}
+	if len(actors) != 2 {
+		t.Fatal("snapshot needs at least two internal staff")
+	}
+	key := fmt.Sprintf("QA-SUPPLIER-ADMISSION-%d", time.Now().UnixNano())
+	var supplierID int64
+	if err := tx.QueryRowContext(ctx, `INSERT INTO public.supplier(name,region,registration_country,deployment_node)
+		VALUES($1,'CN','CN','OVERSEAS') RETURNING id`, key).Scan(&supplierID); err != nil {
+		t.Fatal(err)
+	}
+	var resources []int64
+	for i := range 3 {
+		modelName := fmt.Sprintf("%s-%d", key, i)
+		var modelID, resourceID int64
+		if err := tx.QueryRowContext(ctx, `INSERT INTO public.standard_model(company,model_type,name,official_id)
+			VALUES('QA','TEXT',$1,$1) RETURNING id`, modelName).Scan(&modelID); err != nil {
+			t.Fatal(err)
+		}
+		if err := tx.QueryRowContext(ctx, `INSERT INTO public.resource(standard_model_id,supplier_id,supplier_model_name,
+			standard_model_name_snapshot,region,coefficient,state,ever_admitted)
+			VALUES($1,$2,$3,$3,'OVERSEAS',0.5,'OFFLINE',true) RETURNING id`, modelID, supplierID, modelName).Scan(&resourceID); err != nil {
+			t.Fatal(err)
+		}
+		resources = append(resources, resourceID)
+	}
+	record := func(resource int64, actor any, name, operation string) {
+		t.Helper()
+		if _, err := tx.ExecContext(ctx, `INSERT INTO public.operation_log
+			(entity_type,entity_id,action,operator_id,operator_name_snapshot,"after")
+			VALUES('resource',$1,'RESOURCE_REVISION',$2,$3,jsonb_build_object('operation',$4::text))`, resource, actor, name, operation); err != nil {
+			t.Fatal(err)
+		}
+	}
+	record(resources[0], actors[0], "首次登记甲", "ADMIT")
+	record(resources[0], actors[1], "后续维护乙", "PLAN_ONLINE")
+	record(resources[1], actors[0], "首次登记甲", "ADMIT")
+	record(resources[2], nil, "", "ADMIT")
+	record(resources[2], actors[1], "后续登记乙", "ADMIT")
+
+	rows := []SupplierWorkspaceRow{{ID: supplierID}}
+	if err := loadSupplierAccessOperators(ctx, tx, rows); err != nil {
+		t.Fatal(err)
+	}
+	if want := []string{"首次登记甲"}; !reflect.DeepEqual(rows[0].AccessOperators, want) {
+		t.Fatalf("access operators = %v, want %v", rows[0].AccessOperators, want)
+	}
+	for node, want := range map[string]int{"OVERSEAS": 1, "CN": 0} {
+		query, _, args, _, err := supplierWorkspacePageQueries(false, SupplierWorkspaceQuery{
+			Keyword: key, DeploymentNode: node, SortBy: "deployment_node", SortOrder: "asc", Page: 1, Size: 10,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		var total int
+		if err := tx.QueryRowContext(ctx, query, args...).Scan(&total); err != nil || total != want {
+			t.Fatalf("deployment node %s: total=%d want=%d err=%v", node, total, want, err)
+		}
 	}
 }
 

@@ -186,7 +186,7 @@ func evaluateF12Readiness(facts *F12BusinessContext, contracts []*F12ContractRec
 		SubjectType: facts.SubjectType, SubjectID: facts.SubjectID, FlowID: facts.FlowID,
 		ModuleKey: facts.ModuleKey, FlowRevision: facts.FlowRevision, Ready: true,
 		RequiredItems: append([]F12ReadinessRequirement(nil), facts.RequiredItems...),
-		Contracts: []F12ContractVersionRef{}, Credits: []F12CreditVersionRef{}, MissingReasons: []string{},
+		Contracts:     []F12ContractVersionRef{}, Credits: []F12CreditVersionRef{}, MissingReasons: []string{},
 	}
 	for _, item := range facts.RequiredItems {
 		switch item.Item {
@@ -215,7 +215,7 @@ func evaluateF12Readiness(facts *F12BusinessContext, contracts []*F12ContractRec
 			}
 		case F12RequiredCredit:
 			matches := make([]*F12CreditRecord, 0)
-			seenCurrencies := make(map[string]bool)
+			seenCreditChains := make(map[string]bool)
 			for _, row := range credits {
 				if row == nil || !validID(row.ID) || row.Version == 0 || row.Version > math.MaxInt32 || row.SubjectType != facts.SubjectType || row.SubjectID != facts.SubjectID || row.SourceFlowID != facts.FlowID || row.SourceModuleKey != facts.ModuleKey || row.SourceFlowRevision == 0 || row.SourceFlowRevision > facts.FlowRevision || row.Direction != f12CreditDirection(facts.SubjectType) || !currencyCode.MatchString(row.Currency) {
 					return nil, ErrReadContract
@@ -225,10 +225,11 @@ func evaluateF12Readiness(facts *F12BusinessContext, contracts []*F12ContractRec
 					if err != nil || !amount.IsPositive() {
 						continue
 					}
-					if seenCurrencies[row.Currency] {
+					key := f12CreditDimension(row)
+					if seenCreditChains[key] {
 						return nil, ErrRevisionConflict
 					}
-					seenCurrencies[row.Currency] = true
+					seenCreditChains[key] = true
 					matches = append(matches, row)
 				}
 			}

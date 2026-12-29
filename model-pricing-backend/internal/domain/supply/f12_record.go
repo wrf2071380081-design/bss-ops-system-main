@@ -25,6 +25,7 @@ var (
 )
 
 type F12ContractVersion struct {
+	Amount             string    `json:"amount,omitempty"`
 	ID                 string    `json:"id"`
 	ContractKey        string    `json:"contract_key"`
 	SubjectType        string    `json:"subject_type"`
@@ -138,11 +139,17 @@ func AppendF12ContractVersion(existing []*F12ContractVersion, expectedLatest uin
 	}
 
 	status := "PROCESSING"
+	amount := ""
 	if maxVersion > 0 {
 		status = seenVersions[maxVersion].Status
+		amount = seenVersions[maxVersion].Amount
+	}
+	if canonical.Amount != nil {
+		amount = *canonical.Amount
 	}
 	return &F12ContractVersion{
-		ID: id, ContractKey: contractKey, SubjectType: canonical.SubjectType, SubjectID: canonical.SubjectID,
+		Amount: amount,
+		ID:     id, ContractKey: contractKey, SubjectType: canonical.SubjectType, SubjectID: canonical.SubjectID,
 		Status: status, DocumentName: canonical.DocumentName, DocumentNo: canonical.DocumentNo, FileID: canonical.FileID,
 		SourceFlowID: canonical.SourceFlowID, SourceModuleKey: canonical.SourceModuleKey, SourceFlowRevision: canonical.SourceFlowRevision, Reason: canonical.Reason,
 		CreatedBy: actorID, Version: maxVersion + 1,

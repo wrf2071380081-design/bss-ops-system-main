@@ -47,7 +47,9 @@ type supplierQualificationUpdateRequest struct {
 }
 
 type supplySupplierDTO struct {
-	ID string `json:"id"`
+	RegistrationCountry string `json:"registration_country"`
+	DeploymentNode      string `json:"deployment_node"`
+	ID                  string `json:"id"`
 	// BuyerID 是归属采购人的 internal_staff.id；BuyerName 由后端 JOIN 出来，
 	// 前端别再拿 ID 自己猜名字（v2 任务 06）。
 	BuyerID            string   `json:"buyer_id"`
@@ -68,6 +70,7 @@ type supplySupplierDTO struct {
 	// 历史数据库里为 NULL，这里回退成 region 的映射；两者都空才是空串（前端显示「待核对」）。
 	SubjectAttribute string `json:"subject_attribute"`
 	Remark           string `json:"remark"`
+	InternalRemark   string `json:"internal_remark"`
 	// 9 个可选自由文本字段（迁移 000083）：联系人职务/邮箱 + 主体默认商务与合规条款。
 	// 空串表示「未填写」，前端按 placeholder 提示，不写默认值。
 	ContactTitle       string `json:"contact_title"`
@@ -102,17 +105,19 @@ type supplySupplierPageDTO struct {
 }
 
 type supplySupplierRequest struct {
-	Name               string  `json:"name"`
-	Region             string  `json:"region"`
-	RegistrationNo     string  `json:"registration_no"`
-	Contact            string  `json:"contact"`
-	Phone              string  `json:"phone"`
-	TaxRate            *string `json:"tax_rate"`
-	SettlementCurrency string  `json:"settlement_currency"`
+	RegistrationCountry *string `json:"registration_country"`
+	Name                string  `json:"name"`
+	Region              string  `json:"region"`
+	RegistrationNo      string  `json:"registration_no"`
+	Contact             string  `json:"contact"`
+	Phone               string  `json:"phone"`
+	TaxRate             *string `json:"tax_rate"`
+	SettlementCurrency  string  `json:"settlement_currency"`
 	// SubjectAttribute：新建必填；更新时仅内部员工可改（本接口本来就只在内部门户挂载）。
 	// settlement_currency 由后端按属性派生，前端传了不一致的值会被 400 拒掉。
 	SubjectAttribute   string `json:"subject_attribute"`
 	Remark             string `json:"remark"`
+	InternalRemark     string `json:"internal_remark"`
 	ContactTitle       string `json:"contact_title"`
 	ContactEmail       string `json:"contact_email"`
 	DefaultSettlement  string `json:"default_settlement"`
@@ -138,21 +143,26 @@ func supplyCanEditSupplier(c *gin.Context) bool {
 }
 
 func supplierDTO(profile *supply.Supplier, actor string, canMaintain bool, aliasesSupported bool, buyerName string) supplySupplierDTO {
-	aliases := append([]string{}, profile.Aliases...)
+	// 0.4.5 需求 3.2：曾用名退出展示，统一返回空切片保持字段契约兼容。
+	aliases := []string{}
 	// 编辑入口只看「是不是归属采购人 / 有没有 M3:E 维护授权」，不再看审计链完整度。
 	// 审计不完整（自助注册、历史数据）时 revision 不可信，保存走「重建基线」通道
 	// （见 SupplierService.Update），由服务端用行锁 + updated_at 兜住并发，
 	// 因此这里不能因为 audit_status 就把入口关掉（2026-11-23 业务确认）。
 	canEdit := actor == profile.BuyerID || canMaintain
+	country := supply.NormalizeRegistrationCountry(profile.Data.RegistrationCountry)
+	attribute, currency, taxRate := registrationDefaults(country)
 	return supplySupplierDTO{
 		ID: profile.ID, BuyerID: profile.BuyerID, BuyerName: buyerName, Name: profile.Data.Name,
 		Aliases: aliases, AliasesSupported: aliasesSupported,
 		Region: profile.Data.Region, RegistrationNo: profile.Data.RegistrationNo,
+		RegistrationCountry: country, DeploymentNode: profile.DeploymentNode,
 		Contact: profile.Data.Contact, Phone: profile.Data.Phone,
-		TaxRate: profile.Data.TaxRate, SettlementCurrency: profile.Data.SettlementCurrency,
-		SettleCurrency:     profile.Data.SettlementCurrency,
-		SubjectAttribute:   effectiveSubjectAttribute(profile.Data.SubjectAttribute, profile.Data.Region),
+		TaxRate: taxRate, SettlementCurrency: currency,
+		SettleCurrency:     currency,
+		SubjectAttribute:   attribute,
 		Remark:             profile.Data.Remark,
+		InternalRemark:     profile.Data.InternalRemark,
 		ContactTitle:       profile.Data.ContactTitle,
 		ContactEmail:       profile.Data.ContactEmail,
 		DefaultSettlement:  profile.Data.DefaultSettlement,
@@ -194,7 +204,7 @@ func (h *supplySupplierHandler) list(c *gin.Context) {
 	// 白名单之外的键一律忽略，别把任意列名拼进 SQL。
 	sortBy := strings.TrimSpace(values.Get("sort_by"))
 	switch sortBy {
-	case "region", "subject_attribute", "name", "id":
+	case "region", "registration_country", "subject_attribute", "name", "id":
 	default:
 		sortBy = ""
 	}
@@ -542,7 +552,7 @@ func (h *supplySupplierHandler) update(c *gin.Context) {
 		return
 	}
 	var req supplySupplierRequest
-	if err := decodeSupplyRequest(c, &req, []string{"expected_revision", "name", "region", "tax_rate", "reason"}); err != nil {
+	if err := decodeSupplyRequest(c, &req, []string{"expected_revision", "name", "reason"}); err != nil {
 		supplyHTTPError(c, err)
 		return
 	}
@@ -560,7 +570,11 @@ func (h *supplySupplierHandler) update(c *gin.Context) {
 		supplyHTTPError(c, err)
 		return
 	}
-	profile, err := h.writer.Update(c.Request.Context(), meta, id, expected, supplierData(req))
+	if req.Region != "" || req.SubjectAttribute != "" || req.SettlementCurrency != "" || req.TaxRate != nil {
+		supplyHTTPError(c, supplyRequestError("registration_country", "主体分类、税率和默认结算币种由注册国家或地区派生"))
+		return
+	}
+	profile, err := h.writer.UpdateProfile(c.Request.Context(), meta, id, expected, supplierData(req), req.RegistrationCountry)
 	if err != nil {
 		supplyHTTPError(c, err)
 		return
@@ -571,73 +585,6 @@ func (h *supplySupplierHandler) update(c *gin.Context) {
 		return
 	}
 	h.result(c, profile)
-}
-
-// supplyTaxRateRequest 税率独立维护入参（需求 10 §4.3）。
-//
-// tax_rate 用指针：不传或传 null = 清空（落 NULL，显示「未登记」）；
-// 传 "0" = 明确零税率。两者在业务上是两件事，不能合并。
-type supplyTaxRateRequest struct {
-	TaxRate          *string `json:"tax_rate"`
-	ExpectedRevision string  `json:"expected_revision"`
-	Note             string  `json:"note"`
-}
-
-type supplyTaxRateDTO struct {
-	TaxRate string                     `json:"tax_rate"`
-	TaxMeta supply.SupplierTaxRateMeta `json:"tax_meta"`
-}
-
-// updateTaxRate 维护供应商税率（PUT /supplier-entities/:id/tax-rate）。
-//
-// 与客户侧 `PUT /internal/customers/:id/tax-rate` 同形：note 必填（写进审计 reason），
-// 带 expected_revision 乐观锁——供应商档案是版本化实体，并发编辑必须能被挡住。
-func (h *supplySupplierHandler) updateTaxRate(c *gin.Context) {
-	if !h.ready(c) {
-		return
-	}
-	id := c.Param("id")
-	if _, err := planPositiveID(id); err != nil {
-		supplyHTTPError(c, err)
-		return
-	}
-	var req supplyTaxRateRequest
-	if err := decodeSupplyRequest(c, &req, []string{"expected_revision", "note"}); err != nil {
-		supplyHTTPError(c, err)
-		return
-	}
-	note := strings.TrimSpace(req.Note)
-	if note == "" {
-		supplyHTTPError(c, supplyRequestError("note", "请填写修改说明"))
-		return
-	}
-	expected, err := planRevisionToken(req.ExpectedRevision)
-	if err != nil {
-		supplyHTTPError(c, supplyRequestError("expected_revision", "invalid revision"))
-		return
-	}
-	meta, err := supplyWriteMeta(c, note)
-	if err != nil {
-		supplyHTTPError(c, err)
-		return
-	}
-	// 与资料维护同口径：维护授权看 M3:E，归属/在办流程由服务层判。
-	meta.CanMaintain = supplyCanEditSupplier(c)
-	result, err := h.writer.UpdateTaxRate(c.Request.Context(), meta, id, expected, req.TaxRate)
-	if err != nil {
-		supplyHTTPError(c, err)
-		return
-	}
-	if result == nil {
-		supplyHTTPError(c, supply.ErrReadContract)
-		return
-	}
-	dto := supplyTaxRateDTO{TaxMeta: supply.SupplierTaxRateMeta{By: result.Meta.By, At: result.Meta.At}}
-	if result.TaxRate != nil {
-		dto.TaxRate = *result.TaxRate
-	}
-	middleware.SetIdempotencyResult(c, dto)
-	response.Success(c, dto)
 }
 
 type supplyBuyerChangeRequest struct {
@@ -706,7 +653,7 @@ func planRevisionToken(value string) (uint64, error) {
 }
 
 func supplierData(req supplySupplierRequest) supply.SupplierData {
-	return supply.SupplierData{Name: req.Name, Region: req.Region, SubjectAttribute: req.SubjectAttribute, RegistrationNo: req.RegistrationNo, Contact: req.Contact, Phone: req.Phone, TaxRate: req.TaxRate, SettlementCurrency: req.SettlementCurrency, Remark: req.Remark,
+	return supply.SupplierData{Name: req.Name, Region: req.Region, SubjectAttribute: req.SubjectAttribute, RegistrationNo: req.RegistrationNo, Contact: req.Contact, Phone: req.Phone, TaxRate: req.TaxRate, SettlementCurrency: req.SettlementCurrency, Remark: req.Remark, InternalRemark: req.InternalRemark,
 		ContactTitle: req.ContactTitle, ContactEmail: req.ContactEmail, DefaultSettlement: req.DefaultSettlement, DefaultPayment: req.DefaultPayment, InvoicePreference: req.InvoicePreference, MinConsumption: req.MinConsumption, DataTrainingPolicy: req.DataTrainingPolicy, LogRetentionPolicy: req.LogRetentionPolicy, DefaultSLA: req.DefaultSLA}
 }
 

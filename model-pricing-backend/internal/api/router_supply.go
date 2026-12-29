@@ -4,8 +4,10 @@ import (
 	"context"
 	"github.com/gin-gonic/gin"
 	"model_bss/internal/api/middleware"
+	"model_bss/internal/domain/auth"
 	"model_bss/internal/domain/supply"
 	"model_bss/internal/infra/config"
+	"model_bss/internal/infra/supplyfiles"
 	"model_bss/internal/infra/supplypg"
 	"model_bss/pkg/apperr"
 	"model_bss/pkg/response"
@@ -77,19 +79,16 @@ type SupplySupplierMergePreviewReader interface {
 type SupplySupplierWriter interface {
 	Create(context.Context, supply.WriteMeta, supply.SupplierData) (*supply.Supplier, error)
 	Update(context.Context, supply.WriteMeta, string, uint64, supply.SupplierData) (*supply.Supplier, error)
+	UpdateProfile(context.Context, supply.WriteMeta, string, uint64, supply.SupplierData, *string) (*supply.Supplier, error)
 	// ChangeBuyer 变更归属采购人：只追加 assignment_log 流水，不覆盖历史。
 	ChangeBuyer(context.Context, supply.WriteMeta, string, string) (*supply.Supplier, error)
-	// UpdateTaxRate 只维护税率（需求 10 §4.3）：留空=未登记、0=明确零税率，带乐观锁与留痕。
-	UpdateTaxRate(context.Context, supply.WriteMeta, string, uint64, *string) (*supply.SupplierTaxRateResult, error)
 }
 type SupplyDeps struct {
-	BSSAgent         config.BSSAgent
-	PlanWriter       SupplyPlanWriter
-	PricePlanWriter  SupplyPricePlanWriter
-	PlanExecutor     SupplyPlanExecutor
-	ResourceAdmitter SupplyResourceAdmitter
-	// ManualResources 允许给零货源模型手工登记一条资源（PENDING_TEST）。
-	ManualResources      *supplypg.ManualResourceStore
+	BSSAgent             config.BSSAgent
+	PlanWriter           SupplyPlanWriter
+	PricePlanWriter      SupplyPricePlanWriter
+	PlanExecutor         SupplyPlanExecutor
+	ResourceAdmitter     SupplyResourceAdmitter
 	ResourceStages       SupplyResourceStages
 	ResourceConfigBinder SupplyResourceConfigBinder
 	ApprovedPriceWriter  SupplyApprovedPriceWriter
@@ -111,6 +110,7 @@ type SupplyDeps struct {
 	SupplierReader             *supply.SupplierReader
 	SupplierTestConfigs        *supply.SupplierTestConfigService
 	SupplierPlatformServices   *SupplierPlatformService
+	SubjectPlatformAccounts    *SubjectPlatformAccountService
 	SupplierQualificationFiles *supply.SupplierQualificationService
 	SupplierMergePreviewReader SupplySupplierMergePreviewReader
 	// AccessConfig 读取「供应商申报配置」（只读视图）。
@@ -125,6 +125,12 @@ type SupplyDeps struct {
 	NoticeWriter     SupplyNoticeWriter
 	Plans            *supply.PlanReader
 	SourceOperations *supply.SourceOperationReader
+	// 0.4.5 需求 2.1 / 2.3：内部「新增供应商」一并开户与企业证明查阅依赖。
+	AuthService     *auth.Service
+	OTP             *auth.OTPService
+	SupplierAccount *SupplierAccountService
+	UploadDir       string
+	Objects         *supplyfiles.COSObjectStore
 }
 type SupplyPlanWriter interface {
 	Create(context.Context, supply.WriteMeta, string, uint64, string, time.Time) (*supply.ResourcePlan, error)
@@ -143,7 +149,7 @@ func RegisterSupplyRoutes(internal *gin.RouterGroup, deps SupplyDeps) {
 	group := internal.Group("/standard-models")
 	group.Use(requireSupplyInternalStaff)
 	manualWriter, _ := deps.Writer.(SupplyManualModelWriter)
-	h := &supplyModelHandler{reader: deps.Reader, writer: deps.Writer, manualWriter: manualWriter, operations: deps.SourceOperations, manualResources: deps.ManualResources, clues: deps.ModelClues}
+	h := &supplyModelHandler{reader: deps.Reader, writer: deps.Writer, manualWriter: manualWriter, operations: deps.SourceOperations, clues: deps.ModelClues}
 	group.GET("", h.list)
 	group.GET("/filter-options", h.options)
 	group.GET("/operations", h.modelOperations)
@@ -176,7 +182,6 @@ func RegisterSupplyRoutes(internal *gin.RouterGroup, deps SupplyDeps) {
 		group.POST("/:id/clues", idem, h.createClue)
 	}
 	group.POST("/:id/verify", idem, h.verify)
-	group.POST("/:id/manual-resource", idem, h.manualResource)
 	resources := internal.Group("/resources")
 	resources.Use(requireSupplyInternalStaff)
 	rh := &supplyResourceHandler{reader: deps.Resources}
@@ -224,6 +229,11 @@ func RegisterSupplyRoutes(internal *gin.RouterGroup, deps SupplyDeps) {
 		suppliers.POST("/:id/platform-services/:serviceId/confirm", idem, psh.confirm)
 		suppliers.DELETE("/:id/platform-services/:serviceId", idem, psh.remove)
 	}
+	if deps.SubjectPlatformAccounts != nil {
+		pah := &subjectPlatformAccountHandler{svc: deps.SubjectPlatformAccounts, subjectType: supplypg.PlatformAccountSubjectSupplier}
+		suppliers.GET("/:id/platform-accounts", pah.list)
+		suppliers.PUT("/:id/platform-accounts", idem, pah.save)
+	}
 	supplierEntities := internal.Group("/supplier-entities")
 	supplierEntities.Use(requireSupplyInternalStaff)
 	seh := &supplySupplierHandler{writer: deps.SupplierWriter, reader: deps.SupplierReader, qualificationFiles: deps.SupplierQualificationFiles}
@@ -240,14 +250,25 @@ func RegisterSupplyRoutes(internal *gin.RouterGroup, deps SupplyDeps) {
 	}, idem, seh.uploadQualification)
 	supplierEntities.PUT("/:id/qualifications/:qualificationId", idem, seh.updateQualification)
 	supplierEntities.GET("/:id/qualifications/:qualificationId/file", seh.qualificationFile)
+	// 0.4.5 需求 2.3：内部人员只读查看/下载供应商全部企业证明（与门户同源，按上传时间倒序）。
+	if deps.SupplierAccount != nil {
+		supplierEntities.GET("/:id/licenses", InternalListSupplierLicensesHandler(deps.SupplierAccount))
+		supplierEntities.GET("/:id/licenses/:licenseId/file", InternalDownloadSupplierLicenseHandler(deps.SupplierAccount, deps.UploadDir, deps.Objects))
+	}
 	mergePreview := &supplySupplierMergePreviewHandler{reader: deps.SupplierMergePreviewReader}
 	supplierEntities.POST("/:id/merge-preview", mergePreview.preview)
-	supplierEntities.POST("", idem, seh.create)
+	// 0.4.5 需求 2.1：内部新增供应商取消「只建档不开户」，改为经授权一并开户 + 发码。
+	if deps.OTP != nil {
+		supplierEntities.POST("/otp/send", InternalSupplierOnboardOTPHandler(deps.OTP))
+	}
+	if deps.AuthService != nil {
+		supplierEntities.POST("", idem, InternalSupplierOnboardHandler(deps.AuthService, deps.UploadDir, deps.Objects))
+	} else {
+		supplierEntities.POST("", idem, seh.create)
+	}
 	supplierEntities.PUT("/:id", idem, seh.update)
 	// 归属采购人变更（v2 任务 06）：写接口，必须有幂等键；权限在 handler 里收敛到 LEADER。
 	supplierEntities.POST("/:id/buyer", idem, seh.changeBuyer)
-	// 税率独立维护（需求 10 §4.3，与客户侧对称）：留空/0 分别保存，带留痕。
-	supplierEntities.PUT("/:id/tax-rate", idem, seh.updateTaxRate)
 	contracts := internal.Group("/contracts")
 	contracts.Use(requireSupplyInternalStaff)
 	f12h := &supplyF12ReadHandler{reader: deps.F12Reader}
@@ -321,5 +342,21 @@ func registerSupplyRoutes(g *gin.RouterGroup, protected *gin.RouterGroup, portal
 	if portal != "internal" || protected == nil || deps.SupplyRoutes == nil {
 		return
 	}
-	RegisterSupplyRoutes(protected, *deps.SupplyRoutes)
+	supplyDeps := *deps.SupplyRoutes
+	if supplyDeps.AuthService == nil {
+		supplyDeps.AuthService = deps.AuthService
+	}
+	if supplyDeps.OTP == nil {
+		supplyDeps.OTP = deps.OTP
+	}
+	if supplyDeps.SupplierAccount == nil {
+		supplyDeps.SupplierAccount = deps.SupplierAccount
+	}
+	if supplyDeps.UploadDir == "" {
+		supplyDeps.UploadDir = deps.UploadDir
+	}
+	if supplyDeps.Objects == nil {
+		supplyDeps.Objects = deps.Objects
+	}
+	RegisterSupplyRoutes(protected, supplyDeps)
 }

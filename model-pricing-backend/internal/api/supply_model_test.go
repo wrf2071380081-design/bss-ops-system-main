@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
@@ -17,6 +18,20 @@ import (
 	infra "model_bss/internal/infra/middleware"
 	"model_bss/pkg/perm"
 )
+
+func TestInternalManualSupplyResourceRouteRemoved(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	router := gin.New()
+	RegisterSupplyRoutes(router.Group("/api/internal"), SupplyDeps{})
+
+	req := httptest.NewRequest(http.MethodPost, "/api/internal/standard-models/1/manual-resource", nil)
+	rec := httptest.NewRecorder()
+	router.ServeHTTP(rec, req)
+
+	if rec.Code != http.StatusNotFound {
+		t.Fatalf("manual resource route returned HTTP %d, want 404", rec.Code)
+	}
+}
 
 var supplyHTTPNow = time.Date(2026, 10, 20, 1, 0, 0, 0, time.UTC)
 

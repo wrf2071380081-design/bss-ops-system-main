@@ -62,3 +62,28 @@ func TestSupplierEntityDTOExposesCommercialDefaultsAsSnakeCase(t *testing.T) {
 		t.Fatalf("empty default_sla should serialize as \"\", got %v (%T)", value, value)
 	}
 }
+
+func TestSupplierEntityDefaultsFollowRegistrationCountry(t *testing.T) {
+	oldRate := "0.0300"
+	profile := &supply.Supplier{
+		DeploymentNode: "OVERSEAS",
+		Data: supply.SupplierData{
+			Region: "CN", SubjectAttribute: "DOMESTIC", SettlementCurrency: "CNY", TaxRate: &oldRate,
+		},
+	}
+	for _, tt := range []struct{ country, attribute, currency, rate string }{
+		{"CN", "DOMESTIC", "CNY", "0.0600"},
+		{"US", "OVERSEAS", "USD", "0.0000"},
+		{"", "", "", ""},
+		{"ZZ", "", "", ""},
+	} {
+		t.Run(tt.country, func(t *testing.T) {
+			profile.Data.RegistrationCountry = tt.country
+			got := supplierDTO(profile, "7", true, false, "")
+			if got.SubjectAttribute != tt.attribute || got.SettlementCurrency != tt.currency ||
+				registrationTaxText(got.TaxRate) != tt.rate || got.Region != "CN" || got.DeploymentNode != "OVERSEAS" {
+				t.Fatalf("unexpected DTO: %+v", got)
+			}
+		})
+	}
+}

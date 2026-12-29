@@ -33,4 +33,18 @@ func registerSupplierAccountRoutes(protected *gin.RouterGroup, portal string, de
 	}
 	protected.GET("/account/operation-logs", handler.logs)
 	protected.POST("/account/license", handler.uploadLicense)
+	protected.GET("/account/licenses/:licenseId/file", handler.downloadLicense)
+
+	// 0.4.5 需求 2.2：供应商门户「账号安全」（首次改密 / 修改密码 / 验证码重设密码 / 换绑）。
+	if deps.AuthService != nil {
+		sec := NewSupplierSecurityHandler(deps.AuthService, deps.OTP)
+		protected.GET("/account/security", sec.getSecurity)
+		protected.POST("/account/security/password", sec.changePassword)
+		protected.POST("/account/security/password/reset", sec.resetPasswordByOTP)
+		protected.POST("/account/security/phone/rebind", sec.rebindPhone)
+		protected.DELETE("/account/security/phone", sec.removePhone)
+		if deps.OTP != nil {
+			protected.POST("/account/security/otp/send", sec.sendSecurityOTP)
+		}
+	}
 }

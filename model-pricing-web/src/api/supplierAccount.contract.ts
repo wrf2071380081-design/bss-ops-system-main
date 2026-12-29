@@ -44,14 +44,20 @@ export function registrationLabelOf(region: SupplierRegion): string {
 function validateLicense(value: unknown): SupplierLicenseDTO | null {
   if (value === null || value === undefined) return null;
   if (!isPlainObject(value)) invalid("账户档案响应不符合约定：license 结构异常。");
-  const { name, fileRef, uploadedAt } = value as Record<string, unknown>;
+  const { id, name, fileRef, uploadedBy, uploadedAt } = value as Record<string, unknown>;
   if (typeof name !== "string" || typeof fileRef !== "string" || !name.trim() || !fileRef.trim()) {
     invalid("账户档案响应不符合约定：企业证明字段缺失。");
   }
   if (uploadedAt !== undefined && uploadedAt !== null && !Number.isFinite(Date.parse(String(uploadedAt)))) {
     invalid("账户档案响应不符合约定：企业证明上传时间格式异常。");
   }
-  return { name, fileRef, ...(uploadedAt ? { uploadedAt: String(uploadedAt) } : {}) };
+  return {
+    ...(typeof id === "string" && id ? { id } : {}),
+    name,
+    fileRef,
+    ...(typeof uploadedBy === "string" && uploadedBy ? { uploadedBy } : {}),
+    ...(uploadedAt ? { uploadedAt: String(uploadedAt) } : {}),
+  };
 }
 
 /** 校验 GET/PUT 的账户档案响应；字段做显式投影，避免把后端多加的内部字段带进页面。 */
@@ -72,6 +78,9 @@ export function validateSupplierAccount(value: unknown): SupplierAccountDTO {
     invalid("账户档案响应不符合约定：更新时间格式异常。");
   }
   const license = validateLicense(row.license);
+  const licenses = Array.isArray(row.licenses)
+    ? row.licenses.map((item) => validateLicense(item)).filter((item): item is SupplierLicenseDTO => item !== null)
+    : (license ? [license] : []);
   // 9 个可选自由文本字段：老响应可能不带这些键，缺省按「未填写」；出现就必须是字符串。
   const freeText = (key: string): string => {
     const value = row[key];
@@ -81,11 +90,21 @@ export function validateSupplierAccount(value: unknown): SupplierAccountDTO {
   };
   // 老响应可能没有 pendingClaim：缺省按「已认领」处理，避免把正常主体标成待认领。
   const pendingClaim = row.pendingClaim === true;
+  const taxRate = row.taxRate === null || row.taxRate === undefined
+    ? null
+    : typeof row.taxRate === "string"
+      ? row.taxRate
+      : invalid("账户档案响应不符合约定：taxRate 类型异常。");
   return {
     id: row.id,
     pendingClaim,
     name: row.name,
     registrationNo: row.registrationNo as string,
+    registrationCountry: freeText("registrationCountry"),
+    deploymentNode: freeText("deploymentNode"),
+    subjectAttribute: freeText("subjectAttribute"),
+    settlementCurrency: freeText("settlementCurrency"),
+    taxRate,
     contact: row.contact as string,
     phone: row.phone as string,
     region: row.region,
@@ -101,6 +120,7 @@ export function validateSupplierAccount(value: unknown): SupplierAccountDTO {
     logRetentionPolicy: freeText("logRetentionPolicy"),
     defaultSla: freeText("defaultSla"),
     license,
+    licenses,
     updatedAt: row.updatedAt,
   };
 }
@@ -116,7 +136,8 @@ export function validateSupplierAccountUpdate(input: UpdateSupplierAccountReques
   const registrationNo = (input.registrationNo || "").trim();
   if ([...registrationNo].length > REG_NO_MAX) throw new Error("注册编号不能超过 64 个字符。");
   const contact = (input.contact || "").trim();
-  if ([...contact].length > CONTACT_MAX) throw new Error("对接负责人不能超过 64 个字符。");
+  if (!contact) throw new Error("请填写联系人姓名");
+  if ([...contact].length > CONTACT_MAX) throw new Error("联系人姓名不能超过 64 个字符。");
   const text = (value: string | undefined, max: number, label: string): string => {
     const trimmed = (value ?? "").trim();
     if ([...trimmed].length > max) throw new Error(`${label}不能超过 ${max} 个字符。`);

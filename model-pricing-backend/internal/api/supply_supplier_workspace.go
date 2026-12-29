@@ -23,6 +23,10 @@ func parseSupplierWorkspaceQuery(values url.Values) (SupplierWorkspaceQuery, err
 	if region != "" && region != "CN" && region != "OVERSEAS" {
 		return SupplierWorkspaceQuery{}, supplyRequestError("region", "expected CN or OVERSEAS")
 	}
+	deploymentNode := strings.TrimSpace(values.Get("deployment_node"))
+	if deploymentNode != "" && deploymentNode != "CN" && deploymentNode != "OVERSEAS" {
+		return SupplierWorkspaceQuery{}, supplyRequestError("deployment_node", "expected CN or OVERSEAS")
+	}
 	contractStatus := strings.TrimSpace(values.Get("contract_status"))
 	if contractStatus != "" && contractStatus != "办理中" && contractStatus != "已归档" && contractStatus != "未登记" {
 		return SupplierWorkspaceQuery{}, supplyRequestError("contract_status", "unsupported contract status")
@@ -39,8 +43,7 @@ func parseSupplierWorkspaceQuery(values url.Values) (SupplierWorkspaceQuery, err
 	if sortBy == "" {
 		sortBy = "id"
 	}
-	// 需求 11：组合列「注册地 / 主体分类」两个排序键分开排，后者是这次新增的。
-	sortColumns := map[string]bool{"id": true, "name": true, "region": true, "resource_count": true, "subject_classification": true, "contract_status": true, "cooperation_stage": true, "handling_status": true}
+	sortColumns := map[string]bool{"id": true, "name": true, "region": true, "registration_country": true, "deployment_node": true, "resource_count": true, "access_operators": true, "tax_rate": true, "subject_classification": true, "contract_status": true, "cooperation_stage": true, "handling_status": true}
 	if !sortColumns[sortBy] {
 		return SupplierWorkspaceQuery{}, supplyRequestError("sort_by", "unsupported supplier sort field")
 	}
@@ -52,7 +55,7 @@ func parseSupplierWorkspaceQuery(values url.Values) (SupplierWorkspaceQuery, err
 		return SupplierWorkspaceQuery{}, supplyRequestError("sort_order", "expected asc or desc")
 	}
 	return SupplierWorkspaceQuery{
-		Keyword: strings.TrimSpace(values.Get("keyword")), Region: region, ContractStatus: contractStatus,
+		Keyword: strings.TrimSpace(values.Get("keyword")), Region: region, DeploymentNode: deploymentNode, ContractStatus: contractStatus,
 		CooperationStage: cooperationStage, HandlingStatus: handlingStatus,
 		SortBy: sortBy, SortOrder: sortOrder, Page: page, Size: size,
 	}, nil

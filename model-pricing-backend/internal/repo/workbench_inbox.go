@@ -80,6 +80,11 @@ WHERE biz_type <> 'PLAN'
   -- 2026-11-18：只排除 CONTRACT（商务在档案页办），CONFIG（技术接入）必须留在收件箱，
   -- 否则审批一过、技术办理人的待办就凭空消失。
   AND NOT (biz_type='ONBOARDING_NODE' AND title IN ('CONTRACT') AND EXISTS(SELECT 1 FROM operation_log l WHERE l.entity_type='submission' AND l.action='APPROVE' AND l."after"->>'contract'='supply.handling_approval' AND l."after"->>'flow_id'=v_work_item.biz_id::text))
+  -- 上下架的 CONFIG 节点由下面的申报办理分支展示，避免再展示一条「供应资源接入」。
+  AND NOT (biz_type='ONBOARDING_NODE' AND title='CONFIG' AND EXISTS (
+      SELECT 1 FROM operation_log l WHERE l.entity_type='submission' AND l.action='APPROVE'
+        AND l."after"->>'contract'='supply.handling_approval' AND l."after"->>'flow_id'=v_work_item.biz_id::text
+        AND l."after"->>'kind' IN ('OFFLINE','ONLINE')))
   -- 客户开通流程的节点不进收件箱（2026-11-08 走查结论）。
   --
   -- 客户侧要办的就两件事，已经由「报价审批通过即派单」写进 todo_task：
@@ -263,16 +268,18 @@ SELECT st.id,'TODO'::varchar(8),CASE WHEN s.status='PENDING_APPROVAL' THEN 'TODO
               AND r.code = 'LEADER'))
  LEFT JOIN LATERAL(SELECT operator_id FROM operation_log WHERE entity_type='submission' AND entity_id=s.id AND (action='REJECT' OR (action='APPROVE' AND "after"->>'contract'='supply.handling_approval')) ORDER BY id DESC LIMIT 1) decided ON TRUE
  WHERE (s.status='PENDING_APPROVAL'
-        -- 2026-11-21：只有本次申报的**所有模型都通过连通性测试**才进领导待办。
-        -- 提交即自动发测试，没跑完/没通过的单子不进待办，避免领导点进去看到未完成数据。
-        AND NOT EXISTS (SELECT 1 FROM submission_row_with_config r
-                        WHERE r.submission_id = s.id AND COALESCE(r.connectivity_status,'') <> 'PASS'))
+        -- 上下架针对已准入资源，申报行没有模型新增流程写入的连通性结果。
+        AND (s.kind IN ('OFFLINE','ONLINE')
+             OR NOT EXISTS (SELECT 1 FROM submission_row_with_config r
+                            WHERE r.submission_id = s.id AND COALESCE(r.connectivity_status,'') <> 'PASS')))
     OR (decided.operator_id=st.id AND s.status IN('REJECTED','PROCESSING','COMPLETED'))
 UNION ALL
 -- 终态同时认 'COMPLETED' 与历史遗留的 'DONE'：000051 在视图层做过同样的兼容，
 -- 这里若只认 'COMPLETED'，历史节点办完了仍会挂在待办里（或整行消失、不进已办）。
 SELECT n.assignee_id,'TODO'::varchar(8),CASE WHEN n.status IN('COMPLETED','DONE') THEN 'DONE' ELSE 'TODO' END::varchar(16),
- 'SUBMISSION_HANDLING'::varchar(32),n.id,'供应资源接入'::varchar(256),sp.name || ' · ' || s.submission_no,s.region,'MID'::varchar(8),coalesce(n.completed_at,f.created_at),NULL::bigint,NULL::varchar(32)
+ 'SUBMISSION_HANDLING'::varchar(32),n.id,
+ (CASE s.kind WHEN 'OFFLINE' THEN '供应资源下架' WHEN 'ONLINE' THEN '供应资源上架' ELSE '供应资源接入' END)::varchar(256),
+ sp.name || ' · ' || s.submission_no,s.region,'MID'::varchar(8),coalesce(n.completed_at,f.created_at),NULL::bigint,NULL::varchar(32)
  FROM onboarding_node n JOIN onboarding_flow f ON f.id=n.flow_id
  JOIN operation_log l ON l.entity_type='submission' AND l.action='APPROVE' AND l."after"->>'contract'='supply.handling_approval' AND l."after"->>'node_id'=n.id::text
  JOIN submission s ON s.id=l.entity_id JOIN supplier sp ON sp.id=s.supplier_id

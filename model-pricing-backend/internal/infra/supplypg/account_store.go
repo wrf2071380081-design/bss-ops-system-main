@@ -51,25 +51,40 @@ func NewAccountStore(db *sql.DB, schema string) (*AccountStore, error) {
 
 func (s *AccountStore) table(name string) string { return s.schema + "." + name }
 
+// AccountLicenseRow 是一份已上传的企业证明（只增不删，按上传时间倒序排列）。
+type AccountLicenseRow struct {
+	ID         int64
+	Name       string
+	FileRef    string
+	UploadedBy string
+	UploadedAt *time.Time
+}
+
 // AccountRecord 是账户设置的完整读模型（一次查询取齐，供 GET/PUT 复用）。
 type AccountRecord struct {
-	ID              int64
-	Name            string
-	Region          string
-	RegistrationNo  string
-	Contact         string
-	Phone           string
-	Status          string
-	SubjectID       int64
-	UpdatedAt       time.Time
-	ResourceCount   int64
-	SubmissionCount int64
-	EverAdmitted    bool
+	ID                  int64
+	Name                string
+	Region              string
+	RegistrationCountry string
+	DeploymentNode      string
+	SubjectAttribute    string
+	SettlementCurrency  string
+	TaxRate             *string
+	RegistrationNo      string
+	Contact             string
+	Phone               string
+	Status              string
+	SubjectID           int64
+	UpdatedAt           time.Time
+	ResourceCount       int64
+	SubmissionCount     int64
+	EverAdmitted        bool
 	// PendingClaim：自助注册后尚未认领（没有归属流水）。门户据此给引导、内部据此打标。
 	PendingClaim      bool
 	LicenseName       string
 	LicenseRef        string
 	LicenseUploadedAt *time.Time
+	Licenses          []AccountLicenseRow
 	// 9 个可选自由文本字段（迁移 000083），空串表示未填写。
 	ContactTitle       string
 	ContactEmail       string
@@ -178,6 +193,8 @@ SELECT s.id
 // resource / submission 都按 supplier_id 过滤，与 A/B 线的写入口径一致。
 const accountSelect = `
 SELECT s.id, s.name, s.region,
+       COALESCE(s.registration_country, ''), COALESCE(s.deployment_node, ''),
+       COALESCE(s.subject_attribute, ''), COALESCE(s.settlement_currency, ''), s.tax_rate::text,
        COALESCE(s.registration_no, ''), COALESCE(s.contact, ''), COALESCE(s.phone, ''),
        COALESCE(s.contact_title, ''), COALESCE(s.contact_email, ''),
        COALESCE(s.default_settlement, ''), COALESCE(s.default_payment, ''), COALESCE(s.invoice_preference, ''),
@@ -218,9 +235,13 @@ type rowQuerier interface {
 
 func (s *AccountStore) load(ctx context.Context, q rowQuerier, supplierID int64) (*AccountRecord, error) {
 	var rec AccountRecord
+	var taxRate sql.NullString
 	var uploadedAt sql.NullTime
 	err := q.QueryRowContext(ctx, fmt.Sprintf(accountSelect, s.schema), supplierID).Scan(
-		&rec.ID, &rec.Name, &rec.Region, &rec.RegistrationNo, &rec.Contact, &rec.Phone,
+		&rec.ID, &rec.Name, &rec.Region,
+		&rec.RegistrationCountry, &rec.DeploymentNode,
+		&rec.SubjectAttribute, &rec.SettlementCurrency, &taxRate,
+		&rec.RegistrationNo, &rec.Contact, &rec.Phone,
 		&rec.ContactTitle, &rec.ContactEmail,
 		&rec.DefaultSettlement, &rec.DefaultPayment, &rec.InvoicePreference,
 		&rec.MinConsumption, &rec.DataTrainingPolicy, &rec.LogRetentionPolicy, &rec.DefaultSLA,
@@ -234,11 +255,75 @@ func (s *AccountStore) load(ctx context.Context, q rowQuerier, supplierID int64)
 	if err != nil {
 		return nil, fmt.Errorf("load supplier account %d: %w", supplierID, err)
 	}
+	if taxRate.Valid {
+		v := taxRate.String
+		rec.TaxRate = &v
+	}
 	if uploadedAt.Valid {
 		t := uploadedAt.Time
 		rec.LicenseUploadedAt = &t
 	}
+	licenses, err := s.listLicenses(ctx, q, supplierID)
+	if err != nil {
+		return nil, err
+	}
+	rec.Licenses = licenses
 	return &rec, nil
+}
+
+// listLicenses 按上传时间倒序（最新在前，时间缺失按 id 倒序）列出供应商全部企业证明。
+func (s *AccountStore) listLicenses(ctx context.Context, q rowQuerier, supplierID int64) ([]AccountLicenseRow, error) {
+	rows, err := q.QueryContext(ctx, fmt.Sprintf(`
+SELECT sq.id, sq.name, COALESCE(sq.file_ref, ''),
+       COALESCE(NULLIF(btrim(sq.uploaded_by_name), ''), st.name, ''),
+       sq.uploaded_at
+  FROM %[1]s.supplier_qualification sq
+  LEFT JOIN %[1]s.internal_staff st ON st.id = sq.created_by
+ WHERE sq.supplier_id = $1
+ ORDER BY sq.uploaded_at DESC NULLS LAST, sq.id DESC`, s.schema), supplierID)
+	if err != nil {
+		return nil, fmt.Errorf("list supplier licenses %d: %w", supplierID, err)
+	}
+	defer rows.Close()
+	out := make([]AccountLicenseRow, 0)
+	for rows.Next() {
+		var item AccountLicenseRow
+		var up sql.NullTime
+		if err := rows.Scan(&item.ID, &item.Name, &item.FileRef, &item.UploadedBy, &up); err != nil {
+			return nil, fmt.Errorf("scan supplier license: %w", err)
+		}
+		if up.Valid {
+			t := up.Time
+			item.UploadedAt = &t
+		}
+		out = append(out, item)
+	}
+	return out, rows.Err()
+}
+
+// GetLicense 按 supplierID + licenseID 定位单份企业证明（越权/不存在均返回 ErrAccountMissing）。
+func (s *AccountStore) GetLicense(ctx context.Context, supplierID, licenseID int64) (*AccountLicenseRow, error) {
+	var item AccountLicenseRow
+	var up sql.NullTime
+	err := s.db.QueryRowContext(ctx, fmt.Sprintf(`
+SELECT sq.id, sq.name, COALESCE(sq.file_ref, ''),
+       COALESCE(NULLIF(btrim(sq.uploaded_by_name), ''), st.name, ''),
+       sq.uploaded_at
+  FROM %[1]s.supplier_qualification sq
+  LEFT JOIN %[1]s.internal_staff st ON st.id = sq.created_by
+ WHERE sq.supplier_id = $1 AND sq.id = $2`, s.schema), supplierID, licenseID).
+		Scan(&item.ID, &item.Name, &item.FileRef, &item.UploadedBy, &up)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, ErrAccountMissing
+	}
+	if err != nil {
+		return nil, fmt.Errorf("get supplier license %d/%d: %w", supplierID, licenseID, err)
+	}
+	if up.Valid {
+		t := up.Time
+		item.UploadedAt = &t
+	}
+	return &item, nil
 }
 
 // Update 在一个事务里做「写回 supplier → 落留痕 → 续写档案快照」。
@@ -303,18 +388,20 @@ SELECT
 		previous.Revision > 0 && previous.Revision < math.MaxInt64 &&
 		modelIdentity(previous.BuyerID)
 
+	// 0.4.5 需求 2.3：登录联系方式与业务联系方式统一，手机号与邮箱仅通过「账号安全」维护，
+	// 账户资料保存不再修改 phone / contact_email。
 	var updatedAt time.Time
 	if err := tx.QueryRowContext(ctx, fmt.Sprintf(`
 UPDATE %s.supplier
    SET name = $2, registration_no = $3, contact = $4,
-       contact_title = $5, contact_email = $6,
-       default_settlement = $7, default_payment = $8, invoice_preference = $9,
-       min_consumption = $10, data_training_policy = $11, log_retention_policy = $12, default_sla = $13,
+       contact_title = $5,
+       default_settlement = $6, default_payment = $7, invoice_preference = $8,
+       min_consumption = $9, data_training_policy = $10, log_retention_policy = $11, default_sla = $12,
        updated_at = now()
  WHERE id = $1
  RETURNING updated_at`, s.schema),
 		supplierID, in.Name, in.RegistrationNo, in.Contact,
-		nullableSupplierText(in.ContactTitle), nullableSupplierText(in.ContactEmail),
+		nullableSupplierText(in.ContactTitle),
 		nullableSupplierText(in.DefaultSettlement), nullableSupplierText(in.DefaultPayment), nullableSupplierText(in.InvoicePreference),
 		nullableSupplierText(in.MinConsumption), nullableSupplierText(in.DataTrainingPolicy), nullableSupplierText(in.LogRetentionPolicy), nullableSupplierText(in.DefaultSLA),
 	).Scan(&updatedAt); err != nil {
@@ -323,15 +410,8 @@ UPDATE %s.supplier
 	// 快照里的 updated_at 必须与主行逐微秒相等，统一截断到数据库精度。
 	updatedAt = updatedAt.UTC().Truncate(time.Microsecond)
 
-	// 门户改名后旧名要沉成曾用名：内部建档路径就是这么维护的。
-	// 不补这一步，若新名恰好等于某个曾用名，档案读取会因「曾用名等于现名」
-	// 再次判为不可信，快照也就白写了。
-	if extendAudit && strings.TrimSpace(previous.Data.Name) != in.Name {
-		aliases := supply.SupplierAliasesAfterRename(previous.Aliases, previous.Data.Name, in.Name)
-		if err := suppliers.replaceSupplierAliases(ctx, tx, fmt.Sprint(supplierID), in.Name, aliases); err != nil {
-			return nil, fmt.Errorf("sync supplier aliases %d: %w", supplierID, err)
-		}
-	}
+	// 0.4.5 需求 3.2：曾用名退出自动积累与维护，门户改名不再向 supplier_alias 写入。
+	_ = suppliers
 
 	// 逐字段比对并留痕。新增的「联系人职务/邮箱 + 商务与合规条款」也要算进 changed，
 	// 否则供应商自己改了默认 SLA，内部操作记录里只看得到一条笼统的「维护企业资料」。
@@ -343,7 +423,6 @@ UPDATE %s.supplier
 		{"registrationNo", current.RegistrationNo, in.RegistrationNo},
 		{"contact", current.Contact, in.Contact},
 		{"contactTitle", current.ContactTitle, in.ContactTitle},
-		{"contactEmail", current.ContactEmail, in.ContactEmail},
 		{"defaultSettlement", current.DefaultSettlement, in.DefaultSettlement},
 		{"defaultPayment", current.DefaultPayment, in.DefaultPayment},
 		{"invoicePreference", current.InvoicePreference, in.InvoicePreference},
@@ -456,11 +535,11 @@ func CurrentRegionLocked(rec *AccountRecord) bool {
 	return rec.EverAdmitted || rec.ResourceCount > 0 || rec.SubmissionCount > 0
 }
 
-// SaveLicense 登记一份企业证明（替换语义：旧记录保留，取最新一条作为当前证明）。
-func (s *AccountStore) SaveLicense(ctx context.Context, supplierID int64, name, fileRef, operatorName, requestID string) error {
+// SaveLicense 追加登记一份企业证明（只增不删，记录上传人姓名快照与时间）。
+func (s *AccountStore) SaveLicense(ctx context.Context, supplierID int64, name, fileRef, operatorName, requestID string) (*AccountLicenseRow, error) {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
-		return fmt.Errorf("begin license save: %w", err)
+		return nil, fmt.Errorf("begin license save: %w", err)
 	}
 	defer func() { _ = tx.Rollback() }()
 
@@ -471,26 +550,40 @@ func (s *AccountStore) SaveLicense(ctx context.Context, supplierID int64, name, 
 SELECT COALESCE(contact, ''), COALESCE(phone, '') FROM %s.supplier WHERE id = $1`, s.schema), supplierID).
 		Scan(&contact, &phone)
 	if errors.Is(err, sql.ErrNoRows) {
-		return ErrAccountMissing
+		return nil, ErrAccountMissing
 	}
 	if err != nil {
-		return fmt.Errorf("load supplier %d for license log: %w", supplierID, err)
+		return nil, fmt.Errorf("load supplier %d for license log: %w", supplierID, err)
 	}
 	logOperator := firstNonEmpty(operatorName, contact, phone)
 
-	if _, err := tx.ExecContext(ctx, fmt.Sprintf(`
-INSERT INTO %s.supplier_qualification (supplier_id, name, file_ref, uploaded_at)
-VALUES ($1, $2, $3, now())`, s.schema), supplierID, name, fileRef); err != nil {
-		return fmt.Errorf("insert supplier qualification: %w", err)
+	var (
+		licenseID  int64
+		uploadedAt time.Time
+	)
+	if err := tx.QueryRowContext(ctx, fmt.Sprintf(`
+INSERT INTO %s.supplier_qualification (supplier_id, name, file_ref, uploaded_by_name, uploaded_at)
+VALUES ($1, $2, $3, $4, now()) RETURNING id, uploaded_at`, s.schema), supplierID, name, fileRef, logOperator).
+		Scan(&licenseID, &uploadedAt); err != nil {
+		return nil, fmt.Errorf("insert supplier qualification: %w", err)
 	}
-	after, _ := json.Marshal(map[string]any{"licenseName": name, "fileRef": fileRef})
+	after, _ := json.Marshal(map[string]any{"licenseId": licenseID, "licenseName": name, "fileRef": fileRef, "uploadedBy": logOperator})
 	if _, err := tx.ExecContext(ctx, fmt.Sprintf(`
 INSERT INTO %s.operation_log (entity_type, entity_id, action, operator_name_snapshot, after, request_id, created_at)
 VALUES ('supplier_account', $1, 'UPDATE_LICENSE', $2, $3::jsonb, NULLIF($4, ''), now())`, s.schema),
 		supplierID, logOperator, string(after), requestID); err != nil {
-		return fmt.Errorf("write license operation log: %w", err)
+		return nil, fmt.Errorf("write license operation log: %w", err)
 	}
-	return tx.Commit()
+	if err := tx.Commit(); err != nil {
+		return nil, err
+	}
+	return &AccountLicenseRow{
+		ID:         licenseID,
+		Name:       name,
+		FileRef:    fileRef,
+		UploadedBy: logOperator,
+		UploadedAt: &uploadedAt,
+	}, nil
 }
 
 // firstNonEmpty 返回第一个 trim 后非空的候选值；全空时返回「—」。

@@ -102,6 +102,9 @@ func (h *agentCandidates) read(ctx context.Context, key agentCandidateKey, token
 			continue
 		}
 		row, err := resourceQuoteCandidate(r)
+		if errors.Is(err, customer.ErrResourceNotQuotable) {
+			continue
+		}
 		if err != nil {
 			return nil, err
 		}

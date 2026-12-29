@@ -25,6 +25,7 @@ type F12CreditQuery struct {
 }
 
 type F12ContractRecord struct {
+	Amount             string     `json:"amount,omitempty"`
 	ID                 string     `json:"id"`
 	ContractKey        string     `json:"contract_key,omitempty"`
 	SubjectType        string     `json:"subject_type"`
@@ -256,40 +257,66 @@ func (r *F12Reader) ListCredits(ctx context.Context, q F12CreditQuery) (*F12Cred
 		}
 		seen[row.ID] = true
 	}
-	groups := map[string][]*F12CreditRecord{}
-	maxVersions := map[string]uint64{}
-	unrecorded := make([]*F12CreditRecord, 0)
-	for _, row := range latest {
-		if row == nil || !validID(row.ID) || row.SubjectType != q.SubjectType || row.SubjectID != q.SubjectID || row.Direction != f12CreditDirection(q.SubjectType) || (q.AsOf != nil && row.CreatedAt.After(*q.AsOf)) || seen["latest:"+row.ID] {
+	summary, err := SummarizeF12Credits(q, latest)
+	if err != nil {
+		return nil, err
+	}
+	latestByDimension := make(map[string]uint64, len(summary.Current)+len(summary.UnrecordedCurrency))
+	for _, item := range summary.Current {
+		key := f12CreditDimension(&F12CreditRecord{Direction: item.Direction, Currency: item.Currency, Platform: item.Platform})
+		latestByDimension[key] = item.LatestVersion
+	}
+	for _, item := range summary.UnrecordedCurrency {
+		latestByDimension[f12CreditDimension(item)] = item.Version
+	}
+	for _, row := range rows {
+		if max, ok := latestByDimension[f12CreditDimension(row)]; ok && max < row.Version {
 			return nil, ErrReadContract
 		}
-		seen["latest:"+row.ID] = true
-		// 币种未记录：不进 current、不进 totals，单独给前端一个桶（不做汇率折算）。
-		if strings.TrimSpace(row.Currency) == "" {
-			if _, err := decimal.NewFromString(row.Amount); err != nil || row.Version == 0 {
-				return nil, ErrReadContract
-			}
-			unrecorded = append(unrecorded, row)
+	}
+	if rows == nil {
+		rows = []*F12CreditRecord{}
+	}
+	return &F12CreditPage{List: rows, Current: summary.Current, Totals: summary.Totals, UnrecordedCurrency: summary.UnrecordedCurrency, Total: total, Page: q.Page, Size: q.Size}, nil
+}
+
+type F12CreditSummary struct {
+	Current            []*F12CurrentCredit
+	Totals             []F12CreditTotal
+	UnrecordedCurrency []*F12CreditRecord
+}
+
+// SummarizeF12Credits applies the same current-credit rules to detail and list reads.
+func SummarizeF12Credits(q F12CreditQuery, latest []*F12CreditRecord) (F12CreditSummary, error) {
+	summary := F12CreditSummary{
+		Current: []*F12CurrentCredit{}, Totals: []F12CreditTotal{}, UnrecordedCurrency: []*F12CreditRecord{},
+	}
+	groups := map[string][]*F12CreditRecord{}
+	seen := map[string]bool{}
+	for _, row := range latest {
+		if row == nil || !validID(row.ID) || row.SubjectType != q.SubjectType || row.SubjectID != q.SubjectID ||
+			row.Direction != f12CreditDirection(q.SubjectType) || (q.Direction != "" && q.Direction != row.Direction) ||
+			(q.Currency != "" && q.Currency != row.Currency) || (q.AsOf != nil && row.CreatedAt.After(*q.AsOf)) {
+			return F12CreditSummary{}, ErrReadContract
+		}
+		if seen[row.ID] {
 			continue
 		}
-		if !validF12CreditRecord(row, q) {
-			return nil, ErrReadContract
+		seen[row.ID] = true
+		if currencyCode.MatchString(row.Currency) {
+			if !validF12CreditRecord(row, q) {
+				return F12CreditSummary{}, ErrReadContract
+			}
+		} else if row.Version == 0 || !f12AmountText.MatchString(row.Amount) ||
+			(row.Status != "ACTIVE" && row.Status != "ARCHIVED") {
+			return F12CreditSummary{}, ErrReadContract
 		}
 		key := f12CreditDimension(row)
-		if row.Version < maxVersions[key] {
-			return nil, ErrReadContract
-		}
-		if row.Version > maxVersions[key] {
-			maxVersions[key] = row.Version
-			groups[key] = nil
-		}
-		groups[key] = append(groups[key], row)
-	}
-	// 历史行只需要不比该链的当前版本更新；链已被作废（latest 里没有它）时
-	// maxVersions 没有这个键，历史行照常展示 —— 归档不等于抹掉历史。
-	for _, row := range rows {
-		if max, ok := maxVersions[f12CreditDimension(row)]; ok && max < row.Version {
-			return nil, ErrReadContract
+		group := groups[key]
+		if len(group) == 0 || group[0].Version < row.Version {
+			groups[key] = []*F12CreditRecord{row}
+		} else if group[0].Version == row.Version {
+			groups[key] = append(group, row)
 		}
 	}
 	keys := make([]string, 0, len(groups))
@@ -297,38 +324,54 @@ func (r *F12Reader) ListCredits(ctx context.Context, q F12CreditQuery) (*F12Cred
 		keys = append(keys, key)
 	}
 	sort.Strings(keys)
-	current := make([]*F12CurrentCredit, 0, len(keys))
-	totalsByCurrency := map[string]decimal.Decimal{}
+	totals := map[string]decimal.Decimal{}
+	asOf := time.Now()
+	if q.AsOf != nil {
+		asOf = *q.AsOf
+	}
 	for _, key := range keys {
 		candidates := groups[key]
-		row := candidates[0]
-		projection := &F12CurrentCredit{Direction: row.Direction, Currency: row.Currency, Platform: row.Platform, LatestVersion: row.Version}
+		var active *F12CreditRecord
+		for _, row := range candidates {
+			if row.Status == "ACTIVE" && (row.EffectiveAt == nil || !row.EffectiveAt.After(asOf)) {
+				active = row
+				break
+			}
+		}
+		if active == nil {
+			continue
+		}
+		if !currencyCode.MatchString(active.Currency) {
+			// Keep unknown currency amounts separate. Distinct records can be
+			// shown for review without including them in any currency total.
+			for _, row := range candidates {
+				if row.Status == "ACTIVE" && (row.EffectiveAt == nil || !row.EffectiveAt.After(asOf)) {
+					summary.UnrecordedCurrency = append(summary.UnrecordedCurrency, row)
+				}
+			}
+			continue
+		}
+		projection := &F12CurrentCredit{Direction: active.Direction, Currency: active.Currency, Platform: active.Platform, LatestVersion: active.Version}
+		amount := decimal.RequireFromString(active.Amount)
 		switch {
 		case len(candidates) > 1:
 			projection.Status = "AMBIGUOUS_VERSION"
-		case !decimal.RequireFromString(row.Amount).IsPositive():
+		case !amount.IsPositive():
 			projection.Status = "INVALID_LEGACY_AMOUNT"
 		default:
 			projection.Status = "AVAILABLE"
-			copy := *row
-			projection.Record = &copy
-			sum := totalsByCurrency[row.Currency].Add(decimal.RequireFromString(row.Amount))
-			totalsByCurrency[row.Currency] = sum
+			projection.Record = active
+			totals[active.Currency] = totals[active.Currency].Add(amount)
 		}
-		current = append(current, projection)
+		summary.Current = append(summary.Current, projection)
 	}
-	// 按币种分别合计，排序固定（币种字母序），前端不需要再算一次。
-	totalKeys := make([]string, 0, len(totalsByCurrency))
-	for currency := range totalsByCurrency {
-		totalKeys = append(totalKeys, currency)
+	currencies := make([]string, 0, len(totals))
+	for currency := range totals {
+		currencies = append(currencies, currency)
 	}
-	sort.Strings(totalKeys)
-	totals := make([]F12CreditTotal, 0, len(totalKeys))
-	for _, currency := range totalKeys {
-		totals = append(totals, F12CreditTotal{Currency: currency, Amount: totalsByCurrency[currency].StringFixed(2)})
+	sort.Strings(currencies)
+	for _, currency := range currencies {
+		summary.Totals = append(summary.Totals, F12CreditTotal{Currency: currency, Amount: totals[currency].StringFixed(2)})
 	}
-	if rows == nil {
-		rows = []*F12CreditRecord{}
-	}
-	return &F12CreditPage{List: rows, Current: current, Totals: totals, UnrecordedCurrency: unrecorded, Total: total, Page: q.Page, Size: q.Size}, nil
+	return summary, nil
 }

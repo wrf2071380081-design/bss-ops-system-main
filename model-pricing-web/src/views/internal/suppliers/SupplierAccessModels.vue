@@ -1,4 +1,6 @@
 <script setup lang="ts">
+import SubjectRegistrationFields from "../subjects/SubjectRegistrationFields.vue";
+import { registrationCountryLabel } from "../../../domain/registrationCountries";
 import { computed, h, nextTick, onBeforeUnmount, onMounted, reactive, ref, watch } from "vue";
 import { supplierResourceActionsApi } from "../../../api/supplierResourceActions";
 import { resourceOperationsApi } from "../../../api/resourceOperations";
@@ -8,6 +10,7 @@ import { useRoute, useRouter } from "vue-router";
 import { supplierEntitiesApi } from "../../../api/supplierEntities";
 import SupplierPlatformServicesCard from "./SupplierPlatformServicesCard.vue";
 import type { SupplierEntityDTO, SupplierEntityForm, SupplierQualificationDTO } from "../../../api/supplierEntities.contract";
+import type { SupplierLicenseDTO } from "../../../api/supplierAccount.types";
 import { resourcesApi } from "../../../api/resources";
 import { buildResourceQuery, resourceConnectivityConclusion, resourceConnectivityLatency, resourceRegionLabels, resourceStateLabels } from "../../../api/resources.contract";
 import {submissionFlowsApi,type SubmissionFlowView,type SupplierProgressNode} from '../../../api/submissionFlows';
@@ -35,16 +38,19 @@ const filteredRows=computed(()=>{
   return rows.value.filter(row=>
     (!modelFilters.company||row.company===modelFilters.company)
     &&(!modelFilters.modelType||row.model_type===modelFilters.modelType)
-    &&(!modelFilters.state||row.state===modelFilters.state)
+    &&(!modelFilters.state||accessState(row)===modelFilters.state)
     &&(!keyword||`${row.model_name} ${row.supplier_model_id} ${row.official_id||""}`.toLowerCase().includes(keyword)));
 });
 function resetModelFilters(){ Object.assign(modelFilters,{company:"",modelType:"",state:"",keyword:""}); }
 // 系数按有效位展示（1.0000 → 1），与模型广场一致。
 const coefficientText = (raw: string) => raw && raw.includes(".") ? raw.replace(/0+$/, "").replace(/\.$/, "") : raw;
+function isPendingAccess(state: string) {
+  return state === "PENDING_TEST" || state === "PENDING_ACCESS";
+}
 function deploymentPlatform(row: ResourceRow) {
   const area = resourceRegionLabels[row.region];
   if (!area) return "待核对";
-  const pending = row.state === "PENDING_TEST" || row.state === "PENDING_ACCESS";
+  const pending = isPendingAccess(accessState(row));
   return `${area}／${area}平台${pending ? "（待接入）" : ""}`;
 }
 
@@ -109,7 +115,7 @@ const profile = ref<SupplierEntityDTO>();
 const profileFormOpen = ref(false), profileSaving = ref(false), reloadingProfileConflict = ref(false), profileSaveError = ref(""), profileSaveConflict = ref(false), profileReloadKey = ref(0);
 // 档案改成页面内表单（原型样式）：编辑内容先落在草稿里，点「保存修改」才入库并写审计。
 const profileDraft = ref<SupplierEntityForm>({
-  name: "", subject_attribute: "", region: "CN", registration_no: "", contact: "", phone: "", tax_rate_percent: "", remark: "",
+  registration_country: "", name: "", subject_attribute: "", region: "CN", registration_no: "", contact: "", phone: "", tax_rate_percent: "", remark: "", internal_remark: "",
   contact_title: "", contact_email: "", default_settlement: "", default_payment: "", invoice_preference: "",
   min_consumption: "", data_training_policy: "", log_retention_policy: "", default_sla: "",
 });
@@ -117,6 +123,7 @@ watch(() => profile.value, (value) => {
   if (!value) return;
   profileDraft.value = {
     name: value.name,
+    registration_country: value.registration_country || "",
     subject_attribute: value.subject_attribute,
     // 区域已从档案里摘掉（原型如此）：仍然回填原值，保存时原样带回，保证 supplier.region 不被改动。
     region: value.region,
@@ -127,6 +134,7 @@ watch(() => profile.value, (value) => {
     tax_rate_percent: value.tax_rate === null || value.tax_rate === undefined || value.tax_rate === ""
       ? "" : String(Number(value.tax_rate) * 100),
     remark: value.remark ?? "",
+    internal_remark: value.internal_remark ?? "",
     contact_title: value.contact_title ?? "",
     contact_email: value.contact_email ?? "",
     default_settlement: value.default_settlement ?? "",
@@ -140,6 +148,7 @@ watch(() => profile.value, (value) => {
 }, { immediate: true, deep: true });
 const profileLoading = ref(false), profileError = ref("");
 const qualifications = ref<SupplierQualificationDTO[]>([]), qualificationTotal = ref(0), qualificationPage = ref(1), qualificationLoading = ref(false), qualificationError = ref(""), qualificationMetadataSupported = ref<boolean | null>(null);
+const licenses = ref<SupplierLicenseDTO[]>([]), licenseLoading = ref(false), licenseError = ref(""), licenseActionBusyId = ref("");
 const qualificationDialogOpen = ref(false), qualificationSaving = ref(false), qualificationSubmittingError = ref(""), qualificationDownloading = ref("");
 const qualificationConflict = ref(false), qualificationConflictReady = ref(false), qualificationReloading = ref(false);
 const qualificationName = ref(""), qualificationType = ref(""), qualificationValidFrom = ref(""), qualificationValidTo = ref(""), qualificationFileDraft = ref<File>(), qualificationReason = ref("补充供应商资质"), editingQualification = ref<SupplierQualificationDTO>();
@@ -196,7 +205,15 @@ const latestQualificationText = computed(() => {
   return `${row.file_name || row.name} · ${formatDateTime(row.uploaded_at)}${extra}`;
 });
 function resetQuoteFilters() { Object.assign(quoteFilters, { kind: "", status: "", range: [] }); }
-function resourceNodes(id:string){return progress.value.filter(n=>n.resource_id===id);}
+const canceledResourceIDs = computed(() => new Set(progress.value
+  .filter(node => node.key === "CONFIG" && node.row_status === "CANCELED")
+  .map(node => node.resource_id)));
+function accessState(row: ResourceRow) {
+  if (!row.ever_admitted && isPendingAccess(row.state) && canceledResourceIDs.value.has(row.id)) {
+    return "CANCELED";
+  }
+  return row.state;
+}
 // 原型「接口配置」是页内弹窗（两段配置 + 复制 + 完成当前模型技术登记），
 // 不再跳走单条资源的详情抽屉——那样看不到同批其他模型，也没法对照办理进度。
 // 三个字段与「完成当前模型技术登记」都由 ResourceOperationsPanel 渲染，这里只维护开关与当前行。
@@ -205,15 +222,13 @@ const ifaceOpen = ref(false), ifaceRow = ref<ResourceRow>();
  * 资源操作里的「登记接入」/「取消接入」——原型 `registeredAction` 的等价实现。
  *
  * 原型条件：资源处于「待接入」、未接入过、流程进行中、且操作人是该流程的 CONFIG 办理人。
- * 这里前端只做能看到的判断（状态 + 是否已配置），**办理人由服务端校验**，
- * 不是本人会返回 403，不用前后端各写一套会产生分歧的规则。
+ * 登记接入还要求已绑定正式配置，办理人由服务端校验。
  */
 const accessBusyID = ref("");
 /**
  * 登记接入后的"刚刚变化"提示（3 秒淡背景，随后自动消失）。
  *
- * 它只是视觉提示，**不是状态本身**——真正的状态看「接入状态」列（读 row.state）。
- * 之前这一列被移除了，用户点完「登记接入」只能靠「最近上架时间」变了来反推。
+ * 接入结果显示在「接入状态」列。
  */
 const flashRowID = ref("");
 let flashTimer: number | undefined;
@@ -225,16 +240,21 @@ function flashRow(id: string) {
 function rowClassName({ row }: { row: ResourceRow }) {
   return flashRowID.value && row.id === flashRowID.value ? "row-just-changed" : "";
 }
-/** 接入状态 tag：已接入绿、已下架橙、待接入/待测试灰。 */
-const stateTagType = (state: string) => state === "ADMITTED" ? "success" : state === "OFFLINE" ? "warning" : "info";
-function rowStage(row: ResourceRow) { return String(row.state || "").toUpperCase(); }
-/** 待接入。状态字典已收敛到 PENDING_ACCESS 一个值（2026-12-04）。 */
-function isPendingAdmit(row: ResourceRow) {
-  return rowStage(row) === "PENDING_ACCESS";
+function stateTagType(state: string) {
+  if (state === "CANCELED") return "danger";
+  if (state === "ADMITTED") return "success";
+  if (state === "OFFLINE") return "warning";
+  return "info";
 }
-/** 取消接入沿用待接入、已绑定正式配置的条件。 */
+function accessStateLabel(row: ResourceRow) {
+  const state = accessState(row);
+  return state === "CANCELED" ? "已取消" : resourceStateLabels[state] || state || "—";
+}
+function canRegisterAccess(row: ResourceRow) {
+  return isPendingAccess(accessState(row)) && canAdmitResource(row);
+}
 function canCancelAccess(row: ResourceRow) {
-  return isPendingAdmit(row) && !row.ever_admitted && Boolean(row.formal_config_id);
+  return !row.ever_admitted && isPendingAccess(accessState(row));
 }
 
 async function registerAccess(selectedRow: ResourceRow) {
@@ -279,7 +299,7 @@ async function registerAccess(selectedRow: ResourceRow) {
     if (failed) throw new Error(failed.message || "登记接入失败，请刷新后重试。");
     ElMessage.success("已登记接入");
     flashRow(row.id);
-    await load(); await loadProgress();
+    await load();
   } catch (value) {
     ElMessage.error(value instanceof Error ? value.message : "登记接入失败，请重试。");
   } finally {
@@ -304,7 +324,7 @@ async function cancelAccess(row: ResourceRow) {
     const failed = results.find(item => item.status !== 0 && !item.receipt);
     if (failed) throw new Error(failed.message || "取消接入失败，请刷新后重试。");
     ElMessage.success("已取消接入");
-    await load(); await loadProgress();
+    await load();
   } catch (value) {
     ElMessage.error(value instanceof Error ? value.message : "取消接入失败，请重试。");
   }
@@ -383,23 +403,16 @@ const contractNode = computed(() => contractFlow.value?.nodes?.find(node => node
 const contractDone = computed(() => ["COMPLETED", "DONE"].includes(contractNode.value?.status || ""));
 const contractAssignee = computed(() => contractNode.value?.assignee_name || flowSummary.value.contractAssignee || "");
 const contractCanHandle = computed(() => Boolean(contractFlow.value?.can_handle_contract));
-// 合同/授信只看币种标签（原型不在表单里选），需求 10 起一律按主体地域派生，
-// 不再读主体的历史 settlement_currency（那一列已不再维护）。
-const f12Currency = computed(() => {
-  const region = profile.value?.region || contractFlow.value?.region;
-  return region === "OVERSEAS" ? "USD" : "CNY";
-});
 /** API Key 一律不回显：库里只有密文，界面只能告诉你"设没设"。 */
 // 原型那条进度：技术完成 x/y · 已取消 · 尚待配置 · 当前可办理 · 商务待完成 · 办理人
 const flowSummary=computed(()=>{
   const total=rows.value.length;
   const admitted=rows.value.filter(r=>r.state==='ADMITTED').length;
-  const canceled=rows.value.filter(r=>rowHandling(r.id)==='本次办理已取消').length;
-  const pending=rows.value.filter(r=>r.state==='PENDING_TEST'||r.state==='PENDING_ACCESS').length;
+  const canceled=rows.value.filter(r=>accessState(r)==='CANCELED').length;
+  const pending=rows.value.filter(r=>isPendingAccess(accessState(r))).length;
   const contractNode=progress.value.find(n=>n.key==='CONTRACT');
   return {total,admitted,canceled,pending,contractDone:contractNode?['COMPLETED','DONE'].includes(contractNode.status):false,contractAssignee:contractNode?.assignee_name||'',configAssignee:progress.value.find(n=>n.key==='CONFIG')?.assignee_name||''};
 });
-function rowHandling(id:string){const state=resourceNodes(id).find(n=>n.key==='CONFIG')?.row_status;return state==='CANCELED'?'本次办理已取消':state==='CONFIGURED'?'配置已完成，待确认开通':'';}
 async function loadProgress(){const id=supplierID.value,epoch=supplierEpoch,sequence=++progressSequence;progressError.value='';try{const result=await submissionFlowsApi.supplierProgress(id);if(isCurrentSupplier(id,epoch)&&sequence===progressSequence){if(result.supplier_id!==id)throw new Error('办理主体不匹配');progress.value=result.list;}}catch(e){if(isCurrentSupplier(id,epoch)&&sequence===progressSequence){progress.value=[];progressError.value=e instanceof Error?e.message:'办理进度加载失败';}}}
 
 /** 拉取这条合同授信待办的节点视图：供应商、批次进度、能否办理、流程版本都在里面。 */
@@ -476,7 +489,7 @@ function preservedReturnContext() {
 function back() {
   if (queryString(route.query.return_to) === "suppliers") {
     const supplierFilters: Record<string, string> = {
-      keyword: "supplier_keyword", region: "supplier_region", contract: "supplier_contract",
+      keyword: "supplier_keyword", deployment_node: "supplier_deployment_node", contract: "supplier_contract",
       stage: "supplier_stage", handling: "supplier_handling",
       page: "supplier_page", size: "supplier_size", sort_by: "supplier_sort_by", sort_order: "supplier_sort_order",
     };
@@ -517,7 +530,49 @@ async function loadProfile() {
   finally { if (isCurrentSupplier(id, epoch) && !current.signal.aborted) profileLoading.value = false; }
 }
 
+async function loadLicenses() {
+  const id = supplierID.value;
+  if (!id) return;
+  licenseLoading.value = true;
+  licenseError.value = "";
+  try {
+    licenses.value = await supplierEntitiesApi.licenses(id);
+  } catch (value) {
+    licenses.value = [];
+    licenseError.value = value instanceof Error ? value.message : "企业证明加载失败，请重试。";
+  } finally {
+    licenseLoading.value = false;
+  }
+}
+
+async function openInternalLicenseFile(item: SupplierLicenseDTO, mode: "view" | "download") {
+  const id = supplierID.value;
+  if (!id || !item.id || licenseActionBusyId.value) return;
+  licenseActionBusyId.value = `${item.id}:${mode}`;
+  try {
+    const blob = await supplierEntitiesApi.fetchLicenseFile(id, item.id, mode === "view");
+    const url = URL.createObjectURL(blob);
+    if (mode === "view") {
+      window.open(url, "_blank", "noopener");
+      window.setTimeout(() => URL.revokeObjectURL(url), 60_000);
+    } else {
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = item.name || "企业证明";
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      window.setTimeout(() => URL.revokeObjectURL(url), 10_000);
+    }
+  } catch (value) {
+    ElMessage.error(value instanceof Error ? value.message : (mode === "view" ? "查看企业证明失败，请重试。" : "下载企业证明失败，请重试。"));
+  } finally {
+    licenseActionBusyId.value = "";
+  }
+}
+
 async function loadQualifications(page = qualificationPage.value) {
+  void loadLicenses();
   const id = supplierID.value, epoch = supplierEpoch;
   qualificationRequest?.abort(); const current = qualificationRequest = new AbortController();
   qualificationPage.value = page;
@@ -801,7 +856,7 @@ async function load() {
     const region = queryString(route.query.region);
     const hasResourceContext = Boolean(resourceValue || modelValue || region);
     const query = buildResourceQuery({ view: "flat", page: 1, size: 100, sort_by: "supplier_name", order: "asc", supplier_id: supplier, region, include_latest_connectivity: true, include_resource_type: true });
-    const result = await resourcesApi.allRows(query, current.signal);
+    const [result] = await Promise.all([resourcesApi.allRows(query, current.signal), loadProgress()]);
     if (!active || current.signal.aborted) return;
     if (result.some(isTestRunning)) scheduleMetricsPoll();
     if (hasResourceContext) {
@@ -822,7 +877,6 @@ async function load() {
       const highlight = standardModelVersion(highlightRaw);
       if (result.some(row => row.id === highlight)) selectedID.value = highlight;
     }
-    void loadProgress();
     void loadStateHistory();
   } catch (value) {
     if (!active || current.signal.aborted) return;
@@ -892,9 +946,27 @@ onBeforeUnmount(() => { active = false; stopMetricsPoll(); if (flashTimer) windo
   <section class="supplier-access-page">
     <el-button text class="back-button" @click="back">{{ backLabel }}</el-button>
     <header class="page-heading">
-      <div><div class="eyebrow">SUPPLIER / ACCESS MODELS</div><h1>{{ supplierName }}</h1><p>供应商接入模型与当前来源详情</p></div>
+      <div>
+        <div class="eyebrow">SUPPLIER / ACCESS MODELS</div>
+        <h1 class="heading-title-row">
+          <span>{{ supplierName }}</span>
+          <el-tag v-if="profile?.internal_remark" size="small" type="info" effect="plain">备注名：{{ profile.internal_remark }}</el-tag>
+          <el-tag v-if="profile?.registration_country" size="small" type="info" effect="plain">{{ registrationCountryLabel(profile.registration_country) }}</el-tag>
+          <el-tag v-if="profile" size="small" :type="profile.established ? 'success' : 'info'" :effect="profile.established ? 'light' : 'plain'">{{ profile.established ? "合作" : "潜在" }}</el-tag>
+        </h1>
+        <p>供应商接入模型与档案详情</p>
+      </div>
       <el-button :loading="loading" @click="load">刷新</el-button>
     </header>
+
+    <el-alert
+      v-if="flowSummary.pending > 0 || (!flowSummary.contractDone && flowSummary.total > 0)"
+      type="warning"
+      show-icon
+      :closable="false"
+      style="margin-bottom: 12px"
+      :title="`当前存在未完成办理事项：尚待配置 ${flowSummary.pending} 个${!flowSummary.contractDone ? '，商务待完成' : ''}。`"
+    />
 
     <el-alert v-if="error" :title="error" type="error" show-icon :closable="false"><el-button text @click="load">重新加载</el-button></el-alert>
 
@@ -929,22 +1001,17 @@ onBeforeUnmount(() => { active = false; stopMetricsPoll(); if (flashTimer) windo
             <el-table-column label="连通结论" width="110"><template #default="{ row }">{{ resourceConnectivityConclusion(row.latest_connectivity) }}</template></el-table-column>
             <el-table-column label="连通耗时（ms）" width="130" align="left"><template #default="{ row }">{{ resourceConnectivityLatency(row.latest_connectivity) }}</template></el-table-column>
             <el-table-column label="评级" width="90"><template #default>未评级</template></el-table-column>
-            <!-- 接入状态：2026-11-23 曾以「与进度条重复」为由移除，但登记接入后界面上没有任何
-                 明确回执（只有「最近上架时间」变），用户只能反推。这里按 state 单独列一列。 -->
-            <el-table-column label="接入状态" width="110">
+            <el-table-column label="最近上架时间" width="170"><template #default="{ row }">{{ row.admitted_at ? formatDateTime(row.admitted_at) : "未记录" }}</template></el-table-column>
+            <el-table-column label="接入状态" width="110" fixed="right">
               <template #default="{ row }">
-                <el-tag size="small" :type="stateTagType(row.state)">{{ resourceStateLabels[row.state] || row.state || "—" }}</el-tag>
+                <el-tag size="small" :type="stateTagType(accessState(row))">{{ accessStateLabel(row) }}</el-tag>
               </template>
             </el-table-column>
-            <el-table-column label="最近上架时间" width="170"><template #default="{ row }">{{ row.admitted_at ? formatDateTime(row.admitted_at) : "未记录" }}</template></el-table-column>
-            <!-- 状态列已移除（2026-11-23）：办理进度看上方进度条与「资源操作」，单列状态重复且口径易歧义 -->
             <el-table-column label="测试与报告" width="112" fixed="right"><template #default="{ row }"><el-button size="small" text type="primary" @click.stop="openReports(row)">测试与报告</el-button></template></el-table-column>
-            <!-- 原型「资源操作」：接口配置 + 登记接入 / 取消接入（二选一，按是否已配置）。
-                 行点击仍会选中行看下方详情，不单占一列。 -->
             <el-table-column label="资源操作" width="196" fixed="right">
               <template #default="{ row }">
                 <el-button size="small" text type="primary" @click.stop="openInterfaceConfig(row)">接口配置</el-button>
-                <el-button v-if="canAdmitResource(row)" size="small" text type="primary" :loading="accessBusyID === row.id" @click.stop="registerAccess(row)">登记接入</el-button>
+                <el-button v-if="canRegisterAccess(row)" size="small" text type="primary" :loading="accessBusyID === row.id" @click.stop="registerAccess(row)">登记接入</el-button>
                 <el-button v-if="canCancelAccess(row)" size="small" text type="danger" @click.stop="cancelAccess(row)">取消接入</el-button>
               </template>
             </el-table-column>
@@ -965,26 +1032,18 @@ onBeforeUnmount(() => { active = false; stopMetricsPoll(); if (flashTimer) windo
               <el-alert v-if="profile.audit_status === 'INCOMPLETE'" type="warning" :closable="false" show-icon
                 :title="profile.can_edit ? '该供应商档案缺少建档／变更流水' : '该供应商档案缺少建档／变更流水，当前仅可查看'"
                 :description="profile.can_edit
-                  ? '档案内容本身完好。你具备维护权限，可以直接编辑；保存会重建一条基线流水，补齐归属采购人后审计链即恢复完整。'
-                  : '档案内容本身完好，只是无法追溯建档记录，因此暂不允许修改。补齐归属采购人并由管理员补全流水后即可编辑。'" />
-              <el-alert v-else-if="!profile.can_edit" type="info" :closable="false" show-icon title="当前账号不是该供应商的归属采购人，也没有供应商维护权限，档案为只读。" />
+                  ? '档案内容本身完好。你具备维护权限，可以直接编辑；保存会自动重建一条基线流水。'
+                  : '档案内容本身完好，当前账号仅可查看，需要具备维护权限的内部成员编辑保存后重建基线流水。'" />
+              <el-alert v-else-if="!profile.can_edit" type="info" :closable="false" show-icon title="当前账号暂无供应商维护权限，档案为只读。" />
               <el-form label-position="top" class="profile-grid" :disabled="!profile.can_edit || profileSaving">
                 <el-form-item label="公司名称"><el-input v-model="profileDraft.name" maxlength="128" /></el-form-item>
+                <el-form-item label="内部备注名"><el-input v-model="profileDraft.internal_remark" maxlength="128" clearable placeholder="选填，仅内部查找与区分使用，门户不可见，可清空" /></el-form-item>
                 <el-form-item label="统一社会信用代码"><el-input v-model="profileDraft.registration_no" maxlength="64" /></el-form-item>
-                <el-form-item label="联系人"><el-input v-model="profileDraft.contact" maxlength="64" /></el-form-item>
-                <el-form-item label="联系电话"><el-input v-model="profileDraft.phone" maxlength="32" /></el-form-item>
-                <el-form-item label="联系人职务"><el-input v-model="profileDraft.contact_title" maxlength="64" /></el-form-item>
-                <el-form-item label="联系人邮箱"><el-input v-model="profileDraft.contact_email" maxlength="128" /></el-form-item>
-                <el-form-item label="商务主体属性">
-                  <el-select v-model="profileDraft.subject_attribute">
-                    <el-option label="国内主体" value="DOMESTIC" />
-                    <el-option label="海外主体" value="OVERSEAS" />
-                  </el-select>
-                </el-form-item>
-                <el-form-item label="税率 %"><el-input v-model="profileDraft.tax_rate_percent" inputmode="decimal" placeholder="可留空，例如 6 或 6.25" /></el-form-item>
-                <el-form-item label="结算币种">
-                  <el-input :model-value="profileDraft.subject_attribute === 'OVERSEAS' ? '美元 USD' : '人民币 CNY'" disabled />
-                </el-form-item>
+                <el-form-item label="联系人（由供应商门户维护，内部仅查看）"><el-input :model-value="profileDraft.contact || '未填写'" disabled /></el-form-item>
+                <el-form-item label="联系电话（由供应商门户维护，内部仅查看）"><el-input :model-value="profileDraft.phone || '未绑定'" disabled /></el-form-item>
+                <el-form-item label="联系人职务（由供应商门户维护，内部仅查看）"><el-input :model-value="profileDraft.contact_title || '未填写'" disabled /></el-form-item>
+                <el-form-item label="联系人邮箱（由供应商门户维护，内部仅查看）"><el-input :model-value="profileDraft.contact_email || '未绑定'" disabled /></el-form-item>
+                <SubjectRegistrationFields v-model="profileDraft.registration_country" :deployment-node="profile?.deployment_node || ''" />
                 <el-form-item label="备注" class="span-2"><el-input v-model="profileDraft.remark" type="textarea" :rows="2" maxlength="500" placeholder="选填，例如合作背景或特殊约定" /></el-form-item>
               </el-form>
 
@@ -1004,21 +1063,50 @@ onBeforeUnmount(() => { active = false; stopMetricsPoll(); if (flashTimer) windo
               <el-alert v-if="profileSaveError" :title="profileSaveError" type="error" :closable="false" />
               <!-- 营业执照／企业证明：原型就是一个文件控件 + 当前状态，不放表格。 -->
               <SupplierPlatformServicesCard :supplier-id="supplierID" :can-manage="Boolean(profile?.can_edit)" />
-              <div ref="qualificationsAnchor" class="supplier-qualification-heading"><h3>营业执照／企业证明</h3></div>
-              <div v-loading="qualificationLoading" class="qualification-inline">
-                <el-button v-if="profile.can_edit" size="small" :disabled="qualificationLoading" @click="openQualificationUpload">选择文件</el-button>
-                <span class="qualification-file">{{ latestQualificationText }}</span>
-                <el-button v-if="latestQualification?.can_download" link type="primary" :loading="qualificationDownloading === latestQualification.id" @click="downloadQualification(latestQualification)">下载</el-button>
-                <span v-else-if="latestQualification?.has_attachment" class="muted">{{ profile.can_edit ? '附件暂不可下载（文件不可用或已归档）' : '需归属采购人或维护人下载' }}</span>
+              <div ref="qualificationsAnchor" class="supplier-qualification-heading"><h3>企业证明（只增不删，新证明按上传时间排在前面）</h3></div>
+              <div v-loading="licenseLoading">
+                <el-alert v-if="licenseError" :title="licenseError" type="error" :closable="false">
+                  <el-button text @click="loadLicenses">重试</el-button>
+                </el-alert>
+                <el-table v-else-if="licenses.length" :data="licenses" size="small" class="license-table">
+                  <el-table-column label="文件名" min-width="200" prop="name" />
+                  <el-table-column label="上传人员" width="130">
+                    <template #default="{ row }">{{ row.uploadedBy || "—" }}</template>
+                  </el-table-column>
+                  <el-table-column label="上传时间" width="170">
+                    <template #default="{ row }">{{ row.uploadedAt ? formatDateTime(row.uploadedAt) : "—" }}</template>
+                  </el-table-column>
+                  <el-table-column label="操作" width="130">
+                    <template #default="{ row }">
+                      <el-button
+                        v-if="row.id"
+                        link
+                        type="primary"
+                        size="small"
+                        :loading="licenseActionBusyId === `${row.id}:view`"
+                        @click="openInternalLicenseFile(row, 'view')"
+                      >查看</el-button>
+                      <el-button
+                        v-if="row.id"
+                        link
+                        type="primary"
+                        size="small"
+                        :loading="licenseActionBusyId === `${row.id}:download`"
+                        @click="openInternalLicenseFile(row, 'download')"
+                      >下载</el-button>
+                      <span v-if="!row.id" class="muted">—</span>
+                    </template>
+                  </el-table-column>
+                </el-table>
+                <p v-else class="muted">暂无已上传的企业证明</p>
               </div>
-              <el-alert v-if="qualificationError" :title="qualificationError" type="error" :closable="false"><el-button text @click="loadQualifications">重试</el-button></el-alert>
               <!-- 合同与授信紧跟基础资料（原型顺序）；接入模型与办理状态在「接入模型」页签，这里不再重复。
                    从工作台合同授信待办进来时带上 flowContext：此时这里上传的资料绑定本批次，
                    并对非本批办理人自动转为只读（权限由 F12 面板按 flowContext 判定）。 -->
               <!-- 说明：这张表是供应商**档案级**的合同/授信历史，不是本批次办理记录。
                  本批次要在下方「当前办理范围」里新增，别在这里改历史。 -->
             <p class="muted" style="margin:0 0 8px;font-size:12px">以下是该供应商的历史合同与授信记录（档案）；本次申报的办理请在下方「当前办理范围」中新增。</p>
-            <div ref="f12Anchor"><F12SubjectPanel v-if="profile" subject-type="SUPPLIER" :subject-id="profile.id" :can-manage="profile.can_edit" :flow-context="contractFlowContext" :flow-can-manage="contractCanHandle" :currency="f12Currency" :batch-platform="batchPlatform" layout="merged" :add-blocked-reason="addBlockedReason" @changed="loadProfile" /></div>
+            <div ref="f12Anchor"><F12SubjectPanel v-if="profile" subject-type="SUPPLIER" :subject-id="profile.id" :can-manage="profile.can_edit" :flow-context="contractFlowContext" :flow-can-manage="contractCanHandle" :deployment-node="profile?.deployment_node || ''" :batch-platform="batchPlatform" layout="merged" :add-blocked-reason="addBlockedReason" @changed="loadProfile" /></div>
 
               <!-- 原型页脚的「未完成申请」：还在办理中的开通流程，可跳审批记录与操作流水。 -->
               <template v-if="hasOpenOnboarding">
@@ -1049,7 +1137,6 @@ onBeforeUnmount(() => { active = false; stopMetricsPoll(); if (flashTimer) windo
                   :can-manage="false"
                   :flow-context="contractFlowContext"
                   :flow-can-manage="contractCanHandle"
-                  :currency="f12Currency"
                   :batch-platform="batchPlatform"
                   layout="merged"
                   @changed="loadContractFlow"
@@ -1206,7 +1293,7 @@ onBeforeUnmount(() => { active = false; stopMetricsPoll(); if (flashTimer) windo
 
 <style scoped>
 .flow-summary{display:flex;flex-wrap:wrap;gap:14px;margin:0 0 12px;padding:10px 12px;border:1px solid #e6ebee;border-radius:6px;background:#f8fafb;font-size:12px;color:#5b6270}
-.supplier-access-page{color:var(--app-text-primary)}.back-button{margin-bottom:10px}.page-heading{display:flex;justify-content:space-between;align-items:flex-start;gap:20px;margin-bottom:18px}.page-heading h1{margin:7px 0;font-size:26px}.page-heading p,.muted{color:var(--app-text-muted);font-size:12px}.eyebrow{color:var(--app-text-muted);font-size:11px;letter-spacing:.14em}.supplier-model-panel{padding:18px 20px}.muted{display:block;margin-top:4px}.supplier-tab-content{min-height:220px;padding:12px 0}.supplier-tab-content h3{margin:20px 0 10px;font-size:16px}.supplier-tab-content h4{margin:18px 0 8px}.supplier-profile{display:grid;grid-template-columns:160px minmax(0,1fr);gap:10px 20px;padding:12px 0}.supplier-profile dt{color:var(--app-text-muted)}.supplier-profile dd{margin:0;overflow-wrap:anywhere}.el-pagination{margin-top:18px;justify-content:flex-end}code{font-family:ui-monospace,SFMono-Regular,Consolas,monospace}@media(max-width:640px){.page-heading{align-items:flex-start}.supplier-model-panel{padding:12px}.supplier-profile{grid-template-columns:1fr;gap:6px}.supplier-profile dd{margin-bottom:10px}}
+.supplier-access-page{color:var(--app-text-primary)}.back-button{margin-bottom:10px}.page-heading{display:flex;justify-content:space-between;align-items:flex-start;gap:20px;margin-bottom:18px}.page-heading h1{margin:7px 0;font-size:26px}.heading-title-row{display:flex;align-items:center;gap:8px;flex-wrap:wrap}.page-heading p,.muted{color:var(--app-text-muted);font-size:12px}.eyebrow{color:var(--app-text-muted);font-size:11px;letter-spacing:.14em}.supplier-model-panel{padding:18px 20px}.muted{display:block;margin-top:4px}.supplier-tab-content{min-height:220px;padding:12px 0}.supplier-tab-content h3{margin:20px 0 10px;font-size:16px}.supplier-tab-content h4{margin:18px 0 8px}.supplier-profile{display:grid;grid-template-columns:160px minmax(0,1fr);gap:10px 20px;padding:12px 0}.supplier-profile dt{color:var(--app-text-muted)}.supplier-profile dd{margin:0;overflow-wrap:anywhere}.el-pagination{margin-top:18px;justify-content:flex-end}code{font-family:ui-monospace,SFMono-Regular,Consolas,monospace}@media(max-width:640px){.page-heading{align-items:flex-start}.supplier-model-panel{padding:12px}.supplier-profile{grid-template-columns:1fr;gap:6px}.supplier-profile dd{margin-bottom:10px}}
 .supplier-profile-heading{display:flex;align-items:center;justify-content:space-between;gap:12px}.supplier-profile-heading h3{margin:20px 0 2px}
 /* 基础资料：原型是两列表单，字段宽度随容器收缩。 */
 .profile-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:0 24px;padding:10px 0 0}

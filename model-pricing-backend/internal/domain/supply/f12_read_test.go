@@ -95,14 +95,22 @@ func TestF12LatestContractLookupChecksArchiveAndAmbiguity(t *testing.T) {
 	store := &f12ReadFixture{contracts: []*F12ContractRecord{row}, contractTotal: 1}
 	reader := NewF12Reader(store)
 	query := F12ContractQuery{SubjectType: "CUSTOMER", SubjectID: "21", ContractKey: "8", LatestOnly: true, Page: 1, Size: 2}
-	if _, err := reader.ListContracts(context.Background(), query); err != nil { t.Fatal(err) }
+	if _, err := reader.ListContracts(context.Background(), query); err != nil {
+		t.Fatal(err)
+	}
 	row.ContractKey = "9"
-	if _, err := reader.ListContracts(context.Background(), query); err != ErrReadContract { t.Fatalf("wrong archive accepted: %v", err) }
+	if _, err := reader.ListContracts(context.Background(), query); err != ErrReadContract {
+		t.Fatalf("wrong archive accepted: %v", err)
+	}
 	row.ContractKey = "8"
 	store.contractTotal = 2
-	if _, err := reader.ListContracts(context.Background(), query); err != ErrRevisionConflict { t.Fatalf("ambiguous latest version accepted: %v", err) }
+	if _, err := reader.ListContracts(context.Background(), query); err != ErrRevisionConflict {
+		t.Fatalf("ambiguous latest version accepted: %v", err)
+	}
 	query.ContractKey = ""
-	if _, err := reader.ListContracts(context.Background(), query); err == nil { t.Fatal("latest query without archive accepted") }
+	if _, err := reader.ListContracts(context.Background(), query); err == nil {
+		t.Fatal("latest query without archive accepted")
+	}
 }
 
 func TestF12ReadMissingDependencyAndInvalidLegacyAmount(t *testing.T) {
@@ -126,11 +134,11 @@ func TestF12CreditTotalsNeverMixCurrencies(t *testing.T) {
 	archivedOld := &F12CreditRecord{ID: "32", SubjectType: "SUPPLIER", SubjectID: "21", Direction: "SUPPLIER_TO_US", Amount: "700.00", Currency: "CNY", Platform: "OVERSEAS", Status: "ACTIVE", Version: 1, CreatedAt: f12ReadAt}
 	archivedLatest := &F12CreditRecord{ID: "33", SubjectType: "SUPPLIER", SubjectID: "21", Direction: "SUPPLIER_TO_US", Amount: "700.00", Currency: "CNY", Platform: "OVERSEAS", Status: "ARCHIVED", Version: 2, CreatedAt: f12ReadAt}
 
-	// store 的最新版查询已滤掉非 ACTIVE，这里刻意只给两条 ACTIVE 链。
+	// The archived latest version must suppress the older active version.
 	store := &f12ReadFixture{
 		credits:     []*F12CreditRecord{cny, usd, archivedOld, archivedLatest},
 		creditTotal: 4,
-		latest:      []*F12CreditRecord{cny, usd},
+		latest:      []*F12CreditRecord{cny, cny, usd, archivedLatest},
 	}
 	page, err := NewF12Reader(store).ListCredits(context.Background(), F12CreditQuery{SubjectType: "SUPPLIER", SubjectID: "21"})
 	if err != nil {

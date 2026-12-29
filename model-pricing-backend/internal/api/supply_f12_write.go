@@ -14,15 +14,16 @@ import (
 type supplyF12WriteHandler struct{ writer SupplyF12Writer }
 
 type f12ContractWriteRequest struct {
-	SubjectType          string `json:"subject_type"`
-	SubjectID            string `json:"subject_id"`
-	DocumentName         string `json:"document_name"`
-	DocumentNo           string `json:"document_no"`
-	FileID               string `json:"file_id"`
-	SourceFlowID         string `json:"source_flow_id"`
-	SourceModuleKey      string `json:"source_module_key"`
-	ExpectedFlowRevision string `json:"expected_flow_revision"`
-	Reason               string `json:"reason"`
+	Amount               *string `json:"amount"`
+	SubjectType          string  `json:"subject_type"`
+	SubjectID            string  `json:"subject_id"`
+	DocumentName         string  `json:"document_name"`
+	DocumentNo           string  `json:"document_no"`
+	FileID               string  `json:"file_id"`
+	SourceFlowID         string  `json:"source_flow_id"`
+	SourceModuleKey      string  `json:"source_module_key"`
+	ExpectedFlowRevision string  `json:"expected_flow_revision"`
+	Reason               string  `json:"reason"`
 	// AppliesToPlatforms 适用业务平台（多选），v2 任务 02；不传 = 未登记适用范围。
 	AppliesToPlatforms []string `json:"applies_to_platforms"`
 	// SettlementCurrency 合同结算币种（需求 10）；不传 = 币种未记录，不从主体币种推断。
@@ -30,16 +31,17 @@ type f12ContractWriteRequest struct {
 }
 
 type f12ContractRevisionRequest struct {
-	SubjectType           string `json:"subject_type"`
-	SubjectID             string `json:"subject_id"`
-	DocumentName          string `json:"document_name"`
-	DocumentNo            string `json:"document_no"`
-	FileID                string `json:"file_id"`
-	SourceFlowID          string `json:"source_flow_id"`
-	SourceModuleKey       string `json:"source_module_key"`
-	ExpectedFlowRevision  string `json:"expected_flow_revision"`
-	ExpectedLatestVersion string `json:"expected_latest_version"`
-	Reason                string `json:"reason"`
+	Amount                *string `json:"amount"`
+	SubjectType           string  `json:"subject_type"`
+	SubjectID             string  `json:"subject_id"`
+	DocumentName          string  `json:"document_name"`
+	DocumentNo            string  `json:"document_no"`
+	FileID                string  `json:"file_id"`
+	SourceFlowID          string  `json:"source_flow_id"`
+	SourceModuleKey       string  `json:"source_module_key"`
+	ExpectedFlowRevision  string  `json:"expected_flow_revision"`
+	ExpectedLatestVersion string  `json:"expected_latest_version"`
+	Reason                string  `json:"reason"`
 	// AppliesToPlatforms 适用平台（多选）。续版不传 = 沿用上一版本的适用范围。
 	AppliesToPlatforms []string `json:"applies_to_platforms"`
 	// SettlementCurrency 合同结算币种（需求 10）；不传 = 未记录（空是合法状态，不沿用上一版）。
@@ -118,7 +120,7 @@ func f12ContractCommand(req f12ContractWriteRequest, expectedFlowRevision uint64
 		SubjectType: req.SubjectType, SubjectID: req.SubjectID, DocumentName: req.DocumentName,
 		DocumentNo: req.DocumentNo, FileID: req.FileID, SourceFlowID: req.SourceFlowID,
 		SourceModuleKey: req.SourceModuleKey, ExpectedFlowRevision: expectedFlowRevision, Reason: req.Reason,
-		AppliesToPlatforms: req.AppliesToPlatforms, SettlementCurrency: req.SettlementCurrency,
+		AppliesToPlatforms: req.AppliesToPlatforms, SettlementCurrency: req.SettlementCurrency, Amount: req.Amount,
 	})
 }
 
@@ -181,7 +183,7 @@ func (h *supplyF12WriteHandler) reviseContract(c *gin.Context) {
 		SubjectType: req.SubjectType, SubjectID: req.SubjectID, DocumentName: req.DocumentName, DocumentNo: req.DocumentNo,
 		FileID: req.FileID, SourceFlowID: req.SourceFlowID, SourceModuleKey: req.SourceModuleKey,
 		ExpectedFlowRevision: expectedFlowRevision, Reason: req.Reason,
-		AppliesToPlatforms: req.AppliesToPlatforms, SettlementCurrency: req.SettlementCurrency,
+		AppliesToPlatforms: req.AppliesToPlatforms, SettlementCurrency: req.SettlementCurrency, Amount: req.Amount,
 	})
 	if err != nil {
 		supplyHTTPError(c, err)

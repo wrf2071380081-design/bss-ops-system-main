@@ -4,10 +4,11 @@ import (
 	"context"
 	"errors"
 	"regexp"
-	"strconv"
 	"strings"
 	"time"
 	"unicode/utf8"
+
+	"model_bss/internal/domain/supply"
 
 	"github.com/shopspring/decimal"
 )
@@ -45,11 +46,12 @@ var (
 	// ErrCustomerIndividualUnsupported：v1 只支持企业主体。
 	// 个人主体需要 mobile / real_name 才能落库（uk_subject_mobile 是按手机号建的唯一索引），
 	// 当前入参没有这两个字段，宁可明确拒绝，也不要建出一个没有联系方式的半成品主体。
-	ErrCustomerIndividualUnsupported = errors.New("暂不支持个人客户，请按企业主体创建")
-	ErrCustomerUSCCInvalid           = errors.New("统一社会信用代码必须是 18 位大写字母或数字")
-	ErrCustomerUSCCDuplicate         = errors.New("该统一社会信用代码已被其他主体占用")
-	ErrCustomerRegionInvalid         = errors.New("请选择国内或海外主体")
-	ErrCustomerCurrencyInvalid       = errors.New("结算币种仅支持 CNY 或 USD")
+	ErrCustomerIndividualUnsupported      = errors.New("暂不支持个人客户，请按企业主体创建")
+	ErrCustomerUSCCInvalid                = errors.New("统一社会信用代码必须是 18 位大写字母或数字")
+	ErrCustomerUSCCDuplicate              = errors.New("该统一社会信用代码已被其他主体占用")
+	ErrCustomerRegistrationCountryInvalid = errors.New("请选择有效的注册国家或地区")
+	ErrCustomerRegionInvalid              = errors.New("请选择国内或海外主体")
+	ErrCustomerCurrencyInvalid            = errors.New("结算币种仅支持 CNY 或 USD")
 	// v2 任务 01：商务主体属性（DOMESTIC/OVERSEAS）是权威字段，决定结算币种与初始税率。
 	// 需求 10 起它**不再可写**：分类由注册地区派生，见 ErrCustomerSubjectAttributeDerived。
 	ErrCustomerSubjectAttributeRequired = errors.New("请选择商务主体属性（国内/海外）")
@@ -61,15 +63,21 @@ var (
 	ErrCustomerTaxRateInvalid          = errors.New("税率必须是 0 到 1 之间、最多 4 位小数的数字")
 	ErrCustomerOwnerRequired           = errors.New("请选择归属销售")
 	ErrCustomerOwnerNotFound           = errors.New("指定的归属销售不存在")
+	ErrCustomerOwnerChangeForbidden    = errors.New("仅超级管理员可指定或更换客户责任人")
+	ErrCustomerOwnerSame               = errors.New("新责任人与当前责任人相同")
 	ErrCustomerPaymentType             = errors.New("结算方式只能是 PREPAID / MONTHLY / PAYG")
 	ErrCustomerBillingCycle            = errors.New("账期天数必须在 1 到 365 之间")
 	ErrCustomerNameDuplicate           = errors.New("该客户名称已存在")
 	// 主体资料维护（原型「档案与办理 → 主体资料」）的字段级错误。
-	ErrCustomerReasonRequired  = errors.New("请填写操作说明")
-	ErrCustomerContactTooLong  = errors.New("联系人不能超过 64 个字符")
-	ErrCustomerGatewayTooLong  = errors.New("网关用户名不能超过 128 个字符")
-	ErrCustomerRemarkTooLong   = errors.New("备注不能超过 500 个字符")
-	ErrCustomerProfileNotFound = errors.New("客户不存在")
+	ErrCustomerReasonRequired        = errors.New("请填写操作说明")
+	ErrCustomerContactTooLong        = errors.New("联系人不能超过 64 个字符")
+	ErrCustomerContactTitleTooLong   = errors.New("联系人职务不能超过 64 个字符")
+	ErrCustomerContactPhoneTooLong   = errors.New("联系电话不能超过 32 个字符")
+	ErrCustomerContactEmailTooLong   = errors.New("联系邮箱不能超过 128 个字符")
+	ErrCustomerGatewayTooLong        = errors.New("网关用户名不能超过 128 个字符")
+	ErrCustomerRemarkTooLong         = errors.New("备注不能超过 500 个字符")
+	ErrCustomerInternalRemarkTooLong = errors.New("内部备注名不能超过 128 个字符")
+	ErrCustomerProfileNotFound       = errors.New("客户不存在")
 	// 税率独立维护（需求 10 §4.3）：说明必填，且要限长（操作记录里是原文展示）。
 	ErrCustomerTaxNoteRequired = errors.New("请填写修改说明")
 	ErrCustomerReasonTooLong   = errors.New("修改说明不能超过 200 个字符")
@@ -140,10 +148,11 @@ func SettlementCurrencyOf(region string) string {
 // TaxRate 用字符串而不是 float：与本仓库「金额/比例一律字符串传输」的口径一致，
 // 也避免 0.06 被 JSON float 转成 0.059999999999999998。
 type CreateCustomerInput struct {
-	LegalName   string `json:"legal_name"`
-	SubjectType string `json:"subject_type"`
-	USCC        string `json:"uscc"`
-	Region      string `json:"region"`
+	LegalName           string `json:"legal_name"`
+	SubjectType         string `json:"subject_type"`
+	USCC                string `json:"uscc"`
+	RegistrationCountry string `json:"registration_country"`
+	Region              string `json:"region"`
 	// SubjectAttribute 新建必填（DOMESTIC/OVERSEAS）。它决定 SettlementCurrency 与 Region，
 	// 后两者由后端派生，前端传了不一致的值按参数错误拒绝。
 	SubjectAttribute     string `json:"subject_attribute"`
@@ -152,9 +161,10 @@ type CreateCustomerInput struct {
 	OwnerSalesOperatorID int64  `json:"owner_sales_operator_id"`
 	// ContactName / Remark 对应原型「新增潜在客户」表单的联系人与备注。
 	// 2026-12-01：客户管理页补「新增客户」入口（规则 38/48 要求），这两个字段随之可用。
-	ContactName string `json:"contact_name"`
-	Remark      string `json:"remark"`
-	PaymentType string `json:"payment_type"`
+	ContactName    string `json:"contact_name"`
+	Remark         string `json:"remark"`
+	InternalRemark string `json:"internal_remark"`
+	PaymentType    string `json:"payment_type"`
 	// BillingCycle 用指针：不传 → 默认 30；传 0 必须报错（0 天账期没有业务含义），
 	// 普通 int 无法区分「没传」与「传了 0」。
 	BillingCycle *int   `json:"billing_cycle"`
@@ -163,10 +173,11 @@ type CreateCustomerInput struct {
 
 // CreateCustomerRecord 是校验并归一化后的落库参数（仓储不再做业务判断）。
 type CreateCustomerRecord struct {
-	LegalName   string
-	SubjectType string
-	USCC        *string // nil = 不填
-	Region      string
+	LegalName           string
+	SubjectType         string
+	USCC                *string // nil = 不填
+	RegistrationCountry string
+	Region              string
 	// SubjectAttribute 写入 customer_profile.subject_attribute（DOMESTIC/OVERSEAS）。
 	// 新客户必有值（入口强制）；保留 string 而非指针是因为创建路径不接受「未登记」。
 	SubjectAttribute     string
@@ -176,6 +187,7 @@ type CreateCustomerRecord struct {
 	// ContactName / Remark 写入 customer_profile.contact_name / remark。
 	ContactName        string
 	Remark             string
+	InternalRemark     string
 	PaymentType        string
 	BillingCycle       int
 	VerificationStatus string
@@ -186,12 +198,13 @@ type CreateCustomerRecord struct {
 
 // CustomerProfile 是客户基础档案（客户详情页用）。
 type CustomerProfile struct {
-	ID          int64  `json:"id"`
-	SubjectID   int64  `json:"subject_id"`
-	LegalName   string `json:"legal_name"`
-	USCC        string `json:"uscc"`
-	SubjectType string `json:"subject_type"`
-	Region      string `json:"region"`
+	RegistrationCountry string `json:"registration_country"`
+	ID                  int64  `json:"id"`
+	SubjectID           int64  `json:"subject_id"`
+	LegalName           string `json:"legal_name"`
+	USCC                string `json:"uscc"`
+	SubjectType         string `json:"subject_type"`
+	Region              string `json:"region"`
 	// SubjectAttribute 是商务主体属性；历史数据为 NULL 时 API 层会回退到 region 再展示。
 	SubjectAttribute   string `json:"subject_attribute"`
 	SettlementCurrency string `json:"settlement_currency"`
@@ -199,16 +212,22 @@ type CustomerProfile struct {
 	SettleCurrency       string    `json:"settle_currency"`
 	TaxRate              string    `json:"tax_rate"`
 	ContactName          string    `json:"contact_name"`
+	ContactTitle         string    `json:"contact_title"`
+	ContactPhone         string    `json:"contact_phone"`
+	ContactEmail         string    `json:"contact_email"`
 	GatewayUsername      string    `json:"gateway_username"`
 	Remark               string    `json:"remark"`
+	InternalRemark       string    `json:"internal_remark"`
 	ContractStatus       string    `json:"contract_status"`
 	OwnerSalesOperatorID int64     `json:"owner_sales_operator_id"`
 	OwnerSalesName       string    `json:"owner_sales_name"`
+	OwnerAssignedByAdmin bool      `json:"owner_assigned_by_admin"`
 	PaymentType          string    `json:"payment_type"`
 	BillingCycle         int       `json:"billing_cycle"`
 	CreditLimit          string    `json:"credit_limit"`
 	CreditUsed           string    `json:"credit_used"`
 	Status               string    `json:"status"`
+	Established          bool      `json:"established"`
 	CreatedAt            time.Time `json:"created_at"`
 	UpdatedAt            time.Time `json:"updated_at"`
 }
@@ -226,39 +245,52 @@ type CustomerRegistryStore interface {
 	UpdateCustomerProfile(ctx context.Context, in UpdateCustomerProfileRecord) error
 	// UpdateCustomerTaxRate 只改税率（需求 10）：返回维护人姓名与维护时间用于留痕展示。
 	UpdateCustomerTaxRate(ctx context.Context, in UpdateTaxRateRecord) (*TaxRateMeta, error)
+	// ChangeCustomerOwner 超级管理员指定或更换客户长期责任人（0.4.5 PRD 3.8），不转移已有待办。
+	ChangeCustomerOwner(ctx context.Context, customerID, newOwnerStaffID, operatorID int64, requestID, reason string) (*ChangeCustomerOwnerResult, error)
 }
 
-// UpdateCustomerProfileInput 是「主体资料」的可编辑字段（原型档案与办理 → 主体资料）。
-// 客户名称与区域在 legal_subject 上，本轮不改名/改区域，只维护联系人、税率、网关用户名与备注。
+// ChangeCustomerOwnerInput 超级管理员指定或更换客户责任人入参（0.4.5 PRD 3.8）。
+type ChangeCustomerOwnerInput struct {
+	OwnerStaffID int64  `json:"owner_staff_id"`
+	Reason       string `json:"reason"`
+}
+
+// ChangeCustomerOwnerResult 更换客户责任人结果与留痕。
+type ChangeCustomerOwnerResult struct {
+	OwnerStaffID int64     `json:"owner_staff_id"`
+	OwnerName    string    `json:"owner_name"`
+	ChangedBy    string    `json:"changed_by"`
+	ChangedAt    time.Time `json:"changed_at"`
+}
+
+// UpdateCustomerProfileInput contains the fields maintained in the customer profile.
 type UpdateCustomerProfileInput struct {
-	ContactName     string `json:"contact_name"`
-	TaxRate         string `json:"tax_rate"`
-	GatewayUsername string `json:"gateway_username"`
-	Remark          string `json:"remark"`
-	// SubjectAttribute 只有内部员工能改（本接口本身就挂在内部门户 + M8:E）。
-	// 空串 = 本次不改；一旦改动，结算币种与 region 由后端同步派生。
-	SubjectAttribute string `json:"subject_attribute"`
-	// Region 注册地区（CN/OVERSEAS；空串=清空为未记录）。
-	// 需求 11 起 region 可空，但之前没有"之后补填"的入口 → 商机报价时 LoadCustomerRegion
-	// 扫 NULL 直接 500。本字段用 *string 区分「不改」（nil）与「清空」（""）。
-	Region *string `json:"region"`
-	Reason string  `json:"reason"`
+	RegistrationCountry *string
+	ContactName         string
+	ContactTitle        string
+	ContactPhone        string
+	ContactEmail        string
+	GatewayUsername     string
+	Remark              string
+	InternalRemark      string
+	SubjectAttribute    string
+	Reason              string
 }
 
-// UpdateCustomerProfileRecord 是校验后的落库参数。
 type UpdateCustomerProfileRecord struct {
-	CustomerID      int64
-	ContactName     *string // nil = 清空
-	TaxRate         *string // nil = 未填写；否则归一化到 4 位小数
-	GatewayUsername *string
-	Remark          *string
-	// SubjectAttribute nil = 本次不改属性；非 nil 时库同时重算 settlement_currency / region。
-	SubjectAttribute *string
-	// Region 非 nil 时才更新注册地区（nil=不改）；同时按它派生分类与币种。
-	Region *string
-	OperatorID       int64
-	RequestID        string
-	Reason           string
+	RegistrationCountry   *string
+	InitialBusinessRegion string
+	CustomerID            int64
+	ContactName           *string
+	ContactTitle          *string
+	ContactPhone          *string
+	ContactEmail          *string
+	GatewayUsername       *string
+	Remark                *string
+	InternalRemark        *string
+	OperatorID            int64
+	RequestID             string
+	Reason                string
 }
 
 // UpdateTaxRateInput 是「维护税率」弹窗的入参（需求 10 §4.3）。
@@ -421,6 +453,18 @@ func normalizeProfileUpdate(customerID int64, in UpdateCustomerProfileInput, ope
 	if utf8.RuneCountInString(contact) > 64 {
 		return nil, ErrCustomerContactTooLong
 	}
+	contactTitle := strings.TrimSpace(in.ContactTitle)
+	if utf8.RuneCountInString(contactTitle) > 64 {
+		return nil, ErrCustomerContactTitleTooLong
+	}
+	contactPhone := strings.TrimSpace(in.ContactPhone)
+	if utf8.RuneCountInString(contactPhone) > 32 {
+		return nil, ErrCustomerContactPhoneTooLong
+	}
+	contactEmail := strings.TrimSpace(in.ContactEmail)
+	if utf8.RuneCountInString(contactEmail) > 128 {
+		return nil, ErrCustomerContactEmailTooLong
+	}
 	gateway := strings.TrimSpace(in.GatewayUsername)
 	if utf8.RuneCountInString(gateway) > 128 {
 		return nil, ErrCustomerGatewayTooLong
@@ -429,41 +473,37 @@ func normalizeProfileUpdate(customerID int64, in UpdateCustomerProfileInput, ope
 	if utf8.RuneCountInString(remark) > 500 {
 		return nil, ErrCustomerRemarkTooLong
 	}
-	taxRate, err := normalizeTaxRate(in.TaxRate)
-	if err != nil {
-		return nil, err
+	internalRemark := strings.TrimSpace(in.InternalRemark)
+	if utf8.RuneCountInString(internalRemark) > 128 {
+		return nil, ErrCustomerInternalRemarkTooLong
 	}
-	// 主体属性：需求 10 起**不再接受写入**（分类由 region 派生）。
-	// 老前端可能还在传，但传了就是错的口径——直接 400，提示去改注册地区，
-	// 而不是"收下但忽略"（收下会让人以为改成功了）。
 	if strings.TrimSpace(in.SubjectAttribute) != "" {
 		return nil, ErrCustomerSubjectAttributeDerived
 	}
-	var regionPtr *string
-	if in.Region != nil {
-		r := strings.ToUpper(strings.TrimSpace(*in.Region))
-		if r == "" {
-			// 明确清空 → 落 NULL（未记录）
-			empty := ""
-			regionPtr = &empty
-		} else {
-			if !customerRegions[r] {
-				return nil, ErrCustomerRegionInvalid
-			}
-			regionPtr = &r
+	var country *string
+	var initialBusinessRegion string
+	if in.RegistrationCountry != nil {
+		code := supply.NormalizeRegistrationCountry(*in.RegistrationCountry)
+		if code == "" && strings.TrimSpace(*in.RegistrationCountry) != "" {
+			return nil, ErrCustomerRegistrationCountryInvalid
 		}
+		country = &code
+		initialBusinessRegion = supply.RegionForAttribute(supply.SubjectAttributeForCountry(code))
 	}
 	return &UpdateCustomerProfileRecord{
-		CustomerID:       customerID,
-		ContactName:      emptyToNil(contact),
-		GatewayUsername:  emptyToNil(gateway),
-		Remark:           emptyToNil(remark),
-		TaxRate:          taxRate,
-		SubjectAttribute: nil,
-		Region:           regionPtr,
-		OperatorID:       operatorID,
-		RequestID:        requestID,
-		Reason:           strings.TrimSpace(in.Reason),
+		CustomerID:            customerID,
+		ContactName:           emptyToNil(contact),
+		ContactTitle:          emptyToNil(contactTitle),
+		ContactPhone:          emptyToNil(contactPhone),
+		ContactEmail:          emptyToNil(contactEmail),
+		GatewayUsername:       emptyToNil(gateway),
+		Remark:                emptyToNil(remark),
+		InternalRemark:        emptyToNil(internalRemark),
+		RegistrationCountry:   country,
+		InitialBusinessRegion: initialBusinessRegion,
+		OperatorID:            operatorID,
+		RequestID:             requestID,
+		Reason:                strings.TrimSpace(in.Reason),
 	}, nil
 }
 
@@ -473,23 +513,6 @@ func emptyToNil(value string) *string {
 		return nil
 	}
 	return &value
-}
-
-// normalizeTaxRate 接受 0.06 或 6 两种写法，统一按「比率、4 位小数」入库。
-func normalizeTaxRate(raw string) (*string, error) {
-	value := strings.TrimSpace(raw)
-	if value == "" {
-		return nil, nil
-	}
-	parsed, err := strconv.ParseFloat(value, 64)
-	if err != nil || parsed < 0 || parsed > 100 {
-		return nil, ErrCustomerTaxRateInvalid
-	}
-	if parsed > 1 {
-		parsed = parsed / 100
-	}
-	normalized := strconv.FormatFloat(parsed, 'f', 4, 64)
-	return &normalized, nil
 }
 
 // Profile 读客户基础档案，带数据域校验。
@@ -512,6 +535,31 @@ func (s *RegistryService) Profile(ctx context.Context, customerID int64, scope O
 		return nil, ErrCustomerOutOfScope
 	}
 	return profile, nil
+}
+
+// ChangeOwner 仅超级管理员可指定或更换客户长期责任人（0.4.5 PRD 3.8）。
+// 不可清空、写入审计留痕、不转移已分派的在办任务。
+func (s *RegistryService) ChangeOwner(ctx context.Context, customerID int64, in ChangeCustomerOwnerInput, isSuperAdmin bool, operatorID int64, requestID string) (*ChangeCustomerOwnerResult, error) {
+	if s == nil || s.store == nil {
+		return nil, ErrCustomerCreateUnavailable
+	}
+	if !isSuperAdmin {
+		return nil, ErrCustomerOwnerChangeForbidden
+	}
+	if customerID <= 0 {
+		return nil, ErrCustomerProfileNotFound
+	}
+	if in.OwnerStaffID <= 0 {
+		return nil, ErrCustomerOwnerRequired
+	}
+	reason := strings.TrimSpace(in.Reason)
+	if reason == "" {
+		return nil, ErrCustomerReasonRequired
+	}
+	if utf8.RuneCountInString(reason) > 200 {
+		return nil, ErrCustomerReasonTooLong
+	}
+	return s.store.ChangeCustomerOwner(ctx, customerID, in.OwnerStaffID, operatorID, requestID, reason)
 }
 
 // normalizeCreateInput 是校验矩阵的唯一实现处（接口层不再重复校验）。
@@ -556,8 +604,16 @@ func normalizeCreateInput(in CreateCustomerInput, operatorID int64, requestID st
 	// 老前端仍在传 subject_attribute / settlement_currency（v2 任务的表单），
 	// 这里不再采信：传了与派生值不一致的直接拒绝，提示去改注册地区，
 	// 而不是静默覆盖（静默覆盖会让"界面显示一套、库里另一套"）。
+	// 0.4.5 需求 3.1/3.3：支持 ISO 3166-1 alpha-2 注册国家/地区（249 国白名单），
+	// 若填写了注册国家/地区，则自动派生 region、subject_attribute 与 settlement_currency。
+	registrationCountry := supply.NormalizeRegistrationCountry(in.RegistrationCountry)
+	if registrationCountry == "" && strings.TrimSpace(in.RegistrationCountry) != "" {
+		return nil, ErrCustomerRegistrationCountryInvalid
+	}
 	region := strings.ToUpper(strings.TrimSpace(in.Region))
-	if region == "" {
+	if registrationCountry != "" {
+		region = supply.RegionForAttribute(supply.SubjectAttributeForCountry(registrationCountry))
+	} else if region == "" {
 		// 兼容只传属性的老调用方：region 缺省时按属性反推，分类仍由 region 派生。
 		switch strings.ToUpper(strings.TrimSpace(in.SubjectAttribute)) {
 		case SubjectAttributeDomestic:
@@ -600,7 +656,9 @@ func normalizeCreateInput(in CreateCustomerInput, operatorID int64, requestID st
 	// 现在 NULL = 未登记，展示层按 region 给「按地区默认」建议值（设计 §4.5），
 	// 只有运营在弹窗里真的填了（含明确填 0）才算登记。
 
-	if in.OwnerSalesOperatorID <= 0 {
+	// 0.4.5 需求 3.1：新增商机无需指定销售负责人、建档不产生责任人；
+	// 允许 OwnerSalesOperatorID == 0（落 NULL），仅拒绝负数。
+	if in.OwnerSalesOperatorID < 0 {
 		return nil, ErrCustomerOwnerRequired
 	}
 
@@ -620,10 +678,16 @@ func normalizeCreateInput(in CreateCustomerInput, operatorID int64, requestID st
 		return nil, ErrCustomerBillingCycle
 	}
 
+	internalRemark := strings.TrimSpace(in.InternalRemark)
+	if utf8.RuneCountInString(internalRemark) > 128 {
+		return nil, ErrCustomerInternalRemarkTooLong
+	}
+
 	return &CreateCustomerRecord{
 		LegalName:            name,
 		SubjectType:          subjectType,
 		USCC:                 uscc,
+		RegistrationCountry:  registrationCountry,
 		Region:               region,
 		SubjectAttribute:     subjectAttribute,
 		SettlementCurrency:   currency,
@@ -631,6 +695,7 @@ func normalizeCreateInput(in CreateCustomerInput, operatorID int64, requestID st
 		OwnerSalesOperatorID: in.OwnerSalesOperatorID,
 		ContactName:          strings.TrimSpace(in.ContactName),
 		Remark:               strings.TrimSpace(in.Remark),
+		InternalRemark:       internalRemark,
 		PaymentType:          paymentType,
 		BillingCycle:         cycle,
 		VerificationStatus:   verificationVerified,

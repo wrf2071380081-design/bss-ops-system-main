@@ -58,6 +58,9 @@ func (a *supplyResourceQuoteAdapter) ListResourceQuoteCandidates(ctx context.Con
 			continue
 		}
 		candidate, cerr := resourceQuoteCandidate(snapshot)
+		if errors.Is(cerr, customer.ErrResourceNotQuotable) {
+			continue
+		}
 		if cerr != nil {
 			return nil, cerr
 		}
@@ -110,8 +113,12 @@ func (a *supplyResourceQuoteAdapter) LoadResourceQuoteItems(ctx context.Context,
 		if snapshot == nil || !snapshot.QuoteReadiness.Eligible {
 			return nil, customer.ErrResourceNotQuotable
 		}
-		items := map[string]supply.PriceItem{}
-		for _, item := range snapshot.OfficialPriceItems {
+		prices := platformResourcePrices(snapshot)
+		if len(prices) == 0 {
+			return nil, customer.ErrResourceNotQuotable
+		}
+		items := make(map[string]supply.PriceItem, len(prices))
+		for _, item := range prices {
 			items[item.ItemKey] = item
 		}
 		for _, ref := range refs {
@@ -141,6 +148,10 @@ func (a *supplyResourceQuoteAdapter) LoadResourceQuoteItems(ctx context.Context,
 
 // resourceQuoteCandidate 把资源快照翻成候选行，并带上各价项的采购成本。
 func resourceQuoteCandidate(snapshot *supply.ResourceSnapshot) (customer.ResourceQuoteCandidate, error) {
+	prices := platformResourcePrices(snapshot)
+	if len(prices) == 0 {
+		return customer.ResourceQuoteCandidate{}, customer.ErrResourceNotQuotable
+	}
 	resourceID, err := strconv.ParseInt(snapshot.ID, 10, 64)
 	if err != nil || resourceID <= 0 {
 		return customer.ResourceQuoteCandidate{}, fmt.Errorf("资源 ID %q 不是正整数", snapshot.ID)
@@ -168,7 +179,7 @@ func resourceQuoteCandidate(snapshot *supply.ResourceSnapshot) (customer.Resourc
 			ConnectionMS: snapshot.Test.Metrics.ConnectionMS,
 		}
 	}
-	for _, item := range snapshot.OfficialPriceItems {
+	for _, item := range prices {
 		cost, cerr := customer.ResourceUnitCost(item.Amount, snapshot.Coefficient)
 		if cerr != nil {
 			return customer.ResourceQuoteCandidate{}, fmt.Errorf("资源 %d 价项 %s 成本: %w", resourceID, item.ItemKey, cerr)
@@ -180,6 +191,21 @@ func resourceQuoteCandidate(snapshot *supply.ResourceSnapshot) (customer.Resourc
 		})
 	}
 	return candidate, nil
+}
+
+// platformResourcePrices preserves amounts and uses only the selected platform's priced items.
+func platformResourcePrices(snapshot *supply.ResourceSnapshot) []supply.PriceItem {
+	currency := supply.ModelPricingCurrencyForPlatform(snapshot.Region)
+	if currency == "" {
+		return nil
+	}
+	items := make([]supply.PriceItem, 0, len(snapshot.OfficialPriceItems))
+	for _, item := range snapshot.OfficialPriceItems {
+		if item.Currency == currency {
+			items = append(items, item)
+		}
+	}
+	return items
 }
 
 // derefOrEmpty 把可空指标转成空串（JSON 里用 omitempty 表示「未记录」）。

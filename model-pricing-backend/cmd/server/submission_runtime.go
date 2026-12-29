@@ -94,3 +94,19 @@ func newSupplierPlatformService(db *gorm.DB) (*api.SupplierPlatformService, erro
 	}
 	return api.NewSupplierPlatformService(store), nil
 }
+
+// newSubjectPlatformAccountService 装配企业（供应商/客户）四平台多账号关联服务（0.4.5 需求 3.2）。
+func newSubjectPlatformAccountService(db *gorm.DB) (*api.SubjectPlatformAccountService, error) {
+	if db == nil {
+		return nil, nil
+	}
+	raw, err := db.DB()
+	if err != nil {
+		return nil, err
+	}
+	store, err := supplypg.NewSubjectPlatformAccountStore(raw, "public")
+	if err != nil {
+		return nil, err
+	}
+	return api.NewSubjectPlatformAccountService(store), nil
+}

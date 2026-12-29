@@ -3,6 +3,7 @@ package api
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/require"
 	"model_bss/internal/api/middleware"
@@ -39,7 +40,7 @@ func (s *candidateResources) AgentQuoteResources(ctx context.Context, q supply.R
 	s.query = q
 	var rows []*supply.ResourceSnapshot
 	for i := 1; i <= 130; i++ {
-		rows = append(rows, &supply.ResourceSnapshot{ID: strconv.Itoa(i), Region: "CN", SupplierID: "4", SupplierName: "supplier", Coefficient: "0.5", OfficialPriceItems: []supply.PriceItem{{ItemKey: "input", Amount: "10"}}, QuoteReadiness: supply.ResourceQuoteReadiness{Eligible: i > 100 && i <= 112}})
+		rows = append(rows, &supply.ResourceSnapshot{ID: strconv.Itoa(i), Region: "CN", SupplierID: "4", SupplierName: "supplier", Coefficient: "0.5", OfficialPriceItems: []supply.PriceItem{{ItemKey: "input", Amount: "10", Currency: "CNY"}}, QuoteReadiness: supply.ResourceQuoteReadiness{Eligible: i > 100 && i <= 112}})
 	}
 	return rows, s.err
 }
@@ -102,4 +103,28 @@ func TestAgentCandidateCoverage(t *testing.T) {
 	request("9", 503)
 	op.Perms = nil
 	request("9", 403)
+}
+
+func TestResourceQuoteCandidateKeepsOnlyPlatformCurrency(t *testing.T) {
+	resource := &supply.ResourceSnapshot{
+		ID: "1", SupplierID: "2", Coefficient: "0.5",
+		OfficialPriceItems: []supply.PriceItem{
+			{ItemKey: "cn_input", Currency: "CNY", Amount: "14.00"},
+			{ItemKey: "overseas_input", Currency: "USD", Amount: "2.00"},
+		},
+	}
+	for _, platform := range []struct{ region, currency, amount string }{
+		{"CN", "CNY", "14.00"}, {"OVERSEAS", "USD", "2.00"},
+	} {
+		resource.Region = platform.region
+		got, err := resourceQuoteCandidate(resource)
+		if err != nil || len(got.PriceItems) != 1 || got.PriceItems[0].Currency != platform.currency ||
+			got.PriceItems[0].Amount != platform.amount {
+			t.Fatalf("platform %s quote items = %+v, err=%v", platform.region, got.PriceItems, err)
+		}
+	}
+	resource.OfficialPriceItems = resource.OfficialPriceItems[:1]
+	if _, err := resourceQuoteCandidate(resource); !errors.Is(err, customer.ErrResourceNotQuotable) {
+		t.Fatalf("overseas quote accepted domestic price evidence: %v", err)
+	}
 }

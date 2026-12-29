@@ -1,4 +1,6 @@
 <script setup lang="ts">
+import SubjectRegistrationFields from "../subjects/SubjectRegistrationFields.vue";
+import { registrationCountryLabel } from "../../../domain/registrationCountries";
 /**
  * 客户详情整页（B3b 第 1 项）。
  *
@@ -40,6 +42,7 @@ import { PERMISSIONS } from "../../../domain/permissions";
 import { usePermissionStore } from "../../../stores/permission";
 import { useSessionStore } from "../../../stores/session";
 import F12SubjectPanel from "../subjects/F12SubjectPanel.vue";
+import SubjectPlatformAccountsCard from "../subjects/SubjectPlatformAccountsCard.vue";
 import ResourceReportsPanel from "../resources/ResourceReportsPanel.vue";
 import CustomerOnboardingStartForm from "./CustomerOnboardingStartForm.vue";
 import CustomerContractDialog from "./CustomerContractDialog.vue";
@@ -70,6 +73,11 @@ const canQuoteEdit = computed(() => permissions.canAction(PERMISSIONS.CUSTOMER_Q
 /** 与客户报价单页签同口径：M9:A 权限点 + 超管标记位，两者都满足才算能审。 */
 const canQuoteApprove = computed(() =>
   permissions.canAction(PERMISSIONS.CUSTOMER_QUOTE_APPROVE) && session.user?.canApproveCustomerQuote === true);
+/** 0.4.5 PRD 3.8：仅超级管理员（LEADER / PLATFORM_ADMIN）可在客户档案指定或更换责任人。 */
+const isSuperAdmin = computed(() => {
+  const roles = session.user?.roleCodes ?? [];
+  return roles.includes("LEADER") || roles.includes("PLATFORM_ADMIN");
+});
 
 // ---------------- 客户模型开通申请（2026-12-07 恢复） ----------------
 // 原型：勾选本次要开通的模型 → 「客户模型开通申请」→ 领导逐模型批准/调整办理人 → 审批后启动流程。
@@ -101,7 +109,8 @@ async function loadOpeningApproval() {
     openingApproval.value = detail;
     openingDecisions.value = Object.fromEntries(detail.rows.map(row => [row.id, "APPROVED" as const]));
     openingNote.value = "";
-    openingOpsAssignee.value = undefined;
+    // 0.4.5 PRD 3.8：后续接入默认选中当前客户责任人（若无或资格失效则由审批人主动选择）。
+    openingOpsAssignee.value = profile.value?.owner_sales_operator_id ? Number(profile.value.owner_sales_operator_id) : undefined;
     openingBizAssignee.value = undefined;
     openingDecideError.value = "";
     void loadOpeningStaff();
@@ -1130,16 +1139,18 @@ const nodeKeyText = (key: string) => ({ CONTRACT: "合同与授信", CONFIG: "�
 
 // 原型「档案与办理 → 主体资料」的维护表单。
 const profileFormOpen = ref(false), profileSaving = ref(false), profileFormError = ref("");
-// 需求 10：主体分类由注册地区派生，不再作为可编辑字段（后端会 400 拒绝属性写入）。
-const profileForm = reactive<{ contact: string; taxRate: string; gateway: string; remark: string; region: "" | "CN" | "OVERSEAS"; reason: string }>({ contact: "", taxRate: "", gateway: "", remark: "", region: "", reason: "" });
+const profileForm = reactive({ contact: "", contactTitle: "", contactPhone: "", contactEmail: "", gateway: "", remark: "", internalRemark: "", registrationCountry: "", reason: "" });
 function openProfileForm() {
   profileFormOpen.value = true;
   profileFormError.value = "";
   profileForm.contact = profile.value?.contact_name || "";
-  profileForm.taxRate = profile.value?.tax_rate ? String(Number(profile.value.tax_rate) * 100) : "";
+  profileForm.contactTitle = profile.value?.contact_title || "";
+  profileForm.contactPhone = profile.value?.contact_phone || "";
+  profileForm.contactEmail = profile.value?.contact_email || "";
   profileForm.gateway = profile.value?.gateway_username || "";
   profileForm.remark = profile.value?.remark || "";
-  profileForm.region = (profile.value?.region === "CN" || profile.value?.region === "OVERSEAS") ? profile.value.region : "";
+  profileForm.internalRemark = profile.value?.internal_remark || "";
+  profileForm.registrationCountry = profile.value?.registration_country || "";
   profileForm.reason = "";
 }
 async function saveProfile() {
@@ -1149,12 +1160,13 @@ async function saveProfile() {
   try {
     profile.value = await customerDetailApi.updateProfile(customerId.value, {
       contact_name: profileForm.contact.trim(),
-      tax_rate: profileForm.taxRate.trim(),
+      contact_title: profileForm.contactTitle.trim(),
+      contact_phone: profileForm.contactPhone.trim(),
+      contact_email: profileForm.contactEmail.trim(),
       gateway_username: profileForm.gateway.trim(),
       remark: profileForm.remark.trim(),
-      // 需求 11 修补：注册地区可在这里补填（建档只填名称时为未记录）。
-      region: profileForm.region,
-      // 需求 10：不再上送 subject_attribute（属性改由注册地区派生，传了会被 400 拒绝）。
+      internal_remark: profileForm.internalRemark.trim(),
+      registration_country: profileForm.registrationCountry || "",
       reason: profileForm.reason.trim(),
     }, crypto.randomUUID());
     profileFormOpen.value = false;
@@ -1163,6 +1175,42 @@ async function saveProfile() {
     profileFormError.value = message(value);
   } finally {
     profileSaving.value = false;
+  }
+}
+
+// 0.4.5 PRD 3.8：仅超级管理员可在档案指定或更换客户责任人（不可清空、留痕、已分派待办不转移）。
+const ownerDialogOpen = ref(false), ownerSaving = ref(false), ownerDialogError = ref("");
+const ownerForm = reactive<{ staffId?: number; reason: string }>({ staffId: undefined, reason: "" });
+function openOwnerDialog() {
+  if (!isSuperAdmin.value || !profile.value) return;
+  ownerForm.staffId = profile.value.owner_sales_operator_id ? Number(profile.value.owner_sales_operator_id) : undefined;
+  ownerForm.reason = "";
+  ownerDialogError.value = "";
+  ownerDialogOpen.value = true;
+  void loadOpeningStaff();
+}
+async function submitOwnerChange() {
+  if (!profile.value || ownerSaving.value) return;
+  if (!ownerForm.staffId) { ownerDialogError.value = "请选择新责任人（不可清空）。"; return; }
+  if (ownerForm.staffId === Number(profile.value.owner_sales_operator_id || 0)) {
+    ownerDialogError.value = "新责任人与当前责任人相同，请核对后再提交。";
+    return;
+  }
+  if (!ownerForm.reason.trim()) { ownerDialogError.value = "请填写变更说明。"; return; }
+  ownerSaving.value = true;
+  ownerDialogError.value = "";
+  try {
+    const res = await customerDetailApi.changeOwner(customerId.value, {
+      owner_staff_id: ownerForm.staffId,
+      reason: ownerForm.reason.trim(),
+    }, crypto.randomUUID());
+    ownerDialogOpen.value = false;
+    ElMessage.success(`客户责任人已更新为「${res.owner_name}」（已有待办仍由原办理人负责）`);
+    await loadProfile();
+  } catch (value) {
+    ownerDialogError.value = message(value);
+  } finally {
+    ownerSaving.value = false;
   }
 }
 
@@ -1482,20 +1530,26 @@ function backToList() {
       <div class="head-main">
         <div class="head-title">
           {{ profile?.legal_name || `客户 #${customerId}` }}
-          <el-tag v-if="profile" size="small" class="head-tag">{{ profile.status }}</el-tag>
+          <el-tag v-if="profile?.internal_remark" size="small" type="info" effect="plain" class="head-tag">备注名：{{ profile.internal_remark }}</el-tag>
+          <el-tag v-if="profile?.registration_country" size="small" type="info" effect="plain" class="head-tag">{{ registrationCountryLabel(profile.registration_country) }}</el-tag>
+          <el-tag v-if="profile" size="small" :type="profile.established ? 'success' : 'info'" :effect="profile.established ? 'light' : 'plain'" class="head-tag">{{ profile.established ? "合作" : "商机" }}</el-tag>
         </div>
         <div class="head-sub" v-if="profile">
-          销售 {{ profile.owner_sales_name }} · {{ profile.region === "OVERSEAS" ? "海外" : profile.region === "CN" ? "国内" : "未记录" }} ·
-          税率 {{ formatSupplierTaxRate(profile.tax_rate) }} · 合同 {{ profile.contract_status }}
+          责任人 {{ profile.owner_sales_name || "未确定" }} · 税率 {{ profile.tax_rate ? formatSupplierTaxRate(profile.tax_rate) : "待核对" }} · 合同 {{ profile.contract_status }}
         </div>
         <div class="head-sub" v-else-if="profileLoading">加载中…</div>
       </div>
-      <!-- 2026-11-20：按 PM 要求隐藏「移交客户」——本版不做客户移交。
-           列表页的「移交」已于 2026-11-19 以同样理由隐藏（b478d5e）。
-           弹窗 CustomerTransferDialog、transferVisible 与 transfer 接口全部保留，
-           恢复时把按钮加回这个 head-actions 即可（后端 OPS_ADMIN / PLATFORM_ADMIN 校验一并恢复生效）。 -->
       <div class="head-actions"></div>
     </div>
+
+    <el-alert
+      v-if="flow?.status === 'PROCESSING' || openingApproval"
+      type="warning"
+      show-icon
+      :closable="false"
+      class="block-gap"
+      :title="openingApproval ? '当前存在待审批的客户模型开通申请，请前往「接入模型」页签处理。' : '当前存在进行中的客户开通办理事项，请前往「档案与办理」或「接入模型」页签继续办理。'"
+    />
 
     <el-alert v-if="profileError" :title="profileError" type="error" show-icon :closable="false" class="block-gap" />
 
@@ -1786,25 +1840,41 @@ function backToList() {
         <div class="card-head">
           <div class="card-head-left"><h3 class="card-title">主体资料</h3></div>
           <div class="card-head-right">
+            <el-button v-if="isSuperAdmin && profile" size="small" @click="openOwnerDialog">
+              {{ profile.owner_sales_operator_id ? "更换责任人" : "指定责任人" }}
+            </el-button>
             <el-button v-if="canEdit && profile" type="primary" plain size="small" @click="openProfileForm">维护主体资料</el-button>
           </div>
         </div>
         <el-descriptions v-if="profile" :column="3" border size="small">
           <el-descriptions-item label="客户名称">{{ profile.legal_name }}</el-descriptions-item>
+          <el-descriptions-item label="内部备注名">{{ profile.internal_remark || "未填写" }}</el-descriptions-item>
+          <el-descriptions-item label="客户责任人">{{ profile.owner_sales_name || "未确定" }}</el-descriptions-item>
           <el-descriptions-item label="联系人">{{ profile.contact_name || "未填写" }}</el-descriptions-item>
-          <el-descriptions-item label="商务主体属性">
+          <el-descriptions-item label="联系人职务">{{ profile.contact_title || "未填写" }}</el-descriptions-item>
+          <el-descriptions-item label="联系电话">{{ profile.contact_phone || "未填写" }}</el-descriptions-item>
+          <el-descriptions-item label="联系邮箱">{{ profile.contact_email || "未填写" }}</el-descriptions-item>
+          <el-descriptions-item label="注册国家或地区">{{ registrationCountryLabel(profile.registration_country) }}</el-descriptions-item>
+          <el-descriptions-item label="主体分类">
             <el-tag v-if="profile.subject_attribute" size="small" :type="profile.subject_attribute === 'OVERSEAS' ? 'warning' : 'success'">{{ profile.subject_attribute === 'OVERSEAS' ? '海外主体' : '国内主体' }}</el-tag>
             <el-tag v-else size="small" type="info" effect="plain">待核对</el-tag>
           </el-descriptions-item>
-          <!-- 需求 10：主体统一结算币种已退出业务，只作历史展示；没有值就不占位（验收 016）。 -->
-          <el-descriptions-item v-if="profile.settlement_currency" label="历史主体结算币种">
-            <span class="muted">{{ profile.settlement_currency }}（历史）</span>
-          </el-descriptions-item>
-          <el-descriptions-item label="税率">{{ formatSupplierTaxRate(profile.tax_rate) }}</el-descriptions-item>
+          <el-descriptions-item label="企业默认结算币种">{{ profile.settlement_currency || "待核对" }}</el-descriptions-item>
+          <el-descriptions-item label="税率">{{ profile.tax_rate ? formatSupplierTaxRate(profile.tax_rate) : "待核对" }}</el-descriptions-item>
           <el-descriptions-item label="网关用户名">{{ profile.gateway_username || "未填写" }}</el-descriptions-item>
           <el-descriptions-item label="备注">{{ profile.remark || "未填写" }}</el-descriptions-item>
         </el-descriptions>
         <div v-else class="hint">加载客户档案后显示主体资料。</div>
+      </div>
+
+      <div class="card">
+        <SubjectPlatformAccountsCard
+          v-if="profile"
+          subject-type="CUSTOMER"
+          :subject-id="customerId"
+          :can-manage="canEdit"
+        />
+        <div v-else class="hint">加载客户档案后显示生产平台关联。</div>
       </div>
 
       <div class="card">
@@ -1819,7 +1889,6 @@ function backToList() {
           subject-type="CUSTOMER"
           :subject-id="customerId"
           :can-manage="canManageF12"
-          :currency="derivedCurrency"
           @changed="loadProfile"
         />
         <div v-else class="hint">加载客户档案后显示合同与授信记录。</div>
@@ -2134,22 +2203,12 @@ function backToList() {
     <!-- 主体资料维护 -->
     <el-dialog v-model="profileFormOpen" title="维护主体资料" width="min(620px, 94vw)" :close-on-click-modal="false">
       <el-form label-position="top" :disabled="profileSaving">
+        <el-form-item label="内部备注名"><el-input v-model="profileForm.internalRemark" maxlength="128" clearable aria-label="内部备注名" placeholder="选填，仅内部查找与区分使用，可清空" /></el-form-item>
         <el-form-item label="联系人"><el-input v-model="profileForm.contact" maxlength="64" aria-label="联系人" placeholder="客户侧对接人" /></el-form-item>
-        <el-form-item label="注册地区">
-          <!-- 需求 11 修补：建档只填名称时 region 为空，这里给出补填入口（否则报价会因区域为空失败）。 -->
-          <el-select v-model="profileForm.region" aria-label="注册地区" style="width:100%">
-            <el-option value="" label="未记录" />
-            <el-option value="CN" label="国内" />
-            <el-option value="OVERSEAS" label="海外" />
-          </el-select>
-          <div class="hint">国内/海外决定主体属性与结算币种；未记录时不能报价。</div>
-        </el-form-item>
-        <el-form-item label="商务主体属性">
-          <!-- 需求 10：分类由注册地区派生，这里只读；要改分类请改注册地区（客户档案由后端按 region 回填）。 -->
-          <el-input :model-value="profile?.subject_attribute === 'OVERSEAS' ? '海外主体' : profile?.subject_attribute === 'DOMESTIC' ? '国内主体' : '未知'" disabled aria-label="商务主体属性" />
-          <div class="hint">由注册地区派生，不再手填；结算币种同样由注册地区决定。</div>
-        </el-form-item>
-        <el-form-item label="税率 %"><el-input v-model="profileForm.taxRate" inputmode="decimal" aria-label="税率" placeholder="例如 6 或 6.25；留空表示未填写" /></el-form-item>
+        <el-form-item label="联系人职务"><el-input v-model="profileForm.contactTitle" maxlength="64" aria-label="联系人职务" placeholder="选填，例如技术负责人 / 商务经理" /></el-form-item>
+        <el-form-item label="联系电话"><el-input v-model="profileForm.contactPhone" maxlength="32" aria-label="联系电话" placeholder="选填，客户联系人手机号或座机" /></el-form-item>
+        <el-form-item label="联系邮箱"><el-input v-model="profileForm.contactEmail" maxlength="128" aria-label="联系邮箱" placeholder="选填，客户联系人邮箱" /></el-form-item>
+        <SubjectRegistrationFields v-model="profileForm.registrationCountry" />
         <el-form-item label="网关用户名"><el-input v-model="profileForm.gateway" maxlength="128" aria-label="网关用户名" placeholder="客户调用侧账号" /></el-form-item>
         <el-form-item label="备注"><el-input v-model="profileForm.remark" type="textarea" :rows="3" maxlength="500" show-word-limit aria-label="备注" /></el-form-item>
         <el-form-item label="操作说明 *"><el-input v-model="profileForm.reason" maxlength="200" aria-label="操作说明" placeholder="说明本次资料调整原因（落审计）" /></el-form-item>
@@ -2158,6 +2217,35 @@ function backToList() {
       <template #footer>
         <el-button :disabled="profileSaving" @click="profileFormOpen = false">取消</el-button>
         <el-button type="primary" :loading="profileSaving" @click="saveProfile">保存主体资料</el-button>
+      </template>
+    </el-dialog>
+
+    <!-- 超级管理员指定/更换客户责任人（0.4.5 PRD 3.8） -->
+    <el-dialog v-model="ownerDialogOpen" :title="profile?.owner_sales_operator_id ? '更换客户责任人' : '指定客户责任人'" width="min(520px, 94vw)" :close-on-click-modal="false">
+      <el-alert
+        type="info"
+        :closable="false"
+        show-icon
+        title="仅更新客户长期责任人，已分派的在办任务仍由原办理人负责，不会自动转移。"
+        style="margin-bottom: 12px"
+      />
+      <el-form label-position="top" :disabled="ownerSaving">
+        <el-form-item label="当前责任人">
+          <el-input :model-value="profile?.owner_sales_name || '未确定'" disabled />
+        </el-form-item>
+        <el-form-item label="新责任人" required>
+          <el-select v-model="ownerForm.staffId" filterable placeholder="选择新责任人（不可清空）" style="width: 100%">
+            <el-option v-for="person in openingStaff" :key="person.id" :label="person.name" :value="person.id" />
+          </el-select>
+        </el-form-item>
+        <el-form-item label="变更说明" required>
+          <el-input v-model="ownerForm.reason" maxlength="200" placeholder="说明指定或更换责任人的原因（落操作记录）" />
+        </el-form-item>
+      </el-form>
+      <el-alert v-if="ownerDialogError" :title="ownerDialogError" type="error" :closable="false" />
+      <template #footer>
+        <el-button :disabled="ownerSaving" @click="ownerDialogOpen = false">取消</el-button>
+        <el-button type="primary" :loading="ownerSaving" @click="submitOwnerChange">确认更换</el-button>
       </template>
     </el-dialog>
 

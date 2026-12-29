@@ -36,15 +36,33 @@ func supplierDedupe() *subjectpg.Checker {
 // ---------------- GORM 行模型（最小列集） ----------------
 
 type accountRow struct {
-	ID           int64 `gorm:"primaryKey"`
-	PortalType   string
-	OwnerType    string
-	OwnerID      int64
-	LoginID      string
-	PasswordHash string
-	Status       string
-	CreatedAt    time.Time
-	UpdatedAt    time.Time
+	ID                 int64 `gorm:"primaryKey"`
+	PortalType         string
+	OwnerType          string
+	OwnerID            int64
+	LoginID            string
+	Phone              *string
+	Email              *string
+	PasswordHash       string
+	MustChangePassword bool
+	Status             string
+	CreatedAt          time.Time
+	UpdatedAt          time.Time
+}
+
+func toDomainAccount(row accountRow) *auth.Account {
+	return &auth.Account{
+		ID:                 row.ID,
+		PortalType:         row.PortalType,
+		OwnerType:          row.OwnerType,
+		OwnerID:            row.OwnerID,
+		LoginID:            row.LoginID,
+		Phone:              derefString(row.Phone),
+		Email:              derefString(row.Email),
+		PasswordHash:       row.PasswordHash,
+		MustChangePassword: row.MustChangePassword,
+		Status:             row.Status,
+	}
 }
 
 func (accountRow) TableName() string { return "account" }
@@ -116,11 +134,11 @@ var (
 	_ auth.SessionReader = (*AuthRepo)(nil)
 )
 
-// FindAccountByLogin 按 portal_type + login_id 定位账号，并附带主体冻结状态。
+// FindAccountByLogin 按 portal_type + (login_id / phone / email) 定位账号，并附带主体冻结状态。
 func (r *AuthRepo) FindAccountByLogin(ctx context.Context, portal, loginID string) (*auth.Account, error) {
 	var row accountRow
 	err := r.db.WithContext(ctx).
-		Where("portal_type = ? AND login_id = ?", portal, loginID).
+		Where("portal_type = ? AND (login_id = ? OR phone = ? OR lower(email) = lower(?))", portal, loginID, loginID, loginID).
 		Take(&row).Error
 	if errors.Is(err, gorm.ErrRecordNotFound) {
 		return nil, nil
@@ -129,37 +147,54 @@ func (r *AuthRepo) FindAccountByLogin(ctx context.Context, portal, loginID strin
 		return nil, fmt.Errorf("take account: %w", err)
 	}
 
-	acct := &auth.Account{
-		ID:           row.ID,
-		PortalType:   row.PortalType,
-		OwnerType:    row.OwnerType,
-		OwnerID:      row.OwnerID,
-		LoginID:      row.LoginID,
-		PasswordHash: row.PasswordHash,
-		Status:       row.Status,
-	}
+	acct := toDomainAccount(row)
 
 	// 主体级状态：供应商看 qual_status，客户看 credit_status（§3.1 登录校验）
 	switch portal {
 	case "SUPPLIER":
-		var p struct {
-			QualStatus string
-			Status     string
-		}
-		err := r.db.WithContext(ctx).
-			Table("subject_operator AS o").
-			Select("p.qual_status AS qual_status, p.status AS status").
-			Joins("JOIN supplier_profile p ON p.subject_id = o.subject_id").
-			Where("o.id = ?", row.OwnerID).
-			Take(&p).Error
-		if err == nil {
-			acct.SubjectFlag = "QUAL"
-			acct.SubjectStatus = p.QualStatus
-			if p.Status != "" && p.Status != "ACTIVE" {
-				acct.Status = p.Status // 档案停用等同账号停用
+		if row.OwnerType == "SUPPLIER" {
+			var sup struct {
+				Name   string
+				Region string
+				Status string
 			}
-		} else if !errors.Is(err, gorm.ErrRecordNotFound) {
-			return nil, fmt.Errorf("load supplier profile: %w", err)
+			err := r.db.WithContext(ctx).
+				Table("supplier").
+				Select("name, region, status").
+				Where("id = ?", row.OwnerID).
+				Take(&sup).Error
+			if err == nil {
+				acct.SupplierName = sup.Name
+				acct.SupplierRegion = sup.Region
+				if sup.Status == "FROZEN" {
+					acct.SubjectFlag = "QUAL"
+					acct.SubjectStatus = "FROZEN"
+				} else if sup.Status != "" && sup.Status != "ACTIVE" {
+					acct.Status = sup.Status
+				}
+			} else if !errors.Is(err, gorm.ErrRecordNotFound) {
+				return nil, fmt.Errorf("load supplier: %w", err)
+			}
+		} else {
+			var p struct {
+				QualStatus string
+				Status     string
+			}
+			err := r.db.WithContext(ctx).
+				Table("subject_operator AS o").
+				Select("p.qual_status AS qual_status, p.status AS status").
+				Joins("JOIN supplier_profile p ON p.subject_id = o.subject_id").
+				Where("o.id = ?", row.OwnerID).
+				Take(&p).Error
+			if err == nil {
+				acct.SubjectFlag = "QUAL"
+				acct.SubjectStatus = p.QualStatus
+				if p.Status != "" && p.Status != "ACTIVE" {
+					acct.Status = p.Status // 档案停用等同账号停用
+				}
+			} else if !errors.Is(err, gorm.ErrRecordNotFound) {
+				return nil, fmt.Errorf("load supplier profile: %w", err)
+			}
 		}
 	case "CUSTOMER":
 		var p struct {
@@ -393,88 +428,241 @@ func (r *AuthRepo) FindAccountByOwner(ctx context.Context, portal, ownerType str
 	if err != nil {
 		return nil, fmt.Errorf("take account by owner: %w", err)
 	}
-	return &auth.Account{
-		ID: row.ID, PortalType: row.PortalType, OwnerType: row.OwnerType, OwnerID: row.OwnerID,
-		LoginID: row.LoginID, PasswordHash: row.PasswordHash, Status: row.Status,
-	}, nil
+	return toDomainAccount(row), nil
 }
 
-// CreateSupplierWithAccount 单事务创建供应商 + 登录账号（供应商注册）。
-//
-// 除 supplier 与 account 两张表外，这里必须同时落下一条 supplier 的建档流水
-// （operation_log，action=CREATE）。档案读取（supplierpg.loadSupplier）会核对
-// 最新一条流水与当前行是否自洽，缺流水会被标为 audit_status=INCOMPLETE，
-// 档案页因此只能只读展示。历史上正是漏了这一步，自助注册的供应商档案才长期打不开。
-//
-// 自助注册没有内部员工身份，所以 operator_id 留空、只落 operator_name_snapshot
-// （与 supplypg.account_store 处理供应商侧操作的口径一致）；归属采购人留空，
-// 由后续「分配采购人」补上。
+// FindAccountByID 按 account.id 定位账号（账号安全 / 改密 / 换绑用）。
+func (r *AuthRepo) FindAccountByID(ctx context.Context, accountID int64) (*auth.Account, error) {
+	var row accountRow
+	err := r.db.WithContext(ctx).Where("id = ?", accountID).Take(&row).Error
+	if errors.Is(err, gorm.ErrRecordNotFound) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, fmt.Errorf("take account by id: %w", err)
+	}
+	return toDomainAccount(row), nil
+}
+
+// UpdateAccountPassword 更新账号密码哈希，按需清零 must_change_password，并落操作留痕。
+func (r *AuthRepo) UpdateAccountPassword(ctx context.Context, accountID int64, passwordHash string, clearMustChange bool, reason string) error {
+	return r.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		var row accountRow
+		if err := tx.Where("id = ?", accountID).Take(&row).Error; err != nil {
+			if errors.Is(err, gorm.ErrRecordNotFound) {
+				return auth.ErrBadCredentials
+			}
+			return err
+		}
+		now := time.Now().UTC().Truncate(time.Microsecond)
+		updates := map[string]any{
+			"password_hash": passwordHash,
+			"updated_at":    now,
+		}
+		if clearMustChange {
+			updates["must_change_password"] = false
+		}
+		if err := tx.Model(&accountRow{}).Where("id = ?", accountID).Updates(updates).Error; err != nil {
+			return err
+		}
+		if row.PortalType == "SUPPLIER" && row.OwnerType == "SUPPLIER" && row.OwnerID > 0 {
+			var contact string
+			_ = tx.Table("supplier").Select("COALESCE(contact, '')").Where("id = ?", row.OwnerID).Scan(&contact).Error
+			operator := strings.TrimSpace(contact)
+			if operator == "" {
+				operator = row.LoginID
+			}
+			action := "CHANGE_PASSWORD"
+			logReason := reason
+			if strings.HasPrefix(reason, "RESET_PASSWORD:") {
+				action = "RESET_PASSWORD"
+				logReason = strings.TrimPrefix(reason, "RESET_PASSWORD:")
+			}
+			if err := tx.Exec(
+				`INSERT INTO operation_log (entity_type, entity_id, action, operator_name_snapshot, reason, request_id, created_at)
+				 VALUES ('supplier_account', ?, ?, ?, ?, ?, ?)`,
+				row.OwnerID, action, operator, logReason, uuid.NewString(), now,
+			).Error; err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+}
+
+// UpdateAccountPhone 换绑供应商手机号：单事务查重并同步更新 account 与 supplier.phone，同时写操作留痕。
+func (r *AuthRepo) UpdateAccountPhone(ctx context.Context, accountID int64, newPhone string) error {
+	return r.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		var row accountRow
+		if err := tx.Where("id = ?", accountID).Take(&row).Error; err != nil {
+			if errors.Is(err, gorm.ErrRecordNotFound) {
+				return auth.ErrBadCredentials
+			}
+			return err
+		}
+		var dup int64
+		if err := tx.Table("account").
+			Where("portal_type = ? AND id <> ? AND (phone = ? OR login_id = ?)", row.PortalType, accountID, newPhone, newPhone).
+			Count(&dup).Error; err != nil {
+			return err
+		}
+		if dup > 0 {
+			return auth.ErrSupplierExists
+		}
+		oldPhone := derefString(row.Phone)
+		if oldPhone == "" {
+			oldPhone = row.LoginID
+		}
+		now := time.Now().UTC().Truncate(time.Microsecond)
+		updates := map[string]any{
+			"phone":      newPhone,
+			"updated_at": now,
+		}
+		if row.LoginID == oldPhone {
+			updates["login_id"] = newPhone
+		}
+		if err := tx.Model(&accountRow{}).Where("id = ?", accountID).Updates(updates).Error; err != nil {
+			if isDuplicateKey(err) {
+				return auth.ErrSupplierExists
+			}
+			return err
+		}
+		if row.PortalType == "SUPPLIER" && row.OwnerType == "SUPPLIER" && row.OwnerID > 0 {
+			if err := tx.Table("supplier").Where("id = ?", row.OwnerID).Update("phone", newPhone).Error; err != nil {
+				return err
+			}
+			var contact string
+			_ = tx.Table("supplier").Select("COALESCE(contact, '')").Where("id = ?", row.OwnerID).Scan(&contact).Error
+			operator := strings.TrimSpace(contact)
+			if operator == "" {
+				operator = newPhone
+			}
+			afterJSON, _ := json.Marshal(map[string]any{"old_phone": oldPhone, "new_phone": newPhone})
+			if err := tx.Exec(
+				`INSERT INTO operation_log (entity_type, entity_id, action, operator_name_snapshot, "after", reason, request_id, created_at)
+				 VALUES ('supplier_account', ?, 'REBIND_PHONE', ?, ?::jsonb, ?, ?, ?)`,
+				row.OwnerID, operator, string(afterJSON), "供应商更换绑定手机号", uuid.NewString(), now,
+			).Error; err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+}
+
+// CreateSupplierWithAccount 单事务创建供应商 + 登录账号 + 企业证明 + 建档流水（自主注册与内部代开户共用）。
 func (r *AuthRepo) CreateSupplierWithAccount(ctx context.Context, in auth.SupplierRegisterInput) (*auth.Account, error) {
 	var acct *auth.Account
 	err := r.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
-		var n int64
-		if err := tx.Table("supplier").Where("phone = ?", in.Phone).Count(&n).Error; err != nil {
+		// 1) 手机号查重：同一供应商门户下，手机号不可重复绑定账号。
+		var acctCount int64
+		if err := tx.Table("account").
+			Where("portal_type = 'SUPPLIER' AND (phone = ? OR login_id = ?)", in.Phone, in.Phone).
+			Count(&acctCount).Error; err != nil {
 			return err
 		}
-		if n > 0 {
+		if acctCount > 0 {
 			return auth.ErrSupplierExists
 		}
-		// 主体防重（v2 任务 02）：自助注册与内部新增共用同一套池内查重。
-		// 命中返回 *subject.DedupError（含候选），由注册接口翻成 400。
-		// 这里不建立关联——「用已有档案继续注册」是任务 04 的事。
+		// 2) 主体编号全域查重（0.4.5 需求 2.1：同码异名拒绝，同名不同码放行）。
 		if err := supplierDedupe().CheckUnique(ctx, tx.Statement.ConnPool, subject.PoolSupplier, in.CompanyName, in.CreditCode, ""); err != nil {
 			return err
 		}
-		// 时间戳在 Go 侧取一次并复用到行与流水：读取侧会逐微秒比对两者，
-		// 各写各的 now() 会立刻被判为不一致。
+		// 时间戳在 Go 侧取一次并复用到行与流水：读取侧会逐微秒比对两者。
 		now := time.Now().UTC().Truncate(time.Microsecond)
-		// 商务字段：属性由用户显式选择（v0.2.3 版本变更说明 §3.2：不由平台、部署位置、
-		// 税率或币种反推），结算币种由属性派生——派生函数只在 supply 包里有一份。
-		//
-		// 税率不派生（2026-12-17）：自助注册没有税率输入，落 NULL（未登记），
-		// 由运营事后在「维护税率」里登记；后端不再替用户写一个"没确认过的 6%"。
-		attribute := supply.SubjectAttributeOf(in.SubjectAttribute)
-		if attribute != supply.SubjectAttributeDomestic && attribute != supply.SubjectAttributeOverseas {
-			return auth.ErrSubjectAttributeRequired
+
+		country := supply.NormalizeRegistrationCountry(in.RegistrationCountry)
+		if country == "" {
+			return auth.ErrRegistrationCountryRequired
 		}
+		deploymentNode := supply.NormalizeDeploymentNode(in.DeploymentNode)
+		if deploymentNode == "" {
+			return auth.ErrDeploymentNodeRequired
+		}
+		attribute := supply.SubjectAttributeForCountry(country)
 		settlementCurrency := supply.SettleCurrencyForAttribute(attribute)
-		if settlementCurrency == "" {
-			return auth.ErrSubjectAttributeRequired
-		}
-		var taxRate *string
+		taxRate := supply.DefaultTaxRateForCountry(country)
 		region := supply.RegionForAttribute(attribute)
-		// 兼容老前端传 region：给了就必须与属性派生值一致，否则是自相矛盾的请求。
-		if in.Region != "" && in.Region != region {
-			return auth.ErrSupplierRegionInvalid
+
+		var (
+			internalRemark  any
+			authOperatorID  any
+			authConfirmedAt any
+			createdBy       any
+		)
+		if s := strings.TrimSpace(in.InternalRemark); s != "" {
+			internalRemark = s
 		}
+		if in.AuthConfirmed && in.AuthOperatorID > 0 {
+			authOperatorID = in.AuthOperatorID
+			authConfirmedAt = now
+			createdBy = in.AuthOperatorID
+		}
+
+		// 3) 写入 supplier 主表。
 		var supplierID int64
 		if err := tx.Raw(
-			`INSERT INTO supplier (name, region, registration_no, contact, phone, status,
-			                       subject_attribute, settlement_currency, tax_rate, created_at, updated_at)
-			 VALUES (?, ?, ?, ?, ?, 'ACTIVE', ?, ?, ?, ?, ?) RETURNING id`,
-			in.CompanyName, region, in.CreditCode, in.Contact, in.Phone,
-			attribute, settlementCurrency, taxRate, now, now,
+			`INSERT INTO supplier (
+				name, region, registration_no, registration_country, deployment_node, internal_remark,
+				contact, contact_title, phone, status,
+				subject_attribute, settlement_currency, tax_rate,
+				auth_confirmed, auth_operator_id, auth_confirmed_at,
+				created_by, updated_by, created_at, updated_at
+			) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'ACTIVE', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING id`,
+			in.CompanyName, region, in.CreditCode, country, deploymentNode, internalRemark,
+			in.Contact, in.ContactTitle, in.Phone,
+			attribute, settlementCurrency, taxRate,
+			in.AuthConfirmed, authOperatorID, authConfirmedAt,
+			createdBy, createdBy, now, now,
 		).Row().Scan(&supplierID); err != nil {
 			if isDuplicateKey(err) {
 				return auth.ErrSupplierExists
 			}
 			return err
 		}
+
+		// 4) 写入 account 表（含加密密码与首次改密标记）。
 		var accountID int64
 		if err := tx.Raw(
-			`INSERT INTO account (portal_type, owner_type, owner_id, login_id, status)
-			 VALUES ('SUPPLIER', 'SUPPLIER', ?, ?, 'ACTIVE') RETURNING id`,
-			supplierID, in.Phone,
+			`INSERT INTO account (
+				portal_type, owner_type, owner_id, login_id, phone, password_hash, must_change_password, status, created_by, updated_by
+			) VALUES ('SUPPLIER', 'SUPPLIER', ?, ?, ?, ?, ?, 'ACTIVE', ?, ?) RETURNING id`,
+			supplierID, in.Phone, in.Phone, in.PasswordHash, in.MustChangePassword, createdBy, createdBy,
 		).Scan(&accountID).Error; err != nil {
 			if isDuplicateKey(err) {
 				return auth.ErrSupplierExists
 			}
 			return err
 		}
-		if err := appendSupplierCreateLog(tx, supplierID, in, settlementCurrency, attribute, taxRate, now); err != nil {
+
+		// 5) 写入企业证明（至少一份，只增不删）。
+		uploaderName := strings.TrimSpace(in.Contact)
+		if in.AuthConfirmed && strings.TrimSpace(in.AuthOperatorName) != "" {
+			uploaderName = strings.TrimSpace(in.AuthOperatorName)
+		}
+		for _, proof := range in.Proofs {
+			if err := tx.Exec(
+				`INSERT INTO supplier_qualification (supplier_id, name, file_ref, uploaded_at, created_by, uploaded_by_name)
+				 VALUES (?, ?, ?, ?, ?, ?)`,
+				supplierID, proof.Name, proof.FileRef, now, createdBy, uploaderName,
+			).Error; err != nil {
+				return err
+			}
+		}
+
+		// 6) 写入 operation_log 建档快照（不含任何密码）。
+		if err := appendSupplierCreateLog(tx, supplierID, in, region, settlementCurrency, attribute, taxRate, now); err != nil {
 			return err
 		}
-		acct = &auth.Account{ID: accountID, PortalType: "SUPPLIER", OwnerType: "SUPPLIER", OwnerID: supplierID, LoginID: in.Phone, Status: "ACTIVE"}
+		acct = &auth.Account{
+			ID:           accountID,
+			PortalType:   "SUPPLIER",
+			OwnerType:    "SUPPLIER",
+			OwnerID:      supplierID,
+			LoginID:      in.Phone,
+			PasswordHash: in.PasswordHash,
+			Status:       "ACTIVE",
+		}
 		return nil
 	})
 	if err != nil {
@@ -484,25 +672,35 @@ func (r *AuthRepo) CreateSupplierWithAccount(ctx context.Context, in auth.Suppli
 }
 
 // appendSupplierCreateLog 写一条与 supplier 行逐字段对齐的建档快照。
-// 快照形状必须与 supply.Supplier 的 JSON 一致（读取侧用 DisallowUnknownFields
-// 解码），空别名要写成 [] 而不是省略，否则与读出的空切片不等。
-func appendSupplierCreateLog(tx *gorm.DB, supplierID int64, in auth.SupplierRegisterInput, settlementCurrency, attribute string, taxRate *string, now time.Time) error {
+func appendSupplierCreateLog(tx *gorm.DB, supplierID int64, in auth.SupplierRegisterInput, region, settlementCurrency, attribute string, taxRate *string, now time.Time) error {
 	operator := strings.TrimSpace(in.Contact)
+	reason := "供应商自主注册"
+	var operatorID any
+	if in.AuthConfirmed && in.AuthOperatorID > 0 {
+		operatorID = in.AuthOperatorID
+		if strings.TrimSpace(in.AuthOperatorName) != "" {
+			operator = strings.TrimSpace(in.AuthOperatorName)
+		}
+		reason = "内部经授权新增供应商并开户"
+	}
 	if operator == "" {
 		operator = in.Phone
 	}
 	after := map[string]any{
 		"id": strconv.FormatInt(supplierID, 10),
 		"data": map[string]any{
-			"name":                in.CompanyName,
-			"region":              in.Region,
-			"registration_no":     in.CreditCode,
-			"contact":             in.Contact,
-			"phone":               in.Phone,
-			"tax_rate":            taxRate,
-			"settlement_currency": settlementCurrency,
-			"subject_attribute":   attribute,
-			"remark":              "",
+			"name":                 in.CompanyName,
+			"region":               region,
+			"registration_country": supply.NormalizeRegistrationCountry(in.RegistrationCountry),
+			"internal_remark":      strings.TrimSpace(in.InternalRemark),
+			"registration_no":      in.CreditCode,
+			"contact":              in.Contact,
+			"contact_title":        in.ContactTitle,
+			"phone":                in.Phone,
+			"tax_rate":             taxRate,
+			"settlement_currency":  settlementCurrency,
+			"subject_attribute":    attribute,
+			"remark":               "",
 		},
 		"aliases":     []string{},
 		"status":      "ACTIVE",
@@ -517,9 +715,9 @@ func appendSupplierCreateLog(tx *gorm.DB, supplierID int64, in auth.SupplierRegi
 		return err
 	}
 	return tx.Exec(
-		`INSERT INTO operation_log (entity_type, entity_id, action, operator_name_snapshot, "after", reason, request_id, created_at)
-		 VALUES ('supplier', ?, 'CREATE', ?, ?::jsonb, ?, ?, ?)`,
-		supplierID, operator, string(raw), "供应商自助注册", uuid.NewString(), now,
+		`INSERT INTO operation_log (entity_type, entity_id, action, operator_id, operator_name_snapshot, "after", reason, request_id, created_at)
+		 VALUES ('supplier', ?, 'CREATE', ?, ?, ?::jsonb, ?, ?, ?)`,
+		supplierID, operatorID, operator, string(raw), reason, uuid.NewString(), now,
 	).Error
 }
 

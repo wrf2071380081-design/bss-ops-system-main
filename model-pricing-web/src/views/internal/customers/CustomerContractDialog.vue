@@ -148,11 +148,17 @@ const contractError = ref("");
  * 供应商面板同样只收不落库（合同接口没有额度字段，授信走「上传授信资料」），
  * 这里保持同一形态，避免两处表单长得不一样。
  */
-const contractForm = ref({ amount: "", documentName: "", documentNo: "", reason: "" });
+const contractForm = ref({ amount: "", documentName: "", documentNo: "", reason: "", settlementCurrency: "CNY" as "CNY" | "USD" });
 const contractFile = ref<File | null>(null);
 
 function resetContractForm() {
-  contractForm.value = { amount: "", documentName: "", documentNo: "", reason: "" };
+  contractForm.value = {
+    amount: "",
+    documentName: "",
+    documentNo: "",
+    reason: "",
+    settlementCurrency: props.currency === "USD" ? "USD" : "CNY",
+  };
   contractFile.value = null;
   contractError.value = "";
 }
@@ -205,6 +211,8 @@ async function saveContract() {
       documentName: contractForm.value.documentName,
       documentNo: contractForm.value.documentNo,
       fileID: uploaded.id,
+      settlementCurrency: contractForm.value.settlementCurrency,
+      ...(contractForm.value.amount.trim() ? { amount: contractForm.value.amount.trim() } : {}),
       reason,
     };
     const before = await f12SubjectRecordsApi.contracts("CUSTOMER", subjectID);
@@ -230,11 +238,17 @@ async function saveContract() {
 const creditOpen = ref(false);
 const creditSaving = ref(false);
 const creditError = ref("");
-const creditForm = ref({ amount: "", documentName: "", documentNo: "", reason: "" });
+const creditForm = ref({ amount: "", documentName: "", documentNo: "", reason: "", currency: "CNY" as "CNY" | "USD" });
 const creditFile = ref<File | null>(null);
 
 function resetCreditForm() {
-  creditForm.value = { amount: "", documentName: "", documentNo: "", reason: "" };
+  creditForm.value = {
+    amount: "",
+    documentName: "",
+    documentNo: "",
+    reason: "",
+    currency: props.currency === "USD" ? "USD" : "CNY",
+  };
   creditFile.value = null;
   creditError.value = "";
 }
@@ -277,7 +291,7 @@ async function saveCredit() {
   try {
     const subjectID = props.customerId;
     const reason = creditForm.value.reason.trim() || "上传授信资料";
-    const currency = (props.currency || "CNY").toUpperCase();
+    const currency = creditForm.value.currency;
     const uploaded = await f12SubjectRecordsApi.uploadAttachment(
       "CUSTOMER", subjectID, "CREDIT", creditFile.value, reason, crypto.randomUUID(),
     );
@@ -406,8 +420,14 @@ async function submit() {
           <el-form-item label="资料编号">
             <el-input v-model="contractForm.documentNo" maxlength="128" :disabled="contractSaving" aria-label="资料编号" />
           </el-form-item>
-          <el-form-item :label="`授信额度（${currencyText}），合同可留空`">
-            <el-input v-model="contractForm.amount" inputmode="decimal" :disabled="contractSaving" aria-label="授信额度" />
+          <el-form-item label="合同币种" required>
+            <el-select v-model="contractForm.settlementCurrency" :disabled="contractSaving" aria-label="合同币种" style="width: 100%">
+              <el-option label="人民币 CNY" value="CNY" />
+              <el-option label="美元 USD" value="USD" />
+            </el-select>
+          </el-form-item>
+          <el-form-item :label="`合同金额（${contractForm.settlementCurrency === 'USD' ? '美元 USD' : '人民币 CNY'}），选填`">
+            <el-input v-model="contractForm.amount" inputmode="decimal" :disabled="contractSaving" aria-label="合同金额" />
           </el-form-item>
           <el-form-item label="附件上传">
             <input class="f12-file" type="file" accept=".doc,.docx,.pdf,.png,.jpg,.jpeg" :disabled="contractSaving" @change="onContractFileChange">
@@ -443,6 +463,12 @@ async function submit() {
           </el-form-item>
           <el-form-item label="资料编号">
             <el-input v-model="creditForm.documentNo" maxlength="128" :disabled="creditSaving" aria-label="资料编号" />
+          </el-form-item>
+          <el-form-item label="授信币种" required>
+            <el-select v-model="creditForm.currency" :disabled="creditSaving" aria-label="授信币种" style="width: 100%">
+              <el-option label="人民币 CNY" value="CNY" />
+              <el-option label="美元 USD" value="USD" />
+            </el-select>
           </el-form-item>
           <el-form-item :label="`授信额度（${currencyText}）`">
             <el-input v-model="creditForm.amount" inputmode="decimal" placeholder="正数，最多两位小数" :disabled="creditSaving" aria-label="授信额度" />

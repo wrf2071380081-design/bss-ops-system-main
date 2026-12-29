@@ -66,6 +66,31 @@ func (f *fakeStore) FindAccountByOwner(ctx context.Context, portal, ownerType st
 	return nil, nil
 }
 
+func (f *fakeStore) FindAccountByID(ctx context.Context, accountID int64) (*Account, error) {
+	if f.account != nil && f.account.ID == accountID {
+		return f.account, nil
+	}
+	return nil, nil
+}
+
+func (f *fakeStore) UpdateAccountPassword(ctx context.Context, accountID int64, passwordHash string, clearMustChange bool, reason string) error {
+	if f.account != nil && f.account.ID == accountID {
+		f.account.PasswordHash = passwordHash
+		if clearMustChange {
+			f.account.MustChangePassword = false
+		}
+	}
+	return nil
+}
+
+func (f *fakeStore) UpdateAccountPhone(ctx context.Context, accountID int64, newPhone string) error {
+	if f.account != nil && f.account.ID == accountID {
+		f.account.Phone = newPhone
+		f.account.LoginID = newPhone
+	}
+	return nil
+}
+
 func (f *fakeStore) CreateSupplierWithAccount(ctx context.Context, in SupplierRegisterInput) (*Account, error) {
 	return nil, nil
 }

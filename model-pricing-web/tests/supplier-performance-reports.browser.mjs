@@ -45,16 +45,22 @@ try {
   const page = await browser.newPage({ viewport: { width: 1750, height: 1050 } });
   const row = {
     id: "33", client_row_id: "bf2a51b8-7b36-437f-9f0d-7607083fde20", interface_model_id: "model-original",
-    standard_model_id: "15", standard_model_name: "标准模型 A", official_id: "model-official", coefficient: "0.6000",
+    standard_model_id: "15", standard_model_name: "标准模型 A", official_id: "model-official", coefficient: "0.600",
+    resource_type: "官 Key",
     test_base_url: "https://api.example.com", test_api_key_configured: true, row_status: "PENDING",
     connectivity_status: "PASS", connectivity_tested: true, connectivity_passed: true, stress_tested: false, stress_passed: false,
   };
   let revision = 1;
   let reportsSubmitted = 0;
   let plainSubmitted = 0;
+  let showDuplicate = true;
+  const duplicate = {
+    ...row, id: "34", client_row_id: "c3e33af7-8484-4a9e-a082-482e8b10e1a2", interface_model_id: "different-supplier-model",
+  };
   const draft = () => ({
     id: "101", submission_no: "S101", region: "CN", kind: "MODEL_NEW", status: "DRAFT", revision: String(revision), reason: "",
-    row_count: 1, rows: [row], permissions: { can_edit: true, can_submit: true, can_withdraw: true }, submitted_at: null,
+    row_count: showDuplicate ? 2 : 1, rows: showDuplicate ? [row, duplicate] : [row],
+    permissions: { can_edit: true, can_submit: true, can_withdraw: true }, submitted_at: null,
   });
   await page.route("**/api/supplier/**", async route => {
     const url = new URL(route.request().url());
@@ -86,6 +92,16 @@ try {
   const button = count => page.getByRole("button", { name: "上传报告（" + count + "）" });
   const dialog = page.getByRole("dialog", { name: "性能报告" });
   await page.goto("http://127.0.0.1:" + server.httpServer.address().port + "/__report-test?id=101");
+  const duplicateNotice = page.getByText(/第 1、2 行有重复的标准模型和资源类型/);
+  await duplicateNotice.waitFor();
+  const submit = page.getByRole("button", { name: "提交申报", exact: true });
+  assert.equal(await submit.isDisabled(), true);
+  await page.getByRole("combobox", { name: "资源类型" }).nth(1).click();
+  await page.getByRole("option", { name: "官转", exact: true }).click();
+  await duplicateNotice.waitFor({ state: "hidden" });
+  assert.equal(await submit.isEnabled(), true);
+  showDuplicate = false;
+  await page.reload();
   await button(0).click();
   await choose();
   await dialog.getByText("run.HTML").waitFor();
@@ -101,10 +117,13 @@ try {
   await frame.getByText("<script>window.reportExecuted=true;</script>").waitFor();
   assert.equal(reportsSubmitted, 0, "选文件和预览时不应发起提交");
   await dialog.getByRole("button", { name: "Close" }).click();
+  const multiplier = page.getByRole("textbox", { name: "供货报价倍率" });
+  await multiplier.fill("0.625");
   await page.getByRole("button", { name: "暂存", exact: true }).click();
   await page.getByText("已暂存到当前标签页").waitFor();
   await page.reload();
   await button(1).waitFor();
+  assert.equal(await multiplier.inputValue(), "0.625");
   await page.getByRole("button", { name: "提交申报", exact: true }).click();
   await page.getByText("模拟报告上传失败").waitFor();
   assert.equal(reportsSubmitted, 1);

@@ -17,6 +17,7 @@ export function normalizeF12CreditInput(rawAmount: string, rawCurrency: string) 
 }
 
 export interface F12ContractRecord {
+  amount?: string;
   id: string; subject_type: F12SubjectType; subject_id: string;
   status: "PROCESSING" | "ARCHIVED"; version: number; has_attachment: boolean;
   contract_key?: string; document_name?: string; document_no?: string; file_id?: string; reason?: string; created_by?: string; is_latest?: boolean;
@@ -139,6 +140,7 @@ export function normalizeF12Contract(value: unknown, subjectType: F12SubjectType
     ...(platformsOf(row) ? { applies_to_platforms: platformsOf(row) } : {}),
     // 需求 10：空串/缺省都表示「币种未记录」，不要补成 CNY。
     ...(contractCurrency(row) ? { settlement_currency: contractCurrency(row) } : {}),
+    ...(optionalText(row, "amount") ? { amount: optionalText(row, "amount") } : {}),
     signed_at: timestamp(row.signed_at, true), created_at: createdAt, updated_at: updatedAt };
 }
 

@@ -516,6 +516,32 @@ func (r *CustomerSpecialRepo) DecideQuoteApprovalTx(ctx context.Context, approva
 				"客户模型开通", customerName+" · "+fmt.Sprintf("%d 个模型", approved), operatorID, requestID); err != nil {
 				return err
 			}
+			// 0.4.5 PRD 3.8：首次有效分派接入运营时自动确定客户长期责任人；
+			// 若超级管理员已明确指定或已有责任人，保留原责任人不覆盖。
+			if in.OpsAssigneeID > 0 {
+				upd := tx.Exec(`
+UPDATE customer_profile
+   SET owner_sales_operator_id = ?, updated_at = now(), updated_by = ?
+ WHERE id = ?
+   AND owner_sales_operator_id IS NULL
+   AND COALESCE(owner_assigned_by_admin, false) = false`, in.OpsAssigneeID, operatorID, quote.CustomerID)
+				if upd.Error != nil {
+					return fmt.Errorf("auto assign customer owner: %w", upd.Error)
+				}
+				if upd.RowsAffected > 0 {
+					afterOwner, _ := json.Marshal(map[string]any{
+						"owner_staff_id": in.OpsAssigneeID,
+						"source":         "FIRST_OPS_ASSIGNMENT",
+					})
+					if err := tx.Exec(`
+INSERT INTO operation_log (entity_type, entity_id, action, operator_id, operator_name_snapshot, "before", "after", reason, request_id, created_at)
+VALUES ('customer_profile', ?, 'ASSIGN_OWNER', ?, COALESCE((SELECT name FROM internal_staff WHERE id = ?), ''),
+        '{"owner_staff_id":null}'::jsonb, ?::jsonb, '首次有效分派接入运营自动确定客户责任人', NULLIF(?, ''), now())`,
+						quote.CustomerID, operatorID, operatorID, string(afterOwner), requestID).Error; err != nil {
+						return fmt.Errorf("audit auto assign customer owner: %w", err)
+					}
+				}
+			}
 			if in.BusinessAssigneeID > 0 {
 				if err := enqueueCustomerTask(tx, taskKindCustomerContract, quote.CustomerID, flowID, in.BusinessAssigneeID,
 					"合同与授信", customerName, operatorID, requestID); err != nil {

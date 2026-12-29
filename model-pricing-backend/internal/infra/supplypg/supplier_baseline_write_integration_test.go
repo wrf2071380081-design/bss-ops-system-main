@@ -39,6 +39,10 @@ func TestSupplierBaselineWriteRepairsSelfRegisteredArchive(t *testing.T) {
 	}
 	defer func() { _ = tx.Rollback() }()
 
+	var actorID string
+	if err := tx.QueryRowContext(ctx, "SELECT id::text FROM public.internal_staff WHERE status='ACTIVE' ORDER BY id LIMIT 1").Scan(&actorID); err != nil {
+		t.Fatalf("load active staff fixture: %v", err)
+	}
 	supplierID := seedSelfRegisteredSupplier(t, tx)
 	resolve := func(context.Context) (*sql.Tx, error) { return tx, nil }
 	logfn := func(ctx context.Context, tx *sql.Tx, e ResourceStateLog) error {
@@ -70,19 +74,24 @@ VALUES($1,$2,$3,$4,(SELECT name FROM public.internal_staff WHERE id=$4),$5::json
 	}
 
 	// ② 没有 M3:E 的人仍然不能写（护栏还在，只是不再拦维护人）。
-	noMaintain := supply.WriteMeta{ActorID: "1", Reason: "无维护权限的尝试", RequestID: "baseline-denied"}
+	noMaintain := supply.WriteMeta{ActorID: actorID, Reason: "无维护权限的尝试", RequestID: "baseline-denied"}
 	if _, err := svc.Update(ctx, noMaintain, supplierID, 0, supplierDataFor("测试公司（越权）")); err == nil {
 		t.Fatal("update without M3:E should be rejected")
 	}
 
 	// ③ 持 M3:E 的人用 expected=0 重建基线。
-	meta := supply.WriteMeta{ActorID: "1", Reason: "补录联系人", RequestID: "baseline-write", CanMaintain: true}
-	updated, err := svc.Update(ctx, meta, supplierID, 0, supplierDataFor("测试公司（已认领）"))
+	meta := supply.WriteMeta{ActorID: actorID, Reason: "补录注册国家或地区", RequestID: "baseline-write", CanMaintain: true}
+	registrationCountry := "US"
+	updated, err := svc.UpdateProfile(ctx, meta, supplierID, 0, supplierDataFor("测试公司（已认领）"), &registrationCountry)
 	if err != nil {
 		t.Fatalf("maintainer baseline update: %v", err)
 	}
 	if updated.Revision != 1 || updated.Data.Name != "测试公司（已认领）" {
 		t.Fatalf("baseline update should land on revision 1 with new name, got rev=%d name=%q", updated.Revision, updated.Data.Name)
+	}
+
+	if got := readProfile(); got.Data.RegistrationCountry != "US" || got.Data.Region != "CN" || got.DeploymentNode != "OVERSEAS" {
+		t.Fatalf("profile persisted the wrong registration or deployment facts: %+v", got)
 	}
 
 	// ④ 还没有归属人，所以链仍然不完整——但档案已经可写，不再被锁死。
@@ -92,7 +101,7 @@ VALUES($1,$2,$3,$4,(SELECT name FROM public.internal_staff WHERE id=$4),$5::json
 
 	// ⑤ 补上归属采购人后，BASELINE 基线让审计链恢复完整（这正是它存在的意义）。
 	if _, err := tx.Exec(`INSERT INTO public.assignment_log (entity_type,entity_id,field,old_staff_id,new_staff_id,changed_by,changed_at)
-VALUES('supplier',$1,'buyer_id',NULL,1,1,now())`, supplierID); err != nil {
+VALUES('supplier',$1,'buyer_id',NULL,$2,$2,now())`, supplierID, actorID); err != nil {
 		t.Fatalf("assign buyer: %v", err)
 	}
 	if got := readProfile(); got.AuditStatus != supply.SupplierAuditVerified || got.Revision != 1 {
@@ -107,8 +116,8 @@ func seedSelfRegisteredSupplier(t *testing.T, tx *sql.Tx) string {
 	now := time.Now().UTC().Truncate(time.Microsecond)
 	var id string
 	err := tx.QueryRow(`INSERT INTO public.supplier
-(name,region,registration_no,contact,phone,established,tax_rate,settlement_currency,remark,status,created_at,updated_at)
-VALUES($1,'CN','','','13800002222',false,NULL,'CNY','','ACTIVE',$2,$2)
+(name,region,registration_no,contact,phone,established,tax_rate,settlement_currency,remark,status,created_at,updated_at,deployment_node)
+VALUES($1,'CN','','','13800002222',false,NULL,'CNY','','ACTIVE',$2,$2,'OVERSEAS')
 RETURNING id::text`, "自助注册测试公司-"+now.Format("150405.000000"), now).Scan(&id)
 	if err != nil {
 		t.Fatalf("insert supplier: %v", err)

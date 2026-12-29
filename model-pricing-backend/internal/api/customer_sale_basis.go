@@ -105,7 +105,7 @@ func (rt *CustomerWorkspaceRuntime) saleBasis(ctx context.Context, op *middlewar
 	var ownerID int64
 	var name, checkedAt, priceItemsRaw, sourcesRaw string
 	err := rt.raw.QueryRowContext(ctx, `
-		SELECT cp.owner_sales_operator_id, sm.name, COALESCE(sm.checked_at::text,''),
+		SELECT COALESCE(cp.owner_sales_operator_id, 0), sm.name, COALESCE(sm.checked_at::text,''),
 		       COALESCE(sm.price_items::text,'[]'), COALESCE(sm.sources::text,'[]')
 		  FROM customer_profile cp
 		  CROSS JOIN standard_model sm

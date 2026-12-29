@@ -123,7 +123,7 @@ func (r *SupplyChainRuntime) Reject(ctx context.Context, submissionID, expectedR
 	var revision int64
 	err = tx.QueryRowContext(ctx, `UPDATE public.submission
 SET status='REJECTED', revision=revision+1, updated_at=now()
-WHERE id=$1 AND revision=$2 AND status='PENDING_APPROVAL'
+WHERE id=$1 AND revision=$2 AND status='PENDING_APPROVAL' AND kind<>'MODEL_NEW'
 RETURNING revision`, submissionID, expectedRevision).Scan(&revision)
 	if errors.Is(err, sql.ErrNoRows) {
 		return supply.ErrRevisionConflict
@@ -213,15 +213,47 @@ WHERE s.status IN ('PROCESSING','COMPLETED','REJECTED') ORDER BY s.id DESC`)
 }
 
 // SupplierWorkspaceRow 供应商管理列表行。
+type workspaceCreditAmount struct {
+	ID     string `json:"id"`
+	Amount string `json:"amount"`
+}
+
+type workspaceCredits struct {
+	CreditTotals      []supply.F12CreditTotal `json:"credit_totals"`
+	CreditUnrecorded  []workspaceCreditAmount `json:"credit_unrecorded"`
+	CreditNeedsReview bool                    `json:"credit_needs_review"`
+}
+
+func workspaceCreditsFrom(summary supply.F12CreditSummary) workspaceCredits {
+	view := workspaceCredits{
+		CreditTotals:     summary.Totals,
+		CreditUnrecorded: make([]workspaceCreditAmount, 0, len(summary.UnrecordedCurrency)),
+	}
+	for _, item := range summary.UnrecordedCurrency {
+		view.CreditUnrecorded = append(view.CreditUnrecorded, workspaceCreditAmount{ID: item.ID, Amount: item.Amount})
+	}
+	for _, item := range summary.Current {
+		if item.Status != "AVAILABLE" {
+			view.CreditNeedsReview = true
+		}
+	}
+	return view
+}
+
 type SupplierWorkspaceRow struct {
-	ID            int64    `json:"id"`
-	Name          string   `json:"name"`
-	Aliases       []string `json:"aliases"`
-	Region        string   `json:"region"`
-	Phone         string   `json:"phone"`
-	ResourceCount int      `json:"resource_count"`
-	CreditAmount  string   `json:"credit_amount"`
-	CreditStatus  string   `json:"credit_status"`
+	workspaceCredits
+	RegistrationCountry string   `json:"registration_country"`
+	DeploymentNode      string   `json:"deployment_node"`
+	AccessOperators     []string `json:"access_operators"`
+	ID                  int64    `json:"id"`
+	Name                string   `json:"name"`
+	InternalRemark      string   `json:"internal_remark"`
+	Aliases             []string `json:"aliases"`
+	Region              string   `json:"region"`
+	Phone               string   `json:"phone"`
+	ResourceCount       int      `json:"resource_count"`
+	CreditAmount        string   `json:"credit_amount"`
+	CreditStatus        string   `json:"credit_status"`
 	// CreditCurrency 是当前授信所在链的币种（需求 10）：单链时有值，多链为空。
 	// 授信不再由主体 settlement_currency 决定，金额符号必须看这里。
 	CreditCurrency     string `json:"credit_currency"`
@@ -240,9 +272,9 @@ type SupplierWorkspaceRow struct {
 }
 
 type SupplierWorkspaceQuery struct {
-	Keyword, Region, ContractStatus, CooperationStage, HandlingStatus string
-	SortBy, SortOrder                                                 string
-	Page, Size                                                        int
+	Keyword, Region, DeploymentNode, ContractStatus, CooperationStage, HandlingStatus string
+	SortBy, SortOrder                                                                 string
+	Page, Size                                                                        int
 }
 
 type SupplierWorkspacePage struct {
@@ -266,7 +298,7 @@ func (r *SupplyChainRuntime) ListSuppliers(ctx context.Context) ([]SupplierWorks
 	for rows.Next() {
 		var item SupplierWorkspaceRow
 		var aliasesJSON string
-		if err := rows.Scan(&item.ID, &item.Name, &aliasesJSON, &item.Region, &item.Phone, &item.ResourceCount, &item.CreditAmount, &item.CreditStatus, &item.CreditCurrency, &item.SettlementCurrency, &item.SubjectAttribute, &item.TaxRate, &item.ContractStatus, &item.CooperationStage, &item.HandlingStatus); err != nil {
+		if err := rows.Scan(&item.ID, &item.Name, &item.InternalRemark, &aliasesJSON, &item.Region, &item.Phone, &item.ResourceCount, &item.RegistrationCountry, &item.DeploymentNode, &item.ContractStatus, &item.CooperationStage, &item.HandlingStatus); err != nil {
 			return nil, err
 		}
 		if err := json.Unmarshal([]byte(aliasesJSON), &item.Aliases); err != nil || item.Aliases == nil {
@@ -276,11 +308,25 @@ func (r *SupplyChainRuntime) ListSuppliers(ctx context.Context) ([]SupplierWorks
 			item.Aliases = []string{}
 		}
 		// 币种别名 + 主体属性回退（只影响展示，不改库）。
-		item.SettleCurrency = item.SettlementCurrency
-		item.SubjectAttribute = effectiveSubjectAttribute(item.SubjectAttribute, item.Region)
+		item.RegistrationCountry = supply.NormalizeRegistrationCountry(item.RegistrationCountry)
+		item.DeploymentNode = supply.NormalizeDeploymentNode(item.DeploymentNode)
+		attribute, currency, rate := registrationDefaults(item.RegistrationCountry)
+		item.SubjectAttribute, item.SettleCurrency, item.SettlementCurrency, item.TaxRate = attribute, currency, currency, registrationTaxText(rate)
 		list = append(list, item)
 	}
-	return list, rows.Err()
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	if err := rows.Close(); err != nil {
+		return nil, err
+	}
+	if err := loadSupplierWorkspaceCredits(ctx, r.raw, list); err != nil {
+		return nil, err
+	}
+	if err := loadSupplierAccessOperators(ctx, r.raw, list); err != nil {
+		return nil, err
+	}
+	return list, nil
 }
 
 func (r *SupplyChainRuntime) ListSuppliersPage(ctx context.Context, query SupplierWorkspaceQuery) (*SupplierWorkspacePage, error) {
@@ -317,7 +363,7 @@ func (r *SupplyChainRuntime) ListSuppliersPage(ctx context.Context, query Suppli
 	for rows.Next() {
 		var item SupplierWorkspaceRow
 		var aliasesJSON string
-		if err := rows.Scan(&item.ID, &item.Name, &aliasesJSON, &item.Region, &item.Phone, &item.ResourceCount, &item.CreditAmount, &item.CreditStatus, &item.CreditCurrency, &item.SettlementCurrency, &item.SubjectAttribute, &item.TaxRate, &item.ContractStatus, &item.CooperationStage, &item.HandlingStatus); err != nil {
+		if err := rows.Scan(&item.ID, &item.Name, &item.InternalRemark, &aliasesJSON, &item.Region, &item.Phone, &item.ResourceCount, &item.RegistrationCountry, &item.DeploymentNode, &item.ContractStatus, &item.CooperationStage, &item.HandlingStatus); err != nil {
 			_ = rows.Close()
 			return nil, err
 		}
@@ -329,8 +375,10 @@ func (r *SupplyChainRuntime) ListSuppliersPage(ctx context.Context, query Suppli
 			item.Aliases = []string{}
 		}
 		// 币种别名 + 主体属性回退（只影响展示，不改库）。
-		item.SettleCurrency = item.SettlementCurrency
-		item.SubjectAttribute = effectiveSubjectAttribute(item.SubjectAttribute, item.Region)
+		item.RegistrationCountry = supply.NormalizeRegistrationCountry(item.RegistrationCountry)
+		item.DeploymentNode = supply.NormalizeDeploymentNode(item.DeploymentNode)
+		attribute, currency, rate := registrationDefaults(item.RegistrationCountry)
+		item.SubjectAttribute, item.SettleCurrency, item.SettlementCurrency, item.TaxRate = attribute, currency, currency, registrationTaxText(rate)
 		list = append(list, item)
 	}
 	if err := rows.Err(); err != nil {
@@ -338,6 +386,12 @@ func (r *SupplyChainRuntime) ListSuppliersPage(ctx context.Context, query Suppli
 		return nil, err
 	}
 	if err := rows.Close(); err != nil {
+		return nil, err
+	}
+	if err := loadSupplierWorkspaceCredits(ctx, tx, list); err != nil {
+		return nil, err
+	}
+	if err := loadSupplierAccessOperators(ctx, tx, list); err != nil {
 		return nil, err
 	}
 	if len(list) > 0 {
@@ -354,6 +408,92 @@ func (r *SupplyChainRuntime) ListSuppliersPage(ctx context.Context, query Suppli
 		return nil, err
 	}
 	return &SupplierWorkspacePage{List: list, Total: total, Page: query.Page, Size: query.Size}, nil
+}
+
+func loadSupplierAccessOperators(ctx context.Context, db interface {
+	QueryContext(context.Context, string, ...any) (*sql.Rows, error)
+}, list []SupplierWorkspaceRow) error {
+	if len(list) == 0 {
+		return nil
+	}
+	ids := make([]int64, len(list))
+	byID := make(map[int64]*SupplierWorkspaceRow, len(list))
+	for i := range list {
+		row := &list[i]
+		row.AccessOperators = []string{}
+		ids[i] = row.ID
+		byID[row.ID] = row
+	}
+	// Select the first admission before checking its actor. A missing actor
+	// must not be filled from a later operation.
+	rows, err := db.QueryContext(ctx, `
+		SELECT DISTINCT ON (r.supplier_id, admission.operator_id)
+		       r.supplier_id, COALESCE(NULLIF(btrim(admission.operator_name_snapshot), ''), btrim(staff.name))
+		FROM public.resource r
+		JOIN LATERAL (
+		    SELECT l.operator_id, l.operator_name_snapshot, l.created_at, l.id
+		    FROM public.operation_log l
+		    WHERE l.entity_type='resource' AND l.entity_id=r.id
+		      AND l.action='RESOURCE_REVISION' AND l."after"->>'operation'='ADMIT'
+		    ORDER BY l.created_at, l.id
+		    LIMIT 1
+		) admission ON admission.operator_id IS NOT NULL
+		JOIN public.internal_staff staff ON staff.id=admission.operator_id
+		WHERE r.supplier_id=ANY($1::bigint[])
+		ORDER BY r.supplier_id, admission.operator_id, admission.created_at, admission.id`, ids)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var supplierID int64
+		var name string
+		if err := rows.Scan(&supplierID, &name); err != nil {
+			return err
+		}
+		if name != "" {
+			row := byID[supplierID]
+			row.AccessOperators = append(row.AccessOperators, name)
+		}
+	}
+	return rows.Err()
+}
+
+func loadSupplierWorkspaceCredits(ctx context.Context, db interface {
+	QueryContext(context.Context, string, ...any) (*sql.Rows, error)
+}, list []SupplierWorkspaceRow) error {
+	ids := make([]int64, 0, len(list))
+	for _, row := range list {
+		ids = append(ids, row.ID)
+	}
+	summaries, err := supplypg.ListF12CreditSummaries(ctx, db, "SUPPLIER", ids)
+	if err != nil {
+		return err
+	}
+	for i := range list {
+		item := &list[i]
+		summary := summaries[item.ID]
+		item.workspaceCredits = workspaceCreditsFrom(summary)
+		item.CreditStatus = "NOT_RECORDED"
+		for _, line := range summary.Current {
+			if line.Status != "AVAILABLE" {
+				item.CreditStatus = line.Status
+				break
+			}
+		}
+		if item.CreditNeedsReview {
+			continue
+		}
+		switch len(summary.Totals) {
+		case 0:
+		case 1:
+			item.CreditStatus = "AVAILABLE"
+			item.CreditAmount, item.CreditCurrency = summary.Totals[0].Amount, summary.Totals[0].Currency
+		default:
+			item.CreditStatus = "MULTI_CURRENCY"
+		}
+	}
+	return nil
 }
 
 // loadSupplierPlatformCoverage 汇总每个主体已登记的平台（国内 / 海外）。
@@ -402,14 +542,13 @@ WHERE supplier_id IN (`+strings.Join(placeholders, ",")+`) AND deleted_at IS NUL
 	return out
 }
 
-func supplierWorkspaceListQuery(aliasTableAvailable bool) string {
+func supplierWorkspaceListQuery(_ bool) string {
+	// 0.4.5 需求 3.2：曾用名退出展示与搜索，列表恒返回空切片。
 	aliases := `'[]'::text`
-	if aliasTableAvailable {
-		aliases = `COALESCE((SELECT json_agg(sa.alias_name ORDER BY sa.id)::text FROM public.supplier_alias sa WHERE sa.supplier_id=s.id),'[]')`
-	}
-	return `SELECT s.id,s.name,` + aliases + `,s.region,COALESCE(s.phone,''),
+	return `SELECT s.id,s.name,COALESCE(s.internal_remark,''),` + aliases + `,s.region,COALESCE(s.phone,''),
        (SELECT count(*) FROM public.resource res WHERE res.supplier_id=s.id),
-       COALESCE(current_credit.amount,''),current_credit.status,COALESCE(current_credit.currency,''),COALESCE(s.settlement_currency,''),COALESCE(s.subject_attribute,''),COALESCE(s.tax_rate::text,''),
+       COALESCE(to_jsonb(s)->>'registration_country',''),
+       COALESCE(to_jsonb(s)->>'deployment_node',''),
        -- 合同状态三档优先级（从高到低，不要随意调换）：
        --   1) 「办理中」：存在 enabled 且未完成的 CONTRACT 节点（IN_PROGRESS / WAITING_PREDECESSOR），
        --      或 contract 表里有 PROCESSING 记录
@@ -445,30 +584,6 @@ func supplierWorkspaceListQuery(aliasTableAvailable bool) string {
                    OR EXISTS (SELECT 1 FROM public.plan p JOIN public.resource res ON res.id=p.resource_id WHERE res.supplier_id=s.id AND p.kind='PRICE_CHANGE' AND p.status IN ('PENDING','EXECUTING','BLOCKED'))
             THEN '有未完成事项' ELSE '无未完成事项' END
 FROM public.supplier s
-LEFT JOIN LATERAL (
-  -- 需求 10：授信按自身币种/平台成链，不再按主体 settlement_currency 过滤。
-  -- 原来那句 c.currency = NULLIF(s.settlement_currency,'') 就是「主体统一结算币种」
-  -- 在代码里的实际体现：一旦主体币种不再维护（空串），它会让整列授信查不到。
-  --
-  -- 顺序不能反：子查询先按完整链取 max(version)（不带 status），外层再判 ACTIVE，
-  -- 否则「v2 已作废、v1 仍 ACTIVE」的链会拿 v1 复活。
-  SELECT CASE WHEN count(*)=1 AND min(c.amount)>0 THEN min(c.amount)::text ELSE '' END AS amount,
-         CASE WHEN count(*)=0 THEN 'NOT_RECORDED'
-              WHEN count(DISTINCT c.currency)>1 THEN 'MULTI_CURRENCY'
-              WHEN count(*)>1 THEN 'AMBIGUOUS_VERSION'
-              WHEN min(c.amount)<=0 THEN 'INVALID_LEGACY_AMOUNT'
-              ELSE 'AVAILABLE' END AS status,
-         -- 单链时把币种带出去，前端不再拿主体 settlement_currency 猜符号。
-         CASE WHEN count(*)=1 THEN min(c.currency) ELSE '' END AS currency
-  FROM public.credit_line c
-  WHERE c.subject_type='SUPPLIER' AND c.subject_id=s.id AND c.direction='SUPPLIER_TO_US'
-    AND c.status='ACTIVE'
-    AND c.version=(SELECT max(latest.version) FROM public.credit_line latest
-                   WHERE latest.subject_type='SUPPLIER' AND latest.subject_id=s.id
-                     AND latest.direction='SUPPLIER_TO_US'
-                     AND latest.currency IS NOT DISTINCT FROM c.currency
-                     AND latest.platform IS NOT DISTINCT FROM c.platform)
-) current_credit ON TRUE
 ORDER BY s.id`
 }
 
@@ -476,12 +591,27 @@ func supplierWorkspacePageQueries(aliasTableAvailable bool, query SupplierWorksp
 	if query.Page < 1 || query.Size < 1 || query.Size > 100 || query.Page > int(^uint(0)>>1)/query.Size {
 		return "", "", nil, nil, fmt.Errorf("invalid supplier workspace pagination")
 	}
-	// 需求 11：组合列「注册地 / 主体分类」的两个排序键要分开（两个表头各点各的）。
-	// region 原本就有；subject_classification 是这次补的——它排的是主体分类（DOMESTIC/OVERSEAS），
-	// 语义上**不动** established（那是"已有/潜在"，与客户的"合作/商机"不同源）。
 	sortColumns := map[string]string{
-		"id": "p.id", "name": "lower(p.name)", "region": "p.region", "resource_count": "p.resource_count",
-		"subject_classification": "p.subject_attribute",
+		"id": "p.id", "name": "lower(p.name)", "region": "p.region", "registration_country": "NULLIF(p.registration_country, '')", "resource_count": "p.resource_count",
+		"access_operators": `(SELECT string_agg(op_name, '、' ORDER BY op_name) FROM (
+			SELECT DISTINCT ON (admission.operator_id)
+			       COALESCE(NULLIF(btrim(admission.operator_name_snapshot), ''), btrim(staff.name)) AS op_name
+			FROM public.resource r
+			JOIN LATERAL (
+			    SELECT l.operator_id, l.operator_name_snapshot, l.created_at, l.id
+			    FROM public.operation_log l
+			    WHERE l.entity_type='resource' AND l.entity_id=r.id
+			      AND l.action='RESOURCE_REVISION' AND l."after"->>'operation'='ADMIT'
+			    ORDER BY l.created_at, l.id
+			    LIMIT 1
+			) admission ON admission.operator_id IS NOT NULL
+			JOIN public.internal_staff staff ON staff.id=admission.operator_id
+			WHERE r.supplier_id=p.id
+			ORDER BY admission.operator_id, admission.created_at, admission.id
+		) ops WHERE op_name <> '')`,
+		"tax_rate":               "CASE WHEN p.registration_country='CN' THEN 0.06 WHEN p.registration_country<>'' THEN 0.00 END",
+		"subject_classification": "CASE WHEN p.registration_country='CN' THEN 1 WHEN p.registration_country<>'' THEN 2 END",
+		"deployment_node":        "NULLIF(p.deployment_node, '')",
 		"contract_status":        "p.contract_status", "cooperation_stage": "p.cooperation_stage", "handling_status": "p.handling_status",
 	}
 	sortColumn, ok := sortColumns[query.SortBy]
@@ -493,21 +623,24 @@ func supplierWorkspacePageQueries(aliasTableAvailable bool, query SupplierWorksp
 		return "", "", nil, nil, fmt.Errorf("invalid supplier workspace sort order")
 	}
 	projection := strings.TrimSuffix(supplierWorkspaceListQuery(aliasTableAvailable), "\nORDER BY s.id")
-	keywordMatch := `strpos(lower(p.name),lower($1))>0`
-	if aliasTableAvailable {
-		keywordMatch += ` OR EXISTS (SELECT 1 FROM public.supplier_alias sa WHERE sa.supplier_id=p.id AND strpos(lower(sa.alias_name),lower($1))>0)`
-	}
+	// 0.4.5 需求 3.2：列表仅按当前名称或内部备注名匹配，曾用名退出搜索。
+	keywordMatch := `strpos(lower(p.name),lower($1))>0 OR strpos(lower(p.internal_remark),lower($1))>0`
 	where := `($1='' OR (` + keywordMatch + `))
  AND ($2='' OR p.region=$2)
  AND ($3='' OR p.contract_status=$3)
  AND ($4='' OR p.cooperation_stage=$4)
- AND ($5='' OR p.handling_status=$5)`
-	cte := `WITH projected(id,name,aliases,region,phone,resource_count,credit_amount,credit_status,credit_currency,settlement_currency,subject_attribute,tax_rate,contract_status,cooperation_stage,handling_status) AS (` + projection + `) `
+ AND ($5='' OR p.handling_status=$5)
+ AND ($6='' OR p.deployment_node=$6)`
+	cte := `WITH projected(id,name,internal_remark,aliases,region,phone,resource_count,registration_country,deployment_node,contract_status,cooperation_stage,handling_status) AS (` + projection + `) `
 	countSQL := cte + `SELECT count(*) FROM projected p WHERE ` + where
 	offset := (query.Page - 1) * query.Size
-	pageSQL := cte + `SELECT p.id,p.name,p.aliases,p.region,p.phone,p.resource_count,p.credit_amount,p.credit_status,p.credit_currency,p.settlement_currency,p.subject_attribute,p.tax_rate,p.contract_status,p.cooperation_stage,p.handling_status
-FROM projected p WHERE ` + where + fmt.Sprintf(` ORDER BY %s %s,p.id ASC LIMIT $6 OFFSET $7`, sortColumn, sortOrder)
-	countArgs := []any{query.Keyword, query.Region, query.ContractStatus, query.CooperationStage, query.HandlingStatus}
+	sortDirection := sortOrder
+	if query.SortBy == "registration_country" || query.SortBy == "subject_classification" || query.SortBy == "deployment_node" || query.SortBy == "access_operators" || query.SortBy == "tax_rate" {
+		sortDirection += " NULLS LAST"
+	}
+	pageSQL := cte + `SELECT p.id,p.name,p.internal_remark,p.aliases,p.region,p.phone,p.resource_count,p.registration_country,p.deployment_node,p.contract_status,p.cooperation_stage,p.handling_status
+FROM projected p WHERE ` + where + fmt.Sprintf(` ORDER BY %s %s,p.id ASC LIMIT $7 OFFSET $8`, sortColumn, sortDirection)
+	countArgs := []any{query.Keyword, query.Region, query.ContractStatus, query.CooperationStage, query.HandlingStatus, query.DeploymentNode}
 	pageArgs := append(append([]any{}, countArgs...), query.Size, offset)
 	return countSQL, pageSQL, countArgs, pageArgs, nil
 }
@@ -529,27 +662,30 @@ func (r *SupplyChainRuntime) isApprover(ctx context.Context, staffID int64) (boo
 // 没有出现在 map 里的行按原型口径当作「不勾=不通过」；decisions 为 nil 时视为整单通过，
 // 兼容尚未升级的调用方（老接口/老测试）。
 func (r *SupplyChainRuntime) Approve(ctx context.Context, submissionID, actorID, testAssignee, contractAssignee int64, reason string, decisions map[int64]bool) error {
-	return r.approve(ctx, submissionID, 0, actorID, testAssignee, contractAssignee, reason, fmt.Sprintf("approve-%d", submissionID), decisions)
+	return r.approve(ctx, submissionID, 0, actorID, testAssignee, contractAssignee, reason, fmt.Sprintf("approve-%d", submissionID), decisions, nil)
 }
 
 // ApproveVersioned joins the public idempotency transaction. The decision and
 // task assignment are the same implementation used by native A handling.
-func (r *SupplyChainRuntime) ApproveVersioned(ctx context.Context, submissionID, expected, actorID, testAssignee, contractAssignee int64, reason, requestID string, decisions map[int64]bool) error {
+func (r *SupplyChainRuntime) ApproveVersioned(ctx context.Context, submissionID, expected, actorID, testAssignee, contractAssignee int64, reason, requestID string, decisions map[int64]bool, notes *submissionReviewNotes) error {
 	if expected <= 0 || len(reason) > 2000 {
 		return supply.ErrReadContract
 	}
-	return r.approve(ctx, submissionID, expected, actorID, testAssignee, contractAssignee, reason, requestID, decisions)
+	return r.approve(ctx, submissionID, expected, actorID, testAssignee, contractAssignee, reason, requestID, decisions, notes)
 }
-func (r *SupplyChainRuntime) approve(ctx context.Context, submissionID, expected, actorID, testAssignee, contractAssignee int64, reason, requestID string, decisions map[int64]bool) (err error) {
+
+type submissionReviewNotes struct {
+	Internal string
+	Public   string
+}
+
+func (r *SupplyChainRuntime) approve(ctx context.Context, submissionID, expected, actorID, testAssignee, contractAssignee int64, reason, requestID string, decisions map[int64]bool, notes *submissionReviewNotes) (err error) {
 	ok, err := r.isApprover(ctx, actorID)
 	if err != nil {
 		return err
 	}
 	if !ok {
 		return supply.ErrForbidden
-	}
-	if testAssignee <= 0 {
-		return fmt.Errorf("test assignee is required")
 	}
 	tx, txErr := supplypg.GORMModelTxFromContext(ctx)
 	owned := txErr != nil
@@ -559,6 +695,15 @@ func (r *SupplyChainRuntime) approve(ctx context.Context, submissionID, expected
 			return err
 		}
 		defer tx.Rollback()
+	} else {
+		if _, err := tx.ExecContext(ctx, "SAVEPOINT submission_approval"); err != nil {
+			return err
+		}
+		defer func() {
+			if err != nil {
+				_, _ = tx.ExecContext(ctx, "ROLLBACK TO SAVEPOINT submission_approval")
+			}
+		}()
 	}
 	var stillQualified bool
 	if err := tx.QueryRowContext(ctx, `SELECT can_approve_supplier AND status='ACTIVE' FROM public.internal_staff WHERE id=$1 FOR SHARE`, actorID).Scan(&stillQualified); err != nil {
@@ -568,16 +713,16 @@ func (r *SupplyChainRuntime) approve(ctx context.Context, submissionID, expected
 		return supply.ErrForbidden
 	}
 	var supplierID int64
-	var status, region string
+	var status, region, submissionKind string
 	if err := tx.QueryRowContext(ctx, `SELECT supplier_id FROM public.submission WHERE id=$1`, submissionID).Scan(&supplierID); err != nil {
 		return err
 	}
 	// Coordinate with A writes: supplier -> resource/configuration -> B rows.
 	var lockedSupplier int64
-	if err := tx.QueryRowContext(ctx, `SELECT id FROM public.supplier WHERE id=$1 FOR UPDATE`, supplierID).Scan(&lockedSupplier); err != nil {
+	if err := tx.QueryRowContext(ctx, `SELECT id FROM public.supplier WHERE id=$1 FOR NO KEY UPDATE`, supplierID).Scan(&lockedSupplier); err != nil {
 		return err
 	}
-	if err := tx.QueryRowContext(ctx, `SELECT supplier_id,status,region FROM public.submission WHERE id=$1 FOR UPDATE`, submissionID).Scan(&supplierID, &status, &region); err != nil {
+	if err := tx.QueryRowContext(ctx, `SELECT supplier_id,status,region,kind FROM public.submission WHERE id=$1 FOR UPDATE`, submissionID).Scan(&supplierID, &status, &region, &submissionKind); err != nil {
 		if err == sql.ErrNoRows {
 			return supply.ErrNotFound
 		}
@@ -599,12 +744,19 @@ func (r *SupplyChainRuntime) approve(ctx context.Context, submissionID, expected
 	if reason == "" {
 		reason = "领导审批通过"
 	}
-	rowIDs, err := submissionRowIDs(ctx, tx, submissionID)
+	rowIDs, err := submissionRowIDs(ctx, tx, submissionID, submissionKind == "MODEL_NEW")
 	if err != nil {
 		return err
 	}
 	if len(rowIDs) == 0 {
 		return supply.ErrReadContract
+	}
+	modelReview := submissionKind == "MODEL_NEW"
+	if modelReview && (notes == nil || len(decisions) != len(rowIDs)) {
+		return &supply.FieldError{Path: "rows", Reason: "a decision is required for each row"}
+	}
+	if !modelReview && (notes != nil || testAssignee <= 0) {
+		return &supply.FieldError{Path: "test_assignee_id", Reason: "test assignee is required"}
 	}
 	approved := map[int64]bool{}
 	if decisions == nil {
@@ -632,12 +784,45 @@ func (r *SupplyChainRuntime) approve(ctx context.Context, submissionID, expected
 		return err
 	}
 	for _, id := range failedRows {
+		if modelReview && approved[id] {
+			return &supply.FieldError{Path: "rows", Reason: fmt.Sprintf("row %d failed the connectivity test", id)}
+		}
 		approved[id] = false
 	}
-	approvedCount := 0
+	approvedRowIDs := make([]int64, 0, len(rowIDs))
 	for _, id := range rowIDs {
 		if approved[id] {
-			approvedCount++
+			approvedRowIDs = append(approvedRowIDs, id)
+		}
+	}
+	approvedCount := len(approvedRowIDs)
+	var internalNote, publicReason string
+	if modelReview {
+		if approvedCount > 0 {
+			internalNote = strings.TrimSpace(notes.Internal)
+			if internalNote == "" || len([]rune(internalNote)) > 500 {
+				return &supply.FieldError{Path: "internal_handling_note", Reason: "enter up to 500 characters"}
+			}
+			if testAssignee <= 0 {
+				return &supply.FieldError{Path: "test_assignee_id", Reason: "select an access operator"}
+			}
+			reason = internalNote
+		} else {
+			testAssignee, contractAssignee = 0, 0
+		}
+		if approvedCount < len(rowIDs) {
+			publicReason = strings.TrimSpace(notes.Public)
+			if publicReason == "" || len([]rune(publicReason)) > 500 {
+				return &supply.FieldError{Path: "public_rejection_reason", Reason: "enter up to 500 characters"}
+			}
+			if approvedCount == 0 {
+				reason = publicReason
+			}
+		}
+	}
+	if submissionKind == "MODEL_NEW" && approvedCount > 0 {
+		if err := supplypg.CheckSubmissionResourceConflicts(ctx, tx, "public", supplierID, submissionID, approvedRowIDs); err != nil {
+			return err
 		}
 	}
 	for _, staff := range []int64{testAssignee, contractAssignee} {
@@ -652,10 +837,6 @@ func (r *SupplyChainRuntime) approve(ctx context.Context, submissionID, expected
 			return supply.ErrForbidden
 		}
 	}
-	var firstModel bool
-	if err := tx.QueryRowContext(ctx, `SELECT NOT EXISTS (SELECT 1 FROM public.resource WHERE supplier_id=$1 AND ever_admitted=true)`, supplierID).Scan(&firstModel); err != nil {
-		return err
-	}
 	// 该供应商是否**已经有合同与授信**（主体级判断，不是"这个模型是不是第一次"）。
 	//
 	// 2026-12-09 修正：原来只看「CONTRACT 节点已完成」，于是"商务正在办、还没办完"
@@ -667,16 +848,12 @@ func (r *SupplyChainRuntime) approve(ctx context.Context, submissionID, expected
 		return err
 	}
 	needsContract := supply.BusinessCoverageNeedsAssignee(coverageKind)
-	if expected > 0 && needsContract && contractAssignee <= 0 {
+	if approvedCount > 0 && expected > 0 && needsContract && contractAssignee <= 0 {
 		return &supply.FieldError{Path: "contract_assignee_id", Reason: "first model requires a contract handler"}
 	}
 	// 校验全部通过后才落库：这道事务在 idempotency 中间件里提交，
 	// handler 返回错误并不会自动回滚，所以任何写操作都必须排在校验之后，
 	// 否则会出现「报错了但状态/决策已经改了」的半截数据。
-	var submissionKind string
-	if err := tx.QueryRowContext(ctx, `SELECT kind FROM public.submission WHERE id=$1`, submissionID).Scan(&submissionKind); err != nil {
-		return err
-	}
 	// 2026-11-18 调整：审批**不再要求测试指纹**。
 	//
 	// 原因：供应商侧没有发起真实测试的入口（提交时只做本地模拟检查，不产证据），
@@ -685,7 +862,6 @@ func (r *SupplyChainRuntime) approve(ctx context.Context, submissionID, expected
 	//
 	// 证据闸门仍然保留在「登记接入」那一步（AdmissionReportGate），
 	// 所以"没测试就接入"依然被拦住，只是把检查点从审批挪到了接入。
-	_ = submissionKind
 	if false {
 		for _, id := range rowIDs {
 			if !approved[id] {
@@ -723,7 +899,8 @@ SET decision=$1, decided_at=now(), decided_by=$2, row_status='REJECTED' WHERE id
 	}
 	if approvedCount == 0 {
 		// 全部不通过 = 整单驳回：状态打到 REJECTED，不生成办理流程，也不分派办理人。
-		if _, err := tx.ExecContext(ctx, `UPDATE public.submission SET status='REJECTED',revision=revision+1,updated_at=now() WHERE id=$1`, submissionID); err != nil {
+		if _, err := tx.ExecContext(ctx, `UPDATE public.submission SET status='REJECTED',revision=revision+1,updated_at=now(),
+internal_handling_note=NULLIF($2,''),public_rejection_reason=NULLIF($3,'') WHERE id=$1`, submissionID, internalNote, publicReason); err != nil {
 			return err
 		}
 		if _, err := tx.ExecContext(ctx, `INSERT INTO public.operation_log
@@ -739,7 +916,8 @@ VALUES ('submission', $1, 'REJECT', $2::jsonb, $3, $4, now(), $5, (SELECT name F
 		}
 		return nil
 	}
-	if _, err := tx.ExecContext(ctx, `UPDATE public.submission SET status='PROCESSING',revision=revision+1,updated_at=now() WHERE id=$1`, submissionID); err != nil {
+	if _, err := tx.ExecContext(ctx, `UPDATE public.submission SET status='PROCESSING',revision=revision+1,updated_at=now(),
+internal_handling_note=NULLIF($2,''),public_rejection_reason=NULLIF($3,'') WHERE id=$1`, submissionID, internalNote, publicReason); err != nil {
 		return err
 	}
 	var flowID int64
@@ -803,8 +981,9 @@ WHERE NOT EXISTS (SELECT 1 FROM public.assignment_log WHERE entity_type='supplie
 	// 这里补上 flow_id，之后「这个资源属于哪一批 / 该由谁办理」才有唯一答案，
 	// 不再靠「供应商最新一条流程」间接推断（多批次并行时会取错人）。
 	if _, err := tx.ExecContext(ctx, `UPDATE public.resource SET flow_id=$2
-WHERE id IN (SELECT resource_id FROM public.submission_row_with_config WHERE submission_id=$1 AND resource_id IS NOT NULL)`,
-		submissionID, flowID); err != nil {
+WHERE id IN (SELECT resource_id FROM public.submission_row_with_config
+             WHERE submission_id=$1 AND resource_id IS NOT NULL AND (NOT $3 OR decision='APPROVED'))`,
+		submissionID, flowID, modelReview); err != nil {
 		return err
 	}
 	if owned {
@@ -827,8 +1006,9 @@ func (s *stageReportRefs) get(id string) *supplypg.ReportEvidenceRef {
 }
 
 // submissionRowIDs 读出一张申报单下所有行的 id（升序），用于逐模型决策。
-func submissionRowIDs(ctx context.Context, tx *sql.Tx, submissionID int64) ([]int64, error) {
-	rows, err := tx.QueryContext(ctx, `SELECT id FROM public.submission_row_with_config WHERE submission_id=$1 ORDER BY id`, submissionID)
+func submissionRowIDs(ctx context.Context, tx *sql.Tx, submissionID int64, effectiveOnly bool) ([]int64, error) {
+	rows, err := tx.QueryContext(ctx, `SELECT id FROM public.submission_row_with_config
+WHERE submission_id=$1 AND (NOT $2 OR row_status NOT IN ('CANCELED','REJECTED')) ORDER BY id`, submissionID, effectiveOnly)
 	if err != nil {
 		return nil, err
 	}
@@ -1142,6 +1322,9 @@ func (h *SupplyChainHandler) Approve(c *gin.Context) {
 	}
 	// 旧入口不分行：nil decisions = 整单通过（逐模型决策走 /flows/submissions/:id/approve）。
 	if err := h.rt.Approve(c.Request.Context(), id, op.StaffID, req.TestAssigneeID, req.ContractAssigneeID, req.Reason, nil); err != nil {
+		if writeSubmissionResourceConflict(c, err) {
+			return
+		}
 		if err == supply.ErrForbidden {
 			response.Error(c, apperr.ErrForbidden)
 			return
@@ -1199,7 +1382,7 @@ func (h *SupplyChainHandler) ListSuppliers(c *gin.Context) {
 		response.Error(c, apperr.ErrUnauthorized)
 		return
 	}
-	values, err := supplyQuery(c, "page", "size", "keyword", "region", "contract_status", "cooperation_stage", "handling_status", "sort_by", "sort_order")
+	values, err := supplyQuery(c, "page", "size", "keyword", "region", "deployment_node", "contract_status", "cooperation_stage", "handling_status", "sort_by", "sort_order")
 	if err != nil {
 		supplyHTTPError(c, err)
 		return

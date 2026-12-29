@@ -1,8 +1,11 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, reactive, ref, watch } from "vue";
 import { ElMessage } from "element-plus";
+import SubjectCreditSummary from "./SubjectCreditSummary.vue";
+import { supplierEntitiesApi } from "../../../api/supplierEntities";
+import { formatAmount } from "../../../utils/format";
 import { f12SubjectRecordsApi } from "../../../api/f12SupplierRecords";
-import { fetchSubjectCredits, archiveSubjectCredit, type SubjectCreditTotal } from "../../../api/subjectCreditLine";
+import { fetchSubjectCredits, archiveSubjectCredit, type SubjectCreditTotal, type SubjectCreditUnrecorded } from "../../../api/subjectCreditLine";
 import type { F12FlowWriteContext } from "../../../api/f12SupplierRecords";
 import type { F12ContractRecord, F12CreditRecord, F12CurrentCredit, F12Platform, F12SubjectType } from "../../../api/f12SupplierRecords.contract";
 import { normalizeF12CreditInput } from "../../../api/f12SupplierRecords.contract";
@@ -13,7 +16,7 @@ import { canManageF12Subject } from "../../../domain/f12Permissions";
 
 const props = defineProps<{
   subjectType: F12SubjectType; subjectId: string; canManage: boolean; flowContext?: F12FlowWriteContext;
-  flowCanManage?: boolean; layout?: "full" | "merged"; addBlockedReason?: string; currency?: string;
+  flowCanManage?: boolean; layout?: "full" | "merged"; addBlockedReason?: string; deploymentNode?: string;
   /**
    * 本批次唯一适用的业务平台。由父组件按「该批次资源部署节点」算出：
    * 只有一个平台时传入 → 新增资料默认使用且锁定；多平台时传空 → 下拉可选（必选）。
@@ -53,6 +56,13 @@ const credits = ref<F12CreditRecord[]>([]), creditPage = ref(1), creditTotal = r
 const currentCredits = ref<F12CurrentCredit[]>([]);
 /** 按币种分别累计（需求 10）：不同币种绝不相加，所以是数组不是单值。 */
 const creditTotals = ref<SubjectCreditTotal[]>([]);
+const unrecordedCredit = ref<SubjectCreditUnrecorded[]>([]);
+const loadedDeploymentNode = ref("");
+const contractNodeCurrency = computed(() => {
+  const node = props.deploymentNode ?? loadedDeploymentNode.value;
+  return node === "CN" ? "CNY" : node === "OVERSEAS" ? "USD" : "";
+});
+const hasCreditForReview = computed(() => currentCredits.value.some(item => item.status !== "AVAILABLE"));
 const readiness = ref<F12ReadinessSnapshot | null>(null), readinessError = ref("");
 const contractDialog = ref(false), creditDialog = ref(false), archiveDialog = ref(false), creditArchiveDialog = ref(false);
 const editingContract = ref<F12ContractRecord | null>(null), archiveTarget = ref<F12ContractRecord | null>(null);
@@ -62,14 +72,12 @@ const refreshedContract = ref<F12ContractRecord | null>(null);
 const contractFile = ref<File | null>(null), creditFile = ref<File | null>(null);
 const uploadedContractFile = ref<{ id: string; name: string } | null>(null), uploadedCreditFile = ref<{ id: string; name: string } | null>(null);
 const contractUploadLifecycle = ref(""), contractWriteLifecycle = ref(""), creditUploadLifecycle = ref(""), creditWriteLifecycle = ref(""), archiveWriteLifecycle = ref(""), creditArchiveWriteLifecycle = ref("");
-const contractForm = reactive({ amount: "", documentName: "", documentNo: "", reason: "", platforms: [] as F12Platform[], settlementCurrency: "" as "" | "CNY" | "USD" });
+const contractForm = reactive({ amount: "", documentName: "", documentNo: "", reason: "", platforms: [] as F12Platform[], settlementCurrency: "" });
 // 授信平台必选但不预选（国内/海外二选一）；历史数据为空表示未登记，只能看不能猜。
-const creditForm = reactive({ amount: "", currency: "CNY", documentName: "", documentNo: "", reason: "", platform: "" as F12Platform | "" });
+const creditForm = reactive({ amount: "", currency: "", documentName: "", documentNo: "", reason: "", platform: "" as F12Platform | "" });
 const platformLabel = (value?: string) => value === "CN" ? "国内平台" : value === "OVERSEAS" ? "海外平台" : "未登记";
 const platformsLabel = (values?: F12Platform[]) => (values && values.length ? values.map(platformLabel).join(" + ") : "未登记");
 // 原型：币种不在表单里选，跟着主体走（国内人民币、海外美元），只在标签上体现。
-const currency = computed(() => (props.currency || "CNY").toUpperCase());
-const currencyText = computed(() => (currency.value === "USD" ? "美元 USD" : "人民币 CNY"));
 // 原型里「备注」是可选的；留空时用默认说明，保证审计里不会出现空原因。
 const contractReason = () => contractForm.reason.trim() || (editingContract.value ? "修订合同资料" : "上传合同资料");
 const creditReason = () => creditForm.reason.trim() || "上传授信资料";
@@ -111,7 +119,7 @@ function clearSubjectDrafts() {
 
 function clearSubjectProjection() {
   contracts.value = []; contractTotal.value = 0; contractPage.value = 1;
-  credits.value = []; creditTotal.value = 0; creditPage.value = 1; currentCredits.value = []; creditTotals.value = [];
+  credits.value = []; creditTotal.value = 0; creditPage.value = 1; currentCredits.value = []; creditTotals.value = []; unrecordedCredit.value = []; loadedDeploymentNode.value = "";
   error.value = "";
 }
 
@@ -160,9 +168,12 @@ async function load() {
   loading.value = true;
   error.value = "";
   try {
-    const [contractResult, creditResult] = await Promise.all([
+    const [contractResult, creditResult, supplier] = await Promise.all([
       f12SubjectRecordsApi.contracts(props.subjectType, props.subjectId, current.signal, contractPage.value, historyPageSize),
       fetchSubjectCredits({ subjectType: props.subjectType, subjectID: props.subjectId, signal: current.signal, page: creditPage.value, size: historyPageSize }),
+      props.subjectType === "SUPPLIER" && props.deploymentNode === undefined
+        ? supplierEntitiesApi.get(props.subjectId, current.signal).catch(() => undefined)
+        : undefined,
     ]);
     if (currentSequence !== sequence || current.signal.aborted) return;
     contracts.value = contractResult.list;
@@ -171,6 +182,8 @@ async function load() {
     creditTotal.value = creditResult.total;
     currentCredits.value = creditResult.current;
     creditTotals.value = creditResult.totals;
+    unrecordedCredit.value = creditResult.unrecorded;
+    loadedDeploymentNode.value = supplier?.deployment_node || "";
     readiness.value = null;
     readinessError.value = "";
     const flowContext = props.flowContext;
@@ -201,8 +214,7 @@ function openCreateContract() {
   contractError.value = ""; clearContractConflict();
   editingContract.value = null;
   contractForm.amount = ""; contractForm.documentName = ""; contractForm.documentNo = ""; contractForm.reason = "";
-  // 合同结算币种默认「不填 = 币种未记录」，不推断成 CNY（需求 10）。
-  contractForm.settlementCurrency = "";
+  contractForm.settlementCurrency = props.subjectType === "SUPPLIER" ? contractNodeCurrency.value : "";
   // 本批次只有一个平台时沿用并锁定（多个平台才需要明确选择）。
   contractForm.platforms = props.batchPlatform ? [props.batchPlatform] : [];
   contractFile.value = null; uploadedContractFile.value = null;
@@ -212,8 +224,8 @@ function openReviseContract(row: F12ContractRecord) {
   if (!canManage.value || saving.value || loading.value || error.value || !row.contract_key || row.is_latest !== true || row.status === "ARCHIVED") return;
   contractError.value = ""; clearContractConflict();
   editingContract.value = row;
-  contractForm.amount = ""; contractForm.documentName = row.document_name || ""; contractForm.documentNo = row.document_no || ""; contractForm.reason = "";
-  contractForm.settlementCurrency = row.settlement_currency === "CNY" || row.settlement_currency === "USD" ? row.settlement_currency : "";
+  contractForm.amount = row.amount ?? ""; contractForm.documentName = row.document_name || ""; contractForm.documentNo = row.document_no || ""; contractForm.reason = "";
+  contractForm.settlementCurrency = row.settlement_currency || "";
   // 续版默认沿用上一版的适用范围（后端也会兜底继承，这里只是让界面如实显示）。
   contractForm.platforms = [...(row.applies_to_platforms ?? [])];
   contractFile.value = null; uploadedContractFile.value = null;
@@ -255,8 +267,7 @@ function onCreditFileChange(event: Event) {
 function openCreditDialog() {
   if (!canManage.value || saving.value || loading.value || error.value) return;
   creditError.value = ""; clearCreditConflict();
-  // 需求 10：币种可独立登记（多币种授信），默认值按主体区域派生，用户可在弹窗里改。
-  creditForm.amount = ""; creditForm.currency = currency.value; creditForm.documentName = ""; creditForm.documentNo = ""; creditForm.reason = "";
+  creditForm.amount = ""; creditForm.currency = ""; creditForm.documentName = ""; creditForm.documentNo = ""; creditForm.reason = "";
   creditForm.platform = props.batchPlatform || "";
   creditFile.value = null; uploadedCreditFile.value = null;
   creditUploadLifecycle.value = newLifecycle("credit-attachment"); creditWriteLifecycle.value = newLifecycle("credit-version"); creditDialog.value = true;
@@ -281,13 +292,22 @@ async function saveContract() {
   if (!contractForm.documentName.trim() || !contractForm.documentNo.trim()) {
     contractError.value = "请填写资料名称和资料编号。"; return;
   }
+  if (!editingContract.value && !contractForm.settlementCurrency) {
+    contractError.value = props.subjectType === "SUPPLIER" ? "供应商部署节点待核对，无法确定新合同币种。" : "请选择合同实际约定的币种。";
+    return;
+  }
+  const amount = contractForm.amount.trim();
+  if (amount && !/^(0|[1-9]\d{0,17})(\.\d{1,2})?$/.test(amount)) {
+    contractError.value = "合同金额须为非负数，整数最多 18 位，小数最多两位。";
+    return;
+  }
   const snapshot = captureSubject();
   const lifecycle = contractWriteLifecycle.value;
   saving.value = true; contractError.value = "";
   try {
     const fileID = await getContractFileID(snapshot);
     if (!fileID || !isCurrentSubject(snapshot)) return;
-    const input = { subjectType: snapshot.subjectType, subjectID: snapshot.subjectID, documentName: contractForm.documentName, documentNo: contractForm.documentNo, fileID, reason: contractReason(), appliesToPlatforms: [...contractForm.platforms], settlementCurrency: contractForm.settlementCurrency };
+    const input = { subjectType: snapshot.subjectType, subjectID: snapshot.subjectID, documentName: contractForm.documentName, documentNo: contractForm.documentNo, fileID, reason: contractReason(), appliesToPlatforms: [...contractForm.platforms], settlementCurrency: contractForm.settlementCurrency, amount };
     if (editingContract.value) {
       await f12SubjectRecordsApi.reviseContract(editingContract.value.contract_key!, editingContract.value.version, input, lifecycle, snapshot.flowContext);
     } else {
@@ -323,6 +343,7 @@ async function refreshContractConflict() {
       return;
     }
     editingContract.value = latest;
+    if (props.subjectType === "SUPPLIER") contractForm.settlementCurrency = latest.settlement_currency || "";
     refreshedContract.value = latest;
     contractError.value = `已刷新到合同版本 V${latest.version}；草稿及已上传附件均保留。核对后可按新版本重试。`;
   } else {
@@ -480,6 +501,10 @@ function creditStatusLabel(status: F12CurrentCredit["status"]) {
   if (status === "AMBIGUOUS_VERSION") return "版本不明确，需核对";
   return "历史金额无效，需核对";
 }
+function contractAmount(row: F12ContractRecord) {
+  const currency = row.settlement_currency || "币种未记录";
+  return row.amount ? formatAmount(row.amount) + " " + currency : currency;
+}
 function creditAmount(record?: F12CreditRecord) { return record ? `${record.amount} ${record.currency}` : "不可确认"; }
 
 // ---- 合并视图（原型「档案与办理 → 合同与授信」是一张表）----
@@ -500,7 +525,7 @@ const mergedRows = computed<MergedRow[]>(() => {
   for (const row of contracts.value) {
     rows.push({
       key: `contract-${row.id}`, kind: "CONTRACT", name: `合同 · ${row.document_name || "未记录名称"}`,
-      documentName: row.document_name || "contract.pdf", documentNo: row.document_no || "—", quota: "—",
+      documentName: row.document_name || "contract.pdf", documentNo: row.document_no || "—", quota: contractAmount(row),
       createdAt: row.created_at, operator: row.created_by || "—", note: row.reason || "未记录",
       fileID: row.file_id, version: row.version, latest: row.is_latest === true,
       platform: platformsLabel(row.applies_to_platforms),
@@ -694,13 +719,17 @@ onBeforeUnmount(() => { ++sequence; ++subjectEpoch; request?.abort(); });
       <span v-else>合同版本 {{ readiness.contracts.map(row => `V${row.version}`).join("、") || "—" }}；授信版本 {{ readiness.credits.map(row => `${row.currency} V${row.version}`).join("、") || "—" }}</span>
     </el-alert>
     <div v-loading="loading" class="panel-body">
+      <div v-if="creditTotals.length || unrecordedCredit.length || hasCreditForReview" class="credit-totals">
+        <strong>当前授信合计</strong>
+        <SubjectCreditSummary :totals="creditTotals" :unrecorded="unrecordedCredit" :needs-review="hasCreditForReview" />
+      </div>
       <!-- 供应商档案页：合同与授信合成一张表（原型「类型/名称｜资料编号｜授信额度｜时间｜操作人｜备注｜附件｜操作」）。 -->
       <template v-if="isMerged">
         <el-table :data="mergedRows" row-key="key" size="small" empty-text="暂无合同或授信记录">
           <el-table-column label="类型／名称" min-width="180"><template #default="{ row }">{{ row.name }}<span v-if="row.version > 1" class="merged-version">V{{ row.version }}</span></template></el-table-column>
           <el-table-column label="资料编号" min-width="170"><template #default="{ row }">{{ row.documentNo }}</template></el-table-column>
           <el-table-column label="适用平台" min-width="130"><template #default="{ row }">{{ row.platform }}</template></el-table-column>
-          <el-table-column label="授信额度" min-width="120"><template #default="{ row }">{{ row.quota }}</template></el-table-column>
+          <el-table-column label="金额／币种" min-width="120"><template #default="{ row }">{{ row.quota }}</template></el-table-column>
           <el-table-column label="时间" min-width="150"><template #default="{ row }">{{ formatDate(row.createdAt) }}</template></el-table-column>
           <el-table-column label="操作人" min-width="100"><template #default="{ row }">{{ row.operator }}</template></el-table-column>
           <el-table-column label="备注" min-width="140" show-overflow-tooltip><template #default="{ row }">{{ row.note }}</template></el-table-column>
@@ -734,7 +763,7 @@ onBeforeUnmount(() => { ++sequence; ++subjectEpoch; request?.abort(); });
           </template>
         </el-table-column>
         <el-table-column label="适用平台" min-width="130"><template #default="{ row }">{{ platformsLabel(row.applies_to_platforms) }}</template></el-table-column>
-        <el-table-column label="结算币种" width="120"><template #default="{ row }"><span :class="{ muted: !row.settlement_currency }">{{ row.settlement_currency || "币种未记录" }}</span></template></el-table-column>
+        <el-table-column label="合同金额／币种" min-width="135"><template #default="{ row }">{{ contractAmount(row) }}</template></el-table-column>
         <el-table-column label="附件" min-width="140"><template #default="{ row }"><el-button v-if="canDownloadAttachment && row.file_id" link type="primary" :loading="downloading === row.file_id" @click="downloadFile(row.file_id, 'CONTRACT', row.document_name || 'contract.pdf')">下载 {{ row.has_attachment ? "附件" : "" }}</el-button><span v-else>{{ row.has_attachment ? "旧附件暂不可下载" : "未关联" }}</span></template></el-table-column>
         <el-table-column prop="created_by" :label="subjectType === 'SUPPLIER' ? '操作人' : '登记人ID'" width="100"><template #default="{ row }">{{ row.created_by || "—" }}</template></el-table-column>
         <el-table-column v-if="subjectType !== 'SUPPLIER'" label="实际办理人ID" width="120"><template #default="{ row }">{{ row.actual_operator_id || "—" }}</template></el-table-column>
@@ -756,11 +785,6 @@ onBeforeUnmount(() => { ++sequence; ++subjectEpoch; request?.abort(); });
         <el-table-column v-if="canManage" label="操作" width="110"><template #default="{ row }"><el-button v-if="row.status === 'AVAILABLE' && row.record" link type="danger" :disabled="loading || saving || !!error" @click="openCreditArchive(row)">作废</el-button></template></el-table-column>
       </el-table>
       <!-- 需求 10：按币种分别累计，不同币种不相加；没有授信时不显示这一行。 -->
-      <p v-if="creditTotals.length" class="credit-totals">
-        合计（按币种分别）：
-        <span v-for="item in creditTotals" :key="item.currency" class="credit-total">{{ item.currency }} {{ item.amount }}</span>
-      </p>
-
       <h4>授信历史</h4>
       <el-table :data="credits" row-key="id" size="small" empty-text="暂无授信记录">
         <el-table-column label="额度" min-width="150"><template #default="{ row }">{{ creditAmount(row) }}</template></el-table-column>
@@ -804,13 +828,14 @@ onBeforeUnmount(() => { ++sequence; ++subjectEpoch; request?.abort(); });
           <el-descriptions-item label="版本">V{{ refreshedContract.version }}</el-descriptions-item>
           <el-descriptions-item label="合同名称">{{ refreshedContract.document_name || '未记录' }}</el-descriptions-item>
           <el-descriptions-item label="合同编号">{{ refreshedContract.document_no || '未记录' }}</el-descriptions-item>
+          <el-descriptions-item label="合同金额／币种">{{ contractAmount(refreshedContract) }}</el-descriptions-item>
           <el-descriptions-item label="附件">{{ refreshedContract.has_attachment ? '已关联；未选新文件时沿用最新版本附件' : '未关联' }}</el-descriptions-item>
         </el-descriptions>
         <!-- 原型「上传合同资料」：两列四格 + 备注占整行。 -->
         <div class="f12-form-grid">
           <el-form-item label="资料名称"><el-input v-model="contractForm.documentName" maxlength="128" :disabled="saving" aria-label="资料名称" /></el-form-item>
           <el-form-item label="资料编号"><el-input v-model="contractForm.documentNo" maxlength="128" :disabled="saving" aria-label="资料编号" /></el-form-item>
-          <el-form-item :label="`授信额度（${currencyText}），合同可留空`"><el-input v-model="contractForm.amount" inputmode="decimal" :disabled="saving" aria-label="授信额度" /></el-form-item>
+          <el-form-item label="合同金额（选填）"><el-input v-model="contractForm.amount" inputmode="decimal" :disabled="saving" aria-label="合同金额" /></el-form-item>
           <el-form-item label="适用业务平台">
             <el-select v-model="contractForm.platforms" multiple collapse-tags :placeholder="batchPlatform ? '本批次平台（已锁定）' : '可多选，不选表示未登记'" :disabled="saving || (Boolean(batchPlatform) && !editingContract)" aria-label="适用业务平台">
               <el-option label="国内平台" value="CN" /><el-option label="海外平台" value="OVERSEAS" />
@@ -818,10 +843,12 @@ onBeforeUnmount(() => { ++sequence; ++subjectEpoch; request?.abort(); });
             <small>与主体属性、资源部署节点是三个概念：一个主体可同时适用两个平台。</small>
           </el-form-item>
           <el-form-item label="合同结算币种">
-            <el-select v-model="contractForm.settlementCurrency" clearable placeholder="不填 = 币种未记录" :disabled="saving" aria-label="合同结算币种">
+            <el-input v-if="subjectType === 'SUPPLIER'" :model-value="contractForm.settlementCurrency || (editingContract ? '币种未记录' : '部署节点待核对')" readonly aria-label="合同结算币种" />
+            <el-select v-else v-model="contractForm.settlementCurrency" placeholder="请选择实际约定币种" :disabled="saving" aria-label="合同结算币种">
+              <el-option v-if="editingContract?.settlement_currency && !['CNY', 'USD'].includes(editingContract.settlement_currency)" :label="editingContract.settlement_currency" :value="editingContract.settlement_currency" />
               <el-option label="人民币 CNY" value="CNY" /><el-option label="美元 USD" value="USD" />
             </el-select>
-            <small>合同自己的币种，与主体历史结算币种无关；不填显示「币种未记录」，不推断成 CNY。</small>
+            <small v-if="subjectType === 'SUPPLIER'">{{ editingContract ? "沿用原合同币种。" : "由开户时锁定的部署节点确定。" }}</small>
           </el-form-item>
           <el-form-item label="附件上传">
             <input class="f12-file" type="file" accept=".doc,.docx,.pdf,.png,.jpg,.jpeg" :disabled="saving || loading" @change="onContractFileChange">
