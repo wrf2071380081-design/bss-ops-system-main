@@ -3,6 +3,8 @@ package supply
 import (
 	"io"
 	"time"
+
+	"model_bss/internal/domain/testplatform"
 )
 
 // ResourceReportView is the safe read projection consumed by the A model-plaza
@@ -20,6 +22,8 @@ type ResourceReportView struct {
 	TestItem           string                `json:"test_item"`
 	OperatorName       string                `json:"operator_name"`
 	Source             string                `json:"source"`
+	AccessLineName     string                `json:"access_line_name,omitempty"`
+	AccessLineSetup    bool                  `json:"access_line_setup,omitempty"`
 	Scene              string                `json:"scene"`
 	FinishedAt         *time.Time            `json:"finished_at"`
 	TargetMatches      *bool                 `json:"target_matches"`
@@ -87,7 +91,8 @@ type ResourceReportFile struct {
 
 type ResourceReportDetail struct {
 	ResourceReportView
-	Files []ResourceReportFile `json:"files"`
+	Files       []ResourceReportFile            `json:"files"`
+	Diagnostics *testplatform.ReportDiagnostics `json:"diagnostics,omitempty"`
 }
 
 // ResourceReportFileContent is returned by the trusted attachment provider;

@@ -86,6 +86,19 @@ function applyKeyword(list: SupplierSubmissionDTO[]) {
 
 function newModel() { void router.push({ path: "/supplier/submissions/new", query: { kind: "MODEL_NEW" } }); }
 function editDraft(item: SupplierSubmissionDTO) { void router.push({ path: "/supplier/submissions/new", query: { kind: item.kind, id: item.id } }); }
+const restartingID = ref("");
+async function startNewModelSubmission(item: SupplierSubmissionDTO) {
+  if (restartingID.value || !canStartAgain(item)) return;
+  restartingID.value = item.id;
+  try {
+    const draft = await supplierSubmissionsApi.restart(item.id);
+    if (active) await router.push({ path: "/supplier/submissions/new", query: { kind: "MODEL_NEW", id: draft.id } });
+  } catch (value) {
+    if (active) ElMessage.error(value instanceof Error ? value.message : "重新发起失败，请重试。");
+  } finally {
+    restartingID.value = "";
+  }
+}
 function onTabChange(tabName: string | number) { if (tabName !== "start") void load(); }
 function statusLabel(value: string) {
   const labels: Record<string, string> = {
@@ -110,9 +123,12 @@ function statusType(value: string): "success" | "warning" | "danger" | "info" {
 // 判定收在 domain/supplierSubmissionActions.ts（纯函数 + 单测）：
 //   查看申报 —— 任何状态都能看，只读；
 //   撤回     —— 待审批（含等待测试补齐）且后端 can_withdraw；
-//   编辑重提 —— 已撤回 / 不通过 且后端 can_edit。
+//   重新发起 —— 从已撤回或被驳回的模型新增申请创建预填草稿。
 function canWithdraw(item: SupplierSubmissionDTO) { return canWithdrawSubmission(item.status, item.permissions); }
-function canEdit(item: SupplierSubmissionDTO) { return canEditSubmission(item.status, item.permissions); }
+function canEdit(item: SupplierSubmissionDTO) { return item.kind !== "MODEL_NEW" && canEditSubmission(item.status, item.permissions); }
+function canStartAgain(item: SupplierSubmissionDTO) {
+  return item.kind === "MODEL_NEW" && (item.status === "WITHDRAWN" || item.status === "REJECTED");
+}
 /** 草稿 tab 的「继续编辑」只看后端给没给编辑权，不受申报记录的状态门禁影响。 */
 function canContinueDraft(item: SupplierSubmissionDTO) { return Boolean(item.permissions?.can_edit); }
 
@@ -164,14 +180,16 @@ function openDetail(item: SupplierSubmissionDTO) { detailId.value = item.id; det
 async function withdrawSubmission(item: SupplierSubmissionDTO) {
   if (!canWithdraw(item)) return;
   try {
-    // 原型：撤回不强制填原因（2026-10-27 确认选填）。
-    const { value } = await ElMessageBox.prompt("撤回后该申报回到可编辑状态，之前提交的版本保留。可填写撤回原因（选填）。", "撤回申报", {
-      inputPlaceholder: "撤回原因（选填）",
+    const number = item.submission_no || item.id;
+    const message = item.kind === "MODEL_NEW"
+      ? `撤回 ${number} 后，本次审批结束，原申报保留为只读记录。再次申报时可点击「重新发起」，将原申报信息带入新草稿。`
+      : `确认撤回申报 ${number}？`;
+    await ElMessageBox.confirm(message, "撤回申报", {
       confirmButtonText: "确认撤回",
       cancelButtonText: "返回",
       type: "warning",
     });
-    await supplierSubmissionsApi.withdraw(item.id, item.revision, value ?? "", crypto.randomUUID());
+    await supplierSubmissionsApi.withdraw(item.id, item.revision, "", crypto.randomUUID());
     ElMessage.success("申报已撤回");
     await load();
   } catch (value) {
@@ -243,12 +261,9 @@ onBeforeUnmount(() => { active = false; request?.abort(); });
           </el-table-column>
           <el-table-column label="操作" width="230">
             <template #default="{ row }">
-              <!-- 对齐原型 v0.2.3：按状态**渲染**而不是置灰——
-                   查看申报常驻；撤回只在待审批（含待补测试）；编辑重提只在已撤回/不通过。
-                   之前三个按钮常驻 + :disabled，办理中的单也会渲染成蓝色按钮，点了没反应
-                   （用户实测反馈「他确实是蓝色按钮，但是点不动」）。 -->
               <el-button link type="primary" @click="openDetail(row)">查看申报</el-button>
               <el-button v-if="canWithdraw(row)" link type="danger" @click="withdrawSubmission(row)">撤回</el-button>
+              <el-button v-if="canStartAgain(row)" link type="primary" :loading="restartingID === row.id" :disabled="!!restartingID" @click="startNewModelSubmission(row)">重新发起</el-button>
               <el-button v-if="canEdit(row)" link type="primary" @click="editDraft(row)">编辑重提</el-button>
             </template>
           </el-table-column>

@@ -13,9 +13,10 @@ import (
 )
 
 type supplyFormalConfigHandler struct {
-	writer SupplyFormalConfigWriter
-	reader SupplyFormalConfigReader
-	binder SupplyResourceConfigBinder
+	writer      SupplyFormalConfigWriter
+	reader      SupplyFormalConfigReader
+	binder      SupplyResourceConfigBinder
+	accessLines *resourceAccessLineHandler
 }
 
 type createFormalConfigRequest struct {
@@ -29,10 +30,12 @@ type createFormalConfigRequest struct {
 	// 前端绑定校验直接报「只能绑定同一供应商和区域」。
 	Region string `json:"region"`
 	// Note 是「说明」（任务 19 / D8-a），可选；只落 note 列，不参与任何校验。
-	Note                     string `json:"note"`
-	Reason                   string `json:"reason"`
-	BindResourceID           string `json:"bind_resource_id"`
-	ExpectedResourceRevision string `json:"expected_resource_revision"`
+	Note                       string `json:"note"`
+	Reason                     string `json:"reason"`
+	BindResourceID             string `json:"bind_resource_id"`
+	ExpectedResourceRevision   string `json:"expected_resource_revision"`
+	AccessLineID               string `json:"access_line_id"`
+	ExpectedAccessLineRevision string `json:"expected_access_line_revision"`
 }
 
 type updateFormalConfigRequest struct {
@@ -103,13 +106,26 @@ func (h *supplyFormalConfigHandler) create(c *gin.Context) {
 		return
 	}
 	var req createFormalConfigRequest
-	if err := decodeSupplyRequest(c, &req, []string{"scope", "base_url", "api_key", "external_confirmed", "reason"}); err != nil {
+	if err := decodeSupplyRequest(c, &req, []string{"scope", "external_confirmed", "reason"}); err != nil {
 		supplyHTTPError(c, err)
 		return
 	}
-	if req.APIKey == nil || strings.TrimSpace(*req.APIKey) == "" || !req.ExternalConfirmed {
+	fromLine := req.AccessLineID != "" || req.ExpectedAccessLineRevision != ""
+	if !req.ExternalConfirmed || (!fromLine && (req.APIKey == nil || strings.TrimSpace(*req.APIKey) == "")) {
 		supplyHTTPError(c, supplyRequestError("configuration", "a nonempty API key and explicit external confirmation are required"))
 		return
+	}
+	if fromLine {
+		_, lineErr := planPositiveID(req.AccessLineID)
+		_, revisionErr := planPositiveID(req.ExpectedAccessLineRevision)
+		if lineErr != nil || revisionErr != nil || req.BindResourceID == "" || req.APIKey != nil || req.BaseURL != "" {
+			supplyHTTPError(c, supplyRequestError("access_line_id", "select a current saved access line for the resource"))
+			return
+		}
+		if h.accessLines == nil || h.accessLines.store == nil {
+			supplyHTTPError(c, supply.ErrDependencyUnavailable)
+			return
+		}
 	}
 	meta, err := supplyWriteMeta(c, strings.TrimSpace(req.Reason))
 	if err != nil {
@@ -152,10 +168,26 @@ func (h *supplyFormalConfigHandler) create(c *gin.Context) {
 			return
 		}
 	}
-	view, err := h.writer.Create(ctx, meta, supplierID, supply.FormalConfigInput{
-		Scope: req.Scope, BaseURL: req.BaseURL, APIKey: req.APIKey, ExternalConfirmed: req.ExternalConfirmed,
-		ConfigGroupID: req.ConfigGroupID, Note: req.Note, Region: req.Region,
-	})
+	var testJobID string
+	if fromLine {
+		target, region, job, targetErr := h.accessLines.store.RegistrationTarget(ctx, tx, supplierID,
+			req.BindResourceID, req.AccessLineID, req.ExpectedAccessLineRevision)
+		err = targetErr
+		if err == nil {
+			key := target.SourceKey
+			if target.SealedKey != "" {
+				key, err = h.accessLines.openLineKey(req.BindResourceID, target.SealedKey)
+			}
+			req.BaseURL, req.APIKey, req.Region, testJobID = target.BaseURL, &key, region, job
+		}
+	}
+	var view *supply.FormalConfigView
+	if err == nil {
+		view, err = h.writer.Create(ctx, meta, supplierID, supply.FormalConfigInput{
+			Scope: req.Scope, BaseURL: req.BaseURL, APIKey: req.APIKey, ExternalConfirmed: req.ExternalConfirmed,
+			ConfigGroupID: req.ConfigGroupID, Note: req.Note, Region: req.Region,
+		})
+	}
 	if err == nil && (!validFormalConfigView(view, supplierID) || view.Status != "ACTIVE" || view.Revision != 1 || view.ConfirmedRevision != 1 || view.CreatedBy != meta.ActorID || view.UpdatedBy != meta.ActorID || view.ConfirmedBy != meta.ActorID || !view.HasAPIKey) {
 		err = supply.ErrReadContract
 	}
@@ -171,6 +203,10 @@ func (h *supplyFormalConfigHandler) create(c *gin.Context) {
 			change.Resource.FormalConfigRevision != view.Revision) {
 			err = supply.ErrReadContract
 		}
+	}
+	if err == nil && fromLine {
+		err = supplypg.RecordPreparedAccessLine(ctx, tx, meta, req.BindResourceID, view.ID,
+			uintString(view.Revision), req.AccessLineID, testJobID)
 	}
 	if err != nil {
 		if tx != nil {

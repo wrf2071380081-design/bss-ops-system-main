@@ -29,14 +29,15 @@ type ApprovedPriceOption struct {
 	Coefficient    string `json:"coefficient"`
 }
 type ResourceWorkflowActions struct {
-	CanRefreshTests            bool                  `json:"can_refresh_tests"`
-	CanBind                    bool                  `json:"can_bind"`
-	CanAdmit                   bool                  `json:"can_admit"`
-	ApprovedPrices             []ApprovedPriceOption `json:"approved_prices"`
-	InternalConnectivityPassed *bool                 `json:"internal_connectivity_passed,omitempty"`
+	CanRefreshTests            bool                         `json:"can_refresh_tests"`
+	CanBind                    bool                         `json:"can_bind"`
+	CanAdmit                   bool                         `json:"can_admit"`
+	ApprovedPrices             []ApprovedPriceOption        `json:"approved_prices"`
+	InternalConnectivityPassed *bool                        `json:"internal_connectivity_passed,omitempty"`
+	PreparedAccessLine         *supplypg.PreparedAccessLine `json:"prepared_access_line,omitempty"`
 }
 
-const internalConnectivityRequiredMessage = "该资源还没有通过的内部连通性测试，请在「测试与报告」完成后再登记接入。"
+const internalConnectivityRequiredMessage = "所选线路的当前配置须通过内部连通性测试。请在「接入信息与测试」完成测试，再到「正式配置」选择线路。"
 
 type SupplyResourceWorkflowReader interface {
 	GetResourceWorkflow(context.Context, string, string) (*ResourceWorkflowActions, error)
@@ -59,7 +60,11 @@ func WireSupplyResourceWorkflow(deps *SupplyDeps, state *supplypg.ResourceStateS
 	}
 	admission.Outbox = outbox
 	deps.ResourceConfigBinder = supply.NewResourceConfigBindingService(supplypg.NewResourceBindingWork(state, configs, resolve, admission.Proof), time.Now)
-	deps.ResourceAdmitter = supply.NewResourceAdmissionService(supplypg.NewResourceAdmissionWork(state, configs, resolve, admission), time.Now)
+	admitter := supply.NewResourceAdmissionService(supplypg.NewResourceAdmissionWork(state, configs, resolve, admission), time.Now)
+	deps.ResourceAdmitter = admitter
+	if admission.PreparedAccessLine != nil {
+		deps.ResourceConfirmation = supplypg.NewResourceConfirmation(state, resolve, admitter)
+	}
 	price := providers.ApprovedPrice
 	price.Outbox = outbox
 	deps.ApprovedPriceWriter = supply.NewResourceCoefficientService(supplypg.NewApprovedPriceWork(state, resolve, price), time.Now)

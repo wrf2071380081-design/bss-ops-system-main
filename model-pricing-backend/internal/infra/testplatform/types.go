@@ -79,17 +79,18 @@ type JobAccepted struct {
 
 // Job 是任务表示（轮询、列表、回调里的 job 字段同构），只取本系统用到的字段。
 type Job struct {
-	JobID        string          `json:"job_id"`
-	Status       string          `json:"status"`
-	Category     string          `json:"category"`
-	Verdict      string          `json:"verdict"`
-	Owner        string          `json:"owner"`
-	Summary      json.RawMessage `json:"summary"`
-	ReportDir    string          `json:"report_dir"`
-	CurrentNode  string          `json:"current_node"`
-	CreatedBy    string          `json:"created_by"`
-	CreatedAt    time.Time       `json:"created_at"`
-	FinishedAt   *time.Time      `json:"finished_at"`
+	JobID       string          `json:"job_id"`
+	Status      string          `json:"status"`
+	Category    string          `json:"category"`
+	Verdict     string          `json:"verdict"`
+	Owner       string          `json:"owner"`
+	Summary     json.RawMessage `json:"summary"`
+	ReportDir   string          `json:"report_dir"`
+	CurrentNode string          `json:"current_node"`
+	CreatedBy   string          `json:"created_by"`
+	CreatedAt   time.Time       `json:"created_at"`
+	StartedAt   *time.Time      `json:"started_at"`
+	FinishedAt  *time.Time      `json:"finished_at"`
 	// ErrorMessage 兼容平台三种形态：null、字符串、对象 {"type","message"}。
 	// 早期按 string 解析，遇到对象会让整条 GetJob 解析失败 → 轮询永远拿不到终态。
 	ErrorMessage json.RawMessage `json:"error,omitempty"`

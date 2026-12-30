@@ -212,21 +212,27 @@ func (r *CustomerRepo) LoadQuoteForEdit(ctx context.Context, quoteID int64) (*cu
 		  LEFT JOIN LATERAL (
 		        SELECT p.connection_ms
 		          FROM test_report p
+		          LEFT JOIN test_job j ON j.id=p.test_job_id
 		         WHERE p.resource_id = i.resource_id AND p.connection_ms IS NOT NULL
+		           AND j.request_payload->>'source' IS DISTINCT FROM 'ACCESS_LINE_DRAFT'
 		         ORDER BY p.tested_at DESC NULLS LAST, p.id DESC
 		         LIMIT 1
 		       ) conn ON TRUE
 		  LEFT JOIN LATERAL (
 		        SELECT p.rps, p.tps
 		          FROM test_report p
+		          LEFT JOIN test_job j ON j.id=p.test_job_id
 		         WHERE p.resource_id = i.resource_id AND (p.rps IS NOT NULL OR p.tps IS NOT NULL)
+		           AND j.request_payload->>'source' IS DISTINCT FROM 'ACCESS_LINE_DRAFT'
 		         ORDER BY p.tested_at DESC NULLS LAST, p.id DESC
 		         LIMIT 1
 		       ) perf ON TRUE
 		  LEFT JOIN LATERAL (
 		        SELECT p.cache_hit_tokens, p.cache_input_tokens
 		          FROM test_report p
+		          LEFT JOIN test_job j ON j.id=p.test_job_id
 		         WHERE p.resource_id = i.resource_id AND p.cache_input_tokens IS NOT NULL
+		           AND j.request_payload->>'source' IS DISTINCT FROM 'ACCESS_LINE_DRAFT'
 		         ORDER BY p.tested_at DESC NULLS LAST, p.id DESC
 		         LIMIT 1
 		       ) cache ON TRUE

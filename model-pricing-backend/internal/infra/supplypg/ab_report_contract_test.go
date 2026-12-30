@@ -55,6 +55,33 @@ func TestABReportProjectionDoesNotBorrowOtherJobVerdicts(t *testing.T) {
 	}
 }
 
+func TestABReportCompletionAndConnectivityVerdict(t *testing.T) {
+	now := time.Now().UTC()
+	row := reportRow{
+		jobID: "21", status: "SUCCEEDED", category: "protocolprobe",
+		accessLineName: "备用线路", source: "INTERNAL", createdAt: now,
+		finishedAt: sql.NullTime{Time: now, Valid: true},
+	}
+	view, err := buildReportView(row, "11", 0.995, nil)
+	if err != nil || view.Status != "NO_RESULT" {
+		t.Fatalf("job completion without a result must not be sold as a completed report: %v", err)
+	}
+	row.reportID = sql.NullString{String: "41", Valid: true}
+	row.testedAt = row.finishedAt
+	row.connPassed = sql.NullBool{Bool: false, Valid: true}
+	row.verdict = sql.NullString{String: "fail", Valid: true}
+	view, err = buildReportView(row, "11", 0.995, nil)
+	if err != nil || view.Status != "COMPLETED" || view.ConnectivityPassed == nil || *view.ConnectivityPassed ||
+		view.AccessLineName != "备用线路" || view.Source != "INTERNAL" {
+		t.Fatalf("completed negative result lost its verdict or provenance: %v", err)
+	}
+	row.verdict.String = "inconclusive"
+	view, err = buildReportView(row, "11", 0.995, nil)
+	if err != nil || view.Status != "COMPLETED" || view.ConnectivityPassed != nil {
+		t.Fatalf("inconclusive is still a completed test with no pass/fail determination: %v", err)
+	}
+}
+
 // Opt-in, read-only probe against the user's one local development database.
 // This test creates no database, schema, tables or business rows.
 func TestABDaily42ReportQueries(t *testing.T) {

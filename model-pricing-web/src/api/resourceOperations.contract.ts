@@ -26,8 +26,7 @@ export function canBindFormalConfig(resource: ResourceRow): boolean {
 }
 
 export function canAdmitResource(resource: ResourceRow): boolean {
-  // 测试（连通/压测）不是接入前置：供应商申报阶段已跑过，内部复测只是可选动作。
-  // 接入只要求「未接入过 + 正式配置已绑定」。
+  // 仅判断资源行是否显示登记入口，线路测试由办理接口校验。
   return !resource.ever_admitted &&
     ["PENDING_TEST", "PENDING_ACCESS"].includes(resource.state) &&
     Boolean(resource.formal_config_id) && BigInt(standardModelVersion(resource.formal_config_revision)) > 0n;
@@ -90,18 +89,19 @@ export function validateFormalConfigOptions(value: unknown, supplierID: string, 
   });
 }
 
-export interface ResourceAdmissionReceipt {
+export type ResourceAdmissionReceipt = {
   resource_id: string;
-  state: "ADMITTED";
-  ever_admitted: true;
   revision: string;
   updated_at: string;
-}
+} & ({ state: "ADMITTED"; ever_admitted: true } | { state: "PENDING_BUSINESS"; ever_admitted: false });
 
 export function validateResourceAdmissionReceipt(value: unknown, resource: ResourceRow, expectedRevision: string): ResourceAdmissionReceipt {
   const result = value as ResourceAdmissionReceipt | null;
-  if (!result || result.resource_id !== resource.id || result.state !== "ADMITTED" || result.ever_admitted !== true ||
-      result.revision !== (BigInt(standardModelVersion(expectedRevision)) + 1n).toString() || !Number.isFinite(Date.parse(result.updated_at))) {
+  const revision = standardModelVersion(expectedRevision);
+  const admitted = result?.state === "ADMITTED" && result.ever_admitted === true &&
+    result.revision === (BigInt(revision) + 1n).toString();
+  const awaitingBusiness = result?.state === "PENDING_BUSINESS" && result.ever_admitted === false && result.revision === revision;
+  if (!result || result.resource_id !== resource.id || (!admitted && !awaitingBusiness) || !Number.isFinite(Date.parse(result.updated_at))) {
     throw new Error("接入回执与当前资源或修订号不一致，请重新加载核对。");
   }
   return { ...result };

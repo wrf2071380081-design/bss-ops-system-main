@@ -10,6 +10,7 @@ import {
   type ResourceAdmissionInput,
 } from "./resourceOperations.contract";
 import type { ResourceRow } from "./resources.types";
+import type { AccessLine } from "./resourceAccessLines";
 import { buildApprovedPrice, parseResourceWorkflow, type ApprovedPriceOption } from "./resourceWorkflow.contract";
 
 export const resourceOperationsApi = {
@@ -65,6 +66,30 @@ export const resourceOperationsApi = {
     const result = await apiRequest<unknown>({ url: `/internal/suppliers/${encodeURIComponent(standardModelVersion(supplierID))}/formal-configs`, signal });
     return validateFormalConfigOptions(result, supplierID, region);
   },
+  async prepareAccessLine(resource: ResourceRow, line: AccessLine, groupID: string | undefined, lifecycle: string) {
+    const supplierID = standardModelVersion(resource.supplier_id);
+    const url = `/internal/suppliers/${supplierID}/formal-configs`;
+    const data = {
+      scope: `${resource.model_name} 生产配置`,
+      reason: `登记 ${resource.model_name} 生产配置`,
+      external_confirmed: true,
+      bind_resource_id: standardModelVersion(resource.id),
+      expected_resource_revision: standardModelVersion(resource.revision),
+      access_line_id: standardModelVersion(line.id),
+      expected_access_line_revision: standardModelVersion(line.revision),
+      ...(groupID ? { config_group_id: Number(groupID) } : {}),
+    };
+    const result = await apiRequest<{ resource_revision: unknown }>({
+      method: "POST", url, data, keepServerMessage: true,
+      idempotency: { scope: url, payload: data, lifecycle },
+    });
+    const config = validateFormalConfigOptions([result], supplierID, resource.region)[0]!;
+    const revision = standardModelVersion(result.resource_revision);
+    if (revision !== (BigInt(data.expected_resource_revision) + 1n).toString()) {
+      throw new Error("配置已提交，请刷新资源核对最新绑定。");
+    }
+    return { config, revision };
+  },
   async createFormalConfig(supplierID: string, input: { scope: string; base_url: string; api_key: string; reason: string; region?: string; config_group_id?: string; bind_resource_id?: string; expected_resource_revision?: string }, lifecycle: string): Promise<FormalConfigOption & { resource_revision?: string }> {
     supplierID = standardModelVersion(supplierID);
     const url = `/internal/suppliers/${encodeURIComponent(supplierID)}/formal-configs`;
@@ -96,7 +121,7 @@ export const resourceOperationsApi = {
   async admit(resource: ResourceRow, input: ResourceAdmissionInput, lifecycle: string) {
     const body = buildResourceAdmission(resource, input);
     return validateResourceAdmissionReceipt(await apiRequest<unknown>({
-      method: "POST", url: `/internal/resources/${resource.id}/admit`, data: body,
+      method: "POST", url: `/internal/resources/${resource.id}/admit`, data: body, keepServerMessage: true,
       idempotency: { scope: `resource-admit:${resource.id}`, payload: body, lifecycle },
     }), resource, body.expected_revision);
   },

@@ -23,9 +23,10 @@ import (
 // 它直接复用 A 的 ResourceCreation / TestEvidence / ResourceAdmission 服务，
 // 并在同一事务里补齐 B 侧 hook（submission_row_with_config / onboarding / test_report / outbox）。
 type SupplyChainRuntime struct {
-	raw          *sql.DB
-	urlPolicy    supply.FormalURLPolicy
-	f12Readiness SupplyF12ReadinessReader
+	raw                  *sql.DB
+	urlPolicy            supply.FormalURLPolicy
+	f12Readiness         SupplyF12ReadinessReader
+	resourceConfirmation *supplypg.ResourceConfirmation
 }
 
 func NewSupplyChainRuntime(raw *sql.DB, policy supply.FormalURLPolicy, readiness ...SupplyF12ReadinessReader) *SupplyChainRuntime {
@@ -37,6 +38,11 @@ func NewSupplyChainRuntime(raw *sql.DB, policy supply.FormalURLPolicy, readiness
 		runtime.f12Readiness = readiness[0]
 	}
 	return runtime
+}
+
+func (r *SupplyChainRuntime) WithResourceConfirmation(confirmation *supplypg.ResourceConfirmation) *SupplyChainRuntime {
+	r.resourceConfirmation = confirmation
+	return r
 }
 
 type devURLPolicy struct{}
@@ -945,7 +951,8 @@ VALUES ($1,'CONFIG','IN_PROGRESS',$2)`, flowID, testAssignee); err != nil {
 		var existingContract int64
 		err := tx.QueryRowContext(ctx, `SELECT n.id FROM public.onboarding_node n
   JOIN public.onboarding_flow f ON f.id = n.flow_id
- WHERE f.kind='SUPPLIER' AND f.owner_id=$1 AND n.node_key='CONTRACT' AND n.status<>'COMPLETED'
+ WHERE f.kind='SUPPLIER' AND f.owner_id=$1 AND f.status='PROCESSING'
+   AND n.enabled AND n.node_key='CONTRACT' AND n.status IN ('WAITING_PREDECESSOR','IN_PROGRESS')
  ORDER BY n.id DESC LIMIT 1`, supplierID).Scan(&existingContract)
 		if errors.Is(err, sql.ErrNoRows) {
 			if _, err := tx.ExecContext(ctx, `INSERT INTO public.onboarding_node(flow_id,node_key,status,assignee_id)

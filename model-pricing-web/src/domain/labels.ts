@@ -188,6 +188,7 @@ export const DOC_STATUS_LABELS: Record<string, string> = {
   PENDING_TEST: "待测试",
   PENDING_ACCESS: "已测试",
   CONFIGURED: "配置完成",
+  PENDING_BUSINESS: "待商务办理",
   ADMITTED: "已接入",
   COMPLETED: "已完成",
   WITHDRAWN: "已撤回",

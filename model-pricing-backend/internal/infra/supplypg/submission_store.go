@@ -477,9 +477,7 @@ VALUES ($1,$2,$3,'DRAFT',$4,1,now(),now()) RETURNING id`, supplierID, kind, regi
 	return id, nil
 }
 
-// editableStatuses 是允许直接编辑的申报状态。
-// 含 REJECTED / WITHDRAWN / PENDING_TEST：原型「修改重提」就是原地编辑再提交，不另开接口。
-var editableStatuses = []string{"DRAFT", "REJECTED", "WITHDRAWN", "PENDING_TEST"}
+var editableModelSubmissionStatuses = []string{"DRAFT", "PENDING_TEST"}
 
 // runningTestRows 数「本单还有多少行挂着排队/运行中的测试任务」。
 func (s *SubmissionStore) runningTestRows(ctx context.Context, q rowQuerier, table string, submissionID int64) (int, error) {
@@ -493,12 +491,20 @@ WHERE r.submission_id = $1 AND j.status IN ('QUEUED','RUNNING')`, submissionID).
 
 // ensureNoRunningTests 是测试期写锁（T-21）：
 // 还有任务排队/运行时，不允许改测试目标或撤回，否则结果落库后立刻失效、白跑一轮。
-func (s *SubmissionStore) ensureNoRunningTests(ctx context.Context, q rowQuerier, submissionID int64) error {
-	running, err := s.runningTestRows(ctx, q, s.table("submission_row_with_config"), submissionID)
+func (s *SubmissionStore) ensureNoRunningTests(ctx context.Context, tx *sql.Tx, submissionID int64, modelNew bool) error {
+	var running bool
+	// 模型新增的测试任务先在资源上排队，平台受理后才把任务编号写入申报行。
+	err := tx.QueryRowContext(ctx, `
+SELECT EXISTS (
+ SELECT 1 FROM `+s.table("submission_row_with_config")+` r
+ JOIN `+s.table("test_job")+` j ON j.id IN (r.test_job_id,r.stress_job_id) OR ($2 AND j.resource_id=r.resource_id)
+ WHERE r.submission_id=$1 AND j.status IN ('QUEUED','RUNNING')
+   AND j.request_payload->>'source' IS DISTINCT FROM 'ACCESS_LINE_DRAFT'
+)`, submissionID, modelNew).Scan(&running)
 	if err != nil {
 		return err
 	}
-	if running > 0 {
+	if running {
 		return supply.ErrTestInProgress
 	}
 	return nil
@@ -555,12 +561,6 @@ func (s *SubmissionStore) Transition(ctx context.Context, supplierID, id, expect
 func (s *SubmissionStore) transition(ctx context.Context, supplierID, id, expectedRevision int64, fromStatuses []string, to string, markSubmitted bool, submitterName string, submitterAccountID int64, beforeCommit func(*sql.Tx, int64) error) (int64, error) {
 	args := []any{to, id, supplierID, expectedRevision}
 	clause := "id=$2 AND supplier_id=$3 AND revision=$4"
-	if to == "WITHDRAWN" {
-		// 测试期写锁：还在跑的时候撤回，结果会落在一条已撤回的单子上。
-		if err := s.ensureNoRunningTests(ctx, s.db, id); err != nil {
-			return 0, err
-		}
-	}
 	if len(fromStatuses) > 0 {
 		placeholders := make([]string, 0, len(fromStatuses))
 		for _, status := range fromStatuses {
@@ -594,7 +594,7 @@ func (s *SubmissionStore) transition(ctx context.Context, supplierID, id, expect
 	}
 	query += ` WHERE ` + clause + ` RETURNING revision`
 	var q rowQuerier = s.db
-	if markSubmitted {
+	if markSubmitted || to == "WITHDRAWN" {
 		tx, err := s.db.BeginTx(ctx, nil)
 		if err != nil {
 			return 0, err
@@ -619,15 +619,27 @@ WHERE id=$1 AND supplier_id=$2 AND revision=$3 FOR UPDATE`, id, supplierID, expe
 		if len(fromStatuses) > 0 && !slices.Contains(fromStatuses, status) {
 			return 0, supply.ErrRevisionConflict
 		}
-		if err := s.checkActiveSubmissionModels(ctx, tx, supplierID, id, expectedRevision); err != nil {
-			return 0, err
+		modelNew := kind == "MODEL_NEW"
+		if modelNew && ((markSubmitted && !slices.Contains(editableModelSubmissionStatuses, status)) ||
+			(to == "WITHDRAWN" && status != "PENDING_APPROVAL")) {
+			return 0, supply.ErrRevisionConflict
 		}
-		if err := s.checkSubmissionRowInputs(ctx, tx, supplierID, id, expectedRevision); err != nil {
-			return 0, err
-		}
-		if kind == "MODEL_NEW" {
-			if err := CheckSubmissionResourceConflicts(ctx, tx, s.schema, supplierID, id, nil); err != nil {
+		if to == "WITHDRAWN" || modelNew {
+			if err := s.ensureNoRunningTests(ctx, tx, id, modelNew); err != nil {
 				return 0, err
+			}
+		}
+		if markSubmitted {
+			if err := s.checkActiveSubmissionModels(ctx, tx, supplierID, id, expectedRevision); err != nil {
+				return 0, err
+			}
+			if err := s.checkSubmissionRowInputs(ctx, tx, supplierID, id, expectedRevision); err != nil {
+				return 0, err
+			}
+			if modelNew {
+				if err := CheckSubmissionResourceConflicts(ctx, tx, s.schema, supplierID, id, nil); err != nil {
+					return 0, err
+				}
 			}
 		}
 		q = tx
@@ -640,8 +652,10 @@ WHERE id=$1 AND supplier_id=$2 AND revision=$3 FOR UPDATE`, id, supplierID, expe
 		return 0, err
 	}
 	if tx, ok := q.(*sql.Tx); ok {
-		if err := s.syncSubmittedTestResourceCoefficients(ctx, tx, supplierID, id); err != nil {
-			return 0, err
+		if markSubmitted {
+			if err := s.syncSubmittedTestResourceCoefficients(ctx, tx, supplierID, id); err != nil {
+				return 0, err
+			}
 		}
 		if beforeCommit != nil {
 			if err := beforeCommit(tx, revision); err != nil {
@@ -1332,7 +1346,7 @@ WHERE h.id=$1 AND h.supplier_id=$2 AND h.kind='MODEL_NEW' AND h.status=ANY($3)
   AND r.id=$4 AND r.supplier_id=$2 AND r.row_status<>'CANCELED'
   AND r.standard_model_id=$5 AND r.supplier_model_name=$6 AND r.region=$7 AND h.region=$7
   AND r.coefficient=$8::numeric
-FOR NO KEY UPDATE OF h,r`, row.SubmissionID, row.SupplierID, editableStatuses, row.RowID,
+FOR NO KEY UPDATE OF h,r`, row.SubmissionID, row.SupplierID, editableModelSubmissionStatuses, row.RowID,
 		row.StandardModelID, row.SupplierModelName, row.Region, row.Coefficient).Scan(&existingResource); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return 0, supply.ErrRevisionConflict

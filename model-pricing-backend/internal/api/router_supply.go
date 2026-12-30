@@ -89,6 +89,7 @@ type SupplyDeps struct {
 	PricePlanWriter      SupplyPricePlanWriter
 	PlanExecutor         SupplyPlanExecutor
 	ResourceAdmitter     SupplyResourceAdmitter
+	ResourceConfirmation *supplypg.ResourceConfirmation
 	ResourceStages       SupplyResourceStages
 	ResourceConfigBinder SupplyResourceConfigBinder
 	ApprovedPriceWriter  SupplyApprovedPriceWriter
@@ -147,6 +148,10 @@ type SupplyPricePlanWriter interface {
 // /api/internal group with AuthN and RequestID; this function also enforces internal staff identity.
 // It deliberately does not attach legacy role permissions or owner read scopes.
 func RegisterSupplyRoutes(internal *gin.RouterGroup, deps SupplyDeps) {
+	mountSupplyRoutes(internal, deps, nil)
+}
+
+func mountSupplyRoutes(internal *gin.RouterGroup, deps SupplyDeps, accessLines *resourceAccessLineHandler) {
 	group := internal.Group("/standard-models")
 	group.Use(requireSupplyInternalStaff)
 	manualWriter, _ := deps.Writer.(SupplyManualModelWriter)
@@ -212,7 +217,7 @@ func RegisterSupplyRoutes(internal *gin.RouterGroup, deps SupplyDeps) {
 		resources.GET("/:id/test-reports/:reportId/platform-link",
 			(&performanceReportLinkHandler{linker: deps.PerformanceReports, platformBaseURL: deps.TestPlatformBaseURL}).link)
 	}
-	rwh := &supplyResourceOperationHandler{admitter: deps.ResourceAdmitter, binder: deps.ResourceConfigBinder}
+	rwh := &supplyResourceOperationHandler{admitter: deps.ResourceAdmitter, confirmation: deps.ResourceConfirmation, binder: deps.ResourceConfigBinder}
 	resources.POST("/:id/admit", idem, rwh.admit)
 	resources.PUT("/:id/formal-config", idem, rwh.bindFormalConfig)
 	resources.GET("/:id/workflow-actions", resourceWorkflowHandler(deps.ResourceWorkflow))
@@ -221,7 +226,7 @@ func RegisterSupplyRoutes(internal *gin.RouterGroup, deps SupplyDeps) {
 	suppliers := internal.Group("/suppliers")
 	suppliers.Use(requireSupplyInternalStaff)
 	suppliers.GET("/:id/operations", h.supplierOperations)
-	fch := &supplyFormalConfigHandler{writer: deps.FormalConfigs, reader: deps.FormalConfigReader, binder: deps.ResourceConfigBinder}
+	fch := &supplyFormalConfigHandler{writer: deps.FormalConfigs, reader: deps.FormalConfigReader, binder: deps.ResourceConfigBinder, accessLines: accessLines}
 	suppliers.GET("/:id/formal-configs", fch.list)
 	suppliers.POST("/:id/formal-configs", idem, fch.create)
 	suppliers.PUT("/:id/formal-configs/:configId", idem, fch.update)
@@ -363,5 +368,5 @@ func registerSupplyRoutes(g *gin.RouterGroup, protected *gin.RouterGroup, portal
 	if supplyDeps.Objects == nil {
 		supplyDeps.Objects = deps.Objects
 	}
-	RegisterSupplyRoutes(protected, supplyDeps)
+	mountSupplyRoutes(protected, supplyDeps, deps.ResourceAccessLines)
 }

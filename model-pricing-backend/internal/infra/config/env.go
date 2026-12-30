@@ -35,15 +35,16 @@ func Load() (*Config, error) {
 
 	// 显式绑定关键键位，确保环境变量优先级高于配置文件。
 	bindings := map[string]string{
-		"server.port": "MODEL_BSS_HTTP_PORT",
-		"db.host":     "MODEL_BSS_DB_HOST",
-		"db.port":     "MODEL_BSS_DB_PORT",
-		"db.user":     "MODEL_BSS_DB_USER",
-		"db.password": "MODEL_BSS_DB_PASSWORD",
-		"db.dbname":   "MODEL_BSS_DB_NAME",
-		"db.sslmode":  "MODEL_BSS_DB_SSLMODE",
-		"db.timezone": "MODEL_BSS_TZ",
-		"docs.enable": "MODEL_BSS_DOCS_ENABLE",
+		"server.port":         "MODEL_BSS_HTTP_PORT",
+		"db.host":             "MODEL_BSS_DB_HOST",
+		"db.port":             "MODEL_BSS_DB_PORT",
+		"db.user":             "MODEL_BSS_DB_USER",
+		"db.password":         "MODEL_BSS_DB_PASSWORD",
+		"db.dbname":           "MODEL_BSS_DB_NAME",
+		"db.sslmode":          "MODEL_BSS_DB_SSLMODE",
+		"db.timezone":         "MODEL_BSS_TZ",
+		"docs.enable":         "MODEL_BSS_DOCS_ENABLE",
+		"resource_access_key": "MODEL_BSS_RESOURCE_ACCESS_KEY",
 		// 门户上传目录（2026-10-27）：configs/config.yaml 被忽略，默认值必须落在代码里。
 		"uploads.dir": "MODEL_BSS_UPLOAD_DIR",
 		// 测试平台地址（2026-12-09）：公网部署要换成对外域名，但测试服务器还在用内网地址，

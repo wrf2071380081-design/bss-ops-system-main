@@ -176,10 +176,11 @@ SELECT r.id::text, r.standard_model_id::text, m.name, COALESCE(m.official_id,'')
 FROM `+s.table("resource")+` r
 JOIN `+s.table("standard_model")+` m ON m.id = r.standard_model_id
 LEFT JOIN LATERAL (
-  SELECT id, verdict, connection_passed, stress_passed, connection_ms, rps, tps
-  FROM `+s.table("test_report")+`
-  WHERE resource_id = r.id
-  ORDER BY tested_at DESC, id DESC
+  SELECT p.id, p.verdict, p.connection_passed, p.stress_passed, p.connection_ms, p.rps, p.tps
+  FROM `+s.table("test_report")+` p
+  LEFT JOIN `+s.table("test_job")+` j ON j.id=p.test_job_id AND j.resource_id=p.resource_id
+  WHERE p.resource_id = r.id AND j.request_payload->>'source' IS DISTINCT FROM 'ACCESS_LINE_DRAFT'
+  ORDER BY p.tested_at DESC, p.id DESC
   LIMIT 1
 ) tr ON TRUE
 LEFT JOIN LATERAL (

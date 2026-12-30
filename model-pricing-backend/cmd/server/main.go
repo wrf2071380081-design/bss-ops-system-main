@@ -49,6 +49,7 @@ import (
 	"model_bss/internal/infra/config"
 	"model_bss/internal/infra/db"
 	infra_logger "model_bss/internal/infra/logger"
+	"model_bss/internal/infra/supplypg"
 	"model_bss/internal/infra/supplysecurity"
 	"model_bss/internal/repo"
 	"model_bss/internal/worker"
@@ -260,7 +261,8 @@ func main() {
 		log.Fatal("initialize A supply routes", zap.Error(err))
 	}
 	supplyRoutes.BSSAgent = cfg.BSSAgent
-	supplyChain := api.NewSupplyChainRuntime(rawDB, nil, supplyRoutes.F12Readiness)
+	supplyChain := api.NewSupplyChainRuntime(rawDB, nil, supplyRoutes.F12Readiness).
+		WithResourceConfirmation(supplyRoutes.ResourceConfirmation)
 	// 客户报价的资源口径端口：候选与成本口径来自供应域资源事实（依赖在 supplyRoutes 之后注入）。
 	customerSvc.WithResourceQuoteStore(api.NewSupplyResourceQuoteAdapter(supplyRoutes.Resources))
 	planReminderStore, err := newSupplyPlanReminderStore(dbClient.DB)
@@ -343,6 +345,11 @@ func main() {
 	supplyRoutes.SubjectPlatformAccounts = platformAccountSvc
 	api.SetBuildInfo(buildSHA, buildAt)
 	loadStressTemplate(cfg, log)
+	accessLines, err := api.NewResourceAccessLineHandler(supplypg.NewResourceAccessLineStore(rawDB),
+		testJobStarter(testPlatform), protocolCatalog(testPlatform), cfg.ResourceAccessKey)
+	if err != nil {
+		log.Fatal("configure resource access lines", zap.Error(err))
+	}
 	router := api.New(api.Deps{
 		OpsAlerts:           &api.OpsAlertStore{DB: dbClient.DB},
 		CatalogBusiness:     api.NewCatalogBusinessStore(rawDB),
@@ -356,6 +363,7 @@ func main() {
 		SessionReader:       authRepo,
 		IdemStore:           idemStore,
 		TestJobs:            testJobStarter(testPlatform),
+		ResourceAccessLines: accessLines,
 		ManualTests:         api.NewManualTestStore(rawDB),
 		TestCallbacks:       testCallbackReceiver(testPlatform),
 		ResourceTestTargets: testTargets(testPlatform),

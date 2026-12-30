@@ -23,7 +23,9 @@ type Config struct {
 	SMS SMS `mapstructure:"sms"`
 	// FormalConfig 正式接口配置的环境策略（演示域名白名单等）。
 	FormalConfig FormalConfig `mapstructure:"formal_config"`
-	Uploads      Uploads      `mapstructure:"uploads"`
+	// ResourceAccessKey is the base64-encoded 32-byte key for resource access line credentials.
+	ResourceAccessKey string  `mapstructure:"resource_access_key" json:"-"`
+	Uploads           Uploads `mapstructure:"uploads"`
 }
 
 // Uploads 是门户上传文件的落盘配置（2026-10-27，供应商账户设置用）。

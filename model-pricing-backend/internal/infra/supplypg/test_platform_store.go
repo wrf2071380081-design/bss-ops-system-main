@@ -9,6 +9,7 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -66,19 +67,66 @@ func (s *TestPlatformStore) CreateJob(ctx context.Context, rec tpdomain.NewJobRe
 	if err != nil {
 		return "", false, err
 	}
+	var q rowQuerier = s.db
+	supplierTest := rec.Source == "SUPPLIER"
+	if rec.AccessLineID > 0 {
+		tx, err := s.db.BeginTx(ctx, nil)
+		if err != nil {
+			return "", false, err
+		}
+		defer tx.Rollback()
+		if err := lockAccessLineForTest(ctx, tx, rec.ResourceID, rec.AccessLineID, rec.ExpectedAccessLineRevision); err != nil {
+			return "", false, err
+		}
+		q = tx
+	} else if supplierTest || rec.Source == "INTERNAL" {
+		tx, err := s.db.BeginTx(ctx, nil)
+		if err != nil {
+			return "", false, err
+		}
+		defer tx.Rollback()
+		// 同撤回、送审共用单头锁，只在本地任务入队期间持有。
+		var status string
+		err = tx.QueryRowContext(ctx, `
+SELECT h.status FROM `+s.table("submission")+` h
+JOIN `+s.table("submission_row_with_config")+` r ON r.submission_id=h.id
+JOIN `+s.table("resource")+` res ON res.id=r.resource_id
+WHERE r.resource_id=$1 AND r.supplier_id=h.supplier_id AND h.kind='MODEL_NEW'
+  AND (($2 AND h.supplier_id=$3) OR (NOT $2 AND NOT res.ever_admitted))
+  AND (NOT $2 OR r.row_status<>'CANCELED')
+ORDER BY r.id DESC LIMIT 1 FOR NO KEY UPDATE OF h`, resourceID, supplierTest, rec.ActorID).Scan(&status)
+		if err != nil && !errors.Is(err, sql.ErrNoRows) {
+			return "", false, err
+		}
+		if (supplierTest && !slices.Contains(editableModelSubmissionStatuses, status)) ||
+			status == "WITHDRAWN" || status == "REJECTED" {
+			return "", false, supply.ErrRevisionConflict
+		}
+		q = tx
+	}
 	fingerprint := strings.TrimSpace(rec.TargetFingerprint)
 	key := strings.TrimSpace(rec.IdempotencyKey)
 	if key != "" {
 		var existing string
-		err := s.db.QueryRowContext(ctx, `
+		err := q.QueryRowContext(ctx, `
 SELECT id::text FROM `+s.table("test_job")+`
-WHERE idempotency_key=$1 AND COALESCE(target_fingerprint,'')=$2 AND status IN ('QUEUED','RUNNING')
-ORDER BY id DESC LIMIT 1`, key, fingerprint).Scan(&existing)
+WHERE idempotency_key=$1 AND COALESCE(target_fingerprint,'')=$2 AND category=$3 AND status IN ('QUEUED','RUNNING','SCHEDULED','PAUSED')
+ORDER BY id DESC LIMIT 1`, key, fingerprint, string(rec.Category)).Scan(&existing)
 		if err == nil {
 			return existing, false, nil
 		}
 		if !errors.Is(err, sql.ErrNoRows) {
 			return "", false, err
+		}
+	}
+	if rec.AccessLineID > 0 {
+		var running bool
+		if err := q.QueryRowContext(ctx, `SELECT `+accessLineTestRunningSQL+`
+FROM public.resource_access_line l WHERE l.id=$1`, rec.AccessLineID).Scan(&running); err != nil {
+			return "", false, err
+		}
+		if running {
+			return "", false, supply.ErrTestInProgress
 		}
 	}
 	payload := "null"
@@ -98,20 +146,32 @@ ORDER BY id DESC LIMIT 1`, key, fingerprint).Scan(&existing)
 		status = "QUEUED"
 	}
 	var id string
-	err = s.db.QueryRowContext(ctx, `
-INSERT INTO `+s.table("test_job")+`(resource_id,category,idempotency_key,status,request_payload,review_of_job_id,created_by,created_at,target_fingerprint)
-VALUES ($1,$2,NULLIF($3,''),$4,$5::jsonb,$6,$7,$8,NULLIF($9,''))
+	columns := "resource_id,category,idempotency_key,status,request_payload,review_of_job_id,created_by,created_at,target_fingerprint"
+	values := "$1,$2,NULLIF($3,''),$4,$5::jsonb,$6,$7,$8,NULLIF($9,'')"
+	args := []any{resourceID, string(rec.Category), key, status, payload, reviewOf, actor, time.Now().UTC(), fingerprint}
+	if rec.AccessLineID > 0 {
+		columns += ",access_line_id,access_line_test_current"
+		values += ",$10,true"
+		args = append(args, rec.AccessLineID)
+	}
+	err = q.QueryRowContext(ctx, `
+INSERT INTO `+s.table("test_job")+`(`+columns+`)
+VALUES (`+values+`)
 ON CONFLICT DO NOTHING
-RETURNING id::text`,
-		resourceID, string(rec.Category), key, status, payload, reviewOf, actor, time.Now().UTC(), fingerprint).Scan(&id)
+RETURNING id::text`, args...).Scan(&id)
 	if err == nil {
+		if tx, ok := q.(*sql.Tx); ok {
+			if err := tx.Commit(); err != nil {
+				return "", false, err
+			}
+		}
 		return id, true, nil
 	}
 	if !errors.Is(err, sql.ErrNoRows) {
 		return "", false, err
 	}
 	// 没插进去 = 撞上了「同一受测目标已有活跃任务」的唯一索引：复用那一条。
-	existing, findErr := s.activeJobID(ctx, resourceID, string(rec.Category), fingerprint)
+	existing, findErr := s.activeJobID(ctx, q, resourceID, string(rec.Category), fingerprint)
 	if findErr != nil {
 		return "", false, findErr
 	}
@@ -122,9 +182,9 @@ RETURNING id::text`,
 }
 
 // activeJobID 找同一资源+类别+受测目标下正在排队/运行的任务。
-func (s *TestPlatformStore) activeJobID(ctx context.Context, resourceID int64, category, fingerprint string) (string, error) {
+func (s *TestPlatformStore) activeJobID(ctx context.Context, q rowQuerier, resourceID int64, category, fingerprint string) (string, error) {
 	var id string
-	err := s.db.QueryRowContext(ctx, `
+	err := q.QueryRowContext(ctx, `
 SELECT id::text FROM `+s.table("test_job")+`
 WHERE resource_id=$1 AND category=$2 AND COALESCE(target_fingerprint,'')=$3 AND status IN ('QUEUED','RUNNING')
 ORDER BY id DESC LIMIT 1`, resourceID, category, fingerprint).Scan(&id)
@@ -269,6 +329,7 @@ UPDATE `+s.table("submission_row_with_config")+` r
 SET stress_job_id=j.id,stress_fingerprint=j.target_fingerprint
 FROM `+s.table("test_job")+` j
 WHERE j.id=$1 AND j.category='stress' AND (r.stress_job_id IS NULL OR r.stress_job_id<=j.id)
+ AND j.request_payload->>'source' IS DISTINCT FROM 'ACCESS_LINE_DRAFT'
  AND r.id=(SELECT sr.id FROM `+s.table("submission_row_with_config")+` sr
  JOIN `+s.table("submission")+` h ON h.id=sr.submission_id AND h.kind='MODEL_NEW'
  WHERE sr.resource_id=$2 AND sr.row_status<>'CANCELED' ORDER BY sr.id DESC LIMIT 1)`, jobID, resourceID); err != nil {
@@ -306,7 +367,7 @@ VALUES ($1,$2,$3::numeric,$4,$5,$6::numeric,$7::numeric,$8,$9,$10,$11,$12,$13,$1
         -- 证据来源（任务 19 §2.4）：平台任务里带着"谁发起的"（INTERNAL 内部补测 / SUPPLIER 供应商自测），
         -- 必须落到 test_report.source 上。之前这一列没写，平台跑回来的报告 source 是空串，
         -- 报告页无法区分"真跑"与"模拟"，也就无法证明没拿 SIMULATED 冒充通过。
-        COALESCE(NULLIF((SELECT NULLIF(request_payload->>'source','') FROM `+s.table("test_job")+` WHERE id=$1), ''), 'INTERNAL'),
+        COALESCE(NULLIF((SELECT NULLIF(request_payload->>'source','ACCESS_LINE_DRAFT') FROM `+s.table("test_job")+` WHERE id=$1), ''), 'INTERNAL'),
         $18::numeric, $19::integer, $20::numeric)
 RETURNING id`,
 			jobID, resourceID, outcomeValue(outcome.ConnectionMS), outcome.ConnectivityPassed, outcome.PressurePassed,
@@ -656,7 +717,7 @@ func (s *TestPlatformStore) markTested(ctx context.Context, tx *sql.Tx, resource
 	var availability sql.NullString
 	if err := tx.QueryRowContext(ctx, `SELECT lower(coalesce(j.category,'')), lower(coalesce(j.verdict,'')), j.created_by,
        (SELECT r.availability::text FROM `+s.table("test_report")+` r WHERE r.test_job_id = j.id ORDER BY r.id DESC LIMIT 1)
-FROM `+s.table("test_job")+` j WHERE j.id=$1`, jobID).Scan(&category, &verdict, &actor, &availability); err != nil {
+FROM `+s.table("test_job")+` j WHERE j.id=$1 AND j.request_payload->>'source' IS DISTINCT FROM 'ACCESS_LINE_DRAFT'`, jobID).Scan(&category, &verdict, &actor, &availability); err != nil {
 		return nil
 	}
 	available := ""

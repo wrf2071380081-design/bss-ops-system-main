@@ -1,0 +1,182 @@
+package supplypg
+
+import (
+	"context"
+	"database/sql"
+	"errors"
+
+	"model_bss/internal/domain/supply"
+)
+
+const PendingBusinessStatus = "PENDING_BUSINESS"
+
+var ErrSupplierBusinessPending = errors.New("supplier commercial handling is pending")
+
+func (s *ResourceStateStore) supplierBusinessPending(ctx context.Context, tx *sql.Tx, supplier string) (bool, error) {
+	var pending bool
+	err := tx.QueryRowContext(ctx, `SELECT EXISTS (
+    SELECT 1 FROM `+s.table("onboarding_flow")+` f
+    JOIN `+s.table("onboarding_node")+` n ON n.flow_id=f.id
+    WHERE f.kind='SUPPLIER' AND f.owner_id=$1 AND f.status='PROCESSING'
+      AND n.enabled AND n.node_key='CONTRACT' AND n.status IN ('IN_PROGRESS','WAITING_PREDECESSOR')
+)`, supplier).Scan(&pending)
+	return pending, err
+}
+
+type ResourceConfirmation struct {
+	state   *ResourceStateStore
+	resolve ModelTxResolver
+	admit   *supply.ResourceAdmissionService
+}
+
+func NewResourceConfirmation(state *ResourceStateStore, resolve ModelTxResolver, admission *supply.ResourceAdmissionService) *ResourceConfirmation {
+	return &ResourceConfirmation{state: state, resolve: resolve, admit: admission}
+}
+
+// Confirm reuses the admission checks. The commercial wait is detected after
+// the assignee, binding and internal test have been validated, before any
+// admission effect has been written.
+func (s *ResourceConfirmation) Confirm(ctx context.Context, meta supply.WriteMeta, cmd supply.ResourceAdmissionCommand) (_ *supply.Resource, _ bool, err error) {
+	tx, err := s.resolve(ctx)
+	if err != nil {
+		return nil, false, err
+	}
+	if _, err := tx.ExecContext(ctx, "SAVEPOINT confirm_resource_access"); err != nil {
+		return nil, false, err
+	}
+	defer func() {
+		if err != nil {
+			_, rollbackErr := tx.ExecContext(ctx, "ROLLBACK TO SAVEPOINT confirm_resource_access")
+			err = errors.Join(err, rollbackErr)
+		}
+		if _, releaseErr := tx.ExecContext(ctx, "RELEASE SAVEPOINT confirm_resource_access"); releaseErr != nil {
+			err = errors.Join(err, releaseErr)
+		}
+	}()
+	r, err := s.admit.Admit(ctx, meta, cmd)
+	if !errors.Is(err, ErrSupplierBusinessPending) {
+		return r, false, err
+	}
+	r, err = s.state.Current(ctx, tx, cmd.ResourceID)
+	if err != nil {
+		return nil, false, err
+	}
+	line, err := LoadPreparedAccessLine(ctx, tx, r)
+	if err != nil {
+		return nil, false, err
+	}
+	if line == nil || !line.InternalConnectivityPassed {
+		return nil, false, supply.ErrInternalConnectivityRequired
+	}
+	changed, err := tx.ExecContext(ctx, `UPDATE `+s.state.table("submission_row_with_config")+`
+SET row_status=$3 WHERE id=$1 AND resource_id=$2 AND row_status NOT IN ('ADMITTED','COMPLETED','CANCELED','REJECTED')`, r.OriginRowID, r.ID, PendingBusinessStatus)
+	if err != nil {
+		return nil, false, err
+	}
+	if count, err := changed.RowsAffected(); err != nil || count != 1 {
+		return nil, false, supply.ErrRevisionConflict
+	}
+	err = s.recordConfirmation(ctx, tx, r, line.ID, meta, cmd.CompletionNote)
+	return r, err == nil, err
+}
+
+func (s *ResourceConfirmation) recordConfirmation(ctx context.Context, tx *sql.Tx, r *supply.Resource, line string, meta supply.WriteMeta, note string) error {
+	_, err := tx.ExecContext(ctx, `INSERT INTO `+s.state.table("operation_log")+`
+    (entity_type,entity_id,action,operator_id,operator_name_snapshot,"after",reason,request_id)
+VALUES ('resource',$1,'CONFIRM_AWAIT_BUSINESS',$2,(SELECT name FROM `+s.state.table("internal_staff")+` WHERE id=$2),
+    jsonb_build_object('source_row_id',$3::text,'formal_config_id',$4::text,'formal_config_revision',$5::text,
+                       'line_id',$6::text,'completion_note',$7::text),$8,$9)`,
+		r.ID, meta.ActorID, r.OriginRowID, r.FormalConfigID, versionText(r.FormalConfigRevision), line, note, meta.Reason, meta.RequestID)
+	return err
+}
+
+type pendingResourceConfirmation struct {
+	resource, row, actor, config, configRevision, note string
+}
+
+// CompleteBusiness shares the commercial completion transaction and its
+// supplier lock. It restores the recorded technical actor, and runs the same
+// admission checks again against the current production binding.
+func (s *ResourceConfirmation) CompleteBusiness(ctx context.Context, supplier string, meta supply.WriteMeta) error {
+	tx, err := s.resolve(ctx)
+	if err != nil {
+		return err
+	}
+	pending, err := s.state.supplierBusinessPending(ctx, tx, supplier)
+	if err != nil || pending {
+		return err
+	}
+	items, err := s.waitingConfirmations(ctx, tx, supplier)
+	if err != nil {
+		return err
+	}
+	for _, item := range items {
+		if err := s.admitConfirmed(ctx, tx, item, meta.RequestID); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (s *ResourceConfirmation) waitingConfirmations(ctx context.Context, tx *sql.Tx, supplier string) ([]pendingResourceConfirmation, error) {
+	rows, err := tx.QueryContext(ctx, `SELECT r.id::text,sr.id::text,confirmation.operator_id::text,
+    confirmation."after"->>'formal_config_id',confirmation."after"->>'formal_config_revision',
+    confirmation."after"->>'completion_note'
+FROM `+s.state.table("resource")+` r
+JOIN `+s.state.table("submission_row_with_config")+` sr ON sr.resource_id=r.id
+JOIN `+s.state.table("submission")+` sub ON sub.id=sr.submission_id AND sub.supplier_id=r.supplier_id
+JOIN LATERAL (
+    SELECT log.operator_id,log."after" FROM `+s.state.table("operation_log")+` log
+    WHERE log.entity_type='resource' AND log.entity_id=r.id AND log.action='CONFIRM_AWAIT_BUSINESS'
+      AND log."after"->>'source_row_id'=sr.id::text ORDER BY log.id DESC LIMIT 1
+) confirmation ON true
+WHERE r.supplier_id=$1 AND NOT r.ever_admitted AND sr.row_status=$2
+  AND sub.kind='MODEL_NEW' AND sub.status='PROCESSING'
+ORDER BY r.id`, supplier, PendingBusinessStatus)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []pendingResourceConfirmation
+	for rows.Next() {
+		var item pendingResourceConfirmation
+		if err := rows.Scan(&item.resource, &item.row, &item.actor, &item.config, &item.configRevision, &item.note); err != nil {
+			return nil, err
+		}
+		items = append(items, item)
+	}
+	return items, rows.Err()
+}
+
+func (s *ResourceConfirmation) admitConfirmed(ctx context.Context, tx *sql.Tx, item pendingResourceConfirmation, requestID string) error {
+	if _, err := tx.ExecContext(ctx, "SAVEPOINT admit_after_commercial"); err != nil {
+		return err
+	}
+	r, err := s.state.ForUpdate(ctx, tx, item.resource)
+	if err == nil {
+		if r.OriginRowID != item.row || r.FormalConfigID != item.config || versionText(r.FormalConfigRevision) != item.configRevision {
+			err = supply.ErrRevisionConflict
+		} else {
+			meta := supply.WriteMeta{ActorID: item.actor, Reason: "商务办理完成后自动接入", RequestID: requestID}
+			_, err = s.admit.Admit(ctx, meta, supply.ResourceAdmissionCommand{
+				ResourceID: r.ID, ExpectedRevision: r.Revision, ExternalConfirmed: true, CompletionNote: item.note,
+			})
+		}
+	}
+	switch {
+	case err == nil:
+	case errors.Is(err, supply.ErrRevisionConflict), errors.Is(err, supply.ErrInternalConnectivityRequired),
+		errors.Is(err, supply.ErrForbidden), errors.Is(err, supply.ErrNotFound), errors.Is(err, supply.ErrInactive):
+		if _, err := tx.ExecContext(ctx, "ROLLBACK TO SAVEPOINT admit_after_commercial"); err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx, `UPDATE `+s.state.table("submission_row_with_config")+`
+SET row_status='CONFIGURED' WHERE id=$1 AND row_status=$2`, item.row, PendingBusinessStatus); err != nil {
+			return err
+		}
+	default:
+		return err
+	}
+	_, err = tx.ExecContext(ctx, "RELEASE SAVEPOINT admit_after_commercial")
+	return err
+}

@@ -58,6 +58,11 @@ export const supplierSubmissionsApi = {
   create(data: SupplierSubmissionWrite, lifecycle: string) {
     return apiRequest<SupplierSubmissionDTO>({ method: "POST", url: base, data, idempotency: { scope: "supplier:submission:create", payload: data, lifecycle } });
   },
+  restart(id: string) {
+    const url = `${base}/${submissionID(id)}/restart`;
+    const data = {};
+    return apiRequest<{ id: string }>({ method: "POST", url, data, idempotency: { scope: url, payload: data } });
+  },
   update(id: string, data: SupplierSubmissionWrite, lifecycle: string) {
     const url = `${base}/${submissionID(id)}`;
     return apiRequest<SupplierSubmissionDTO>({ method: "PUT", url, data, idempotency: { scope: url, payload: data, lifecycle } });

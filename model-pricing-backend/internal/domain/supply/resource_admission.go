@@ -13,6 +13,7 @@ type AdmissionProof struct {
 	FlowID, NodeID, SupplierID, ResourceID, Region, OriginRowID, AssigneeID string
 	FlowRevision, OriginRowVersion, TargetVersion                           uint64
 	FlowInProgress, NodeInProgress, PrerequisitesReady                      bool
+	ProductionSupplierModelID                                               string
 }
 type ResourceAdmissionCommand struct {
 	ResourceID, CompletionNote string
@@ -76,6 +77,9 @@ func ProposeResourceAdmission(record *ResourceRecord, proof *AdmissionProof, act
 			continue
 		}
 		return nil, ErrRevisionConflict
+	}
+	if proof.ProductionSupplierModelID != "" {
+		copy.SupplierModelID = proof.ProductionSupplierModelID
 	}
 	copy.Revision++
 	copy.UpdatedAt = now.UTC()
