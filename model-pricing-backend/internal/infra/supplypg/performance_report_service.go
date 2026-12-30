@@ -69,6 +69,37 @@ func (s *PerformanceReportService) ExternalJobID(ctx context.Context, actorID, r
 	return s.externalJobIDForInternal(ctx, actorID, resourceID, reportID)
 }
 
+func (s *PerformanceReportService) SubmissionExternalJobID(ctx context.Context, actorID, submissionID, rowID, jobID string) (string, error) {
+	if s == nil {
+		return "", supply.ErrDependencyUnavailable
+	}
+	if !modelIdentity(actorID) || !modelIdentity(submissionID) || !modelIdentity(rowID) || !modelIdentity(jobID) {
+		return "", supply.ErrForbidden
+	}
+	const query = `
+SELECT COALESCE(j.external_job_id, '')
+FROM %s sub
+JOIN %s sr ON sr.submission_id=sub.id AND sr.supplier_id=sub.supplier_id
+JOIN %s j ON j.id=$3 AND (
+    (j.id=sr.test_job_id AND j.category IN ('protocolprobe','baseline','comprehensive'))
+    OR (j.id=sr.stress_job_id AND j.category='stress'))
+JOIN %s res ON res.id=j.resource_id AND res.supplier_id=sub.supplier_id
+    AND res.standard_model_id=sr.standard_model_id
+WHERE sub.id=$1 AND sr.id=$2 AND sub.kind='MODEL_NEW'
+  AND sub.submitted_at IS NOT NULL AND sub.status IN ('PENDING_APPROVAL','APPROVED','PROCESSING','COMPLETED','WITHDRAWN','REJECTED')
+  AND (sr.resource_id IS NULL OR sr.resource_id=j.resource_id)`
+	var externalID string
+	err := s.db.QueryRowContext(ctx, fmt.Sprintf(query, s.table("submission"), s.table("submission_row_with_config"),
+		s.table("test_job"), s.table("resource")), submissionID, rowID, jobID).Scan(&externalID)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", supply.ErrNotFound
+	}
+	if err != nil {
+		return "", fmt.Errorf("lookup submission report job: %w", err)
+	}
+	return strings.TrimSpace(externalID), nil
+}
+
 // externalJobIDForInternal 内部侧的 reportID 是 **test_job.id**（不是 test_report.id）。
 //
 // 依据：报告读侧 DTO 的 ID/TestJobID 都取 job.id，test_report.id 另走 test_report_id 字段
@@ -78,7 +109,7 @@ func (s *PerformanceReportService) externalJobIDForInternal(ctx context.Context,
 		return "", supply.ErrForbidden
 	}
 	const query = `
-SELECT j.external_job_id
+SELECT COALESCE(j.external_job_id, '')
 FROM %s j
 WHERE j.id = $1 AND j.resource_id = $2`
 	var jobID string

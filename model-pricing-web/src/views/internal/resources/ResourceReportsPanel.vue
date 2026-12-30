@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, ref, watch } from "vue";
+import InspectorTaskEmbed from "./InspectorTaskEmbed.vue";
 import { ApiError } from "../../../domain/common";
 import { resourceReportsApi, type ResourceReport, type ResourceReportDetail } from "../../../api/resourceReports";
 import SupplierPerformanceReports from "../../../components/SupplierPerformanceReports.vue";
@@ -273,19 +274,6 @@ async function downloadPerformanceReport() {
   } finally { reportDownloading.value = false; }
 }
 
-/** 打开平台任务详情：报告号与平台任务号没有对应关系，必须由后端翻译。 */
-const platformOpening = ref(false);
-async function openPlatformJob() {
-  const report = detail.value;
-  if (!report || platformOpening.value) return;
-  platformOpening.value = true; fileError.value = "";
-  try {
-    const link = await resourceReportsApi.platformLink(props.resourceID, report.id);
-    window.open(link.url, "_blank", "noopener");
-  } catch (value) {
-    fileError.value = message(value) || "平台任务链接获取失败。";
-  } finally { platformOpening.value = false; }
-}
 watch(() => props.resourceID, () => { page.value = 1; backToHistory(); retestRequest?.abort();retestIntent=crypto.randomUUID();retestOpen.value = false; void load(); void loadUploaded(); }, { immediate: true });
 onBeforeUnmount(() => { active = false; listRequest?.abort(); detailRequest?.abort();retestRequest?.abort();if(pollTimer)clearTimeout(pollTimer); });
 </script>
@@ -355,6 +343,7 @@ onBeforeUnmount(() => { active = false; listRequest?.abort(); detailRequest?.abo
           :closable="false"
           title="本次测试数据不完整，部分指标可能缺失，结论仅供参考"
         />
+        <InspectorTaskEmbed :target="detail.resource_id" :test-job-id="detail.source === 'UPLOADED' ? undefined : detail.test_job_id">
         <dl class="g02-facts">
           <!-- 「报告状态」已移除（2026-11-25）：SUCCEEDED/RUNNING 这类平台枚举对业务无意义，
                结论看「结果」一行即可。 -->
@@ -392,11 +381,11 @@ onBeforeUnmount(() => { active = false; listRequest?.abort(); detailRequest?.abo
           <dt>原资源</dt><dd class="mono">{{ detail.resource_id }}</dd>
         </dl>
         <p class="muted">{{ detail.cache_stats.scene || "未提供缓存测试场景" }}</p>
+        </InspectorTaskEmbed>
         <!-- 压测报告只有压力测试才有；连通性测试平台不产出 performance-report.xlsx，
              之前不分类型一律给按钮，点了必然失败。 -->
         <div class="report-actions">
           <el-button v-if="detail.test_item === 'stress'" type="primary" size="small" :loading="reportDownloading" @click="downloadPerformanceReport">下载压测报告</el-button>
-          <el-button v-if="detail.test_job_id" size="small" :loading="platformOpening" @click="openPlatformJob">查看平台任务</el-button>
           <!-- 连通性测试不给报告：平台只出 JSON/Markdown，可读性差，暂不提供下载。
                不写「不产出压测报告」这种半句解释，用户不需要知道平台的文件格式细节。 -->
           <span v-if="detail.test_item === 'stress'" class="muted">报告由测试平台出具（xlsx），下载即平台原件。</span>

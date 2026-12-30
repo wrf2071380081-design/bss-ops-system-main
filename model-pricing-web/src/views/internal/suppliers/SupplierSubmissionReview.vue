@@ -13,7 +13,7 @@
 import { computed, onBeforeUnmount, ref, watch } from "vue";
 import { useRoute, useRouter } from "vue-router";
 import { ElMessage, ElMessageBox } from "element-plus";
-import { submissionFlowsApi, type SubmissionFlowView, type SubmissionReviewDecision } from "../../../api/submissionFlows";
+import { canViewRowReports, submissionFlowsApi, type SubmissionFlowView, type SubmissionReviewDecision } from "../../../api/submissionFlows";
 import { workbenchApi, type WorkbenchPersonDTO } from "../../../modules/workbench/api/workbench";
 import { modelTypeLabels } from "../../../api/standardModels.contract";
 import { resourcesApi } from "../../../api/resources";
@@ -21,7 +21,7 @@ import { resourceCacheDisplay, resourceMetricDisplay, resourceRegionLabels, reso
 import type { ResourceRow } from "../../../api/resources.types";
 import { formatDateTime } from "../../../domain/date";
 import SubmissionConfigCard from "../../../components/SubmissionConfigCard.vue";
-import ResourceReportsPanel from "../resources/ResourceReportsPanel.vue";
+import SubmissionRowReports from "../resources/SubmissionRowReports.vue";
 import SupplierPerformanceReports from "../../../components/SupplierPerformanceReports.vue";
 import { submissionReportPath } from "../../../api/supplierPerformanceReports";
 
@@ -105,7 +105,8 @@ const busy = ref(false);
 const confirmed = ref(false);
 let lifecycle = crypto.randomUUID();
 
-const reportsRow = ref<SubmissionFlowView["rows"][number]>();
+const reportsRowID = ref<string>();
+const reportsRow = computed(() => view.value?.rows.find(row => row.id === reportsRowID.value));
 const reportsVisible = ref(false);
 
 const filters = ref({ company: "", modelType: "", keyword: "" });
@@ -157,6 +158,7 @@ function cacheText(row: SubmissionFlowView["rows"][number]) {
  * 这部分在页面上不表达，只保留实测数值。
  */
 function testConclusion(row: SubmissionFlowView["rows"][number]) {
+  if (!row.resource_id) return "查看本次申报模型行的测试任务";
   if (row.test_status === "NOT_TESTED" || !row.test_status) return isPriceChange.value ? "该模型还没有既有测试报告" : "本轮还没有测试报告";
   const connectivity = row.connection_passed === true ? "连通性通过"
     : row.connection_passed === false ? "连通性未通过" : "连通性未判定";
@@ -303,8 +305,8 @@ async function reject() {
 }
 
 function openReports(row: SubmissionFlowView["rows"][number]) {
-  if (!row.resource_id) return;
-  reportsRow.value = row;
+  if (!view.value || !canViewRowReports(view.value, row)) return;
+  reportsRowID.value = row.id;
   reportsVisible.value = true;
 }
 
@@ -360,6 +362,8 @@ function openResource(row: SubmissionFlowView["rows"][number]) {
 }
 
 watch(submissionID, () => {
+  reportsVisible.value = false;
+  reportsRowID.value = undefined;
   confirmed.value = false;
   reason.value = "";
   modelDecisions.value = {};
@@ -478,7 +482,7 @@ onBeforeUnmount(() => { active = false; controller?.abort(); });
             </el-table-column>
             <el-table-column label="测试与报告" width="112">
               <template #default="{ row }">
-                <template v-if="row.resource_id">
+                <template v-if="canViewRowReports(view, row)">
                   <el-tooltip :content="testConclusion(row)" placement="top">
                     <el-button link :type="hasFailedTest(row) || isIncompleteTest(row) ? 'warning' : 'primary'" @click="openReports(row)">测试与报告</el-button>
                   </el-tooltip>
@@ -609,7 +613,7 @@ onBeforeUnmount(() => { active = false; controller?.abort(); });
               :model-name="row.model_name || row.model_id"
               :row="{ ...row, ...row.submission_config }"
               :connectivity="configConnectivity(row)"
-              :reports-disabled="!row.resource_id"
+              :reports-disabled="!canViewRowReports(view, row)"
               @reports="openReports(row)"
             />
           </div>
@@ -621,7 +625,7 @@ onBeforeUnmount(() => { active = false; controller?.abort(); });
     <!-- 原型是从右侧滑出的抽屉，标题在面板内部（不再套一层 dialog 标题，避免「测试与报告」出现两遍）。 -->
     <el-drawer v-model="reportsVisible" size="min(860px, 96vw)" :with-header="false" append-to-body destroy-on-close>
       <div class="report-drawer">
-        <ResourceReportsPanel v-if="reportsRow?.resource_id" :resource-i-d="reportsRow.resource_id" :model-name="reportsRow.model_name" />
+        <SubmissionRowReports v-if="reportsVisible && view && reportsRow" :key="reportsRow.id" :submission-id="view.id" :row="reportsRow" />
         <div class="report-drawer-foot"><el-button @click="reportsVisible = false">关闭</el-button></div>
       </div>
     </el-drawer>

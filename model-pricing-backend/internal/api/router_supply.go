@@ -98,6 +98,7 @@ type SupplyDeps struct {
 	// PerformanceReports 取平台出具的「压测报告」原件（xlsx）。
 	// 与 ResourceReports 分开：前者返回我们自己的摘要，后者是平台原件。
 	PerformanceReports PerformanceReportReader
+	ReportEmbedder     ReportEmbedder
 	// TestPlatformBaseURL 是 llm-inspector 的对外地址，用于拼「查看平台任务」链接。
 	TestPlatformBaseURL        string
 	FormalConfigs              SupplyFormalConfigWriter
@@ -200,6 +201,9 @@ func RegisterSupplyRoutes(internal *gin.RouterGroup, deps SupplyDeps) {
 	resources.GET("/:id/uploaded-reports", rph.uploaded)
 	resources.POST("/:id/test-reports", idem, rph.upload)
 	resources.GET("/:id/test-reports/:reportId", rph.get)
+	embed := &reportEmbedHandler{linker: deps.PerformanceReports, embedder: deps.ReportEmbedder}
+	resources.POST("/:id/test-jobs/:testJobId/embed-ticket", embed.create)
+	internal.POST("/submissions/:id/rows/:rowId/test-jobs/:testJobId/embed-ticket", requireSupplyInternalStaff, embed.create)
 	resources.GET("/:id/test-reports/:reportId/files/:fileId", rph.file)
 	// 压测报告原件（平台 performance-report.xlsx）：实时向平台取，不落我方库。
 	prh := &performanceReportHandler{reader: deps.PerformanceReports}
