@@ -292,7 +292,7 @@ func (n *NativeHandling) complete(ctx context.Context, tx *sql.Tx, rowID, actor,
 		return err
 	}
 	var remaining int
-	if err := tx.QueryRowContext(ctx, `SELECT count(*) FROM `+n.State.table("submission_row_with_config")+` WHERE submission_id=$1 AND row_status NOT IN ('ADMITTED','COMPLETED','CANCELED')`, a.SubmissionID).Scan(&remaining); err != nil {
+	if err := tx.QueryRowContext(ctx, `SELECT count(*) FROM `+n.State.table("submission_row_with_config")+` WHERE submission_id=$1 AND row_status NOT IN ('ADMITTED','COMPLETED','CANCELED','REJECTED')`, a.SubmissionID).Scan(&remaining); err != nil {
 		return err
 	}
 	if remaining > 0 {
@@ -303,8 +303,15 @@ func (n *NativeHandling) complete(ctx context.Context, tx *sql.Tx, rowID, actor,
 		return err
 	}
 	if admitted == 0 {
-		// 一条都没接入成功：商务那条腿没有可签的内容，一并取消（并行的腿此时可能已经在办理中）。
-		if _, err := tx.ExecContext(ctx, `UPDATE `+n.State.table("onboarding_node")+` SET enabled=false,status='CANCELED',note=$2 WHERE flow_id=$1 AND node_key='CONTRACT' AND status IN ('WAITING_PREDECESSOR','IN_PROGRESS')`, a.FlowID, note); err != nil {
+		// 商务节点由同一供应商共享，其他未结束的模型仍可能需要这条待办。
+		if _, err := tx.ExecContext(ctx, `UPDATE `+n.State.table("onboarding_node")+`
+SET enabled=false,status='CANCELED',note=$2 WHERE flow_id=$1 AND node_key='CONTRACT' AND status IN ('WAITING_PREDECESSOR','IN_PROGRESS')
+AND NOT EXISTS (
+    SELECT 1 FROM `+n.State.table("submission")+` sub
+    JOIN `+n.State.table("submission_row_with_config")+` sr ON sr.submission_id=sub.id
+    WHERE sub.supplier_id=$3 AND sub.id<>$4 AND sub.kind='MODEL_NEW' AND sub.status='PROCESSING'
+      AND sr.decision='APPROVED' AND sr.row_status NOT IN ('ADMITTED','COMPLETED','CANCELED','REJECTED')
+)`, a.FlowID, note, a.SupplierID, a.SubmissionID); err != nil {
 			return err
 		}
 	}

@@ -11,7 +11,7 @@ import { resourceRetestsApi,type RetestCategory,type RetestOptions } from "../..
 
 // 原型 §g02「测试与报告」：一个抽屉 / 面板，三个视图互相切换——历史列表 → 单条详情 → 上传专项报告。
 // 不在这里嵌二级弹窗：原型是从列表点「查看」进详情、再「返回历史列表」，路径可逆。
-const props = defineProps<{ resourceID: string; currentReportID?: string; modelName?: string }>();
+const props = defineProps<{ resourceID: string; currentReportID?: string; modelName?: string; showAccessLines?: boolean }>();
 const rows = ref<ResourceReport[]>([]), total = ref(0), page = ref(1), loading = ref(false), error = ref("");
 const view = ref<"history" | "detail" | "upload">("history");
 const selectedID = ref(""), detail = ref<ResourceReportDetail>(), detailLoading = ref(false), detailError = ref("");
@@ -63,10 +63,15 @@ async function submitUpload(){
 }
 let retestRequest:AbortController|undefined,pollTimer:ReturnType<typeof setTimeout>|undefined,retestIntent=crypto.randomUUID();
 let listRequest: AbortController | undefined, detailRequest: AbortController | undefined, active = true;
-const labels: Record<string, string> = { RUNNING: "测试中", COMPLETED: "已完成", FAILED: "执行失败" };
+const reportStatus: Record<ResourceReport["status"], { label: string; type: "primary" | "info" | "danger" }> = {
+  RUNNING: { label: "测试中", type: "primary" },
+  COMPLETED: { label: "完成", type: "info" },
+  FAILED: { label: "执行失败", type: "danger" },
+  NO_RESULT: { label: "无结果", type: "info" },
+};
+const probeResult = { pass: "通过", fail: "未通过", inconclusive: "未判定" };
 const resultText = (value: boolean | null) => value === null ? "未提供结论" : value ? "通过" : "不通过";
-// 空 source 是平台自己的测试（供应商申报的准入测试也走这条链），不是「没记录」。
-const sourceText = (value: ResourceReport["source"]) => value === "SUPPLIER" ? "供应商" : value === "INTERNAL" ? "内部" : value === "UPLOADED" ? "上传" : "平台测试";
+const sourceText = (value: ResourceReport["source"]) => value === "SUPPLIER" ? "供应商" : value === "INTERNAL" ? "内部" : value === "UPLOADED" ? "上传" : "未记录";
 const metricText = (value: string | null, status: ResourceReport["status"]) => value === null && status === "RUNNING" ? "测试中" : resourceMetricDisplay(value, "COMPLETED");
 
 /** 目标 RPS 统一两位小数（平台可能给 10 / 10.0 / 10.00）。 */
@@ -91,16 +96,13 @@ const cacheText = (report: ResourceReport) => report.cache_stats.status === "NOT
 
 /** 测试项目：平台门类翻成人话；专项上传用文件名当项目名。 */
 const projectText = (item: string) => item === "baseline" || item === "comprehensive" || item === "protocolprobe" ? "连通性测试" : item === "stress" ? "压力测试" : item || "测试";
-/**
- * 结果/内容一列（原型就是这样合的）：连通给 ms，压力给 RPS / TPS。
- * 压力不带结论——平台对 stress 不返回 verdict，「未判定」不能写成「不通过」。
- */
 function resultSummary(row: ResourceReport) {
+  if (row.status !== "COMPLETED") return "—";
   if (row.test_item === "stress") {
     const rps = metricText(row.metrics.rps, row.status), tps = metricText(row.metrics.tps, row.status);
-    return `RPS ${rps} / TPS ${tps}`;
+    const result = row.stress ? (row.stress.pending ? "未判定" : resultText(row.stress.passed)) : "未提供结论";
+    return `${result} · RPS ${rps} / TPS ${tps}`;
   }
-  if (row.test_item === "baseline") return `${metricText(row.metrics.connection_ms, row.status)} ms · ${resultText(row.connectivity_passed)}`;
   // 综合测试（comprehensive）：只跑了连通性（L1）时不要拼上"压力不通过"——
   // 平台根本没跑压力，pressure_passed=false 只代表"没测"，不是"没通过"。
   const hasPressure = row.metrics.rps != null || row.metrics.tps != null;
@@ -121,7 +123,8 @@ type HistoryRow = {
 };
 /** 历史列表：平台报告与外部上传报告合成一张表（原型也是同一张表，靠「测试项目」区分）。 */
 /** 是否为"当前引用报告"：必须两边都有 id 且相等（避免 undefined===undefined 误判）。 */
-function isCurrentReport(report?: { id?: string; test_report_id?: string } | null) {
+function isCurrentReport(report?: ResourceReport | null) {
+  if (report?.access_line_setup) return false;
   const id = report?.test_report_id || report?.id;
   if (!id) return false;
   // 资源的 latest_test_report_id 由 A 线控制快照维护，正常就是 NULL；
@@ -139,6 +142,7 @@ const fallbackCurrentID = computed(() => {
   const pick = (onlyConnectivity: boolean) => {
     let best = "", bestAt = -1;
     for (const row of rows.value) {
+      if (row.access_line_setup || row.status !== "COMPLETED") continue;
       const id = row.test_report_id || row.id;
       if (!id) continue;
       if (onlyConnectivity && String(row.test_item) === "stress") continue;
@@ -152,14 +156,9 @@ const fallbackCurrentID = computed(() => {
 const historyRows = computed<HistoryRow[]>(() => {
   const merged: HistoryRow[] = [];
   for (const row of rows.value) {
-    // 没有报告体的行不是"报告"，是任务：还在跑的保留（显示生成中），
-    // 已终止/中止的直接不展示——否则会出现"连通性没做过"这种幽灵记录。
-    const hasBody = Boolean(row.test_report_id || row.id);
-    if (!hasBody) {
-      const st = String(row.status || "").toUpperCase();
-      if (st !== "RUNNING" && st !== "QUEUED") continue;
-    }
-    merged.push({ key: `report-${row.id}`, kind: "report", project: projectText(row.test_item), scene: sceneText(row), time: timeText(row.tested_at), summary: resultSummary(row), report: row });
+    merged.push({ key: `report-${row.id}`, kind: "report", project: projectText(row.test_item),
+      scene: props.showAccessLines ? row.scene || "—" : sceneText(row), time: timeText(row.tested_at || row.finished_at),
+      summary: resultSummary(row), report: row });
   }
   // 上传报告没有分页，只在第一页与平台报告一起出现，避免翻页时重复。
   if (page.value === 1) {
@@ -301,7 +300,7 @@ onBeforeUnmount(() => { active = false; listRequest?.abort(); detailRequest?.abo
         <el-button size="small" :loading="loading" @click="load">刷新报告</el-button>
         <SupplierPerformanceReports toolbar :endpoint="'/internal/resources/' + encodeURIComponent(resourceID) + '/supplier-performance-attachments'" />
         <el-button size="small" @click="openUpload">上传专项报告</el-button>
-        <el-button size="small" @click="openRetest">发起补测</el-button>
+        <el-button v-if="!showAccessLines" size="small" @click="openRetest">发起补测</el-button>
       </div>
     </header>
 
@@ -316,13 +315,29 @@ onBeforeUnmount(() => { active = false; listRequest?.abort(); detailRequest?.abo
             <el-tag v-if="isCurrentReport(row.report)" size="small" class="ref-tag">当前引用</el-tag>
           </template>
         </el-table-column>
+        <el-table-column v-if="showAccessLines" label="接入线路" min-width="115" show-overflow-tooltip>
+          <template #default="{ row }">
+            {{ row.report?.access_line_name || "—" }}
+          </template>
+        </el-table-column>
+        <el-table-column v-if="showAccessLines" label="测试方" width="82">
+          <template #default="{ row }">{{ row.report ? sourceText(row.report.source) : "—" }}</template>
+        </el-table-column>
         <el-table-column label="测试场景" min-width="110"><template #default="{ row }">{{ row.scene }}</template></el-table-column>
         <el-table-column label="测试时间" min-width="150"><template #default="{ row }"><span class="mono">{{ row.time }}</span></template></el-table-column>
-        <el-table-column label="结果 / 内容" min-width="220"><template #default="{ row }">{{ row.summary }}</template></el-table-column>
+        <el-table-column label="状态" width="92">
+          <template #default="{ row }">
+            <el-tag v-if="row.report" size="small" :type="reportStatus[row.report.status as ResourceReport['status']].type">
+              {{ reportStatus[row.report.status as ResourceReport['status']].label }}
+            </el-tag>
+            <span v-else>—</span>
+          </template>
+        </el-table-column>
+        <el-table-column label="结果 / 内容" min-width="170"><template #default="{ row }">{{ row.summary }}</template></el-table-column>
         <el-table-column label="查看" width="76">
           <template #default="{ row }">
             <span v-if="row.kind === 'upload'" class="muted">仅留档</span>
-            <span v-else-if="!row.report?.id" class="muted"><el-icon class="is-loading"><Loading /></el-icon> 生成中</span>
+            <span v-else-if="row.report?.status === 'RUNNING'" class="muted">生成中</span>
             <el-button v-else link type="primary" @click="openDetail(row.report!.id)">查看</el-button>
           </template>
         </el-table-column>
@@ -336,8 +351,8 @@ onBeforeUnmount(() => { active = false; listRequest?.abort(); detailRequest?.abo
       <button class="back-link" type="button" @click="backToHistory">← 返回历史列表</button>
       <el-alert v-if="detailError" :title="detailError" type="error" :closable="false"><el-button text @click="openDetail(selectedID)">重新加载报告</el-button></el-alert>
       <template v-if="detail">
-        <h3 class="detail-title">{{ projectText(detail.test_item) }}<span v-if="modelName" class="detail-sub"> · {{ modelName }}</span></h3>
-        <el-alert v-if="!detail.target_matches" title="本报告尚未确认适用于当前资源目标，不作为当前接入依据。" type="warning" :closable="false" />
+        <h3 class="detail-title">{{ projectText(detail.test_item) }}<span v-if="modelName" class="detail-sub"> · {{ modelName }}</span><span v-if="showAccessLines && detail.access_line_name" class="detail-sub"> · {{ detail.access_line_name }}</span></h3>
+        <el-alert v-if="detail.status === 'COMPLETED' && !detail.target_matches" title="本报告尚未确认适用于当前资源目标，不作为当前接入依据。" type="warning" :closable="false" />
         <!-- 压测结论（2026-12-09）：光给 RPS/TPS 看不出"通过没通过"。
              结论来自平台 pressure_passed，message 由后端按统一口径拼好（含指标全名）。 -->
         <!-- 三态：通过 / 未通过 / 待确认。判不了的时候绝不能写「未通过」——
@@ -345,7 +360,7 @@ onBeforeUnmount(() => { active = false; listRequest?.abort(); detailRequest?.abo
         <p v-if="detail.stress" class="stress-verdict" :class="detail.stress.passed ? 'is-pass' : detail.stress.pending ? 'is-pending' : 'is-fail'">
           <strong>{{ detail.stress.passed ? "✅ 压测通过" : detail.stress.pending ? "⚠️ 压测结果待确认" : "❌ 压测未通过" }}</strong>
           <span>—— {{ detail.stress.message }}</span>
-          <span v-if="detail.stress.pending" class="stress-next">（接入状态不会推进，需压测通过后才进入「待接入」）</span>
+          <span v-if="detail.stress.pending && !showAccessLines" class="stress-next">（接入状态不会推进，需压测通过后才进入「待接入」）</span>
           <!-- 平台综合判定（含 RPS 目标）与我们的口径不一致时，如实说明差异，不当矛盾瞒着 -->
           <span v-if="detail.stress.platform_note" class="stress-platform">{{ detail.stress.platform_note }}</span>
         </p>
@@ -356,15 +371,24 @@ onBeforeUnmount(() => { active = false; listRequest?.abort(); detailRequest?.abo
           title="本次测试数据不完整，部分指标可能缺失，结论仅供参考"
         />
         <dl class="g02-facts">
-          <!-- 「报告状态」已移除（2026-11-25）：SUCCEEDED/RUNNING 这类平台枚举对业务无意义，
-               结论看「结果」一行即可。 -->
-          <dt>测试场景</dt><dd>{{ sceneText(detail) }}</dd>
+          <dt>测试场景</dt><dd>{{ detail.scene || "—" }}</dd>
           <dt>报告身份</dt><dd class="mono">{{ detail.test_report_id || detail.id }}</dd>
           <dt>原执行</dt><dd class="mono">{{ detail.test_job_id || "无（外部上传）" }}</dd>
           <dt>实际测试时间</dt><dd class="mono">{{ timeText(detail.tested_at) }}</dd>
+          <dt>状态</dt><dd><el-tag size="small" :type="reportStatus[detail.status].type">{{ reportStatus[detail.status].label }}</el-tag></dd>
           <dt>结果</dt><dd>{{ resultSummary(detail) }}</dd>
+          <template v-if="detail.diagnostics?.error || detail.status === 'FAILED'">
+            <dt>执行错误</dt><dd>{{ detail.diagnostics?.error || "平台未提供可展示的错误详情" }}</dd>
+          </template>
+          <template v-if="detail.diagnostics?.errors?.length">
+            <dt>压测请求错误</dt>
+            <dd>{{ detail.diagnostics.errors.map(issue => `${issue.label} ${issue.count} 次`).join("、") }}</dd>
+          </template>
+          <template v-if="detail.diagnostics?.duration_ms !== undefined">
+            <dt>执行耗时</dt><dd class="mono">{{ detail.diagnostics.duration_ms }} ms</dd>
+          </template>
           <dt>执行身份</dt><dd>{{ detail.operator_name || "未记录" }}</dd>
-          <dt>执行来源</dt><dd>{{ sourceText(detail.source) }}</dd>
+          <dt>测试方</dt><dd>{{ sourceText(detail.source) }}</dd>
           <dt>连通耗时</dt><dd class="mono">{{ detail.metrics.connection_ms === null ? "—" : `${metricText(detail.metrics.connection_ms, detail.status)} ms` }}</dd>
           <dt>有效成功率</dt>
           <dd class="mono" :class="{ 'is-below': detail.stress && !detail.stress.passed && detail.stress.availability_percent }">
@@ -391,6 +415,20 @@ onBeforeUnmount(() => { active = false; listRequest?.abort(); detailRequest?.abo
           <dt>缓存命中 / 总输入</dt><dd class="mono">{{ detail.cache_stats.status === "PROVIDED" && detail.cache_stats.hit_tokens != null && detail.cache_stats.input_tokens != null ? `${detail.cache_stats.hit_tokens} / ${detail.cache_stats.input_tokens}` : "未提供" }}</dd>
           <dt>原资源</dt><dd class="mono">{{ detail.resource_id }}</dd>
         </dl>
+        <el-table v-if="detail.diagnostics?.probes?.length" :data="detail.diagnostics.probes" aria-label="协议检测结果">
+          <el-table-column label="接口协议" prop="protocol" min-width="125" />
+          <el-table-column label="结论" width="90">
+            <template #default="{ row }">{{ probeResult[row.verdict as keyof typeof probeResult] }}</template>
+          </el-table-column>
+          <el-table-column label="耗时" width="100">
+            <template #default="{ row }">{{ row.latency_ms === undefined ? "—" : `${row.latency_ms} ms` }}</template>
+          </el-table-column>
+          <el-table-column label="错误 / 响应" min-width="165">
+            <template #default="{ row }">
+              {{ [row.http_status ? `HTTP ${row.http_status}` : "", row.error].filter(Boolean).join(" · ") || "—" }}
+            </template>
+          </el-table-column>
+        </el-table>
         <p class="muted">{{ detail.cache_stats.scene || "未提供缓存测试场景" }}</p>
         <!-- 压测报告只有压力测试才有；连通性测试平台不产出 performance-report.xlsx，
              之前不分类型一律给按钮，点了必然失败。 -->

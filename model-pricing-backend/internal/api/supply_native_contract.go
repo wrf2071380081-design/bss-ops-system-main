@@ -13,7 +13,7 @@ import (
 
 // No client-supplied 'ready' or attachment IDs can complete first onboarding.
 // F12 must provide flow-scoped, current version evidence in this same transaction.
-func (r *SupplyChainRuntime) completeNativeContract(ctx context.Context, meta supply.WriteMeta, nodeID, expected uint64) error {
+func (r *SupplyChainRuntime) completeNativeContract(ctx context.Context, meta supply.WriteMeta, nodeID, expected uint64) (err error) {
 	tx, err := supplypg.GORMModelTxFromContext(ctx)
 	if err != nil {
 		return err
@@ -62,6 +62,20 @@ func (r *SupplyChainRuntime) completeNativeContract(ctx context.Context, meta su
 	if !snapshot.Ready || len(snapshot.Contracts) == 0 || len(snapshot.Credits) == 0 {
 		return supply.ErrRevisionConflict
 	}
+	// The idempotency middleware also persists failure receipts. Keep the
+	// commercial write and any automatic admissions atomic on errors.
+	if _, err := tx.ExecContext(ctx, "SAVEPOINT complete_supplier_business"); err != nil {
+		return err
+	}
+	defer func() {
+		if err != nil {
+			_, rollbackErr := tx.ExecContext(ctx, "ROLLBACK TO SAVEPOINT complete_supplier_business")
+			err = errors.Join(err, rollbackErr)
+		}
+		if _, releaseErr := tx.ExecContext(ctx, "RELEASE SAVEPOINT complete_supplier_business"); releaseErr != nil {
+			err = errors.Join(err, releaseErr)
+		}
+	}()
 	now := time.Now().UTC()
 	if _, err := tx.ExecContext(ctx, `UPDATE public.onboarding_node SET status='COMPLETED',completed_at=$2,note=$3 WHERE id=$1`, nodeID, now, meta.Reason); err != nil {
 		return err
@@ -84,5 +98,8 @@ func (r *SupplyChainRuntime) completeNativeContract(ctx context.Context, meta su
 		return err
 	}
 	_, err = tx.ExecContext(ctx, `INSERT INTO public.operation_log(entity_type,entity_id,action,operator_id,operator_name_snapshot,"after",reason,request_id,created_at) VALUES('onboarding_node',$1,'COMPLETE_CONTRACT',$2,(SELECT name FROM public.internal_staff WHERE id=$2),$3::jsonb,$4,$5,$6)`, strconv.FormatUint(nodeID, 10), meta.ActorID, string(raw), meta.Reason, meta.RequestID, now)
+	if err == nil && r.resourceConfirmation != nil {
+		err = r.resourceConfirmation.CompleteBusiness(ctx, supplier, meta)
+	}
 	return err
 }

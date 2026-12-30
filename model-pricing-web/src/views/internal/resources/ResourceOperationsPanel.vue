@@ -1,9 +1,9 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from "vue";
+import { computed, h, onBeforeUnmount, onMounted, reactive, ref, watch } from "vue";
 import { ElMessage, ElMessageBox } from "element-plus";
-import { ApiError } from "../../../domain/common";
 import { resourceOperationsApi } from "../../../api/resourceOperations";
-import { canCompleteAccess, completeResourceAccess } from "../../../api/resourceAccess";
+import { canCompleteAccess } from "../../../api/resourceAccess";
+import { resourceAccessLinesApi, type AccessLine } from "../../../api/resourceAccessLines";
 import { canAdmitResource, canBindFormalConfig, type FormalConfigOption } from "../../../api/resourceOperations.contract";
 import { resourceRegionLabels } from "../../../api/resources.contract";
 import type { ResourceRow } from "../../../api/resources.types";
@@ -63,42 +63,30 @@ const foreignConfigs = computed(() => {
 });
 let active = true, configRequest: AbortController | undefined;
 
-const accessForm = reactive({ base_url: "", api_key: "" });
-/**
- * 供方准入来源（只读）。数据由后端从「资源 → 最新申报行 → 准入配置组」取；
- * 前端不做任何推导，也不与生产配置互相回填——两类对象按 12 §121 不得混用。
- */
-const accessConfig = ref<{ interface_model_id: string; base_url: string; key_set: boolean; protocols: { id: string; path: string }[] }>({
-  interface_model_id: "", base_url: "", key_set: false, protocols: [],
-});
-async function loadAccessConfig() {
+const accessLines = ref<AccessLine[]>([]), selectedLineID = ref("");
+const accessLinesBusy = ref(false), accessLinesError = ref("");
+const selectedLine = computed(() => accessLines.value.find(line => line.id === selectedLineID.value));
+let accessLinesRequest: AbortController | undefined;
+async function loadAccessLines() {
+  accessLinesRequest?.abort();
+  const request = accessLinesRequest = new AbortController();
+  const id = props.resource.id;
+  accessLinesBusy.value = true;
+  accessLinesError.value = "";
   try {
-    const result = await resourceOperationsApi.accessConfig(props.resource.id);
-    if (active) accessConfig.value = result;
-  } catch {
-    // 取不到就显示「未记录」，不影响下段填写。
-    if (active) accessConfig.value = { interface_model_id: "", base_url: "", key_set: false, protocols: [] };
-  }
-}
-/**
- * 复制供方准入 Key。
- *
- * 依据规则 14：指定技术办理人可直接复制已保存的申报 Key。
- * 服务端校验「是不是该资源 CONFIG 节点的办理人」，不是本人返回 403。
- */
-const accessKeyCopying = ref(false);
-async function copyAccessKey() {
-  if (accessKeyCopying.value) return;
-  accessKeyCopying.value = true;
-  try {
-    const key = await resourceOperationsApi.accessKey(props.resource.id);
-    await copyText(key);
-    ElMessage.success("API Key 已复制");
-  } catch (value) {
-    // 后端拒绝（非技术办理人 / 无 Key）要走原始文案；其余属于浏览器侧失败，提示手动复制
-    ElMessage.warning(value instanceof ApiError ? value.message : "复制失败，请手动选择复制。");
+    const result = await resourceAccessLinesApi.list(id, request.signal);
+    if (request.signal.aborted || !active) return;
+    accessLines.value = result.list;
+    if (!accessLines.value.some(line => line.id === selectedLineID.value)) {
+      selectedLineID.value = workflow.value?.prepared_access_line?.id || "";
+    }
+  } catch (error) {
+    if (!request.signal.aborted && active) {
+      accessLinesError.value = error instanceof Error ? error.message : "接入信息加载失败，请重试。";
+      accessLines.value = [];
+    }
   } finally {
-    accessKeyCopying.value = false;
+    if (!request.signal.aborted && active) accessLinesBusy.value = false;
   }
 }
 const accessBusy = ref(false), accessError = ref("");
@@ -113,9 +101,9 @@ const boundConfig = computed(() => savedAccess.value?.config ?? configs.value.fi
   item.id === props.resource.formal_config_id && item.region === props.resource.region));
 const showQuickAccess = computed(() => canCompleteAccess(props.resource));
 const showAccessSummary = computed(() => !showQuickAccess.value && Boolean(props.resource.ever_admitted || props.resource.formal_config_id));
-watch(boundConfig, (config) => {
-  if (config && !accessForm.base_url) accessForm.base_url = config.base_url;
-}, { immediate: true });
+watch(workflow, value => {
+  if (!selectedLineID.value && value?.prepared_access_line) selectedLineID.value = value.prepared_access_line.id;
+});
 
 async function copyField(value: string, label: string) {
   if (!value) { ElMessage.info(`${label}尚未填写`); return; }
@@ -125,23 +113,31 @@ async function copyField(value: string, label: string) {
 function copyKeyHint() { ElMessage.info("API Key 不回显；需要更换请在下方「正式配置」里修改。"); }
 
 async function completeAccess() {
-  if (accessBusy.value) return;
-  const baseURL = accessForm.base_url.trim(), apiKey = accessForm.api_key.trim();
+  const line = selectedLine.value;
+  if (accessBusy.value || !line?.internal_connectivity_passed || !line.key_set) return;
   accessError.value = "";
-  if (!baseURL) { accessError.value = "请填写 Base URL。"; return; }
   accessBusy.value = true;
   try {
+    if (!line.has_stress_report) {
+      try {
+        await ElMessageBox.confirm(
+          h("span", { class: "access-stress-warning" }, "这条线路的当前配置暂无压测记录。是否继续完成当前模型登记？"),
+          "完成当前模型登记",
+          { confirmButtonText: "继续登记", cancelButtonText: "取消" },
+        );
+      } catch { return; }
+    }
+    if (!active) return;
     const saved = savedAccess.value;
     const resource = saved ? { ...props.resource, revision: saved.revision,
       formal_config_id: saved.config.id, formal_config_revision: saved.config.revision } : props.resource;
-    const { config, revision } = await completeResourceAccess(resource, {
-      baseURL, apiKey, replaceConfiguration: true, lifecycle: accessLifecycle.value,
-    });
+    const { config, revision } = await resourceOperationsApi.prepareAccessLine(
+      resource, line, configGroup.value?.config_group_id, accessLifecycle.value,
+    );
+    if (!active) return;
     accessResult.value = { config, revision, previousRevision: props.resource.revision };
     accessLifecycle.value = crypto.randomUUID();
-    accessForm.base_url = config.base_url;
-    accessForm.api_key = "";
-    ElMessage.success(resource.formal_config_id ? "生产配置已更新" : "当前模型技术登记已完成");
+    ElMessage.success("当前模型登记已完成");
     emit("updated");
   } catch (error) {
     accessError.value = error instanceof Error ? error.message : "接入失败，请重试。";
@@ -246,22 +242,23 @@ async function admit() {
   if (!workflow.value?.can_admit) {admissionError.value='当前没有可办理的接入任务，请刷新办理信息。';return;}
   admissionBusy.value = true; admissionError.value = ""; admissionMessage.value = "";
   try {
-    await resourceOperationsApi.admit(props.resource, { externalConfirmed: externalConfirmed.value, completionNote: completionNote.value, reason: admissionReason.value }, admissionLifecycle.value);
+    const result = await resourceOperationsApi.admit(props.resource, { externalConfirmed: externalConfirmed.value, completionNote: completionNote.value, reason: admissionReason.value }, admissionLifecycle.value);
     if (!active) return;
-    admissionMessage.value = "资源接入已登记"; externalConfirmed.value = false; completionNote.value = ""; admissionReason.value = ""; admissionLifecycle.value = crypto.randomUUID();
+    admissionMessage.value = result.state === "PENDING_BUSINESS" ? "待商务办理，完成后自动接入。" : "资源接入已登记";
+    externalConfirmed.value = false; completionNote.value = ""; admissionReason.value = ""; admissionLifecycle.value = crypto.randomUUID();
     emit("updated");
   } catch (error) { if (active) admissionError.value = error instanceof Error ? error.message : "资源接入登记失败，请重试。"; }
   finally { if (active) admissionBusy.value = false; }
 }
 
 // 配置列表始终加载：既用于「接口配置」预填/复用，也用于已接入资源的只读摘要。
-onMounted(() => { void loadWorkflow(); void loadConfigs(); void loadAccessConfig(); });
+onMounted(() => { void loadWorkflow(); void loadConfigs(); });
 watch(() => props.resource.revision, () => { void loadWorkflow(); void loadConfigs(); });
 watch(() => props.resource.id, () => {
-  // 弹窗切换模型时组件是复用的，不会重新挂载——必须手动清空上一个模型填过的
-  // Base URL / API Key，否则下一个模型打开就是"已经填好了"（2026-11-23 反复踩）。
-  accessForm.base_url = "";
-  accessForm.api_key = "";
+  accessLinesRequest?.abort();
+  accessLines.value = [];
+  selectedLineID.value = "";
+  if (showQuickAccess.value) void loadAccessLines();
   accessResult.value = undefined;
   accessLifecycle.value = crypto.randomUUID();
   accessError.value = "";
@@ -275,7 +272,7 @@ async function loadConfigGroup() {
     if (active && props.resource.id === id) configGroup.value = group;
   } catch { if (active) configGroup.value = null; }
 }
-onBeforeUnmount(() => { active = false; configRequest?.abort(); workflowRequest?.abort(); });
+onBeforeUnmount(() => { active = false; configRequest?.abort(); workflowRequest?.abort(); accessLinesRequest?.abort(); });
 </script>
 
 <template>
@@ -283,60 +280,39 @@ onBeforeUnmount(() => { active = false; configRequest?.abort(); workflowRequest?
     <p class="operation-context">{{ resource.supplier_name }} · {{ resource.model_name }} · {{ resourceRegionLabels[resource.region] }}</p>
     <el-alert v-if="props.variant !== 'plain'" type="info" :closable="false" title="服务端将按当前流程节点校验办理人；此页面不指定办理人。" />
     <el-alert v-if="workflowError" type="warning" :closable="false" :title="workflowError"><el-button text :loading="workflowBusy" @click="loadWorkflow">刷新办理信息</el-button></el-alert>
-    <!-- 原型「接口配置」：接口模型 ID / Base URL / API Key 三个字段，一次点击完成技术登记 -->
     <section v-if="showQuickAccess" class="operation-card quick-access">
-      <!-- 上段：供应商申报配置（只读）。依据 22 §64 / 12 §121，
-           内部只展示供方准入来源，不授予修改权限。 -->
-      <h3>供应商申报配置</h3>
-      <p class="muted">由供应商在申报表单维护，内部只展示、不可修改。</p>
-      <el-form label-position="top">
-        <el-form-item label="接口模型 ID">
-          <el-input :model-value="accessConfig.interface_model_id" readonly placeholder="未记录" aria-label="准入接口模型 ID">
-            <template #append><el-button :disabled="!accessConfig.interface_model_id" @click="copyField(accessConfig.interface_model_id, '接口模型 ID')">复制</el-button></template>
-          </el-input>
-        </el-form-item>
-        <el-form-item label="Base URL">
-          <el-input :model-value="accessConfig.base_url" readonly placeholder="未记录" aria-label="准入 Base URL">
-            <template #append><el-button :disabled="!accessConfig.base_url" @click="copyField(accessConfig.base_url, 'Base URL')">复制</el-button></template>
-          </el-input>
-        </el-form-item>
-        <el-form-item label="API Key">
-          <el-input :model-value="''" readonly :placeholder="accessConfig.key_set ? '已设置（脱敏）' : '未记录'" aria-label="准入 API Key">
-            <template #append><el-button :disabled="!accessConfig.key_set" @click="copyAccessKey">复制</el-button></template>
-          </el-input>
-        </el-form-item>
-      </el-form>
-      <h4 class="access-path-title">接口协议与路径</h4>
-      <p v-if="!accessConfig.protocols.length" class="muted">未记录</p>
-      <ul v-else class="access-paths">
-        <li v-for="item in accessConfig.protocols" :key="item.id + item.path">{{ item.id }} <code>{{ item.path }}</code></li>
-      </ul>
-
-      <!-- 下段：我方生产接入配置（可编辑）。 -->
-      <h3 class="access-section-title">我方生产接入配置</h3>
+      <h3>生产接入线路</h3>
       <el-form label-position="top" :disabled="accessBusy" @submit.prevent>
-        <el-form-item label="接口模型 ID">
-          <el-input :model-value="resource.supplier_model_id" readonly aria-label="接口模型 ID">
-            <template #append><el-button @click="copyField(resource.supplier_model_id, '接口模型 ID')">复制</el-button></template>
-          </el-input>
-        </el-form-item>
-        <el-form-item label="Base URL *">
-          <el-input v-model="accessForm.base_url" placeholder="未记录" maxlength="512" aria-label="Base URL">
-            <template #append><el-button @click="copyField(accessForm.base_url, 'Base URL')">复制</el-button></template>
-          </el-input>
-        </el-form-item>
-        <el-form-item label="API Key *">
-          <el-input v-model="accessForm.api_key" type="password" show-password autocomplete="new-password"
-            :placeholder="boundConfig?.has_api_key && accessForm.base_url.trim() === boundConfig.base_url ? '已登记，填写后替换' : '请输入生产 API Key'"
-            maxlength="512" aria-label="API Key">
-            <template #append><el-button @click="copyField(accessForm.api_key, 'API Key')">复制</el-button></template>
-          </el-input>
+        <el-form-item label="接入信息">
+          <el-select v-model="selectedLineID" :loading="accessLinesBusy" placeholder="请选择已录入的线路" aria-label="接入信息">
+            <el-option v-for="line in accessLines" :key="line.id" :label="line.name" :value="line.id" />
+          </el-select>
         </el-form-item>
       </el-form>
-      <h4 class="access-path-title">接口协议与路径</h4>
-      <p class="muted">未记录</p>
+      <el-alert v-if="accessLinesError" type="error" :closable="false" :title="accessLinesError">
+        <el-button text @click="loadAccessLines">重新加载</el-button>
+      </el-alert>
+      <p v-else-if="!accessLinesBusy && !accessLines.length" class="muted">暂无线路，请先在「接入信息与测试」录入。</p>
+      <template v-if="selectedLine">
+        <el-descriptions :column="1" border>
+          <el-descriptions-item label="接口模型 ID">{{ selectedLine.supplier_model_id }}</el-descriptions-item>
+          <el-descriptions-item label="Base URL">{{ selectedLine.base_url }}</el-descriptions-item>
+          <el-descriptions-item label="API Key">{{ selectedLine.key_set ? '已设置（脱敏）' : '未设置' }}</el-descriptions-item>
+          <el-descriptions-item v-if="selectedLine.protocols?.length" label="接口协议">
+            <ul class="access-paths">
+              <li v-for="item in selectedLine.protocols" :key="item.id">{{ item.id }} <code v-if="item.path">{{ item.path }}</code></li>
+            </ul>
+          </el-descriptions-item>
+          <el-descriptions-item label="内部连通性测试">
+            <el-tag :type="selectedLine.internal_connectivity_passed ? 'success' : 'danger'">
+              {{ selectedLine.internal_connectivity_passed ? '已通过' : '暂无通过记录' }}
+            </el-tag>
+          </el-descriptions-item>
+        </el-descriptions>
+        <p v-if="!selectedLine.internal_connectivity_passed" class="access-stress-warning">请先在「接入信息与测试」完成该线路的内部连通性测试。</p>
+      </template>
       <el-alert v-if="accessError" type="error" :closable="false" :title="accessError" />
-      <el-button type="primary" :loading="accessBusy" :disabled="accessBusy || Boolean(resource.formal_config_id && loadingConfigs) || !accessForm.base_url.trim()" @click="completeAccess">{{ boundConfig ? '保存生产配置' : '完成当前模型技术登记' }}</el-button>
+      <el-button type="primary" :loading="accessBusy" :disabled="accessLinesBusy || !selectedLine?.internal_connectivity_passed || !selectedLine?.key_set" @click="completeAccess">完成当前模型登记</el-button>
     </section>
 
     <!-- 已登记或非本人办理：同一组字段只读展示 -->
@@ -418,8 +394,8 @@ onBeforeUnmount(() => { active = false; configRequest?.abort(); workflowRequest?
 .resource-operations.is-plain .operation-card{border:0;border-radius:0;padding:0}
 .resource-operations.is-plain .operation-card>.el-button{margin-top:4px}
 /* 两段式接口配置：上段只读、下段可编辑，中间用分隔线区分（对齐原型布局） */
-.access-section-title{margin-top:26px;padding-top:20px;border-top:1px solid #e6e8ed}
-.access-path-title{margin:16px 0 6px;font-size:13px;font-weight:600;color:#30343b}
-.access-paths{margin:0;padding-left:18px;font-size:13px;line-height:1.9;color:#6e747e}
+.access-paths{margin:0;padding:0;list-style:none;font-size:13px;line-height:1.9;color:#6e747e}
 .access-paths code{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;color:#30343b}
+.quick-access > .el-button{margin-top:16px}
+:global(.access-stress-warning){color:var(--el-color-danger)}
 </style>

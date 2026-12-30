@@ -25,7 +25,7 @@ import { formatDateTime } from "../../../domain/date";
 import ResourceDetailDrawer from "../resources/ResourceDetailDrawer.vue";
 import ResourceOperationsPanel from "../resources/ResourceOperationsPanel.vue";
 import ResourceStateRegisterDialog from "../resources/ResourceStateRegisterDialog.vue";
-import ResourceReportsPanel from "../resources/ResourceReportsPanel.vue";
+import ResourceAccessLinesDialog from "./ResourceAccessLinesDialog.vue";
 import F12SubjectPanel from "../subjects/F12SubjectPanel.vue";
 import SupplierAccessBatchPanel from './SupplierAccessBatchPanel.vue';
 import SubmissionFlowDialog from '../workbench/SubmissionFlowDialog.vue';
@@ -50,7 +50,7 @@ function isPendingAccess(state: string) {
 function deploymentPlatform(row: ResourceRow) {
   const area = resourceRegionLabels[row.region];
   if (!area) return "待核对";
-  const pending = isPendingAccess(accessState(row));
+  const pending = isPendingAccess(row.state) && accessState(row) !== "CANCELED";
   return `${area}／${area}平台${pending ? "（待接入）" : ""}`;
 }
 
@@ -104,13 +104,8 @@ async function pollMetrics() {
 }
 const error = ref("");
 const activeTab = ref("models");
-// 测试列表弹窗：每次测试单独留档，仅在打开时按资源 ID 拉取报告。
-const reportsVisible = ref(false), reportsRow = ref<ResourceRow>();
-function openReports(row: ResourceRow) { reportsRow.value = row; reportsVisible.value = true; }
-// 弹窗里发起/完成测试后，主列表的连通结果不会自己更新：
-// pollMetrics 只跟踪主列表上已处于 RUNNING 的行，而补测是从弹窗发起的，
-// 列表不知道有任务在跑。关闭弹窗时静默重拉一次，回来就能看到最新指标。
-watch(reportsVisible, (visible) => { if (!visible) void load(); });
+const accessLinesRow = ref<ResourceRow>();
+function closeAccessLines() { accessLinesRow.value = undefined; void load(); }
 const profile = ref<SupplierEntityDTO>();
 const profileFormOpen = ref(false), profileSaving = ref(false), reloadingProfileConflict = ref(false), profileSaveError = ref(""), profileSaveConflict = ref(false), profileReloadKey = ref(0);
 // 档案改成页面内表单（原型样式）：编辑内容先落在草稿里，点「保存修改」才入库并写审计。
@@ -208,9 +203,13 @@ function resetQuoteFilters() { Object.assign(quoteFilters, { kind: "", status: "
 const canceledResourceIDs = computed(() => new Set(progress.value
   .filter(node => node.key === "CONFIG" && node.row_status === "CANCELED")
   .map(node => node.resource_id)));
+const businessPendingResourceIDs = computed(() => new Set(progress.value
+  .filter(node => node.key === "CONFIG" && node.row_status === "PENDING_BUSINESS")
+  .map(node => node.resource_id)));
 function accessState(row: ResourceRow) {
-  if (!row.ever_admitted && isPendingAccess(row.state) && canceledResourceIDs.value.has(row.id)) {
-    return "CANCELED";
+  if (!row.ever_admitted && isPendingAccess(row.state)) {
+    if (canceledResourceIDs.value.has(row.id)) return "CANCELED";
+    if (businessPendingResourceIDs.value.has(row.id)) return "PENDING_BUSINESS";
   }
   return row.state;
 }
@@ -243,18 +242,19 @@ function rowClassName({ row }: { row: ResourceRow }) {
 function stateTagType(state: string) {
   if (state === "CANCELED") return "danger";
   if (state === "ADMITTED") return "success";
-  if (state === "OFFLINE") return "warning";
+  if (state === "OFFLINE" || state === "PENDING_BUSINESS") return "warning";
   return "info";
 }
 function accessStateLabel(row: ResourceRow) {
   const state = accessState(row);
+  if (state === "PENDING_BUSINESS") return "待商务办理";
   return state === "CANCELED" ? "已取消" : resourceStateLabels[state] || state || "—";
 }
 function canRegisterAccess(row: ResourceRow) {
   return isPendingAccess(accessState(row)) && canAdmitResource(row);
 }
 function canCancelAccess(row: ResourceRow) {
-  return !row.ever_admitted && isPendingAccess(accessState(row));
+  return !row.ever_admitted && isPendingAccess(row.state) && accessState(row) !== "CANCELED";
 }
 
 async function registerAccess(selectedRow: ResourceRow) {
@@ -263,41 +263,49 @@ async function registerAccess(selectedRow: ResourceRow) {
   try {
     const row = await resourcesApi.get(selectedRow.id, selectedRow.region);
     const workflow = await resourceOperationsApi.workflow(row.id);
-    if (workflow.internal_connectivity_passed !== true) {
-      ElMessage.warning("该资源还没有通过的内部连通性测试，请在「测试与报告」完成后再登记接入。");
+    const line = workflow.prepared_access_line;
+    if (!line?.internal_connectivity_passed) {
+      ElMessage.warning("请先在「正式配置」选择当前配置已通过内部连通性测试的线路。");
       return;
     }
-    const configs = await resourceOperationsApi.formalConfigs(row.supplier_id, row.region).catch(() => []);
-    const config = configs.find(item => item.id === row.formal_config_id && item.revision === row.formal_config_revision && item.region === row.region);
     const fields = [
       ["供应商", row.supplier_name], ["标准模型", row.model_name], ["资源 ID", `#${row.id}`],
-      ["接口模型 ID", row.supplier_model_id], ["平台", resourceRegionLabels[row.region] || row.region],
-      ["采购系数", coefficientText(row.coefficient)], ["生产 Base URL", config?.base_url || "未读取到"],
+      ["接入线路", line.name], ["接口模型 ID", line.supplier_model_id], ["平台", resourceRegionLabels[row.region] || row.region],
+      ["采购系数", coefficientText(row.coefficient)], ["生产 Base URL", line.base_url], ["API Key", "已设置（脱敏）"],
+      ...(line.protocols?.length ? [["接口协议", line.protocols.map(item => item.path ? `${item.id} ${item.path}` : item.id).join("，")]] : []),
+      ["内部连通性测试", "已通过"],
     ];
+    let productionConfirmed = false;
     const message = h("div", [
-      h("p", `确认 ${row.model_name} 已在生产平台完成配置？确认后登记为已接入。`),
       h("dl", { style: { display: "grid", gridTemplateColumns: "max-content minmax(0, 1fr)", gap: "6px 16px", margin: "12px 0 0" } },
         fields.flatMap(([label, value]) => [h("dt", label), h("dd", { style: { margin: 0, overflowWrap: "anywhere" } }, value || "—")]),
       ),
+      line.has_stress_report ? null : h("p", { style: { color: "var(--el-color-danger)" } }, "这条线路的当前配置暂无压测记录。"),
+      h("label", { style: { display: "flex", gap: "8px", marginTop: "16px" } }, [
+        h("input", { type: "checkbox", onChange: (event: Event) => {
+          productionConfirmed = (event.target as HTMLInputElement).checked;
+        } }),
+        "我已核对线路信息，并在生产平台完成配置",
+      ]),
     ]);
     try {
-      await ElMessageBox.confirm(message, "登记接入", { confirmButtonText: "确认登记", cancelButtonText: "取消", type: "warning" });
+      await ElMessageBox.confirm(message, "登记接入", {
+        confirmButtonText: "确认登记", cancelButtonText: "取消", type: "warning",
+        beforeClose(action, _instance, done) {
+          if (action === "confirm" && !productionConfirmed) {
+            ElMessage.warning("请勾选确认已在生产平台完成配置。");
+            return;
+          }
+          done();
+        },
+      });
     } catch { return; }
-    const results = await supplierResourceActionsApi.apply(row.supplier_id, {
-      action: "CONFIRM",
-      items: [{
-        resource_id: row.id,
-        expected_revision: row.revision,
-        ...(row.formal_config_id ? { formal_config_id: row.formal_config_id } : {}),
-        ...(row.formal_config_revision ? { expected_config_revision: row.formal_config_revision } : {}),
-      }],
+    const result = await resourceOperationsApi.admit(row, {
       reason: `登记 ${row.model_name} 接入`,
-      external_confirmed: true,
-      completion_note: `已核对 ${row.model_name} 的生产配置`,
+      externalConfirmed: true,
+      completionNote: `已核对 ${row.model_name} 的生产配置`,
     }, crypto.randomUUID());
-    const failed = results.find(item => item.status !== 0 && !item.receipt);
-    if (failed) throw new Error(failed.message || "登记接入失败，请刷新后重试。");
-    ElMessage.success("已登记接入");
+    ElMessage.success(result.state === "PENDING_BUSINESS" ? "已确认生产配置，商务办理完成后自动接入。" : "已登记接入");
     flashRow(row.id);
     await load();
   } catch (value) {
@@ -438,7 +446,7 @@ async function loadContractFlow() {
 /** 办理弹窗关掉之后：批次状态、页签进度、档案都可能变了，一起刷新。 */
 function onContractChanged() {
   void loadContractFlow();
-  void loadProgress();
+  void load();
   void loadProfile();
 }
 
@@ -1007,12 +1015,20 @@ onBeforeUnmount(() => { active = false; stopMetricsPoll(); if (flashTimer) windo
                 <el-tag size="small" :type="stateTagType(accessState(row))">{{ accessStateLabel(row) }}</el-tag>
               </template>
             </el-table-column>
-            <el-table-column label="测试与报告" width="112" fixed="right"><template #default="{ row }"><el-button size="small" text type="primary" @click.stop="openReports(row)">测试与报告</el-button></template></el-table-column>
-            <el-table-column label="资源操作" width="196" fixed="right">
+            <el-table-column label="接入信息与测试" width="140" fixed="right">
               <template #default="{ row }">
-                <el-button size="small" text type="primary" @click.stop="openInterfaceConfig(row)">接口配置</el-button>
-                <el-button v-if="canRegisterAccess(row)" size="small" text type="primary" :loading="accessBusyID === row.id" @click.stop="registerAccess(row)">登记接入</el-button>
-                <el-button v-if="canCancelAccess(row)" size="small" text type="danger" @click.stop="cancelAccess(row)">取消接入</el-button>
+                <el-button size="small" class="resource-action resource-action-neutral" @click.stop="accessLinesRow = row">接入信息与测试</el-button>
+              </template>
+            </el-table-column>
+            <el-table-column label="资源操作" width="272" fixed="right">
+              <template #default="{ row }">
+                <div class="resource-actions">
+                  <el-button size="small" class="resource-action resource-action-neutral" @click.stop="openInterfaceConfig(row)">正式配置</el-button>
+                  <el-button v-if="canRegisterAccess(row)" size="small" class="resource-action resource-action-neutral"
+                    :loading="accessBusyID === row.id" @click.stop="registerAccess(row)">登记接入</el-button>
+                  <el-button v-if="canCancelAccess(row)" size="small" class="resource-action" type="danger" plain
+                    @click.stop="cancelAccess(row)">取消接入</el-button>
+                </div>
               </template>
             </el-table-column>
             <template #empty><el-empty description="该供应商暂无接入模型" :image-size="64" /></template>
@@ -1271,7 +1287,7 @@ onBeforeUnmount(() => { active = false; stopMetricsPoll(); if (flashTimer) windo
   </el-dialog>
 
     <!-- 原型「接口配置 · 模型名」：三个字段与登记动作都由下面的面板渲染，弹窗只负责标题与证据入口。 -->
-    <el-dialog v-if="ifaceRow" v-model="ifaceOpen" class="iface-dialog" :title="`接口配置 · ${ifaceRow.model_name}`" width="min(940px, 96vw)" top="6vh" append-to-body destroy-on-close :close-on-click-modal="false">
+    <el-dialog v-if="ifaceRow" v-model="ifaceOpen" class="iface-dialog" :title="`正式配置 · ${ifaceRow.model_name}`" width="min(940px, 96vw)" top="6vh" append-to-body destroy-on-close :close-on-click-modal="false">
       <ResourceOperationsPanel :key="ifaceRow.id" :resource="ifaceRow" variant="plain" @updated="afterInterfaceChange" />
       <template #footer>
         <!-- 原型底部只有「关闭」+「完成当前模型技术登记」（后者在面板内），
@@ -1282,16 +1298,24 @@ onBeforeUnmount(() => { active = false; stopMetricsPoll(); if (flashTimer) windo
 
     <ResourceStateRegisterDialog v-if="registerVisible && registerRows.length" :key="`${registerKind}:${registerRows.map(row => row.id).join(',')}`" :rows="registerRows" :kind="registerKind" @close="registerVisible = false" @done="registerDone" />
 
-    <el-dialog v-if="reportsVisible && reportsRow" v-model="reportsVisible" :title="`${reportsRow.model_name} · 资源 #${reportsRow.id}`" width="min(1120px, 96vw)" append-to-body>
-      <p class="muted">{{ reportsRow.supplier_model_id }} · 每次测试单独留档</p>
-      <ResourceReportsPanel :resource-i-d="reportsRow.id" :current-report-i-d="reportsRow.test.report_id" />
-      <template #footer><el-button @click="reportsVisible = false">关闭测试列表</el-button></template>
-    </el-dialog>
+    <ResourceAccessLinesDialog v-if="accessLinesRow && accessLinesRow.supplier_id === supplierID"
+      :key="accessLinesRow.id" :resource="accessLinesRow" @close="closeAccessLines" />
     <ResourceDetailDrawer v-if="resourceDetailPanelEnabled && selected && activeTab === 'models'" :key="`${selected.id}:${selected.region}`" :id="selected.id" :region="selected.region" presentation="page" :expected-supplier-i-d="selected.supplier_id" :expected-model-i-d="selected.standard_model_id" initial-tab="profile" @close="clearSelected" @changed="load" />
   </section>
 </template>
 
 <style scoped>
+.resource-actions { display: flex; align-items: center; gap: 6px; }
+.resource-action { flex: 0 0 auto; height: 30px; padding-inline: 10px; border-radius: 6px; }
+.resource-actions .resource-action { margin-left: 0; }
+.resource-action-neutral {
+  --el-button-hover-text-color: var(--el-text-color-primary);
+  --el-button-hover-border-color: var(--el-border-color-darker);
+  --el-button-hover-bg-color: var(--el-fill-color-light);
+  --el-button-active-text-color: var(--el-text-color-primary);
+  --el-button-active-border-color: var(--el-border-color-darker);
+  --el-button-active-bg-color: var(--el-fill-color);
+}
 .flow-summary{display:flex;flex-wrap:wrap;gap:14px;margin:0 0 12px;padding:10px 12px;border:1px solid #e6ebee;border-radius:6px;background:#f8fafb;font-size:12px;color:#5b6270}
 .supplier-access-page{color:var(--app-text-primary)}.back-button{margin-bottom:10px}.page-heading{display:flex;justify-content:space-between;align-items:flex-start;gap:20px;margin-bottom:18px}.page-heading h1{margin:7px 0;font-size:26px}.heading-title-row{display:flex;align-items:center;gap:8px;flex-wrap:wrap}.page-heading p,.muted{color:var(--app-text-muted);font-size:12px}.eyebrow{color:var(--app-text-muted);font-size:11px;letter-spacing:.14em}.supplier-model-panel{padding:18px 20px}.muted{display:block;margin-top:4px}.supplier-tab-content{min-height:220px;padding:12px 0}.supplier-tab-content h3{margin:20px 0 10px;font-size:16px}.supplier-tab-content h4{margin:18px 0 8px}.supplier-profile{display:grid;grid-template-columns:160px minmax(0,1fr);gap:10px 20px;padding:12px 0}.supplier-profile dt{color:var(--app-text-muted)}.supplier-profile dd{margin:0;overflow-wrap:anywhere}.el-pagination{margin-top:18px;justify-content:flex-end}code{font-family:ui-monospace,SFMono-Regular,Consolas,monospace}@media(max-width:640px){.page-heading{align-items:flex-start}.supplier-model-panel{padding:12px}.supplier-profile{grid-template-columns:1fr;gap:6px}.supplier-profile dd{margin-bottom:10px}}
 .supplier-profile-heading{display:flex;align-items:center;justify-content:space-between;gap:12px}.supplier-profile-heading h3{margin:20px 0 2px}

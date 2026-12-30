@@ -18,8 +18,24 @@ func TestPermissionsForStates(t *testing.T) {
 		submissionApproved:    {false, false, false},
 	}
 	for status, want := range cases {
-		got := permissionsFor(status)
+		got := permissionsFor(submissionKindPriceChange, status)
 		if got.CanEdit != want.edit || got.CanSubmit != want.submit || got.CanWithdraw != want.withdraw {
+			t.Fatalf("%s: got %+v want %+v", status, got, want)
+		}
+	}
+}
+
+func TestModelSubmissionPermissionsForStates(t *testing.T) {
+	cases := map[string]submissionPermissionsDTO{
+		submissionDraft:       {CanEdit: true, CanSubmit: true},
+		submissionPendingTest: {CanEdit: true, CanSubmit: true},
+		submissionPending:     {CanWithdraw: true},
+		submissionWithdrawn:   {},
+		submissionRejected:    {},
+		submissionApproved:    {},
+	}
+	for status, want := range cases {
+		if got := permissionsFor(submissionKindModelNew, status); got != want {
 			t.Fatalf("%s: got %+v want %+v", status, got, want)
 		}
 	}

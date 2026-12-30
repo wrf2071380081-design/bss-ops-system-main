@@ -327,6 +327,29 @@ func (h *supplierSubmissionHandler) detail(c *gin.Context) {
 	h.respondWithDTO(c, supplierID, id)
 }
 
+func (h *supplierSubmissionHandler) restartModelSubmission(c *gin.Context) {
+	supplierID, ok := h.supplierID(c)
+	if !ok {
+		return
+	}
+	sourceID, err := positiveID(c.Param("id"))
+	if err != nil {
+		response.Error(c, apperr.ErrInvalidParams)
+		return
+	}
+	region, ready := h.modelSubmissionDeploymentNode(c, supplierID)
+	if !ready {
+		return
+	}
+	accountID := middleware.OperatorFrom(c).AccountID
+	id, err := h.svc.store.RestartModelSubmission(c.Request.Context(), supplierID, accountID, sourceID, region)
+	if err != nil {
+		writeSubmissionError(c, err)
+		return
+	}
+	response.Success(c, gin.H{"id": strconv.FormatInt(id, 10)})
+}
+
 func (h *supplierSubmissionHandler) modelOptions(c *gin.Context) {
 	page, _ := strconv.Atoi(c.DefaultQuery("page", "1"))
 	size, _ := strconv.Atoi(c.DefaultQuery("size", "20"))
@@ -723,7 +746,7 @@ func (h *supplierSubmissionHandler) startRowTest(ctx context.Context, supplierID
 		return "", actionFailed, err
 	}
 	switch row.SubmissionStatus {
-	case submissionDraft, submissionRejected, submissionWithdrawn, submissionPendingTest:
+	case submissionDraft, submissionPendingTest:
 	default:
 		return "", actionFailed, supply.ErrRevisionConflict
 	}
@@ -1120,7 +1143,7 @@ func (h *supplierSubmissionHandler) batchTests(c *gin.Context) {
 	}
 	// 待补状态也允许继续测试；只有已接入/已通过的单子不再发起。
 	switch header.Status {
-	case submissionDraft, submissionRejected, submissionWithdrawn, submissionPendingTest:
+	case submissionDraft, submissionPendingTest:
 	default:
 		response.Error(c, apperr.New(apperr.ErrIdempotency.Code, "当前状态不能发起测试", 409))
 		return
@@ -1610,7 +1633,7 @@ func buildSubmissionDTO(header supplypg.SubmissionHeader, rows []supplypg.Submis
 		SubmitterName: header.SubmitterName, Region: header.Region,
 		Kind: header.Kind, Status: header.Status,
 		Revision: strconv.FormatInt(header.Revision, 10), Reason: header.Reason,
-		Rows: make([]submissionRowDTO, 0, len(rows)), Permissions: permissionsFor(header.Status),
+		Rows: make([]submissionRowDTO, 0, len(rows)), Permissions: permissionsFor(header.Kind, header.Status),
 		CreatedAt: header.CreatedAt, UpdatedAt: header.UpdatedAt, SubmittedAt: header.SubmittedAt,
 		ModelNames: make([]string, 0, len(rows)),
 	}
@@ -1728,7 +1751,17 @@ func deriveRowStatus(row supplypg.SubmissionRowRecord, submitted bool) string {
 }
 
 // permissionsFor 是申报单是否可编辑/提交/撤回的唯一判定点。
-func permissionsFor(status string) submissionPermissionsDTO {
+func permissionsFor(kind, status string) submissionPermissionsDTO {
+	if kind == submissionKindModelNew {
+		switch status {
+		case submissionDraft, submissionPendingTest:
+			return submissionPermissionsDTO{CanEdit: true, CanSubmit: true}
+		case submissionPending:
+			return submissionPermissionsDTO{CanWithdraw: true}
+		default:
+			return submissionPermissionsDTO{}
+		}
+	}
 	switch status {
 	case submissionDraft:
 		return submissionPermissionsDTO{CanEdit: true, CanSubmit: true, CanWithdraw: true}
@@ -1847,6 +1880,7 @@ func registerSupplierSubmissionRoutes(protected *gin.RouterGroup, deps Deps, ide
 	group.POST("/:id/rows/:rowId/test", perClick, handler.rowTest)
 	// 写接口一律挂幂等（红线）。
 	group.POST("", idempotent, handler.create)
+	group.POST("/:id/restart", perClick, handler.restartModelSubmission)
 	group.PUT("/:id", idempotent, handler.update)
 	group.POST("/:id/tests", perClick, handler.batchTests)
 	group.POST("/:id/submit", idempotent, handler.submit)

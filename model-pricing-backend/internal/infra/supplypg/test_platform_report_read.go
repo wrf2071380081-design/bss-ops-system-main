@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -16,6 +17,7 @@ import (
 	"time"
 
 	"model_bss/internal/domain/supply"
+	tp "model_bss/internal/domain/testplatform"
 	"model_bss/internal/infra/supplyfiles"
 )
 
@@ -25,7 +27,7 @@ import (
 // 任务在排队/运行中也要能在页面上看到，所以主体是 job，report 只是它的产物。
 //
 // 契约约束（见 internal/api/supply_resource_reports.go 的 validResourceReport）：
-//   - Status 只能是 RUNNING / COMPLETED / FAILED
+//   - Status 区分测试中、完成、执行失败和无结果
 //   - 每个测试结论仅来自本任务；未测试的类别为 nil，不拼接其他任务结论
 //   - CacheStats.Status ∈ PROVIDED / NOT_PROVIDED / NOT_APPLICABLE / NOT_TESTED
 //
@@ -104,6 +106,10 @@ type reportRow struct {
 	ratioAvail         sql.NullBool
 	scene              sql.NullString
 	reportFile         sql.NullString
+	accessLineName     string
+	accessLineSetup    bool
+	diagnostics        []byte
+	failureReason      string
 	// 压测结论的来源字段（2026-12-09）：
 	//   pressureGate = test_job.response_summary->>'pressure_passed'（平台判定，唯一事实）
 	//   dataComplete = test_job.response_summary->>'data_complete'
@@ -124,19 +130,29 @@ SELECT j.id::text, j.status, r.verdict, j.category, j.created_at, j.finished_at,
        r.rps::text, r.tps::text, r.cache_hit_tokens, r.cache_input_tokens, r.scene, r.report_file,
        r.cache_hit_ratio::text, r.cache_ratio_available, r.tested_at,
        COALESCE(st.name,''), j.target_fingerprint,
-       (SELECT sr.test_fingerprint FROM %s.submission_row_with_config sr JOIN %s.submission h ON h.id=sr.submission_id AND h.kind='MODEL_NEW'
-        WHERE sr.resource_id=j.resource_id ORDER BY sr.id DESC LIMIT 1), COALESCE(j.request_payload->>'source',''),
+       CASE WHEN j.access_line_id IS NOT NULL THEN
+           CASE WHEN line.deleted_at IS NULL AND j.access_line_test_current THEN j.target_fingerprint END
+       WHEN j.request_payload->>'source'='ACCESS_LINE_DRAFT' THEN NULL
+       ELSE (SELECT sr.test_fingerprint FROM %s.submission_row_with_config sr JOIN %s.submission h ON h.id=sr.submission_id AND h.kind='MODEL_NEW'
+             WHERE sr.resource_id=j.resource_id ORDER BY sr.id DESC LIMIT 1) END,
+       CASE WHEN j.request_payload->>'source'='ACCESS_LINE_DRAFT' THEN 'INTERNAL'
+            ELSE COALESCE(NULLIF(j.request_payload->>'source',''),r.source,'') END,
+       COALESCE(line.name,''), COALESCE(j.request_payload->>'source'='ACCESS_LINE_DRAFT', false),
        COALESCE(j.response_summary->>'pressure_passed',''), COALESCE(j.response_summary->>'data_complete',''),
        r.availability::text, r.sample_count,
-       NULLIF(j.response_summary->>'target_rps',''), NULLIF(j.response_summary->>'steady_rps','')
+       NULLIF(j.response_summary->>'target_rps',''), NULLIF(j.response_summary->>'steady_rps',''),
+       j.response_summary->'report_diagnostics', COALESCE(j.failure_reason,'')
 FROM %s.test_job j
+LEFT JOIN %s.resource_access_line line ON line.id=j.access_line_id
 LEFT JOIN LATERAL (
   SELECT id, verdict, connection_ms, connection_passed, stress_passed, rps, tps,
          cache_hit_tokens, cache_input_tokens, scene, report_file, cache_hit_ratio, cache_ratio_available, tested_at, tested_by,
-         availability, sample_count
-  FROM %s.test_report WHERE test_job_id = j.id ORDER BY id DESC LIMIT 1
+         availability, sample_count, source
+  FROM %s.test_report WHERE test_job_id = j.id AND resource_id = j.resource_id ORDER BY id DESC LIMIT 1
 ) r ON TRUE
 LEFT JOIN %s.internal_staff st ON st.id=COALESCE(r.tested_by,j.created_by)`
+
+const visibleResourceReport = `(j.request_payload->>'source' IS DISTINCT FROM 'ACCESS_LINE_DRAFT' OR j.access_line_id IS NOT NULL)`
 
 func (r *TestReportReader) scanRows(rows *sql.Rows) ([]reportRow, error) {
 	defer func() { _ = rows.Close() }()
@@ -147,8 +163,9 @@ func (r *TestReportReader) scanRows(rows *sql.Rows) ([]reportRow, error) {
 			&item.reportID, &item.connMS, &item.connPassed, &item.stressPass, &item.rps, &item.tps,
 			&item.hitTokens, &item.inTokens, &item.scene, &item.reportFile, &item.ratio, &item.ratioAvail,
 			&item.testedAt, &item.operatorName, &item.fingerprint, &item.currentFingerprint, &item.source,
+			&item.accessLineName, &item.accessLineSetup,
 			&item.pressureGate, &item.dataComplete, &item.availability, &item.sampleCount,
-			&item.targetRPS, &item.steadyRPS); err != nil {
+			&item.targetRPS, &item.steadyRPS, &item.diagnostics, &item.failureReason); err != nil {
 			return nil, err
 		}
 		result = append(result, item)
@@ -167,13 +184,13 @@ func (r *TestReportReader) List(ctx context.Context, actorID, resourceID string,
 	}
 	var total int64
 	if err := r.db.QueryRowContext(ctx,
-		`SELECT count(*) FROM `+r.table("test_job")+` WHERE resource_id=$1`, resource).Scan(&total); err != nil {
+		`SELECT count(*) FROM `+r.table("test_job")+` j WHERE j.resource_id=$1 AND `+visibleResourceReport, resource).Scan(&total); err != nil {
 		return nil, err
 	}
 	offset := (page - 1) * size
 	rows, err := r.db.QueryContext(ctx, strings.ReplaceAll(reportSelect, "%s", r.schema)+
 		`
-WHERE j.resource_id = $1 ORDER BY j.id DESC LIMIT $2 OFFSET $3`, resource, size, offset)
+WHERE j.resource_id = $1 AND `+visibleResourceReport+` ORDER BY j.id DESC LIMIT $2 OFFSET $3`, resource, size, offset)
 	if err != nil {
 		return nil, err
 	}
@@ -194,6 +211,10 @@ WHERE j.resource_id = $1 ORDER BY j.id DESC LIMIT $2 OFFSET $3`, resource, size,
 
 // Get 取单次测试记录详情（含可下载文件清单）。
 func (r *TestReportReader) Get(ctx context.Context, actorID, resourceID, reportID string) (*supply.ResourceReportDetail, error) {
+	return r.get(ctx, actorID, resourceID, reportID, true)
+}
+
+func (r *TestReportReader) get(ctx context.Context, actorID, resourceID, reportID string, includeDiagnostics bool) (*supply.ResourceReportDetail, error) {
 	resource, err := parseID(resourceID)
 	if err != nil {
 		return nil, supply.ErrNotFound
@@ -207,7 +228,7 @@ func (r *TestReportReader) Get(ctx context.Context, actorID, resourceID, reportI
 	}
 	rows, err := r.db.QueryContext(ctx, strings.ReplaceAll(reportSelect, "%s", r.schema)+
 		`
-WHERE j.resource_id = $1 AND j.id = $2`, resource, jobID)
+WHERE j.resource_id = $1 AND j.id = $2 AND `+visibleResourceReport, resource, jobID)
 	if err != nil {
 		return nil, err
 	}
@@ -218,25 +239,69 @@ WHERE j.resource_id = $1 AND j.id = $2`, resource, jobID)
 	if len(items) == 0 {
 		return nil, supply.ErrNotFound
 	}
-	view, err := buildReportView(items[0], resourceID, r.stressThreshold(), nil)
+	item := items[0]
+	view, err := buildReportView(item, resourceID, r.stressThreshold(), nil)
 	if err != nil {
 		return nil, err
 	}
 	detail := &supply.ResourceReportDetail{ResourceReportView: *view, Files: []supply.ResourceReportFile{}}
-	if items[0].reportFile.Valid && strings.TrimSpace(items[0].reportFile.String) != "" {
+	if item.reportFile.Valid && strings.TrimSpace(item.reportFile.String) != "" {
 		// report_file 里现在可能是 COS key（带 "/"），也可能是不含 "/" 的历史本地文件名。
 		// 契约要求 Name 是纯文件名，所以这里拆成两个：Name 给前端展示，Key 给下载用。
-		raw := strings.TrimSpace(items[0].reportFile.String)
+		raw := strings.TrimSpace(item.reportFile.String)
 		detail.Files = append(detail.Files, supply.ResourceReportFile{
-			ID: items[0].reportID.String, Name: filepath.Base(raw), Key: raw, CanDownload: true,
+			ID: item.reportID.String, Name: filepath.Base(raw), Key: raw, CanDownload: true,
 		})
+	}
+	if !includeDiagnostics {
+		return detail, nil
+	}
+	_ = json.Unmarshal(item.diagnostics, &detail.Diagnostics)
+	if detail.Diagnostics == nil && len(detail.Files) > 0 {
+		detail.Diagnostics = r.archivedDiagnostics(ctx, item, resourceID, detail.Files[0])
+	}
+	if view.Status == "FAILED" && (detail.Diagnostics == nil || detail.Diagnostics.Error == "") {
+		if issue := tp.ReportError(item.failureReason); issue != "" {
+			if detail.Diagnostics == nil {
+				detail.Diagnostics = &tp.ReportDiagnostics{}
+			}
+			detail.Diagnostics.Error = issue
+		}
 	}
 	return detail, nil
 }
 
+func (r *TestReportReader) archivedDiagnostics(ctx context.Context, item reportRow, resourceID string, file supply.ResourceReportFile) *tp.ReportDiagnostics {
+	prefix := "special-reports"
+	switch item.category {
+	case "protocolprobe":
+	case "stress":
+		prefix = "stress-reports"
+	default:
+		return nil
+	}
+	name := item.reportID.String + ".json"
+	archiveKey := prefix + "/" + resourceID + "/" + item.reportID.String + "/" + name
+	if file.Key != name && file.Key != archiveKey {
+		return nil
+	}
+	ctx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	content, err := r.openReportFile(ctx, file.Name, file.Key)
+	if err != nil {
+		return nil
+	}
+	defer content.Body.Close()
+	archived, err := io.ReadAll(io.LimitReader(content.Body, 8<<20))
+	if err != nil {
+		return nil
+	}
+	return tp.ExtractReportDiagnostics(tp.JobState{}, archived)
+}
+
 // OpenFile 读取本地报告副本。报告正文在收口时已落盘，不依赖平台可达性。
 func (r *TestReportReader) OpenFile(ctx context.Context, actorID, resourceID, reportID, fileID string) (*supply.ResourceReportFileContent, error) {
-	detail, err := r.Get(ctx, actorID, resourceID, reportID)
+	detail, err := r.get(ctx, actorID, resourceID, reportID, false)
 	if err != nil {
 		return nil, err
 	}
@@ -251,6 +316,10 @@ func (r *TestReportReader) OpenFile(ctx context.Context, actorID, resourceID, re
 	if name == "" {
 		return nil, supply.ErrForbidden
 	}
+	return r.openReportFile(ctx, name, key)
+}
+
+func (r *TestReportReader) openReportFile(ctx context.Context, name, key string) (*supply.ResourceReportFileContent, error) {
 	// Key 带层级目录 → 是 COS 对象；否则是历史本地文件名，继续走磁盘。
 	if strings.Contains(key, "/") {
 		if r.objects == nil {
@@ -298,6 +367,7 @@ func buildReportView(row reportRow, resourceID string, stressMinSuccessRate floa
 		ID: row.jobID, ResourceID: resourceID, CreatedAt: row.createdAt,
 		TestJobID: row.jobID, TestReportID: row.reportID.String, Verdict: row.verdict.String,
 		TestItem: row.category, OperatorName: row.operatorName, Scene: strings.TrimSpace(row.scene.String),
+		AccessLineName: row.accessLineName, AccessLineSetup: row.accessLineSetup,
 		CacheStats: supply.ResourceCacheStats{ReportID: row.jobID},
 	}
 	matches := row.fingerprint.Valid && row.currentFingerprint.Valid && strings.TrimSpace(row.fingerprint.String) != "" && row.fingerprint.String == row.currentFingerprint.String
@@ -311,12 +381,15 @@ func buildReportView(row reportRow, resourceID string, stressMinSuccessRate floa
 	}
 
 	switch row.status {
-	case "QUEUED", "RUNNING":
+	case "QUEUED", "RUNNING", "SCHEDULED", "PAUSED":
 		view.Status = "RUNNING"
 		view.CacheStats.Status = "NOT_TESTED"
 		return view, nil
 	case "SUCCEEDED":
 		view.Status = "COMPLETED"
+		if !row.reportID.Valid && !row.connPassed.Valid && !row.stressPass.Valid {
+			view.Status = "NO_RESULT"
+		}
 	case "FAILED", "ABORTED", "CANCELED":
 		view.Status = "FAILED"
 	default:
@@ -333,7 +406,7 @@ func buildReportView(row reportRow, resourceID string, stressMinSuccessRate floa
 		view.FinishedAt = &finished
 	}
 
-	if row.connPassed.Valid {
+	if row.connPassed.Valid && !(row.category == "protocolprobe" && strings.EqualFold(row.verdict.String, "inconclusive")) {
 		value := row.connPassed.Bool
 		view.ConnectivityPassed = &value
 	}
@@ -347,7 +420,7 @@ func buildReportView(row reportRow, resourceID string, stressMinSuccessRate floa
 	if dataComplete := parseJSONBool(row.dataComplete); dataComplete != nil {
 		view.DataComplete = dataComplete
 	}
-	if strings.EqualFold(strings.TrimSpace(row.category), "stress") {
+	if view.Status == "COMPLETED" && strings.EqualFold(strings.TrimSpace(row.category), "stress") {
 		view.Stress = buildStressConclusion(row, stressMinSuccessRate)
 		view.TargetRPS = decimalPtr(row.targetRPS)
 		view.SteadyRPS = decimalPtr(row.steadyRPS)

@@ -233,14 +233,17 @@ LEFT JOIN LATERAL (
 		-- stress 报告同样会写 connection_passed=false，混在一起取「最近非空」会把连通结论取成 false。
 		(SELECT x.connection_ms FROM public.test_report x JOIN public.test_job j ON j.id=x.test_job_id
 			WHERE x.resource_id=r.id AND j.category IN ('baseline','comprehensive','protocolprobe') AND x.connection_ms IS NOT NULL
+			  AND j.request_payload->>'source' IS DISTINCT FROM 'ACCESS_LINE_DRAFT'
 			ORDER BY x.tested_at DESC NULLS LAST, x.id DESC LIMIT 1) AS connection_ms,
 		(SELECT x.connection_passed FROM public.test_report x JOIN public.test_job j ON j.id=x.test_job_id
 			WHERE x.resource_id=r.id AND j.category IN ('baseline','comprehensive','protocolprobe') AND x.connection_passed IS NOT NULL
+			  AND j.request_payload->>'source' IS DISTINCT FROM 'ACCESS_LINE_DRAFT'
 			ORDER BY x.tested_at DESC NULLS LAST, x.id DESC LIMIT 1) AS connection_passed,
 		-- 平台明确判负（fail/abort/canceled）才算失败；空 verdict 是「未判定」，不参与判定。
 		(SELECT lower(coalesce(x.verdict,'')) IN ('fail','failed','abort','aborted','canceled','cancelled')
 			FROM public.test_report x JOIN public.test_job j ON j.id=x.test_job_id
 			WHERE x.resource_id=r.id AND j.category IN ('baseline','comprehensive','protocolprobe')
+			  AND j.request_payload->>'source' IS DISTINCT FROM 'ACCESS_LINE_DRAFT'
 			ORDER BY x.tested_at DESC NULLS LAST, x.id DESC LIMIT 1) AS connection_failed,
 		(SELECT lower(coalesce(x.verdict,'')) IN ('fail','failed','abort','aborted','canceled','cancelled')
 			FROM public.test_report x JOIN public.test_job j ON j.id=x.test_job_id
@@ -261,7 +264,8 @@ LEFT JOIN LATERAL (
 		(SELECT x.stress_passed FROM public.test_report x JOIN public.test_job j ON j.id=x.test_job_id
 			WHERE x.resource_id=r.id AND j.category='stress' AND x.stress_passed IS NOT NULL
 			ORDER BY x.tested_at DESC NULLS LAST, x.id DESC LIMIT 1) AS stress_passed
-	FROM public.test_report t WHERE t.resource_id=r.id
+	FROM public.test_report t LEFT JOIN public.test_job j ON j.id=t.test_job_id
+	WHERE t.resource_id=r.id AND j.request_payload->>'source' IS DISTINCT FROM 'ACCESS_LINE_DRAFT'
 ) tr ON TRUE
 WHERE sr.submission_id=$1 ORDER BY sr.sort_order, sr.id`
 	rows, err := r.raw.QueryContext(ctx, query, queryArgs...)

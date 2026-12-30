@@ -5,10 +5,12 @@ import type { ResourceCache } from "./resources.types";
 
 // Safe report projection: never copy a provider payload or storage URL into A.
 export interface ResourceReport {
-  id: string; resource_id: string; status: "RUNNING" | "COMPLETED" | "FAILED";
+  id: string; resource_id: string; status: "RUNNING" | "COMPLETED" | "FAILED" | "NO_RESULT";
   test_job_id?: string; test_report_id?: string;
   created_at: string; tested_at: string | null; test_item: string; operator_name: string;
   source: "" | "SUPPLIER" | "INTERNAL" | "UPLOADED"; scene: string;
+  access_line_name?: string;
+  access_line_setup?: boolean;
   finished_at: string | null; target_matches: boolean;
   connectivity_passed: boolean | null; pressure_passed: boolean | null;
   metrics: { connection_ms: string | null; rps: string | null; tps: string | null };
@@ -41,7 +43,19 @@ export interface ResourceReport {
   steady_rps?: string;
 }
 export interface ResourceReportDetail extends ResourceReport {
-	files: { id: string; name: string; can_download: boolean; unavailable_reason?: string }[];
+  files: { id: string; name: string; can_download: boolean; unavailable_reason?: string }[];
+  diagnostics?: {
+    duration_ms?: number;
+    error?: string;
+    errors?: { label: string; count: number }[];
+    probes?: {
+      protocol: string;
+      verdict: "pass" | "fail" | "inconclusive";
+      http_status?: number;
+      latency_ms?: number;
+      error?: string;
+    }[];
+  };
 }
 function invalid(): never { throw new Error("报告响应与资源不匹配或字段不完整，请重新加载。"); }
 export function validateResourceReport(value: unknown, resourceID: string): ResourceReport {
@@ -50,7 +64,7 @@ export function validateResourceReport(value: unknown, resourceID: string): Reso
   standardModelVersion(row.id);
   if (row.test_job_id !== undefined && row.test_job_id !== row.id) invalid();
   if (row.test_report_id !== undefined) standardModelVersion(row.test_report_id);
-  if (row.resource_id !== resourceID || !["RUNNING", "COMPLETED", "FAILED"].includes(row.status) || typeof row.target_matches !== "boolean") invalid();
+  if (row.resource_id !== resourceID || !["RUNNING", "COMPLETED", "FAILED", "NO_RESULT"].includes(row.status) || typeof row.target_matches !== "boolean") invalid();
   const time = (value: unknown) => typeof value === "string" && /^\d{4}-\d{2}-\d{2}T/.test(value) && /(?:Z|[+-]\d{2}:\d{2})$/.test(value) && Number.isFinite(Date.parse(value));
   if (!time(row.created_at) || (row.tested_at !== null && !time(row.tested_at)) || (row.finished_at !== null && !time(row.finished_at)) || (row.status === "COMPLETED" && (row.finished_at === null || row.tested_at === null))) invalid();
   if (typeof row.test_item !== "string" || !row.test_item.trim() || typeof row.operator_name !== "string" || typeof row.scene !== "string" || !["", "SUPPLIER", "INTERNAL", "UPLOADED"].includes(row.source)) invalid();
@@ -87,6 +101,8 @@ export function validateResourceReport(value: unknown, resourceID: string): Reso
   resourceCacheDisplay(row.cache_stats, row.cache_stats.status === "NOT_TESTED" ? "NOT_TESTED" : "COMPLETED");
   // Explicit safe projection. Never forward credentials or provider payloads.
   return { id: row.id, ...(row.test_job_id ? { test_job_id: row.test_job_id } : {}), ...(row.test_report_id ? { test_report_id: row.test_report_id } : {}), resource_id: resourceID, status: row.status, created_at: row.created_at, tested_at: row.tested_at, test_item: row.test_item.trim(), operator_name: row.operator_name.trim(), source: row.source, scene: row.scene.trim(), finished_at: row.finished_at, target_matches: row.target_matches,
+    ...(typeof row.access_line_name === "string" && row.access_line_name ? { access_line_name: row.access_line_name } : {}),
+    ...(row.access_line_setup === true ? { access_line_setup: true } : {}),
     connectivity_passed: row.connectivity_passed, pressure_passed: row.pressure_passed,
     ...(row.stress ? { stress: { passed: row.stress.passed, ...(row.stress.pending ? { pending: true } : {}), ...(row.stress.platform_passed !== undefined ? { platform_passed: row.stress.platform_passed } : {}), ...(row.stress.platform_note ? { platform_note: row.stress.platform_note } : {}), message: row.stress.message.trim(), ...(row.stress.availability_percent ? { availability_percent: row.stress.availability_percent } : {}), ...(row.stress.threshold_percent ? { threshold_percent: row.stress.threshold_percent } : {}), ...(row.stress.success_count !== undefined ? { success_count: row.stress.success_count } : {}), ...(row.stress.sample_count !== undefined ? { sample_count: row.stress.sample_count } : {}) } } : {}),
     ...(row.data_complete !== undefined ? { data_complete: row.data_complete } : {}),
@@ -116,7 +132,25 @@ export const resourceReportsApi = {
       seen.add(file.id);
       return { id: file.id, name: file.name, can_download: file.can_download, ...(file.unavailable_reason ? { unavailable_reason: file.unavailable_reason } : {}) };
     });
-    return { ...report, files };
+    const diagnostics = result.diagnostics;
+    if (!diagnostics) return { ...report, files };
+    const validDuration = (value: number | undefined) => value === undefined || Number.isFinite(value) && value >= 0;
+    const validError = (value: string | undefined) => value === undefined || typeof value === "string";
+    if (!validDuration(diagnostics.duration_ms) || !validError(diagnostics.error) ||
+      (diagnostics.probes !== undefined && !Array.isArray(diagnostics.probes)) ||
+      (diagnostics.errors !== undefined && !Array.isArray(diagnostics.errors))) invalid();
+    const probes = diagnostics.probes?.map(probe => {
+      if (!probe || typeof probe.protocol !== "string" || !["pass", "fail", "inconclusive"].includes(probe.verdict) ||
+        !validDuration(probe.latency_ms) || !validError(probe.error) ||
+        (probe.http_status !== undefined && (!Number.isInteger(probe.http_status) || probe.http_status < 100 || probe.http_status > 599))) invalid();
+      return { protocol: probe.protocol, verdict: probe.verdict, latency_ms: probe.latency_ms,
+        http_status: probe.http_status, error: probe.error };
+    });
+    const errors = diagnostics.errors?.map(issue => {
+      if (!issue || typeof issue.label !== "string" || !issue.label.trim() || !Number.isSafeInteger(issue.count) || issue.count <= 0) invalid();
+      return { label: issue.label, count: issue.count };
+    });
+    return { ...report, files, diagnostics: { duration_ms: diagnostics.duration_ms, error: diagnostics.error, probes, errors } };
   },
   async file(resourceID: string, reportID: string, fileID: string) {
     return apiFileRequest({ url: `${base(resourceID)}/${standardModelVersion(reportID)}/files/${standardModelVersion(fileID)}` });

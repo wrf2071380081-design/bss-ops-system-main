@@ -54,7 +54,8 @@ type Deps struct {
 	// It stays nil in environments where the A module is not configured.
 	SupplyRoutes *SupplyDeps
 	// TestJobs 是 B 线测试平台发起端口；未配置测试平台时保持 nil（路由不注册）。
-	TestJobs TestJobStarter
+	TestJobs            TestJobStarter
+	ResourceAccessLines *resourceAccessLineHandler
 	// ManualTests 是内部手工登记测试结果（临时：测试平台未接入时先跑通业务流程）。
 	ManualTests *supplypg.ManualTestStore
 	// TestCallbacks 是测试平台终态回调接收端口；未配置 webhook secret 时保持 nil。

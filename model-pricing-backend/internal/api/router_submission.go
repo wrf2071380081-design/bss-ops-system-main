@@ -140,6 +140,17 @@ func registerSubmissionRoutes(g *gin.RouterGroup, protected *gin.RouterGroup, po
 	}
 	// 一期只开放内部触发：供应商侧自助发起要等申报多行（M3）。
 	if portal == "internal" {
+		if deps.ResourceAccessLines != nil && deps.IdemStore != nil {
+			lines := protected.Group("/resources/:id/access-lines", requireSupplyInternalStaff)
+			lines.GET("", deps.ResourceAccessLines.list)
+			lines.GET("/tests/:jobId", deps.ResourceAccessLines.testStatus)
+			lines.POST("/tests", middleware.Idempotency(deps.IdemStore, middleware.ClientKeyBizKey), deps.ResourceAccessLines.startTest)
+			lines.POST("", middleware.Idempotency(deps.IdemStore, middleware.DefaultBizKey), deps.ResourceAccessLines.save)
+			lines.PATCH("/:lineId", middleware.Idempotency(deps.IdemStore, middleware.DefaultBizKey), deps.ResourceAccessLines.update)
+			lines.POST("/:lineId/delete", middleware.Idempotency(deps.IdemStore, middleware.DefaultBizKey), deps.ResourceAccessLines.remove)
+			lines.POST("/:lineId/tests", middleware.Idempotency(deps.IdemStore, middleware.ClientKeyBizKey), deps.ResourceAccessLines.retest)
+			lines.POST("/:lineId/copy", deps.ResourceAccessLines.copyField)
+		}
 		if deps.SupplierSubmissions != nil {
 			reports := newSubmissionReportsHandler(&supplierSubmissionHandler{svc: deps.SupplierSubmissions}, deps)
 			protected.GET("/submissions/:id/performance-attachments", requireSupplyInternalStaff, reports.read(false, false))
@@ -352,6 +363,8 @@ func (h *submissionTestHandler) options(c *gin.Context) {
 // writeTestStartError 把测试平台的失败翻译成对前端有意义的状态码。
 func writeTestStartError(c *gin.Context, err error) {
 	switch {
+	case errors.Is(err, supply.ErrRevisionConflict), errors.Is(err, supply.ErrTestInProgress):
+		supplyHTTPError(c, err)
 	case errors.Is(err, tpdomain.ErrInvalidCommand):
 		response.Error(c, apperr.New(apperr.ErrInvalidParams.Code, "发起测试的参数不完整", 400))
 	case errors.Is(err, tpdomain.ErrUnreachable):

@@ -311,6 +311,11 @@ WHERE new_job.id=$1`, newJob, oldJobs[i]).Scan(&id, &region, &sameResource)
 		t.Fatal(err)
 	}
 	request("POST", "/submit", `{"expected_revision":"4"}`)
+	if _, _, err := platformStore.CreateJob(ctx, tpdomain.NewJobRecord{
+		Source: "SUPPLIER", ResourceID: resourceID, ActorID: strconv.FormatInt(supplier, 10), Category: tpdomain.CategoryProtocolProbe,
+	}); !errors.Is(err, supply.ErrRevisionConflict) {
+		t.Fatalf("a late supplier test request must not enqueue after submission: %v", err)
+	}
 	var resourcePrice, testJob string
 	if err := db.QueryRow(`SELECT res.coefficient::text,r.test_job_id::text
 FROM submission_row_with_config r JOIN resource res ON res.id=r.resource_id WHERE r.id=$1`, first.ID).
@@ -426,6 +431,20 @@ FROM submission_row_with_config WHERE submission_id=$1`, draftID).Scan(&approved
 	if err := tx.QueryRow(`SELECT status,COALESCE(internal_handling_note,''),public_rejection_reason FROM submission WHERE id=$1`, otherSubmission).
 		Scan(&status, &savedNotes.Internal, &savedNotes.Public); err != nil || status != "REJECTED" || savedNotes.Internal != "" || savedNotes.Public != notes.Public {
 		t.Fatalf("fully rejected submission must store only the public reason: status=%s err=%v", status, err)
+	}
+	if err := tx.Rollback(); err != nil {
+		t.Fatal(err)
+	}
+	if revision, err := store.Transition(ctx, supplier, draftID, 5, []string{"PENDING_APPROVAL"}, "WITHDRAWN", false, "", 0); err != nil || revision != 6 {
+		t.Fatalf("withdrawal failed: revision=%d err=%v", revision, err)
+	}
+	if _, _, err := platformStore.CreateJob(ctx, tpdomain.NewJobRecord{
+		Source: "INTERNAL", ResourceID: resourceID, ActorID: strconv.FormatInt(approver, 10), Category: tpdomain.CategoryProtocolProbe,
+	}); !errors.Is(err, supply.ErrRevisionConflict) {
+		t.Fatalf("internal test must not enqueue against a withdrawn submission: %v", err)
+	}
+	if _, err := store.SaveConfiguredDraft(ctx, supplier, 0, draftID, 6, "OVERSEAS", "", []supplypg.SubmissionRowConfigInput{first, second}); !errors.Is(err, supply.ErrRevisionConflict) {
+		t.Fatalf("withdrawn submission must be read-only: %v", err)
 	}
 }
 
@@ -559,6 +578,7 @@ func TestConfiguredSubmissionCRUD(t *testing.T) {
 	router.POST("/sub", h.create)
 	router.PUT("/sub/:id", h.update)
 	router.GET("/sub/:id", h.detail)
+	router.POST("/sub/:id/restart", h.restartModelSubmission)
 	router.DELETE("/sub/:id/rows/:rowId", h.deleteAttachedRowConfig)
 	router.POST("/sub/:id/submit", h.submit)
 	request := func(method, path string, body any, want int) submissionDTO {
@@ -719,6 +739,52 @@ func TestConfiguredSubmissionCRUD(t *testing.T) {
 	if len(selected.Rows[0].Protocols) != 2 || selected.Rows[0].Protocols[0].Path != "/custom/chat" ||
 		selected.Rows[0].ConnectivityState != "STALE" || selected.Rows[1].ConnectivityStatus != "PASS" {
 		t.Fatal("only the model row with edited protocols should become stale")
+	}
+	restartPath := pathSub + "/restart"
+	request("POST", restartPath, nil, 404)
+	for _, status := range []string{"REJECTED", "WITHDRAWN"} {
+		t.Run("restart "+status, func(t *testing.T) {
+			if _, err := db.Exec("UPDATE submission SET status=$2 WHERE id=$1", dto.ID, status); err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() {
+				if _, err := db.Exec("UPDATE submission SET status='DRAFT' WHERE id=$1", dto.ID); err != nil {
+					t.Error(err)
+				}
+			})
+			restarted := request("POST", restartPath, nil, 200)
+			draftPath := "/sub/" + restarted.ID
+			draft := request("GET", draftPath, nil, 200)
+			if draft.ID == selected.ID || draft.Status != "DRAFT" || !draft.Permissions.CanEdit ||
+				draft.Reason != selected.Reason || len(draft.Rows) != len(selected.Rows) {
+				t.Fatalf("restart did not create a separate editable draft: %+v", draft)
+			}
+			for i, row := range draft.Rows {
+				original := selected.Rows[i]
+				if row.ID == original.ID || row.ClientRowID == "" || row.ClientRowID == original.ClientRowID ||
+					row.StandardModelID != original.StandardModelID || row.InterfaceModelID != original.InterfaceModelID ||
+					row.Coefficient != original.Coefficient || row.ResourceType != original.ResourceType ||
+					row.TestBaseURL != original.TestBaseURL || !row.APIKeyConfigured ||
+					row.ConnectivityTested || row.ConnectivityStatus != "" || row.ResourceID != "" {
+					t.Fatalf("restart copied incorrect inputs or old test state: %+v", row)
+				}
+			}
+			if len(draft.Rows[0].Protocols) != 2 || draft.Rows[0].Protocols[0].Path != "/custom/chat" {
+				t.Fatal("restart did not copy protocol settings")
+			}
+			storedKey, err := store.RowConfigAPIKey(ctx, supplier, draft.Rows[0].ClientRowID)
+			if err != nil || storedKey != single.APIKey {
+				t.Fatal("restart did not reuse the original credential on the server")
+			}
+			original := request("GET", pathSub, nil, 200)
+			if original.Status != status || original.Revision != selected.Revision ||
+				original.Rows[1].ConnectivityStatus != "PASS" || original.Permissions.CanEdit {
+				t.Fatal("restart modified the original submission")
+			}
+			if _, err := store.RestartModelSubmission(ctx, supplier+1, 0, currentID, "CN"); !errors.Is(err, supply.ErrNotFound) {
+				t.Fatalf("restart must reject other suppliers' submissions: %v", err)
+			}
+		})
 	}
 	data.ExpectedRevision = selected.Revision
 	a.Protocols = &[]protocolInput{}

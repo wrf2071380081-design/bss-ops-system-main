@@ -61,6 +61,8 @@ export function supplierOperationLabel(row: SourceOperation) {
     UPLOAD: "上传", ARCHIVE: "归档", REVISE: "修订", CANCEL: "取消", EXECUTE: "登记实际完成", BLOCK: "执行阻断",
     ADMIT: "登记接入", BIND_FORMAL_CONFIG: "绑定正式配置", ONLINE: "上架", OFFLINE: "下架", CHANGE_COEFFICIENT: "批准改价", CHANGE_COEFFICIENT_NOOP: "同价确认", APPLY_APPROVED_PRICE: "应用批准改价",
     CONFIG_COMPLETE:'登记配置完成',CANCEL_ACCESS:'取消接入',
+    ADD_ACCESS_LINE: "新增接入信息", RENAME_ACCESS_LINE: "接入信息改名",
+    UPDATE_ACCESS_LINE: "修改接入配置", DELETE_ACCESS_LINE: "删除接入信息",
   };
   const action = actions[row.action] || "业务变更";
   return `${supplierOperationCategoryLabels[row.entity_type]} · ${action}`;

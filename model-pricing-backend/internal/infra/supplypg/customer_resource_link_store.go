@@ -694,21 +694,27 @@ SELECT l.id,
   LEFT JOIN LATERAL (
         SELECT p.connection_ms::text AS connection_ms
           FROM %s p
+          LEFT JOIN %s j ON j.id=p.test_job_id
          WHERE p.resource_id = l.resource_id AND p.connection_ms IS NOT NULL
+           AND j.request_payload->>'source' IS DISTINCT FROM 'ACCESS_LINE_DRAFT'
          ORDER BY p.tested_at DESC NULLS LAST, p.id DESC
          LIMIT 1
        ) tr_conn ON TRUE
   LEFT JOIN LATERAL (
         SELECT p.rps::text AS rps, p.tps::text AS tps
           FROM %s p
+          LEFT JOIN %s j ON j.id=p.test_job_id
          WHERE p.resource_id = l.resource_id AND (p.rps IS NOT NULL OR p.tps IS NOT NULL)
+           AND j.request_payload->>'source' IS DISTINCT FROM 'ACCESS_LINE_DRAFT'
          ORDER BY p.tested_at DESC NULLS LAST, p.id DESC
          LIMIT 1
        ) tr_perf ON TRUE
   LEFT JOIN LATERAL (
         SELECT p.cache_hit_tokens::text AS hit_tokens, p.cache_input_tokens::text AS input_tokens
           FROM %s p
+          LEFT JOIN %s j ON j.id=p.test_job_id
          WHERE p.resource_id = l.resource_id AND p.cache_input_tokens IS NOT NULL
+           AND j.request_payload->>'source' IS DISTINCT FROM 'ACCESS_LINE_DRAFT'
          ORDER BY p.tested_at DESC NULLS LAST, p.id DESC
          LIMIT 1
        ) tr_cache ON TRUE
@@ -716,7 +722,8 @@ SELECT l.id,
    AND l.archived = FALSE
  ORDER BY l.standard_model_id ASC, l.id ASC`,
 		s.table("customer_resource_link"), s.table("resource"), s.table("supplier"),
-		s.table("test_report"), s.table("test_report"), s.table("test_report"))
+		s.table("test_report"), s.table("test_job"), s.table("test_report"), s.table("test_job"),
+		s.table("test_report"), s.table("test_job"))
 
 	rows, err := s.db.QueryContext(ctx, query, customerProfileID)
 	if err != nil {

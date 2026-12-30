@@ -132,7 +132,7 @@ func (s *SubmissionStore) DeleteAttachedRowConfig(ctx context.Context, supplierI
  SET revision=h.revision+1, updated_at=now()
  WHERE h.id=$1 AND h.supplier_id=$2 AND h.kind='MODEL_NEW' AND h.revision=$3 AND h.status=ANY($4)
  AND EXISTS(SELECT 1 FROM `+table+` r WHERE r.submission_id=h.id AND r.supplier_id=h.supplier_id AND r.id=$5)
- RETURNING h.revision`, submissionID, supplierID, expectedRevision, editableStatuses, rowID).Scan(&revision)
+ RETURNING h.revision`, submissionID, supplierID, expectedRevision, editableModelSubmissionStatuses, rowID).Scan(&revision)
 	if errors.Is(err, sql.ErrNoRows) {
 		return 0, supply.ErrRevisionConflict
 	}
@@ -164,6 +164,15 @@ func (s *SubmissionStore) AttachConfiguredConnectivity(ctx context.Context, row 
 		return err
 	}
 	defer tx.Rollback()
+	var lockedSubmission int64
+	if err := tx.QueryRowContext(ctx, `SELECT id FROM `+s.table("submission")+`
+WHERE id=$1 AND supplier_id=$2 AND kind='MODEL_NEW' AND status=ANY($3) FOR NO KEY UPDATE`,
+		row.SubmissionID, row.SupplierID, editableModelSubmissionStatuses).Scan(&lockedSubmission); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return supply.ErrRevisionConflict
+		}
+		return err
+	}
 	var lockedJob int64
 	if err := tx.QueryRowContext(ctx, `SELECT id FROM `+s.table("test_job")+` WHERE id=$1 FOR UPDATE`, jobID).Scan(&lockedJob); err != nil {
 		return err
@@ -206,6 +215,49 @@ WHERE j.id=$1 AND r.test_job_id=j.id AND r.resource_id=j.resource_id AND r.conne
 	return err
 }
 
+// RestartModelSubmission copies form inputs into a new draft without carrying over workflow or test state.
+func (s *SubmissionStore) RestartModelSubmission(ctx context.Context, supplierID, accountID, sourceID int64, region string) (int64, error) {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return 0, err
+	}
+	defer tx.Rollback()
+
+	var reason string
+	err = tx.QueryRowContext(ctx, `SELECT COALESCE(reason,'') FROM `+s.table("submission")+`
+WHERE id=$1 AND supplier_id=$2 AND kind='MODEL_NEW' AND status IN ('REJECTED','WITHDRAWN')
+FOR SHARE`, sourceID, supplierID).Scan(&reason)
+	if errors.Is(err, sql.ErrNoRows) {
+		return 0, supply.ErrNotFound
+	}
+	if err != nil {
+		return 0, err
+	}
+	id, err := s.insertDraftHeader(ctx, tx, supplierID, "MODEL_NEW", region, reason)
+	if err != nil {
+		return 0, err
+	}
+	table := s.table("submission_row_with_config")
+	result, err := tx.ExecContext(ctx, `INSERT INTO `+table+`
+(submission_id,supplier_id,client_row_id,standard_model_id,supplier_model_name,name,
+ region,coefficient,resource_type,test_base_url,test_api_key_enc,protocols,participate_test,sort_order,updated_by)
+SELECT $1,supplier_id,gen_random_uuid(),standard_model_id,supplier_model_name,left(supplier_model_name,64),
+ $2,coefficient,resource_type,test_base_url,test_api_key_enc,protocols,participate_test,sort_order,NULLIF($3::bigint,0)
+FROM `+table+` WHERE submission_id=$4 AND supplier_id=$5
+ORDER BY sort_order,id`, id, region, accountID, sourceID, supplierID)
+	if err != nil {
+		return 0, err
+	}
+	count, err := result.RowsAffected()
+	if err != nil {
+		return 0, err
+	}
+	if count == 0 {
+		return 0, supply.ErrNotFound
+	}
+	return id, tx.Commit()
+}
+
 // SaveConfiguredDraft atomically attaches previously saved rows and synchronizes
 // the complete form. The header revision serializes edits and deletion of omitted rows.
 func (s *SubmissionStore) SaveConfiguredDraft(ctx context.Context, supplierID, accountID, id, expected int64, region, reason string, rows []SubmissionRowConfigInput) (int64, error) {
@@ -228,7 +280,7 @@ func (s *SubmissionStore) SaveConfiguredDraft(ctx context.Context, supplierID, a
 		err = tx.QueryRowContext(ctx, `SELECT region FROM `+s.table("submission")+` h
  WHERE id=$1 AND supplier_id=$2 AND kind='MODEL_NEW' AND revision=$3 AND status=ANY($4)
  FOR UPDATE`,
-			id, supplierID, expected, editableStatuses).Scan(&oldRegion)
+			id, supplierID, expected, editableModelSubmissionStatuses).Scan(&oldRegion)
 		if errors.Is(err, sql.ErrNoRows) {
 			return 0, supply.ErrRevisionConflict
 		}

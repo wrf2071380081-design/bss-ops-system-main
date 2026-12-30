@@ -9,12 +9,14 @@ import (
 	"github.com/gin-gonic/gin"
 	"model_bss/internal/api/middleware"
 	"model_bss/internal/domain/supply"
+	"model_bss/internal/infra/supplypg"
 	"model_bss/pkg/response"
 )
 
 type supplyResourceOperationHandler struct {
-	admitter SupplyResourceAdmitter
-	binder   SupplyResourceConfigBinder
+	admitter     SupplyResourceAdmitter
+	confirmation *supplypg.ResourceConfirmation
+	binder       SupplyResourceConfigBinder
 }
 
 type admitResourceRequest struct {
@@ -81,18 +83,33 @@ func (h *supplyResourceOperationHandler) admit(c *gin.Context) {
 		return
 	}
 	resourceID := c.Param("id")
-	resource, err := h.admitter.Admit(c.Request.Context(), meta, supply.ResourceAdmissionCommand{
+	command := supply.ResourceAdmissionCommand{
 		ResourceID: resourceID, ExpectedRevision: expected, ExternalConfirmed: req.ExternalConfirmed, CompletionNote: req.CompletionNote,
-	})
+	}
+	ctx := c.Request.Context()
+	var resource *supply.Resource
+	var awaitingBusiness bool
+	if h.confirmation != nil {
+		resource, awaitingBusiness, err = h.confirmation.Confirm(ctx, meta, command)
+	} else {
+		resource, err = h.admitter.Admit(ctx, meta, command)
+	}
 	if err != nil {
 		supplyHTTPError(c, err)
 		return
 	}
-	if resource == nil || resource.ID != resourceID || resource.State != "ADMITTED" || !resource.EverAdmitted || resource.Revision != expected+1 || resource.UpdatedAt.IsZero() {
+	if resource == nil || resource.ID != resourceID || resource.UpdatedAt.IsZero() {
 		supplyHTTPError(c, supply.ErrReadContract)
 		return
 	}
-	receipt := resourceAdmissionReceipt{ResourceID: resource.ID, State: resource.State, EverAdmitted: resource.EverAdmitted, Revision: uintString(resource.Revision), UpdatedAt: resource.UpdatedAt.UTC()}
+	state := resource.State
+	if awaitingBusiness && !resource.EverAdmitted && resource.Revision == expected {
+		state = supplypg.PendingBusinessStatus
+	} else if awaitingBusiness || state != "ADMITTED" || !resource.EverAdmitted || resource.Revision != expected+1 {
+		supplyHTTPError(c, supply.ErrReadContract)
+		return
+	}
+	receipt := resourceAdmissionReceipt{ResourceID: resource.ID, State: state, EverAdmitted: resource.EverAdmitted, Revision: uintString(resource.Revision), UpdatedAt: resource.UpdatedAt.UTC()}
 	middleware.SetIdempotencyResult(c, receipt)
 	response.Success(c, receipt)
 }

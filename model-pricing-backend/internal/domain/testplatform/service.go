@@ -73,17 +73,21 @@ type Target struct {
 }
 
 // CreateCommand 是一次发起测试的输入。
+const SourceAccessLineDraft = "ACCESS_LINE_DRAFT"
+
 type CreateCommand struct {
-	Source         string
-	ResourceID     string
-	ActorID        string
-	Category       Category
-	Owner          string
-	Target         Target
-	Params         map[string]any
-	IdempotencyKey string
-	ReviewOf       string
-	BatchLabel     string
+	AccessLineID               int64
+	ExpectedAccessLineRevision string
+	Source                     string
+	ResourceID                 string
+	ActorID                    string
+	Category                   Category
+	Owner                      string
+	Target                     Target
+	Params                     map[string]any
+	IdempotencyKey             string
+	ReviewOf                   string
+	BatchLabel                 string
 	// TargetFingerprint 是发单时的目标指纹，落库后用于判断报告是否失效（Q6）。
 	TargetFingerprint string
 }
@@ -100,6 +104,8 @@ type JobState struct {
 	Status     string
 	Verdict    string
 	Summary    json.RawMessage
+	Error      json.RawMessage
+	StartedAt  *time.Time
 	FinishedAt *time.Time
 }
 
@@ -165,15 +171,18 @@ type Prober interface {
 
 // NewJobRecord 是新建任务时要落库的字段。
 type NewJobRecord struct {
-	ResourceID        string
-	Category          Category
-	IdempotencyKey    string
-	RequestPayload    []byte
-	ReviewOf          string
-	ActorID           string
-	ExternalJobID     string
-	Status            string
-	TargetFingerprint string
+	AccessLineID               int64
+	ExpectedAccessLineRevision string
+	Source                     string
+	ResourceID                 string
+	Category                   Category
+	IdempotencyKey             string
+	RequestPayload             []byte
+	ReviewOf                   string
+	ActorID                    string
+	ExternalJobID              string
+	Status                     string
+	TargetFingerprint          string
 }
 
 // PendingJob 是等待收口的一项任务。
@@ -310,10 +319,13 @@ func (s *Service) Start(ctx context.Context, cmd CreateCommand) (*StartResult, e
 		return nil, err
 	}
 	localID, created, err := s.store.CreateJob(ctx, NewJobRecord{
+		Source:     cmd.Source,
 		ResourceID: cmd.ResourceID, Category: cmd.Category,
 		IdempotencyKey: cmd.IdempotencyKey, RequestPayload: payload,
 		ReviewOf: cmd.ReviewOf, ActorID: cmd.ActorID, Status: "QUEUED",
-		TargetFingerprint: cmd.TargetFingerprint,
+		TargetFingerprint:          cmd.TargetFingerprint,
+		AccessLineID:               cmd.AccessLineID,
+		ExpectedAccessLineRevision: cmd.ExpectedAccessLineRevision,
 	})
 	if err != nil {
 		return nil, err
@@ -418,6 +430,7 @@ func (s *Service) collect(ctx context.Context, job PendingJob) (bool, error) {
 		"connectivity_passed": outcome.ConnectivityPassed,
 		"pressure_passed":     outcome.PressurePassed,
 		"data_complete":       outcome.DataComplete,
+		"report_diagnostics":  ExtractReportDiagnostics(state, reportJSON),
 		// 目标/稳态 RPS 只做展示（无对应列，借 response_summary 这个 jsonb 存）。
 		"target_rps": nullableString(outcome.TargetRPS),
 		"steady_rps": nullableString(outcome.SteadyRPS),

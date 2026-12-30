@@ -27,6 +27,7 @@ type ResourceAdmissionHooks struct {
 	CompleteRow                func(context.Context, *sql.Tx, supply.ResourceAdmissionEffect) error
 	Outbox                     AdmissionOutboxWriter
 	InternalConnectivityPassed func(context.Context, *sql.Tx, string) (bool, error)
+	PreparedAccessLine         func(context.Context, *sql.Tx, *supply.Resource) (*PreparedAccessLine, error)
 	// BusinessBasisGate 打开「完成技术办理前必须有现行合同或有效授信」（规则 14）。
 	// 默认 false：演示环境 0 条 ACTIVE 合同，默认打开会把整条接入链路卡死
 	// （见 config.Features.TechnicalAdmissionBusinessPrecondition 的说明）。
@@ -45,6 +46,7 @@ func (s *ResourceStateStore) HasPassedInternalConnectivity(ctx context.Context, 
 		SELECT 1 FROM `+s.table("test_report")+` report
 		JOIN `+s.table("test_job")+` job ON job.id=report.test_job_id AND job.resource_id=report.resource_id
 		WHERE report.resource_id=$1 AND report.source='INTERNAL' AND report.connection_passed IS TRUE
+		  AND job.request_payload->>'source' IS DISTINCT FROM 'ACCESS_LINE_DRAFT'
 		  AND job.status='SUCCEEDED' AND job.category IN ('baseline','comprehensive','protocolprobe')
 	)`, resourceID).Scan(&passed)
 	return passed, err
@@ -84,6 +86,7 @@ type resourceAdmissionTransaction struct {
 	tx             *sql.Tx
 	before, staged *supply.Resource
 	proof          *supply.AdmissionProof
+	line           *PreparedAccessLine
 	completed      bool
 }
 
@@ -132,6 +135,15 @@ func (t *resourceAdmissionTransaction) LockAdmission(ctx context.Context, id str
 	}
 	rows[0].record.Resource = canonical
 	p := *proof
+	if load := t.work.hooks.PreparedAccessLine; load != nil && !r.EverAdmitted {
+		t.line, err = load(ctx, t.tx, r)
+		if err != nil {
+			return nil, nil, err
+		}
+		if t.line != nil && t.line.InternalConnectivityPassed {
+			p.ProductionSupplierModelID = t.line.SupplierModelID
+		}
+	}
 	t.before = r
 	t.proof = &p
 	domainProof := p
@@ -169,6 +181,9 @@ func (t *resourceAdmissionTransaction) AppendAdmissionEffect(ctx context.Context
 	if *before != *t.before || *after != *t.staged {
 		return supply.ErrReadContract
 	}
+	if t.work.hooks.PreparedAccessLine != nil && (t.line == nil || !t.line.InternalConnectivityPassed) {
+		return supply.ErrInternalConnectivityRequired
+	}
 	if check := t.work.hooks.InternalConnectivityPassed; check != nil {
 		passed, err := check(ctx, t.tx, before.ID)
 		if err != nil {
@@ -185,7 +200,15 @@ func (t *resourceAdmissionTransaction) AppendAdmissionEffect(ctx context.Context
 	// 任务 19 §2.3：改成 **feature gate（默认关）**。原因是线上 0 条 ACTIVE 合同，
 	// 默认打开会把演示环境的「绑定 → 完成技术办理」整条链路卡死。
 	// 关闭时连查询都不发（连 SQL 都不执行），行为与任务 13 之前完全一致。
-	if t.work.hooks.BusinessBasisGate {
+	if t.line != nil {
+		pending, err := t.work.state.supplierBusinessPending(ctx, t.tx, before.SupplierID)
+		if err != nil {
+			return err
+		}
+		if pending {
+			return ErrSupplierBusinessPending
+		}
+	} else if t.work.hooks.BusinessBasisGate {
 		var validContract int
 		if err := t.tx.QueryRowContext(ctx, activeContractCountSQL(t.work.state.table("contract")),
 			t.staged.SupplierID).Scan(&validContract); err != nil {
@@ -212,6 +235,12 @@ func (t *resourceAdmissionTransaction) AppendAdmissionEffect(ctx context.Context
 	if err := t.work.hooks.CompleteRow(ctx, t.tx, e); err != nil {
 		return err
 	}
+	if t.line != nil {
+		if _, err := t.tx.ExecContext(ctx, `UPDATE `+t.work.state.table("resource_access_line")+`
+SET formal_registered=true WHERE resource_id=$1 AND id=$2`, before.ID, t.line.ID); err != nil {
+			return err
+		}
+	}
 	payload, err := json.Marshal(admissionEventPayload(e))
 	if err != nil {
 		return supply.ErrReadContract
@@ -234,6 +263,7 @@ func (t *resourceAdmissionTransaction) AppendAdmissionEffect(ctx context.Context
 	t.completed = true
 	return nil
 }
+
 func admissionEventPayload(e supply.ResourceAdmissionEffect) map[string]any {
 	r := e.After
 	p := e.Proof

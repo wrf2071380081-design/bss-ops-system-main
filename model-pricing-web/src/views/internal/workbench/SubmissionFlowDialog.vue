@@ -71,7 +71,7 @@ watch(()=>[props.id,props.node],()=>{contractReady.value=false;void load();},{im
        <span v-else>{{ row.coefficient }}</span>
       </template>
      </el-table-column>
-     <el-table-column label="办理状态" width="120"><template #default="{row}">{{row.status==='CANCELED'?'本次办理已取消':row.status==='CONFIGURED'?'配置已完成':row.status==='ADMITTED'?'已接入':row.status==='COMPLETED'?'已完成':'待办理'}}</template></el-table-column>
+     <el-table-column label="办理状态" width="120"><template #default="{row}">{{row.status==='CANCELED'?'本次办理已取消':row.status==='PENDING_BUSINESS'?'待商务办理':row.status==='CONFIGURED'?'配置已完成':row.status==='ADMITTED'?'已接入':row.status==='COMPLETED'?'已完成':'待办理'}}</template></el-table-column>
      <el-table-column label="测试与报告" width="110"><template #default="{row}"><el-button v-if="row.resource_id" link type="primary" :disabled="busy" @click="openReports(row)">测试与报告</el-button><span v-else class="muted">未接入</span></template></el-table-column>
      <el-table-column label="对比" width="80"><template #default="{row}"><el-button link type="primary" :disabled="busy" @click="openCompare(row)">对比</el-button></template></el-table-column>
      <el-table-column label="资源" width="110"><template #default="{row}"><el-button v-if="row.resource_id" link type="primary" @click="openResource(row)">{{ data.can_handle&&row.status!=='CANCELED'?'办理资源':'查看资源' }}</el-button><span v-else>{{ data.can_approve?'批准后进入办理':'未接入' }}</span></template></el-table-column>

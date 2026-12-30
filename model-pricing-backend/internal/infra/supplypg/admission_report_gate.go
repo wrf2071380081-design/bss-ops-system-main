@@ -60,7 +60,11 @@ func (g *AdmissionReportGate) Check(ctx context.Context, resourceID string) erro
 	// 当前证据报告：优先用资源上的 latest_test_report_id；为空时退化为最近一次实测报告。
 	var reportID sql.NullInt64
 	err = g.db.QueryRowContext(ctx, `
-SELECT COALESCE(r.latest_test_report_id, (SELECT max(tr.id) FROM `+g.table("test_report")+` tr WHERE tr.resource_id = r.id))
+SELECT COALESCE(r.latest_test_report_id, (
+    SELECT max(tr.id) FROM `+g.table("test_report")+` tr
+    LEFT JOIN `+g.table("test_job")+` j ON j.id=tr.test_job_id
+    WHERE tr.resource_id=r.id AND j.request_payload->>'source' IS DISTINCT FROM 'ACCESS_LINE_DRAFT'
+))
 FROM `+g.table("resource")+` r
 WHERE r.id = $1`, id).Scan(&reportID)
 	if errors.Is(err, sql.ErrNoRows) {
@@ -81,6 +85,7 @@ SELECT DISTINCT ON (j.category) j.category, COALESCE(tr.verdict, '')
 FROM `+g.table("test_report")+` tr
 JOIN `+g.table("test_job")+` j ON j.id = tr.test_job_id
 WHERE tr.resource_id = $1
+  AND j.request_payload->>'source' IS DISTINCT FROM 'ACCESS_LINE_DRAFT'
 ORDER BY j.category, tr.tested_at DESC NULLS LAST, tr.id DESC`, id)
 	if err != nil {
 		return err

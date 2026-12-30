@@ -351,8 +351,10 @@ func (s *ResourceReadStore) latestDisplayReport(ctx context.Context, tx *sql.Tx,
 	if !modelIdentity(resourceID) {
 		return nil, nil
 	}
-	rows, err := tx.QueryContext(ctx, `SELECT id::text,connection_ms::text,rps::text,tps::text,connection_passed,stress_passed,coalesce(cache_hit_tokens::text,''),coalesce(cache_input_tokens::text,''),coalesce(cache_hit_ratio::text,''),coalesce(cache_ratio_available,false)
-FROM `+s.table("test_report")+` WHERE resource_id=$1 ORDER BY tested_at DESC NULLS LAST, id DESC LIMIT 2`, resourceID)
+	rows, err := tx.QueryContext(ctx, `SELECT p.id::text,p.connection_ms::text,p.rps::text,p.tps::text,p.connection_passed,p.stress_passed,coalesce(p.cache_hit_tokens::text,''),coalesce(p.cache_input_tokens::text,''),coalesce(p.cache_hit_ratio::text,''),coalesce(p.cache_ratio_available,false)
+FROM `+s.table("test_report")+` p LEFT JOIN `+s.table("test_job")+` j ON j.id=p.test_job_id AND j.resource_id=p.resource_id
+WHERE p.resource_id=$1 AND j.request_payload->>'source' IS DISTINCT FROM 'ACCESS_LINE_DRAFT'
+ORDER BY p.tested_at DESC NULLS LAST, p.id DESC LIMIT 2`, resourceID)
 	if err != nil {
 		return nil, err
 	}
@@ -641,6 +643,7 @@ SELECT DISTINCT ON (p.resource_id) p.resource_id::text,p.connection_passed,p.con
 FROM `+s.table("test_report")+` p
 JOIN `+s.table("test_job")+` j ON j.id=p.test_job_id AND j.resource_id=p.resource_id
 WHERE p.resource_id=ANY($1::bigint[])
+  AND j.request_payload->>'source' IS DISTINCT FROM 'ACCESS_LINE_DRAFT'
   AND j.category IN ('baseline','comprehensive','protocolprobe','CONNECTIVITY')
 ORDER BY p.resource_id,p.tested_at DESC NULLS LAST,p.id DESC`, ids)
 	if err != nil {

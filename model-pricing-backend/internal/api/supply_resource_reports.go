@@ -207,7 +207,7 @@ func validResourceReport(report *supply.ResourceReportView, resourceID string) b
 			return false
 		}
 	}
-	if report.Status != "RUNNING" && report.Status != "COMPLETED" && report.Status != "FAILED" {
+	if report.Status != "RUNNING" && report.Status != "COMPLETED" && report.Status != "FAILED" && report.Status != "NO_RESULT" {
 		return false
 	}
 	if report.CreatedAt.IsZero() || (report.TestedAt != nil && report.TestedAt.IsZero()) || strings.TrimSpace(report.TestItem) == "" || (report.Source != "" && report.Source != "SUPPLIER" && report.Source != "INTERNAL") || report.TargetMatches == nil || (report.Status == "COMPLETED" && (report.TestedAt == nil || report.FinishedAt == nil)) {

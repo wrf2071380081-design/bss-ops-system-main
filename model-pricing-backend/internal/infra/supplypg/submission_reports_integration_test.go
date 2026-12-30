@@ -46,14 +46,14 @@ CREATE TABLE submission(id bigint PRIMARY KEY,supplier_id bigint,kind text,statu
 CREATE TABLE standard_model(id bigint PRIMARY KEY,name text,status text);
 CREATE TABLE resource(id bigint PRIMARY KEY,supplier_id bigint,standard_model_id bigint,supplier_model_name text,region text,coefficient numeric,state text,ever_admitted boolean,flow_id bigint,updated_at timestamptz);
 CREATE TABLE operation_log(entity_type text,entity_id bigint,action text,id bigint GENERATED ALWAYS AS IDENTITY,"after" jsonb);
-CREATE TABLE test_job(id bigint PRIMARY KEY,status text,verdict text,target_fingerprint text);
+CREATE TABLE test_job(id bigint PRIMARY KEY,status text,verdict text,target_fingerprint text,resource_id bigint);
 CREATE TABLE test_report(test_job_id bigint,resource_id bigint);
-CREATE TABLE submission_row_with_config(id bigint PRIMARY KEY,submission_id bigint,supplier_id bigint,standard_model_id bigint,supplier_model_name text,region text,row_status text,resource_id bigint,test_job_id bigint,connectivity_status text,connectivity_fingerprint text,client_row_id uuid,resource_type text,coefficient numeric,sort_order int DEFAULT 0,decision text DEFAULT 'PENDING');
+CREATE TABLE submission_row_with_config(id bigint PRIMARY KEY,submission_id bigint,supplier_id bigint,standard_model_id bigint,supplier_model_name text,region text,row_status text,resource_id bigint,test_job_id bigint,connectivity_status text,connectivity_fingerprint text,client_row_id uuid,resource_type text,coefficient numeric,sort_order int DEFAULT 0,decision text DEFAULT 'PENDING',stress_job_id bigint);
 INSERT INTO supplier VALUES(1),(2);
 INSERT INTO submission VALUES(3,1,'MODEL_NEW','DRAFT',1,now(),NULL,NULL,NULL);
 INSERT INTO standard_model VALUES(4,'model','ACTIVE');
 INSERT INTO resource VALUES(5,1,4,'model','CN',0,'PENDING_TEST',false,NULL,now()),(9,2,4,'model','CN',1,'ADMITTED',true,NULL,now());
-INSERT INTO test_job VALUES(6,'SUCCEEDED','pass','fingerprint');
+INSERT INTO test_job VALUES(6,'SUCCEEDED','pass','fingerprint',5);
 INSERT INTO test_report VALUES(6,5);
 INSERT INTO submission_row_with_config VALUES(7,3,1,4,'model','CN','PENDING',5,6,'PASS','fingerprint','6e08554a-89a3-461c-9eba-2638ad82db30',NULL,0);
 `
@@ -162,6 +162,38 @@ VALUES ('resource',23,'RESOURCE_REVISION','{"resource":{"origin_row_id":"22"}}')
 		t.Fatalf("unexpected attachment projection: %v %v", reports, err)
 	}
 	id := reports[0].ID
+	t.Run("withdraw keeps the submitted evidence and seals the original", func(t *testing.T) {
+		withdraw := func(supplier, revision int64) (int64, error) {
+			return store.Transition(ctx, supplier, 3, revision, []string{"PENDING_APPROVAL", "PENDING_TEST"}, "WITHDRAWN", false, "", 14)
+		}
+		for _, input := range [][2]int64{{1, 1}, {2, 2}} {
+			if _, err := withdraw(input[0], input[1]); !errors.Is(err, supply.ErrRevisionConflict) {
+				t.Fatalf("stale version or other supplier can withdraw: %v", err)
+			}
+		}
+		if _, err := db.Exec("INSERT INTO " + schema + ".test_job VALUES(26,'QUEUED',NULL,'fingerprint',5)"); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := withdraw(1, 2); !errors.Is(err, supply.ErrTestInProgress) {
+			t.Fatalf("queued test not yet attached to the row must block withdrawal: %v", err)
+		}
+		if _, err := db.Exec("UPDATE " + schema + ".test_job SET status='SUCCEEDED' WHERE id=26"); err != nil {
+			t.Fatal(err)
+		}
+		if got, err := withdraw(1, 2); got != 3 || err != nil {
+			t.Fatalf("withdraw revision=%d error=%v", got, err)
+		}
+		if _, err := store.Transition(ctx, 1, 3, 3, []string{"WITHDRAWN"}, "PENDING_APPROVAL", true, "supplier", 14); !errors.Is(err, supply.ErrRevisionConflict) {
+			t.Fatalf("closed submission can be resubmitted: %v", err)
+		}
+		if _, err := store.DeleteAttachedRowConfig(ctx, 1, 3, 7, 3); !errors.Is(err, supply.ErrRevisionConflict) {
+			t.Fatalf("closed submission rows can be deleted: %v", err)
+		}
+		history, err := store.SubmissionReports(ctx, 1, 3, 7, 0, "")
+		if err != nil || len(history) != 1 || history[0].ID != id || history[0].Revision != 2 {
+			t.Fatalf("withdrawal changed submitted evidence: %v %v", history, err)
+		}
+	})
 	t.Run("concurrent submissions", func(t *testing.T) {
 		setup, err := db.Begin()
 		if err != nil {
@@ -183,7 +215,7 @@ SELECT n,1,4,'model','CN',0.75,'PENDING_TEST',false,NULL,now() FROM generate_ser
 INSERT INTO resource VALUES(43,1,4,'model','CN',0.75,'PENDING_TEST',false,31,now());
 INSERT INTO test_report VALUES(6,41),(6,42);
 INSERT INTO submission_row_with_config
-SELECT n,n-30,1,4,'model','CN','PENDING',n-20,6,'PASS','fingerprint',gen_random_uuid(),'号池',0.75,0,'PENDING'
+SELECT n,n-30,1,4,'model','CN','PENDING',n-20,6,'PASS','fingerprint',gen_random_uuid(),'号池',0.75,0,'PENDING',NULL
 FROM generate_series(61,62) n;
 INSERT INTO submission_row_with_config VALUES
  (63,33,1,4,'model','CN','CANCELED',NULL,NULL,NULL,NULL,gen_random_uuid(),'号池',0.75,0,'PENDING'),
@@ -229,6 +261,30 @@ INSERT INTO submission_row_with_config VALUES
 		var conflict *SubmissionResourceConflictsError
 		if !errors.As(err, &conflict) {
 			t.Fatalf("submission with attachments did not detect a pending conflict: %v", err)
+		}
+	})
+	t.Run("withdraw rechecks after approval changes the locked header", func(t *testing.T) {
+		approval, err := db.Begin()
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer approval.Rollback()
+		if _, err := approval.Exec("SELECT id FROM " + schema + ".supplier WHERE id=1 FOR NO KEY UPDATE"); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := approval.Exec("UPDATE " + schema + ".submission SET status='PROCESSING',revision=2 WHERE id=33"); err != nil {
+			t.Fatal(err)
+		}
+		result := make(chan error, 1)
+		go func() {
+			_, err := store.Transition(ctx, 1, 33, 1, []string{"PENDING_APPROVAL"}, "WITHDRAWN", false, "", 14)
+			result <- err
+		}()
+		if err := approval.Commit(); err != nil {
+			t.Fatal(err)
+		}
+		if err := <-result; !errors.Is(err, supply.ErrRevisionConflict) {
+			t.Fatalf("approval that won the lock should block withdrawal: %v", err)
 		}
 	})
 	for _, route := range []struct {

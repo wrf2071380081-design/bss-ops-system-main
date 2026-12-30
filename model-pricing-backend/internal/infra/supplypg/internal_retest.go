@@ -48,6 +48,10 @@ func (s *TestPlatformStore) InternalRetestResource(ctx context.Context, actorID,
 		}
 		return nil, err
 	}
+	pending, err := s.pendingReviewTestTarget(ctx, tx, resourceID)
+	if err != nil || pending != nil {
+		return pending, err
+	}
 	// 资源对应的申报行（手工登记的资源没有申报行，保持 NULL 即可）
 	if err := tx.QueryRowContext(ctx, `SELECT r.id FROM `+s.table("submission_row_with_config")+` r JOIN `+s.table("submission")+` h ON h.id=r.submission_id AND h.kind='MODEL_NEW' WHERE r.resource_id=$1 ORDER BY r.id DESC LIMIT 1`, resourceID).Scan(&originRow); err != nil && !errors.Is(err, sql.ErrNoRows) {
 		return nil, err
@@ -146,6 +150,43 @@ WHERE sr.id=$1 AND sr.resource_id=$2`, originRow.Int64, resourceID).Scan(&rowBas
 	return result, nil
 }
 
+// A pending review has no assigned access operator yet. Internal staff may
+// test the submitted target directly, with the supplier's own credentials.
+func (s *TestPlatformStore) pendingReviewTestTarget(ctx context.Context, tx *sql.Tx, resourceID string) (*ResourceTestTarget, error) {
+	target := ResourceTestTarget{TargetSource: TargetSourceRowSnapshot}
+	var protocols []byte
+	var eligible bool
+	err := tx.QueryRowContext(ctx, `
+SELECT sr.id,r.standard_model_id::text,r.supplier_id::text,r.region,s.name,sr.supplier_model_name,
+       COALESCE(sr.test_base_url,''),COALESCE(sr.test_api_key_enc,''),sr.protocols,COALESCE(sr.test_fingerprint,''),
+       s.status='ACTIVE' AND NOT r.ever_admitted AND r.state='PENDING_TEST' AND sr.decision='PENDING'
+       AND sr.row_status NOT IN ('CANCELED','REJECTED')
+FROM `+s.table("resource")+` r
+JOIN `+s.table("supplier")+` s ON s.id=r.supplier_id
+JOIN `+s.table("submission_row_with_config")+` sr ON sr.resource_id=r.id AND sr.standard_model_id=r.standard_model_id
+    AND sr.supplier_id=r.supplier_id AND sr.region=r.region
+JOIN `+s.table("submission")+` h ON h.id=sr.submission_id AND h.supplier_id=r.supplier_id
+    AND h.region=r.region AND h.kind='MODEL_NEW' AND h.status='PENDING_APPROVAL'
+WHERE r.id=$1 ORDER BY sr.id DESC LIMIT 1`, resourceID).
+		Scan(&target.OriginRowID, &target.StandardModelID, &target.SupplierID, &target.Region, &target.SupplierName, &target.Model,
+			&target.BaseURL, &target.SealedAPIKey, &protocols, &target.RowFingerprint, &eligible)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	if !eligible {
+		return nil, supply.ErrForbidden
+	}
+	if !usableAccessLineSourceKey(target.SealedAPIKey) || strings.TrimSpace(target.BaseURL) == "" || strings.TrimSpace(target.Model) == "" {
+		return nil, supply.ErrDependencyUnavailable
+	}
+	target.BaseURL, target.SealedAPIKey = CredentialForTest(&SupplierTestCredential{BaseURL: target.BaseURL, APIKey: target.SealedAPIKey})
+	target.Protocols, err = decodeTestConfigProtocols(protocols)
+	return &target, err
+}
+
 // AttachInternalConnectivity links same-target resource retests to the original submission row.
 func (s *TestPlatformStore) AttachInternalConnectivity(ctx context.Context, resourceID string, rowID int64, jobID string) error {
 	resource, err := parseID(resourceID)
@@ -172,9 +213,21 @@ func (s *TestPlatformStore) AttachInternalConnectivity(ctx context.Context, reso
 }
 
 func (s *TestPlatformStore) attachInternalConnectivity(ctx context.Context, tx *sql.Tx, resourceID, rowID, jobID int64) error {
+	var status string
+	err := tx.QueryRowContext(ctx, `
+SELECT h.status FROM `+s.table("submission")+` h
+JOIN `+s.table("submission_row_with_config")+` r ON r.submission_id=h.id
+WHERE r.id=$1 AND r.resource_id=$2 AND h.kind='MODEL_NEW'
+FOR NO KEY UPDATE OF h`, rowID, resourceID).Scan(&status)
+	if errors.Is(err, sql.ErrNoRows) || status == "WITHDRAWN" || status == "REJECTED" {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
 	// Same lock order as completion: a callback that already finished is applied below.
 	var fingerprint string
-	err := tx.QueryRowContext(ctx, `
+	err = tx.QueryRowContext(ctx, `
 SELECT COALESCE(target_fingerprint,'') FROM `+s.table("test_job")+`
 WHERE id=$1 AND resource_id=$2 AND category='protocolprobe' FOR UPDATE`, jobID, resourceID).Scan(&fingerprint)
 	if errors.Is(err, sql.ErrNoRows) {

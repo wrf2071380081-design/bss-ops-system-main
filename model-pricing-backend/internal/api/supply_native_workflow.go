@@ -48,10 +48,12 @@ func (n *nativeWorkflowActions) GetResourceWorkflow(ctx context.Context, actor, 
 		return nil, err
 	}
 	if result.CanAdmit && resource.FormalConfigID != "" {
-		passed, err := n.native.State.HasPassedInternalConnectivity(ctx, tx, resource.ID)
+		line, err := supplypg.LoadPreparedAccessLine(ctx, tx, resource)
 		if err != nil {
 			return nil, err
 		}
+		result.PreparedAccessLine = line
+		passed := line != nil && line.InternalConnectivityPassed
 		result.InternalConnectivityPassed = &passed
 	}
 	rows, err := tx.QueryContext(ctx, `SELECT sr.id::text,l."after"->>'source_revision' FROM public.submission_row_with_config sr JOIN public.submission s ON s.id=sr.submission_id JOIN public.operation_log l ON l.entity_type='submission' AND l.entity_id=s.id AND l.action='APPROVE' AND l."after"->>'contract'='supply.handling_approval' WHERE sr.resource_id=$1 AND s.kind='PRICE_CHANGE' AND s.status='PROCESSING' AND sr.row_status NOT IN ('ADMITTED','COMPLETED') ORDER BY sr.id`, id)
@@ -94,7 +96,7 @@ func NewNativeSupplyWorkflowProviders(db *sql.DB, state *supplypg.ResourceStateS
 	return SupplyResourceWorkflowProviders{
 		Admission: supplypg.ResourceAdmissionHooks{
 			Proof: native.Proof, CompleteRow: native.CompleteAdmission,
-			InternalConnectivityPassed: state.HasPassedInternalConnectivity,
+			PreparedAccessLine: supplypg.LoadPreparedAccessLine,
 		},
 		ApprovedPrice: supplypg.ApprovedPriceHooks{Verify: native.VerifyPrice, Complete: native.CompletePrice},
 		Actions:       &nativeWorkflowActions{native: native}, Evidence: native,

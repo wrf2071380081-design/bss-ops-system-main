@@ -93,6 +93,8 @@ func (g *Gateway) GetJob(ctx context.Context, jobID string) (tpdomain.JobState, 
 		Status:     job.Status,
 		Verdict:    job.Verdict,
 		Summary:    job.Summary,
+		Error:      job.ErrorMessage,
+		StartedAt:  job.StartedAt,
 		FinishedAt: job.FinishedAt,
 	}, nil
 }

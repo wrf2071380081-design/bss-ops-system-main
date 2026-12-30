@@ -43,10 +43,10 @@ func (r *ResourceReportReader) List(ctx context.Context, actorID, resourceID str
 		if tx == nil {
 			return supply.ErrDependencyUnavailable
 		}
-		if err := tx.QueryRowContext(ctx, `SELECT count(*) FROM `+r.table("test_report")+` p LEFT JOIN `+r.table("test_job")+` j ON j.id=p.test_job_id AND j.resource_id=p.resource_id WHERE p.resource_id=$1::bigint`, resourceID).Scan(&result.Total); err != nil {
+		if err := tx.QueryRowContext(ctx, `SELECT count(*) FROM `+r.table("test_report")+` p LEFT JOIN `+r.table("test_job")+` j ON j.id=p.test_job_id AND j.resource_id=p.resource_id WHERE p.resource_id=$1::bigint AND `+visibleResourceReport, resourceID).Scan(&result.Total); err != nil {
 			return err
 		}
-		rows, err := tx.QueryContext(ctx, r.selectSQL()+` WHERE p.resource_id=$1::bigint ORDER BY p.tested_at DESC,p.id DESC LIMIT $2 OFFSET $3`, resourceID, size, (page-1)*size)
+		rows, err := tx.QueryContext(ctx, r.selectSQL()+` WHERE p.resource_id=$1::bigint AND `+visibleResourceReport+` ORDER BY p.tested_at DESC,p.id DESC LIMIT $2 OFFSET $3`, resourceID, size, (page-1)*size)
 		if err != nil {
 			return err
 		}
@@ -78,7 +78,7 @@ func (r *ResourceReportReader) Get(ctx context.Context, actorID, resourceID, rep
 		if tx == nil {
 			return supply.ErrDependencyUnavailable
 		}
-		row := tx.QueryRowContext(ctx, r.selectSQL()+` WHERE p.resource_id=$1::bigint AND p.id=$2::bigint`, resourceID, reportID)
+		row := tx.QueryRowContext(ctx, r.selectSQL()+` WHERE p.resource_id=$1::bigint AND p.id=$2::bigint AND `+visibleResourceReport, resourceID, reportID)
 		view, hasFile, format, err := scanResourceReport(row)
 		if errors.Is(err, sql.ErrNoRows) {
 			return supply.ErrNotFound

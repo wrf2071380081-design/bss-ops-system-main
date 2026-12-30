@@ -12,6 +12,7 @@ import { priceApplicationIssue } from "../../domain/supplierAppliedApplication";
 import { supplierAccountApi } from "../../api/supplierAccount";
 import { useSessionStore } from "../../stores/session";
 import { copyText } from "../../utils/clipboard";
+import InterfaceProtocolPicker from "../../components/InterfaceProtocolPicker.vue";
 import type { SupplierImportPreviewDTO, SupplierModelOptionDTO, SupplierSubmissionDTO, SupplierSubmissionRowDTO, SupplierSubmissionTestDTO, SupplierSubmissionWriteRow, SupplierTestCategory, SupplierTestJobDTO, SupplierTestProgressRowDTO } from "../../api/supplierSubmissions.types";
 
 type EditableRow = SupplierSubmissionRowDTO & {
@@ -39,7 +40,8 @@ const router = useRouter();
 const session = useSessionStore();
 const openedSubmissionID = typeof route.query.id === "string" ? route.query.id : "";
 function formStashKey(id: string) {
-  return session.user ? `supplier:model-submission:stash:v1:${session.user.id}:${id || "new"}` : "";
+  const formID = id || "new";
+  return session.user ? `supplier:model-submission:stash:v1:${session.user.id}:${formID}` : "";
 }
 const stashKey = computed(() => formStashKey(typeof route.query.id === "string" ? route.query.id : ""));
 const legacyGroups = ref(false);
@@ -150,29 +152,6 @@ const protocolLoadError = ref("");
 const protocolDrafts = ref<Record<string, string>>({});
 const protocolRow = ref<EditableRow>();
 
-// 按 kind 分组的顺序与标题（对齐原型「接口协议」折叠区）。
-const PROTOCOL_GROUPS: { key: string; label: string; kinds: string[] }[] = [
-  { key: "text", label: "文本", kinds: ["chat", "responses", "responses_compact", "anthropic", "gemini"] },
-  { key: "embedding", label: "向量", kinds: ["embeddings"] },
-  { key: "rerank", label: "排序", kinds: ["rerank"] },
-  { key: "tts", label: "语音", kinds: ["tts"] },
-  { key: "image", label: "图片", kinds: ["images"] },
-  { key: "video", label: "视频", kinds: ["video"] },
-];
-
-/** 目录按 kind 分组；未知 kind 归到「其他」，不能静默丢掉（平台加了新 kind 会看不见）。 */
-const protocolGroups = computed(() => {
-  const known = new Set(PROTOCOL_GROUPS.flatMap(group => group.kinds));
-  const out = PROTOCOL_GROUPS.map(group => ({
-    key: group.key,
-    label: group.label,
-    items: protocolCatalog.value.filter(item => group.kinds.includes(item.kind)),
-  }));
-  const others = protocolCatalog.value.filter(item => !known.has(item.kind));
-  if (others.length) out.push({ key: "other", label: "其他", items: others });
-  return out.filter(group => group.items.length > 0);
-});
-const selectedProtocolCount = computed(() => Object.keys(protocolDrafts.value).length);
 // 测试进行中或表单只读时不许改协议：改了会让正在跑的那一轮结果立刻作废。
 const protocolEditLocked = computed(() =>
   locked.value || (!legacyGroups.value && hasRunningTest.value) ||
@@ -180,43 +159,9 @@ const protocolEditLocked = computed(() =>
 function protocolOption(id: string) { return protocolCatalog.value.find(item => item.id === id); }
 function isProtocolSelected(id: string) { return Object.prototype.hasOwnProperty.call(protocolDrafts.value, id); }
 function defaultProtocolPath(id: string) { return protocolOption(id)?.path || ""; }
-function protocolDraftPath(id: string) { return protocolDrafts.value[id] || defaultProtocolPath(id); }
 function isProtocolCustom(id: string) {
   const draft = protocolDrafts.value[id];
   return !!draft && draft !== defaultProtocolPath(id);
-}
-function toggleProtocol(id: string, checked: boolean) {
-  if (protocolEditLocked.value) return;
-  if (checked) protocolDrafts.value = { ...protocolDrafts.value, [id]: "" };
-  else clearOneProtocol(id);
-}
-function clearOneProtocol(id: string) {
-  const next = { ...protocolDrafts.value };
-  delete next[id];
-  protocolDrafts.value = next;
-}
-/** 改路径：改回默认值就当作"没改过"（省掉一个无意义的 path 字段）。 */
-function setProtocolPath(id: string, value: string) {
-  if (protocolEditLocked.value) return;
-  const trimmed = value.trim();
-  const next = { ...protocolDrafts.value };
-  if (!trimmed || trimmed === defaultProtocolPath(id)) next[id] = "";
-  else next[id] = trimmed;
-  protocolDrafts.value = next;
-}
-function resetProtocolPath(id: string) {
-  if (protocolEditLocked.value) return;
-  protocolDrafts.value = { ...protocolDrafts.value, [id]: "" };
-}
-function selectAllProtocols() {
-  if (protocolEditLocked.value) return;
-  const next = { ...protocolDrafts.value };
-  for (const item of protocolCatalog.value) if (!(item.id in next)) next[item.id] = "";
-  protocolDrafts.value = next;
-}
-function clearProtocols() {
-  if (protocolEditLocked.value) return;
-  protocolDrafts.value = {};
 }
 /** 保存用：按目录顺序输出；未改路径的省略 path（让平台按目录补）。 */
 function protocolsForSubmit() {
@@ -581,11 +526,21 @@ function blankRow(): EditableRow {
   return { id: "", localID: crypto.randomUUID(), interface_model_id: "", standard_model_id: "", standard_model_name: "", official_id: "", coefficient: legacyGroups.value ? "1" : "0", test_base_url: "", apiKey: "", resourceType: "", test_api_key_configured: false, test_config_group_id: defaultGroupID.value, row_status: "DRAFT", connectivity_tested: false, connectivity_passed: false, stress_tested: false, stress_passed: false };
 }
 function snapshot() {
-  // 凭据不参与脏检查：它是主体资源，改了也不影响「这份申报还没保存」的判断。
-  // standard_model_id / interface_model_id 必须参与：它们是发测试时算目标指纹的入参
-  // （后端 TargetFingerprint(standardModelID, supplierModelName, baseUrl, key)），
-  // 漏判就会出现「改了模型 → 判为未改动 → 不保存 → 测试仍打旧模型」。
-  return JSON.stringify({ reason: reason.value, rows: rows.value.map(row => ({ id: row.id, interface_model_id: row.interface_model_id, standard_model_id: row.standard_model_id, coefficient: row.coefficient, participate_test: !!row.participate_test, test_config_group_id: row.test_config_group_id })) });
+  // API Key 单独检查，避免在表单快照中保留明文副本。
+  return JSON.stringify({
+    reason: reason.value,
+    rows: rows.value.map(row => ({
+      id: row.id,
+      interface_model_id: row.interface_model_id,
+      standard_model_id: row.standard_model_id,
+      coefficient: row.coefficient,
+      participate_test: !!row.participate_test,
+      test_config_group_id: row.test_config_group_id,
+      test_base_url: row.test_base_url,
+      resourceType: row.resourceType,
+      protocols: row.protocols,
+    })),
+  });
 }
 function rememberSaved() { savedBaseline.value = snapshot(); lifecycle.value = crypto.randomUUID(); }
 function normalizeSaved(dto: SupplierSubmissionDTO) {
@@ -1496,7 +1451,7 @@ onMounted(() => {
 });
 onBeforeRouteLeave(async () => {
   if (isPriceChange.value || submittedOnce.value || !canEdit.value) return true;
-  const edited = dirty.value || rows.value.some(row => row.test_base_url.trim() || row.apiKey?.trim() || row.resourceType || row.protocolsEdited);
+  const edited = dirty.value || rows.value.some(row => row.apiKey?.trim() || row.needsAPIKeyReentry);
   if (!edited && !Object.keys(reportFiles.value).length && (!submissionID.value || openedSubmissionID)) return true;
   try {
     const leaveMessage = hasStashedForm.value
@@ -1824,43 +1779,10 @@ onBeforeUnmount(() => { active = false; clearReportPreview(); stopPolling(); opt
           </el-form-item>
         </template>
         <el-form-item label="接口协议">
-          <div class="protocol-block" v-loading="protocolLoading">
-            <el-alert v-if="protocolLoadError" :title="protocolLoadError" type="error" :closable="false" show-icon class="protocol-alert" />
-            <!-- stale 只做轻提示：平台抖动不该拦住「改 URL/Key」这类正常操作。 -->
-            <el-alert v-if="protocolStale && !protocolLoadError" title="协议清单为内置兜底，可能不是最新" type="warning" :closable="false" show-icon class="protocol-alert" />
-            <p v-if="protocolEditLocked" class="warn-text">测试进行中，稍后再改。</p>
-            <div class="protocol-head">
-              <span v-if="!selectedProtocolCount" class="muted">未选择协议 → 连通性测试会按平台默认探测（含 Anthropic Messages）。上游不支持该协议时会判「无法判定」，这一行就提交不了。</span>
-              <span v-else class="muted">已选 {{ selectedProtocolCount }} 条；连通性测试只探这几条。</span>
-              <span class="protocol-actions">
-                <el-button text size="small" :disabled="protocolEditLocked || !protocolCatalog.length" @click="selectAllProtocols">全选</el-button>
-                <el-button text size="small" :disabled="protocolEditLocked || !selectedProtocolCount" @click="clearProtocols">清空</el-button>
-              </span>
-            </div>
-            <div v-for="grp in protocolGroups" :key="grp.key" class="protocol-group">
-              <div class="protocol-group-title">{{ grp.label }}</div>
-              <div v-for="item in grp.items" :key="item.id" class="protocol-row">
-                <el-checkbox
-                  :model-value="isProtocolSelected(item.id)"
-                  :disabled="protocolEditLocked"
-                  @update:model-value="toggleProtocol(item.id, $event === true)"
-                >
-                  {{ item.name }}<span class="protocol-id">{{ item.id }}</span>
-                </el-checkbox>
-                <template v-if="isProtocolSelected(item.id)">
-                  <el-input
-                    size="small" class="protocol-path"
-                    :model-value="protocolDraftPath(item.id)"
-                    placeholder="默认路径"
-                    :disabled="protocolEditLocked"
-                    @update:model-value="setProtocolPath(item.id, String($event))"
-                  />
-                  <el-tag v-if="isProtocolCustom(item.id)" size="small" type="warning">已改</el-tag>
-                  <el-button v-if="isProtocolCustom(item.id)" text size="small" :disabled="protocolEditLocked" @click="resetProtocolPath(item.id)">恢复默认</el-button>
-                </template>
-              </div>
-            </div>
-          </div>
+          <p v-if="protocolEditLocked" class="warn-text">测试进行中，稍后再改。</p>
+          <InterfaceProtocolPicker v-model="protocolDrafts" :catalog="protocolCatalog" :loading="protocolLoading"
+            :load-error="protocolLoadError" :stale="protocolStale" :disabled="protocolEditLocked"
+            default-hint="未选择协议时，连通性测试按平台默认探测（含 Anthropic Messages）。上游不支持该协议时可能无法通过测试。" />
         </el-form-item>
       </el-form>
       <template #footer>
@@ -1946,16 +1868,6 @@ onBeforeUnmount(() => { active = false; clearReportPreview(); stopPolling(); opt
 /* ---- 接口协议（000087 / 任务 23）---- */
 .group-protocols { display: flex; flex-wrap: wrap; gap: 4px; font-size: 12px; }
 .row-protocols { display: grid; gap: 6px; }
-.protocol-block { display: grid; gap: 8px; width: 100%; }
-.protocol-alert { margin: 0; }
-.protocol-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
-.protocol-actions { display: flex; gap: 2px; flex-shrink: 0; }
-.protocol-group { border-top: 1px dashed var(--app-border); padding-top: 6px; }
-.protocol-group-title { font-size: 12px; font-weight: 600; color: var(--app-text-muted); margin-bottom: 4px; }
-.protocol-row { display: flex; align-items: center; gap: 8px; padding: 2px 0; }
-.protocol-row :deep(.el-checkbox) { margin-right: 0; }
-.protocol-id { margin-left: 6px; color: var(--app-text-muted); font-size: 11px; font-family: var(--app-mono, monospace); }
-.protocol-path { width: 240px; flex-shrink: 0; }
 .group-form-scroll { max-height: 58vh; overflow-y: auto; padding-right: 6px; }
 /* 改价多资源：资源清单表 + 原因区块 */
 .price-table { margin: 12px 0 6px; }
