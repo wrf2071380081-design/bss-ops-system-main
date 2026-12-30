@@ -1,13 +1,15 @@
 <script setup lang="ts">
 import { computed, onMounted, ref } from "vue";
 import { ElMessage } from "element-plus";
-import { customerDetailApi, type OnboardingFlowDTO } from "../../../api/customerDetail";
+import QuoteBillingSnapshot from "./QuoteBillingSnapshot.vue";
+import QuoteChangeProgress from "./QuoteChangeProgress.vue";
 import { customerQuotesApi, type QuoteForEditDTO } from "../../../api/customerQuotes";
 import { APPROVAL_STATUS_LABELS, quoteApprovalApi, type QuoteApprovalDTO, type ApprovalDecisionInput } from "../../../api/customerQuoteApproval";
 import { useSessionStore } from "../../../stores/session";
 import { usePermissionStore } from "../../../stores/permission";
 import { PERMISSIONS } from "../../../domain/permissions";
 import { workbenchApi } from "../../../modules/workbench/api/workbench";
+import { ApiError } from "../../../domain/common";
 import { formatSupplierTaxRate } from "../../../domain/supplierTax";
 import { formatDateTime } from "../../../domain/date";
 
@@ -15,25 +17,12 @@ const props = defineProps<{ approval: QuoteApprovalDTO; submitter?: string; revi
 const emit = defineEmits<{ changed: [result: QuoteApprovalDTO]; original: []; handling: [result: QuoteApprovalDTO, modelId?: number] }>();
 const session = useSessionStore();
 const permissions = usePermissionStore();
-const pending = computed(() => props.approval.status === "PENDING");
+const statusUnknown = ref(false);
+const pending = computed(() => !statusUnknown.value && props.approval.status === "PENDING");
 const mine = computed(() => Number(session.user?.staffId) === Number(props.approval.submitted_by));
 const editable = computed(() => pending.value && !mine.value && session.user?.canApproveCustomerQuote
   && permissions.canAction(PERMISSIONS.CUSTOMER_QUOTE_APPROVE));
 const loading = ref(true);
-const changeFlow = ref<OnboardingFlowDTO>();
-const changeProgress = computed(() => {
-  const technical = changeFlow.value?.nodes.find(node => node.key === "CONFIG");
-  return props.approval.rows.map(row => {
-    const work = row.result === "APPROVED" ? changeFlow.value?.models.find(m => Number(m.standard_model_id) === Number(row.standard_model_id)) : undefined;
-    const status = row.result === "REJECTED" ? "已驳回" : work?.status === "OPENED" ? "已执行"
-      : work?.status === "CANCELED" ? "已取消" : work?.status === "PENDING" ? "已批准 · 待执行" : "办理依据待核对";
-    return {
-      row, status, assignee: work ? technical?.assignee_name || "未记录" : "—",
-      completed: work?.status === "OPENED" ? work : undefined,
-      canHandle: work?.status === "PENDING" && technical?.status === "IN_PROGRESS" && Number(technical.assignee_id) === Number(session.user?.staffId),
-    };
-  });
-});
 const reviewQuote = ref<QuoteForEditDTO>();
 const platform = computed(() => [...new Set(reviewQuote.value?.lines.map(line =>
   line.region === "CN" ? "国内平台" : line.region === "OVERSEAS" ? "海外平台" : "待核对"))].join("、") || "未记录");
@@ -56,9 +45,6 @@ const message = (e: unknown) => e instanceof Error ? e.message : "操作失败�
 onMounted(async () => {
   try {
     reviewQuote.value = await customerQuotesApi.getForEdit(props.approval.quote_id);
-    if (props.approval.reprice && props.approval.flow_id) {
-      changeFlow.value = await customerDetailApi.onboarding(String(props.approval.customer_id), undefined, String(props.approval.flow_id));
-    }
     if (editable.value) {
       people.value = (await workbenchApi.people()).filter(person => person.customer_handler !== false).map(person => ({ id: Number(person.id), name: person.name }));
       if (!people.value.some(person => person.id === ops.value)) ops.value = undefined;
@@ -66,6 +52,24 @@ onMounted(async () => {
   } catch (e) { error.value = message(e); }
   finally { loading.value = false; }
 });
+
+async function handleWriteError(e: unknown) {
+  error.value = message(e);
+  if (!(e instanceof ApiError) || e.httpStatus !== 409) return;
+
+  // 另一会话可能刚审批或撤回。只回读本申请，仍待审时保留当前输入。
+  try {
+    const current = await quoteApprovalApi.get(props.approval.id);
+    if (current.status === "PENDING") return;
+    withdrawing.value = false;
+    ElMessage.warning(message(e));
+    emit("changed", current);
+  } catch {
+    withdrawing.value = false;
+    statusUnknown.value = true;
+    error.value = "未能读取最新审批状态，请刷新页面后重试。";
+  }
+}
 
 async function submit(saveOnly: boolean) {
   if (!editable.value || busy.value) return;
@@ -87,19 +91,20 @@ async function submit(saveOnly: boolean) {
     }, crypto.randomUUID());
     ElMessage.success(saveOnly ? "已保存审批进度" : "已提交逐模型审批");
     if (!saveOnly) emit("changed", updated);
-  } catch (e) { error.value = message(e); }
+  } catch (e) { await handleWriteError(e); }
   finally { busy.value = false; }
 }
 
 async function withdraw() {
-  if (!mine.value || busy.value || !withdrawReason.value.trim()) return;
+  if (!pending.value || !mine.value || busy.value || !withdrawReason.value.trim()) return;
   busy.value = true;
+  error.value = "";
   try {
     const updated = await quoteApprovalApi.withdraw(props.approval.id, withdrawReason.value.trim(), crypto.randomUUID());
     ElMessage.success("已撤回申请");
     withdrawing.value = false;
     emit("changed", updated);
-  } catch (e) { error.value = message(e); }
+  } catch (e) { await handleWriteError(e); }
   finally { busy.value = false; }
 }
 const expanded = ref<number[]>([]);
@@ -124,7 +129,7 @@ const tax = computed(() => {
 <template>
   <section v-loading="loading" class="approval-panel" aria-label="报价审批详情">
     <div class="block">
-      <div class="heading"><h2>{{ approval.customer_name }}</h2><el-tag size="small" type="info">{{ APPROVAL_STATUS_LABELS[approval.status] }}</el-tag></div>
+      <div class="heading"><h2>{{ approval.customer_name }}</h2><el-tag size="small" type="info">{{ statusUnknown ? "状态待核对" : APPROVAL_STATUS_LABELS[approval.status] }}</el-tag></div>
       <p class="meta">{{ approval.reprice ? "销售改价审批 · " : "" }}报价单 {{ quoteNumber }}</p>
       <dl class="summary">
         <div><dt>提交人</dt><dd>{{ approval.submitted_name || submitter || "未记录" }}</dd></div>
@@ -166,17 +171,8 @@ const tax = computed(() => {
             </tr>
             <tr v-if="expanded.includes(row.id)">
               <td :colspan="conclusion ? 6 : 5">
-                <div v-for="line in priceLines(row.standard_model_id)" :key="line.resource_id">
-                  <p class="meta">估算供货来源 {{ line.supplier_name || "未记录" }} · {{ line.region === "CN" ? "国内平台" : line.region === "OVERSEAS" ? "海外平台" : "待核对" }}</p>
-                  <details v-if="line.resource_id"><summary>原来源标识</summary><p>{{ line.resource_id }}</p></details>
-                  <p v-if="line.amount_input">基准金额输入 {{ line.amount_input }}</p>
-                  <div v-for="item in line.price_items" :key="item.item_key" class="price-item">
-                    <strong>{{ item.label || item.item_key }} · {{ item.condition }}</strong>
-                    <span>官方基准单价 {{ item.official_price || "未记录" }}</span>
-                    <span>采购单价 {{ item.purchase_price || "待核对" }}</span>
-                    <span>销售单价 {{ item.unit_price }} {{ item.currency }} / {{ item.unit_quantity }} {{ item.unit_code }}</span>
-                  </div>
-                </div>
+                <QuoteBillingSnapshot v-for="line in priceLines(row.standard_model_id)" :key="line.resource_id"
+                  :line="line" :has-snapshot="reviewQuote?.has_snapshot" />
                 <template v-if="!priceLines(row.standard_model_id).length">
                   <div v-for="item in row.price_detail" :key="item.key">{{ item.label || item.key }} {{ item.condition }} · {{ item.price }} {{ item.currency }} / {{ item.unit_quantity }} {{ item.unit_code }}</div>
                   <span v-if="!row.price_detail?.length">暂无计费明细</span>
@@ -191,7 +187,7 @@ const tax = computed(() => {
       <p>审批结论 {{ conclusion }} · {{ reviewerName }} · {{ time(approval.decided_at) }}</p>
       <p v-if="approval.note">处理意见 {{ approval.note }}</p>
     </div>
-    <el-alert v-if="error" :title="error" type="error" :closable="false" />
+    <el-alert v-if="error && !withdrawing" :title="error" type="error" :closable="false" />
     <div v-if="editable" class="block">
       <div class="opening-form">
         <label>运营<select v-model="ops" aria-label="运营" :disabled="busy">
@@ -213,29 +209,15 @@ const tax = computed(() => {
       <el-button v-if="!approval.reprice && approval.flow_id && ['APPROVED','PARTIAL'].includes(approval.status)" size="small" @click="emit('handling', approval)">查看办理</el-button>
       <span v-if="approval.reprice && pending">销售改价待审批。</span>
       <span v-if="approval.reprice && approval.status === 'WITHDRAWN'">销售改价申请已撤回。</span>
-      <div v-if="approval.reprice && conclusion" class="tablewrap progress">
-        <table class="review-table" aria-label="销售改价进度">
-          <thead><tr><th>模型</th><th>销售改价进度</th><th>指定办理人</th><th>实际与登记事实</th><th>操作</th></tr></thead>
-          <tbody>
-            <tr v-for="item in changeProgress" :key="item.row.id">
-              <td>{{ item.row.model_name }}</td><td>{{ item.status }}</td><td>{{ item.assignee }}</td><td>
-                <template v-if="item.completed">
-                  实际时间：{{ time(item.completed.actual_at) }} · 实际执行人员：{{ item.completed.actual_by || "未记录" }}<br>
-                  系统登记时间：{{ time(item.completed.recorded_at) }} · 登记人员：{{ item.completed.recorded_by || "未记录" }}
-                </template>
-                <template v-else>—</template>
-              </td>
-              <td><el-button v-if="item.canHandle" size="small" @click="emit('handling', approval, item.row.standard_model_id)">前往销售改价办理</el-button><template v-else>—</template></td>
-            </tr>
-          </tbody>
-        </table>
-      </div>
+      <QuoteChangeProgress v-if="approval.reprice && conclusion" :approval="approval" @handling="(result, modelId) => emit('handling', result, modelId)" />
     </div>
-    <el-dialog v-model="withdrawing" append-to-body title="撤回申请" width="450px" align-center>
-      <el-input v-model="withdrawReason" type="textarea" maxlength="200" placeholder="请填写撤回原因" />
+    <el-dialog v-model="withdrawing" append-to-body title="撤回客户接入申请" width="min(1050px, 92vw)" align-center
+      @closed="withdrawReason = ''">
+      <label>撤回原因<textarea v-model="withdrawReason" maxlength="200" :disabled="busy" /></label>
+      <el-alert v-if="error" :title="error" type="error" :closable="false" />
       <template #footer>
-        <el-button @click="withdrawing = false">取消</el-button>
-        <el-button :loading="busy" :disabled="!withdrawReason.trim()" type="primary" @click="withdraw">确认撤回</el-button>
+        <el-button size="small" @click="withdrawing = false">关闭</el-button>
+        <el-button size="small" :loading="busy" :disabled="!withdrawReason.trim()" @click="withdraw">提交撤回</el-button>
       </template>
     </el-dialog>
   </section>
@@ -244,21 +226,18 @@ const tax = computed(() => {
 <style scoped>
 .approval-panel { background: var(--app-surface); border: 1px solid var(--app-border); border-radius: 8px; font-size: 13px; line-height: 1.5; color: var(--app-text-primary); }
 .block { padding: 16px; }
-.heading, .actions, .price-item { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; }
+.heading, .actions { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; }
 h2 { font-size: 19.5px; margin: 0.83em 0; }
 .meta, dt { color: var(--app-text-muted); font-size: 12px; }
 span.meta { display: block; }
 .summary { display: grid; grid-template-columns: repeat(3, minmax(0,1fr)); gap: 12px 24px; }
 dd { margin: 3px 0 0; overflow-wrap: anywhere; }
 .tablewrap { overflow-x: auto; }
-.progress { width: 100%; }
-summary { cursor: pointer; }
 .review-table { width: 100%; min-width: 700px; border-collapse: collapse; text-align: left; }
 th, td { padding: 10px 12px; border-bottom: 1px solid var(--app-border); font-size: 12px; }
 th { font-weight: 400; color: var(--app-text-secondary); background: var(--app-surface-muted); }
 th:first-child { width: 25%; }
 .price-link { padding: 0; border: 0; background: none; color: var(--el-color-primary); font: inherit; cursor: pointer; }
-.price-item { gap: 10px 24px; padding: 6px 0; }
 .opening-form { display: grid; grid-template-columns: repeat(2,minmax(0,1fr)); gap: 16px; margin-bottom: 16px; }
 label { display: flex; flex-direction: column; gap: 6px; }
 .full { grid-column: 1 / -1; }

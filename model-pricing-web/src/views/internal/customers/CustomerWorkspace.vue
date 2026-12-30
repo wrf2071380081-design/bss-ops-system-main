@@ -1467,7 +1467,7 @@ onMounted(async () => {
         <div class="table-count">共 {{ quoteView === "records" ? recordRows.length : quoteView === "logs" ? filteredLogs.length : filteredApprovals.length }} 条</div>
       </div>
     </template>
-    <QuoteRecordDialog v-if="record" @approval="openApproval($event, true)" :row="record" :readonly="!!approvalDetail || quoteView !== 'records'" @close="record = undefined" @submitted="pendingOnly = true; switchQuoteView('approvals')" />
+    <QuoteRecordDialog v-if="record" @handling="openApplicationFlow" @approval="openApproval($event, true)" :row="record" :readonly="!!approvalDetail || quoteView !== 'records'" @close="record = undefined" @submitted="pendingOnly = true; switchQuoteView('approvals')" />
     <el-dialog v-model="draftsOpen" title="报价草稿" width="min(920px,94vw)" align-center>
       <el-alert v-if="quoteError" :title="quoteError" type="error" />
       <p v-if="sessionDraft">
