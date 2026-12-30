@@ -1,6 +1,8 @@
 package api
 
 import (
+	"context"
+	"errors"
 	"math"
 	"math/big"
 	"mime"
@@ -8,6 +10,7 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/gin-gonic/gin"
 	"model_bss/internal/api/middleware"
@@ -22,6 +25,64 @@ var reportTokenCount = regexp.MustCompile(`^[0-9]+$`)
 var reportPercent = regexp.MustCompile(`^(0|[1-9][0-9]?)(\.[0-9]{1,2})?$|^100(\.0{1,2})?$`)
 
 type supplyResourceReportHandler struct{ reader SupplyResourceReportReader }
+
+type ReportEmbedder interface {
+	EmbedTicket(context.Context, string) (string, time.Time, error)
+}
+
+type reportEmbedHandler struct {
+	linker   PerformanceReportReader
+	embedder ReportEmbedder
+}
+
+func (h *reportEmbedHandler) create(c *gin.Context) {
+	c.Header("Cache-Control", "no-store")
+	actorID, err := reportActorID(c)
+	if err != nil {
+		supplyHTTPError(c, err)
+		return
+	}
+	parentID, jobID := c.Param("id"), c.Param("testJobId")
+	rowID, byRow := c.Params.Get("rowId")
+	ids := []string{parentID, jobID}
+	if byRow {
+		ids = append(ids, rowID)
+	}
+	for _, id := range ids {
+		if _, err := planPositiveID(id); err != nil {
+			supplyHTTPError(c, err)
+			return
+		}
+	}
+	if h.linker == nil || h.embedder == nil {
+		supplyHTTPError(c, supply.ErrDependencyUnavailable)
+		return
+	}
+	var externalID string
+	if byRow {
+		externalID, err = h.linker.SubmissionExternalJobID(c.Request.Context(), actorID, parentID, rowID, jobID)
+	} else {
+		externalID, err = h.linker.ExternalJobID(c.Request.Context(), actorID, parentID, jobID)
+	}
+	if err != nil {
+		supplyHTTPError(c, err)
+		return
+	}
+	if !strings.HasPrefix(externalID, "j_") {
+		supplyHTTPError(c, supply.ErrNotFound)
+		return
+	}
+	src, expires, err := h.embedder.EmbedTicket(c.Request.Context(), externalID)
+	if errors.Is(err, supply.ErrNotFound) {
+		supplyHTTPError(c, supply.ErrNotFound)
+		return
+	}
+	if err != nil {
+		supplyHTTPError(c, supply.ErrDependencyUnavailable)
+		return
+	}
+	response.Success(c, gin.H{"src": src, "expires_at": expires})
+}
 
 func (h *supplyResourceReportHandler) list(c *gin.Context) {
 	if h == nil || h.reader == nil {

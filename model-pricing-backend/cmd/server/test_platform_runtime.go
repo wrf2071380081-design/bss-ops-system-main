@@ -27,6 +27,18 @@ import (
 // 前端再统一显示「服务暂时不可用」——用户既看不到原因也不知道下一步做什么。
 type perfReportFetcher struct{ gw *tpinfra.Gateway }
 
+func (f perfReportFetcher) EmbedTicket(ctx context.Context, jobID string) (string, time.Time, error) {
+	src, expires, err := f.gw.EmbedTicket(ctx, jobID)
+	if err != nil {
+		var remote *tpinfra.APIError
+		if errors.As(err, &remote) && remote.Code == 40404 {
+			return "", time.Time{}, supply.ErrNotFound
+		}
+		return "", time.Time{}, supply.ErrDependencyUnavailable
+	}
+	return src, expires, nil
+}
+
 func (f perfReportFetcher) FetchPerformanceReport(ctx context.Context, jobID string) ([]byte, error) {
 	raw, err := f.gw.FetchPerformanceReport(ctx, jobID)
 	if err != nil {
@@ -61,6 +73,7 @@ type testPlatformRuntime struct {
 	InternalModel string
 	// PerformanceReports 取平台「压测报告」原件；未接出站时为 nil（路由不注册）。
 	PerformanceReports *supplypg.PerformanceReportService
+	ReportEmbedder     api.ReportEmbedder
 }
 
 // resourceTestTargets 把存储层的资源测试目标适配成 api 侧端口。
@@ -216,6 +229,7 @@ func newTestPlatformRuntime(cfg *config.Config, db *gorm.DB, log *zap.Logger) (*
 		return nil, err
 	}
 	runtime.Service = service
+	runtime.ReportEmbedder = perfReportFetcher{gw: gateway}
 	// 压测报告原件：与出站共用同一个 gateway，平台关停时自然降级（路由不注册）。
 	if reportSvc, reportErr := supplypg.NewPerformanceReportService(raw, "public", perfReportFetcher{gw: gateway}); reportErr != nil {
 		log.Warn("test platform: performance report service unavailable", zap.Error(reportErr))

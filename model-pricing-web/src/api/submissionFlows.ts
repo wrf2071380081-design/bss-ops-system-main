@@ -7,6 +7,7 @@ export interface SubmissionFlowView {
   test_status?:'NOT_TESTED'|'PASSED'|'FAILED'|'INCOMPLETE';connection_ms?:string;rps?:string;tps?:string;cache_hit_rate?:string;cache_available?:boolean;
   /** 最近一次测试的两项结论：四列有数值但结论未通过时，审批人要能看出来。 */
   connection_passed?:boolean|null;stress_passed?:boolean|null;tested_at?:string;report_count?:number;probe_status?:string|null;
+  connectivity_job_id?:string;stress_job_id?:string;test_report_id?:string;
   submission_config?:{test_base_url?:string;test_api_key_configured:boolean;resource_type?:string;protocols?:{id:string;path?:string}[]}}>;
  nodes:Array<{id:string;key:string;status:string;assignee_id:string;assignee_name:string}>;
  flow_id:string;flow_revision:string;selected_node_id:string;can_handle_contract:boolean;can_complete_contract:boolean;
@@ -21,6 +22,10 @@ export interface SubmissionFlowView {
  public_rejection_reason?:string;
 }
 export type SubmissionReviewDecision = 'APPROVED' | 'REJECTED';
+export function canViewRowReports(view: SubmissionFlowView, row: SubmissionFlowView["rows"][number]) {
+  return Boolean(row.resource_id || (view.kind === "MODEL_NEW" && view.submitted_at &&
+    ["PENDING_APPROVAL", "APPROVED", "PROCESSING", "COMPLETED", "WITHDRAWN", "REJECTED"].includes(view.status)));
+}
 export interface SupplierProgressNode {resource_id:string;submission_id:string;node_id:string;key:string;status:string;assignee_id:string;assignee_name:string;row_status:string}
 export const submissionFlowsApi={
   /**

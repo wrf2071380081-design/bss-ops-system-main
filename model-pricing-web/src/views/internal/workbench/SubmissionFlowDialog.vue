@@ -2,18 +2,19 @@
 import {computed,onBeforeUnmount,ref,watch} from 'vue';
 import {useRouter} from 'vue-router';
 import {ElMessage} from 'element-plus';
-import {submissionFlowsApi,type SubmissionFlowView} from '../../../api/submissionFlows';
+import {canViewRowReports,submissionFlowsApi,type SubmissionFlowView} from '../../../api/submissionFlows';
 import {DOC_STATUS_LABELS,labelOf} from '../../../domain/labels';
 import {workbenchApi,type WorkbenchPersonDTO} from '../../../modules/workbench/api/workbench';
 import F12SubjectPanel from '../subjects/F12SubjectPanel.vue';
-import ResourceReportsPanel from '../resources/ResourceReportsPanel.vue';
+import SubmissionRowReports from '../resources/SubmissionRowReports.vue';
 const props=defineProps<{id:string;node?:boolean}>();const emit=defineEmits<{close:[];changed:[]}>();const router=useRouter();
 const data=ref<SubmissionFlowView>(),people=ref<WorkbenchPersonDTO[]>([]),loading=ref(false),busy=ref(false),error=ref('');
 const test=ref(''),contract=ref(''),reason=ref(''),lifecycle=ref(crypto.randomUUID());let active=true,request:AbortController|undefined;
 const contractReady=ref(false);
 // 测试与报告：原型是在审批弹窗里直接展开测试历史，这里用嵌套弹窗复用资源报告面板。
-const reportsRow=ref<SubmissionFlowView['rows'][number]>(),reportsVisible=ref(false);
-function openReports(row:SubmissionFlowView['rows'][number]){if(!row.resource_id)return;reportsRow.value=row;reportsVisible.value=true;}
+const reportsRowID=ref<string>(),reportsVisible=ref(false);
+const reportsRow=computed(()=>data.value?.rows.find(row=>row.id===reportsRowID.value));
+function openReports(row:SubmissionFlowView['rows'][number]){if(!data.value||!canViewRowReports(data.value,row))return;reportsRowID.value=row.id;reportsVisible.value=true;}
 // 逐模型决定（原型：勾=通过、不勾=不通过）。默认不勾，避免"没看就全放行"。
 const picked=ref<Record<string,boolean>>({});
 const approvedCount=computed(()=>data.value?.rows.filter(row=>picked.value[row.id]).length||0);
@@ -52,7 +53,13 @@ function openNode(id:string){void router.push({path:'/internal/workbench',query:
 function openResource(row:SubmissionFlowView['rows'][number]){if(!row.resource_id||!data.value)return;void router.push({path:`/internal/model-plaza/${row.resource_id}`,query:{region:data.value.region,tab:'operations'}});emit('close');}
 // 原型审批页的「对比」：跳到该标准模型的来源对比页，横向比较各供应商系数与测试结果。
 function openCompare(row:SubmissionFlowView['rows'][number]){if(!data.value)return;void router.push({path:`/internal/model-detail/${row.model_id}`,query:{from_submission:data.value.id}});emit('close');}
-watch(()=>[props.id,props.node],()=>{contractReady.value=false;void load();},{immediate:true});onBeforeUnmount(()=>{active=false;request?.abort();});
+watch(()=>[props.id,props.node],()=>{
+  reportsVisible.value=false;
+  reportsRowID.value=undefined;
+  contractReady.value=false;
+  void load();
+},{immediate:true});
+onBeforeUnmount(()=>{active=false;request?.abort();});
 </script>
 <template>
  <el-dialog class="flow-dialog" :model-value="true" :title="title" :width="isContract?'min(1120px,94vw)':'min(980px,94vw)'" :close-on-click-modal="false" :show-close="!busy" @close="!busy&&emit('close')">
@@ -72,7 +79,7 @@ watch(()=>[props.id,props.node],()=>{contractReady.value=false;void load();},{im
       </template>
      </el-table-column>
      <el-table-column label="办理状态" width="120"><template #default="{row}">{{row.status==='CANCELED'?'本次办理已取消':row.status==='CONFIGURED'?'配置已完成':row.status==='ADMITTED'?'已接入':row.status==='COMPLETED'?'已完成':'待办理'}}</template></el-table-column>
-     <el-table-column label="测试与报告" width="110"><template #default="{row}"><el-button v-if="row.resource_id" link type="primary" :disabled="busy" @click="openReports(row)">测试与报告</el-button><span v-else class="muted">未接入</span></template></el-table-column>
+     <el-table-column label="测试与报告" width="110"><template #default="{row}"><el-button v-if="canViewRowReports(data,row)" link type="primary" :disabled="busy" @click="openReports(row)">测试与报告</el-button><span v-else class="muted">未接入</span></template></el-table-column>
      <el-table-column label="对比" width="80"><template #default="{row}"><el-button link type="primary" :disabled="busy" @click="openCompare(row)">对比</el-button></template></el-table-column>
      <el-table-column label="资源" width="110"><template #default="{row}"><el-button v-if="row.resource_id" link type="primary" @click="openResource(row)">{{ data.can_handle&&row.status!=='CANCELED'?'办理资源':'查看资源' }}</el-button><span v-else>{{ data.can_approve?'批准后进入办理':'未接入' }}</span></template></el-table-column>
     </el-table>
@@ -112,7 +119,7 @@ watch(()=>[props.id,props.node],()=>{contractReady.value=false;void load();},{im
   <el-dialog v-model="reportsVisible" title="测试与报告" width="min(1180px,96vw)" append-to-body align-center>
     <p class="reports-head">{{ reportsRow?.model_name }} · {{ reportsRow?.interface_model_id }}</p>
     <div class="reports-body">
-      <ResourceReportsPanel v-if="reportsRow?.resource_id" :resource-i-d="reportsRow.resource_id" />
+      <SubmissionRowReports v-if="reportsVisible && data && reportsRow" :key="reportsRow.id" :submission-id="data.id" :row="reportsRow" />
     </div>
     <template #footer><el-button @click="reportsVisible=false">关闭测试报告</el-button></template>
   </el-dialog>

@@ -142,6 +142,51 @@ func (c *Client) Ping(ctx context.Context) error {
 	return c.do(ctx, http.MethodGet, pingPath, nil, "", &out)
 }
 
+func (c *Client) embedTicket(ctx context.Context, jobID string) (string, time.Time, error) {
+	invalid := fmt.Errorf("invalid inspector embed ticket")
+	if !jobIDPattern.MatchString(jobID) || !strings.HasPrefix(jobID, "j_") {
+		return "", time.Time{}, invalid
+	}
+	base, err := url.Parse(c.base)
+	if err != nil || base.User != nil || base.RawQuery != "" || base.Fragment != "" {
+		return "", time.Time{}, invalid
+	}
+	body, err := json.Marshal(map[string]string{"job_id": jobID})
+	if err != nil {
+		return "", time.Time{}, err
+	}
+	var ticket struct {
+		Token     string    `json:"ticket"`
+		URL       string    `json:"embed_url"`
+		ExpiresAt time.Time `json:"expires_at"`
+	}
+	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	client := *c
+	client.http = &http.Client{
+		Transport: c.http.Transport,
+		Timeout:   c.http.Timeout,
+		CheckRedirect: func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+	}
+	if err := client.do(ctx, http.MethodPost, "/embed/tickets", body, "", &ticket); err != nil {
+		return "", time.Time{}, err
+	}
+	path := "/embed/jobs/" + jobID
+	link, err := url.Parse(ticket.URL)
+	if err != nil || link.IsAbs() || link.Host != "" || link.User != nil || link.Fragment != "" ||
+		link.EscapedPath() != path || !ticket.ExpiresAt.After(time.Now()) || strings.TrimSpace(ticket.Token) == "" {
+		return "", time.Time{}, invalid
+	}
+	query, err := url.ParseQuery(link.RawQuery)
+	if err != nil || len(query) != 1 || len(query["ticket"]) != 1 || query.Get("ticket") != ticket.Token {
+		return "", time.Time{}, invalid
+	}
+	src := url.URL{Scheme: base.Scheme, Host: base.Host, Path: path, RawQuery: query.Encode()}
+	return src.String(), ticket.ExpiresAt, nil
+}
+
 // do 发送请求并解开信封，成功时把 data 反序列化到 out。
 func (c *Client) do(ctx context.Context, method, path string, body []byte, idempotencyKey string, out any) error {
 	var reader io.Reader

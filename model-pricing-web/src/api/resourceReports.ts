@@ -3,6 +3,8 @@ import { standardModelVersion } from "./standardModels.contract";
 import { resourceCacheDisplay, resourceMetricDisplay } from "./resources.contract";
 import type { ResourceCache } from "./resources.types";
 
+export type ReportTarget = string | { submissionId: string; rowId: string };
+
 // Safe report projection: never copy a provider payload or storage URL into A.
 export interface ResourceReport {
   id: string; resource_id: string; status: "RUNNING" | "COMPLETED" | "FAILED";
@@ -129,6 +131,21 @@ export const resourceReportsApi = {
    */
   async performanceReport(resourceID: string, reportID: string) {
     return apiFileRequest({ url: `${base(resourceID)}/${standardModelVersion(reportID)}/performance-report`, keepServerMessage: true });
+  },
+  async embedTicket(target: ReportTarget, testJobID: string, signal: AbortSignal) {
+    const scope = typeof target === "string"
+      ? `resources/${standardModelVersion(target)}`
+      : `submissions/${standardModelVersion(target.submissionId)}/rows/${standardModelVersion(target.rowId)}`;
+    const data = await apiRequest<{ src: string; expires_at: string }>({
+      method: "POST",
+      url: `/internal/${scope}/test-jobs/${standardModelVersion(testJobID)}/embed-ticket`,
+      signal,
+    });
+    if (typeof data?.src !== "string" || !(Date.parse(data.expires_at) > Date.now())) invalid();
+    const src = new URL(data.src);
+    if (!["http:", "https:"].includes(src.protocol) || src.username || src.password || src.hash ||
+        !/^\/embed\/jobs\/j_[a-zA-Z0-9_-]+$/.test(src.pathname) || !src.searchParams.get("ticket")) invalid();
+    return src;
   },
   /** 该报告对应的平台任务详情地址（内部侧「查看平台任务」用）。 */
   async platformLink(resourceID: string, reportID: string) {
