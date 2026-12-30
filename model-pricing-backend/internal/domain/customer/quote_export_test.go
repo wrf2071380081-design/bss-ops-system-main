@@ -135,3 +135,15 @@ func TestDownloadQuotePrefersSnapshot(t *testing.T) {
 		t.Fatal("测试夹具本身有问题")
 	}
 }
+
+func TestDownloadMissingSnapshotDoesNotRebuild(t *testing.T) {
+	store, quote := exportFixture()
+	quote.Status = QuoteStatusFormal
+	svc := NewExportService(store, nil, time.UTC)
+	for _, format := range []string{"xlsx", "detail"} {
+		_, err := svc.DownloadQuote(context.Background(), OwnerScope{StaffID: 52}, 27, format)
+		if !errors.Is(err, ErrMissingExportSnapshot) || store.itemsCalls != 0 {
+			t.Fatalf("missing snapshot %s: %v", format, err)
+		}
+	}
+}

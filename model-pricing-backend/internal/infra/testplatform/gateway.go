@@ -22,6 +22,10 @@ const probeTimeout = 10 * time.Second
 // 放在 infra 侧（而不是 domain），保证 domain 不依赖 HTTP 细节。
 type Gateway struct{ client *Client }
 
+func (g *Gateway) EmbedTicket(ctx context.Context, jobID string) (string, time.Time, error) {
+	return g.client.embedTicket(ctx, jobID)
+}
+
 var _ tpdomain.Gateway = (*Gateway)(nil)
 var _ tpdomain.Prober = (*Gateway)(nil)
 

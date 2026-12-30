@@ -340,7 +340,8 @@ type CustomerModelServiceRow struct {
 	FlowID            int64 `json:"flow_id,omitempty"`
 	DetailResourceID  int64 `json:"resource_id,omitempty"` // 仅展示：这条待开通会用哪个来源
 	// ConfigReady 表示该行所挂资源的生产配置已登记（能确认开通的前提）。
-	ConfigReady bool `json:"config_ready"`
+	ConfigReady        bool `json:"config_ready"`
+	TechnicalConfirmed bool `json:"technical_confirmed"`
 	// ManualEntry 表示这条绑定是人工补录（POST /resource-links）建的，不是走流程办的。
 	ManualEntry bool `json:"manual_entry"`
 	// ConfigAssigneeID 是该流程 CONFIG 节点的办理人。can_* 由它和当前操作人比出来。
@@ -395,7 +396,8 @@ type CustomerModelService struct {
 	FlowID            int64 `json:"flow_id,omitempty"`
 	DetailResourceID  int64 `json:"resource_id,omitempty"`
 	// ConfigReady 生产配置是否已登记（决定能不能确认开通）。
-	ConfigReady bool `json:"config_ready"`
+	ConfigReady        bool `json:"config_ready"`
+	TechnicalConfirmed bool `json:"technical_confirmed"`
 	// ManualEntry 手工补录标记（前端打「手工补录」角标）。
 	ManualEntry bool `json:"manual_entry"`
 	// 三个 can_* 由服务端算好，前端不要自己按状态硬判（否则两处逻辑必然漂移）。
@@ -461,26 +463,27 @@ func AllowedActions(state string) []string {
 // 确定的枚举值上；末尾还有一道空串断言，避免以后有人加分支时漏掉 default。
 func (r CustomerModelServiceRow) Project() CustomerModelService {
 	out := CustomerModelService{
-		StandardModelID:   r.StandardModelID,
-		ModelName:         r.ModelName,
-		OfficialID:        r.OfficialID,
-		Company:           r.Company,
-		ModelType:         r.ModelType,
-		Region:            r.Region, // 无绑定时为 ""（不是 null），见 CustomerModelService 注释
-		Coefficient:       r.Coefficient,
-		BoundCount:        r.BoundCount,
-		AvailableCount:    r.AvailableCount,
-		RiskFlags:         make([]string, 0, 3),
-		PendingConfig:     r.PendingConfig,
-		QuotePriceMin:     r.QuotePriceMin,
-		QuotePriceMax:     r.QuotePriceMax,
-		OnboardingStatus:  r.OnboardingStatus,
-		QuoteCoefficient:  r.QuoteCoefficient,
-		OnboardingModelID: r.OnboardingModelID,
-		FlowID:            r.FlowID,
-		DetailResourceID:  r.DetailResourceID,
-		ConfigReady:       r.ConfigReady,
-		ManualEntry:       r.ManualEntry,
+		StandardModelID:    r.StandardModelID,
+		ModelName:          r.ModelName,
+		OfficialID:         r.OfficialID,
+		Company:            r.Company,
+		ModelType:          r.ModelType,
+		Region:             r.Region, // 无绑定时为 ""（不是 null），见 CustomerModelService 注释
+		Coefficient:        r.Coefficient,
+		BoundCount:         r.BoundCount,
+		AvailableCount:     r.AvailableCount,
+		RiskFlags:          make([]string, 0, 3),
+		PendingConfig:      r.PendingConfig,
+		QuotePriceMin:      r.QuotePriceMin,
+		QuotePriceMax:      r.QuotePriceMax,
+		OnboardingStatus:   r.OnboardingStatus,
+		QuoteCoefficient:   r.QuoteCoefficient,
+		OnboardingModelID:  r.OnboardingModelID,
+		FlowID:             r.FlowID,
+		DetailResourceID:   r.DetailResourceID,
+		ConfigReady:        r.ConfigReady,
+		TechnicalConfirmed: r.TechnicalConfirmed,
+		ManualEntry:        r.ManualEntry,
 	}
 	switch {
 	case r.PendingConfig:

@@ -25,6 +25,7 @@ import (
 	"gorm.io/gorm/clause"
 
 	"model_bss/internal/domain/customer"
+	"model_bss/internal/domain/supply"
 	"model_bss/internal/infra/db"
 )
 
@@ -50,7 +51,6 @@ func (r *CustomerSpecialRepo) txOf(ctx context.Context) *gorm.DB {
 	}
 	return r.base
 }
-
 
 // ============================================================
 // 可见 / 可写（红线 7：看全开、改按责任）
@@ -284,17 +284,23 @@ func (r *CustomerSpecialRepo) LoadCustomerLegalName(ctx context.Context, custome
 func (r *CustomerSpecialRepo) LoadQuoteHeaderInfo(ctx context.Context, customerID, ownerSalesID int64) (customer.QuoteHeaderInfo, error) {
 	var row struct {
 		LegalName string
+		Country   string
 		TaxRate   string
 		OwnerName string
 	}
 	err := r.txOf(ctx).Table("customer_profile AS cp").
-		Select("COALESCE(ls.legal_name,'') AS legal_name, COALESCE(cp.tax_rate::text,'') AS tax_rate, COALESCE(st.name,'') AS owner_name").
+		Select("COALESCE(ls.legal_name,'') AS legal_name,COALESCE(cp.registration_country,'') AS country, COALESCE(cp.tax_rate::text,'') AS tax_rate, COALESCE(st.name,'') AS owner_name").
 		Joins("LEFT JOIN legal_subject ls ON ls.id = cp.subject_id").
 		Joins("LEFT JOIN internal_staff st ON st.id = ?", ownerSalesID).
 		Where("cp.id = ?", customerID).
 		Scan(&row).Error
 	if err != nil {
 		return customer.QuoteHeaderInfo{}, fmt.Errorf("load quote header %d: %w", customerID, err)
+	}
+	if row.TaxRate == "" {
+		if rate := supply.DefaultTaxRateForCountry(row.Country); rate != nil {
+			row.TaxRate = *rate
+		}
 	}
 	return customer.QuoteHeaderInfo{LegalName: row.LegalName, TaxRate: row.TaxRate, OwnerName: row.OwnerName}, nil
 }
@@ -679,7 +685,7 @@ func (r *CustomerSpecialRepo) RefreshTx(ctx context.Context, old customer.QuoteR
 // NextQuoteSeqForDay 取「该单号日期」已用的最大流水号（**全局**，不按客户）。
 //
 // 为什么是全局：单号 CQ-YYYYMMDD-NNNN 是公司当日第 N 张报价单，
-// uk_cq_no 也是 **全表唯一**（`UNIQUE(quote_no) WHERE quote_no <> ''`）。
+// uk_cq_no 也是 **全表唯一**（`UNIQUE(quote_no) WHERE quote_no <> ”`）。
 // 2026-12-21 实测踩到：原先 WHERE 多了 customer_id，两个不同客户同一天导出
 // 各自算出 0001 → 第二个必然撞 uk_cq_no（不是并发，是必然而撞）。
 // 期望口径见 design 07 §3.2「当日流水」，没提按客户分组。
@@ -718,7 +724,7 @@ func (r *CustomerSpecialRepo) CreateExportedQuote(ctx context.Context, in custom
 		at = time.Now().UTC()
 	}
 	var created *customer.CreatedExportedQuote
-	err := r.base.Transaction(func(tx *gorm.DB) error {
+	err := r.txOf(ctx).Transaction(func(tx *gorm.DB) error {
 		tx = tx.WithContext(ctx)
 		// 锁住源草稿：防同一个人双击导出时两次都读到 DRAFT 各自建单（那是允许的，
 		// 但要在同一把锁下串行，才能保证单号流水不互相插队）。
@@ -751,6 +757,7 @@ func (r *CustomerSpecialRepo) CreateExportedQuote(ctx context.Context, in custom
 			"quote_no":                in.QuoteNo,
 			"exported_at":             at,
 			"exported_by":             in.OperatorID,
+			"snapshot":                gorm.Expr("(SELECT snapshot FROM customer_quote WHERE id = ?)", in.SourceQuoteID),
 			"exported_snapshot":       gorm.Expr("?::jsonb", string(in.Snapshot)),
 		}
 		if in.RequestID != "" {
@@ -771,10 +778,10 @@ func (r *CustomerSpecialRepo) CreateExportedQuote(ctx context.Context, in custom
 		// 复制明细：数值原样搬，不重算（单价/底价/系数都是报价时的口径）。
 		if err := tx.Exec(`
 INSERT INTO customer_quote_item (customer_quote_id, sku_id, resource_id, price_item_key, currency,
-                                 unit_price, floor_price, quotation_coefficient,
+                                 unit_price, floor_price, quotation_coefficient, pricing_mode, amount_input,
                                  created_at, updated_at, request_id, created_by, updated_by)
 SELECT ?, sku_id, resource_id, price_item_key, currency,
-       unit_price, floor_price, quotation_coefficient,
+       unit_price, floor_price, quotation_coefficient, pricing_mode, amount_input,
        ?, ?, NULLIF(?, ''), ?, ?
   FROM customer_quote_item WHERE customer_quote_id = ?`,
 			newID, at, at, in.RequestID, in.OperatorID, in.OperatorID, in.SourceQuoteID).Error; err != nil {
@@ -791,6 +798,11 @@ SELECT ?, sku_id, resource_id, price_item_key, currency,
 		}); err != nil {
 			return fmt.Errorf("audit quote export: %w", err)
 		}
+		// 导出专用的中间草稿只在成单成功后隐藏，失败时保留，便于恢复。
+		if err := tx.Exec(`UPDATE customer_quote SET snapshot=jsonb_set(snapshot,'{exported_as}',to_jsonb(?::bigint))
+ WHERE id=? AND status='DRAFT' AND snapshot->>'export_source'='true'`, newID, in.SourceQuoteID).Error; err != nil {
+			return fmt.Errorf("mark export source: %w", err)
+		}
 		created = &customer.CreatedExportedQuote{QuoteID: newID, QuoteNo: in.QuoteNo, ExportedAt: at}
 		return nil
 	})
@@ -798,6 +810,25 @@ SELECT ?, sku_id, resource_id, price_item_key, currency,
 		return nil, err
 	}
 	return created, nil
+}
+
+// 只比对同一正式单自己的销售明细，不用当前供应价格重算旧单。
+func quoteSnapshotConflict(tx *gorm.DB, quoteID int64) (bool, error) {
+	var conflict bool
+	err := tx.Raw(`SELECT EXISTS (
+ SELECT FROM customer_quote q
+ WHERE q.id=? AND q.exported_snapshot IS NOT NULL AND (
+ q.exported_snapshot->>'quote_no' <> q.quote_no OR
+ q.exported_snapshot->>'customer_id' <> q.customer_id::text OR EXISTS (
+ SELECT FROM jsonb_array_elements(q.exported_snapshot->'lines') AS line
+ CROSS JOIN LATERAL jsonb_array_elements(line->'price_items') AS price
+ JOIN customer_quote_item i ON i.customer_quote_id=q.id AND i.resource_id::text=line->>'resource_id'
+   AND i.price_item_key=price->>'price_item_key'
+ WHERE price->>'currency' IS DISTINCT FROM i.currency OR
+   i.unit_price IS DISTINCT FROM CASE WHEN price->>'unit_price' ~ '^[0-9]+([.][0-9]+)?$' THEN (price->>'unit_price')::numeric END
+   OR (i.quotation_coefficient IS NOT NULL AND i.quotation_coefficient IS DISTINCT FROM CASE WHEN line->>'quotation_coefficient' ~ '^[0-9]+([.][0-9]+)?$' THEN (line->>'quotation_coefficient')::numeric END)
+ )))`, quoteID).Row().Scan(&conflict)
+	return conflict, err
 }
 
 // LoadExportedSnapshot 读定稿快照（没有则返回 nil，不报错）。
@@ -809,6 +840,13 @@ func (r *CustomerSpecialRepo) LoadExportedSnapshot(ctx context.Context, quoteID 
 			return nil, nil
 		}
 		return nil, fmt.Errorf("load exported snapshot %d: %w", quoteID, err)
+	}
+	if len(raw) > 0 {
+		if conflict, err := quoteSnapshotConflict(r.txOf(ctx), quoteID); err != nil {
+			return nil, err
+		} else if conflict {
+			return nil, customer.ErrQuoteApprovalEvidence
+		}
 	}
 	return raw, nil
 }

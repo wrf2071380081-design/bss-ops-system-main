@@ -47,6 +47,7 @@ var (
 	// 个人主体需要 mobile / real_name 才能落库（uk_subject_mobile 是按手机号建的唯一索引），
 	// 当前入参没有这两个字段，宁可明确拒绝，也不要建出一个没有联系方式的半成品主体。
 	ErrCustomerIndividualUnsupported      = errors.New("暂不支持个人客户，请按企业主体创建")
+	ErrCustomerRegistrationNumberTooLong  = errors.New("企业注册编号最多 18 个字符")
 	ErrCustomerUSCCInvalid                = errors.New("统一社会信用代码必须是 18 位大写字母或数字")
 	ErrCustomerUSCCDuplicate              = errors.New("该统一社会信用代码已被其他主体占用")
 	ErrCustomerRegistrationCountryInvalid = errors.New("请选择有效的注册国家或地区")
@@ -198,6 +199,7 @@ type CreateCustomerRecord struct {
 
 // CustomerProfile 是客户基础档案（客户详情页用）。
 type CustomerProfile struct {
+	RegisteredTaxRate   string `json:"registered_tax_rate"`
 	RegistrationCountry string `json:"registration_country"`
 	ID                  int64  `json:"id"`
 	SubjectID           int64  `json:"subject_id"`
@@ -265,6 +267,7 @@ type ChangeCustomerOwnerResult struct {
 
 // UpdateCustomerProfileInput contains the fields maintained in the customer profile.
 type UpdateCustomerProfileInput struct {
+	RegisteredTaxRate   *string
 	RegistrationCountry *string
 	ContactName         string
 	ContactTitle        string
@@ -278,6 +281,7 @@ type UpdateCustomerProfileInput struct {
 }
 
 type UpdateCustomerProfileRecord struct {
+	RegisteredTaxRate     *string
 	RegistrationCountry   *string
 	InitialBusinessRegion string
 	CustomerID            int64
@@ -490,7 +494,14 @@ func normalizeProfileUpdate(customerID int64, in UpdateCustomerProfileInput, ope
 		country = &code
 		initialBusinessRegion = supply.RegionForAttribute(supply.SubjectAttributeForCountry(code))
 	}
+	if in.RegisteredTaxRate != nil && *in.RegisteredTaxRate != "" {
+		parsed, err := decimal.NewFromString(*in.RegisteredTaxRate)
+		if err != nil || parsed.IsNegative() || parsed.GreaterThan(decimal.NewFromInt(1)) || parsed.Exponent() < -4 {
+			return nil, ErrCustomerTaxRateInvalid
+		}
+	}
 	return &UpdateCustomerProfileRecord{
+		RegisteredTaxRate:     in.RegisteredTaxRate,
 		CustomerID:            customerID,
 		ContactName:           emptyToNil(contact),
 		ContactTitle:          emptyToNil(contactTitle),
@@ -588,14 +599,6 @@ func normalizeCreateInput(in CreateCustomerInput, operatorID int64, requestID st
 		return nil, ErrCustomerIndividualUnsupported
 	}
 
-	var uscc *string
-	if trimmed := strings.ToUpper(strings.TrimSpace(in.USCC)); trimmed != "" {
-		if !usccPattern.MatchString(trimmed) {
-			return nil, ErrCustomerUSCCInvalid
-		}
-		uscc = &trimmed
-	}
-
 	// 需求 10：**注册地区是唯一权威**，主体分类与结算币种都由它派生。
 	//
 	//   region=CN       → subject_attribute=DOMESTIC、settlement_currency=CNY
@@ -627,6 +630,19 @@ func normalizeCreateInput(in CreateCustomerInput, operatorID int64, requestID st
 	// 唯一不能做的是「拿 CN 兜底」：那会把未知地区显示成国内，等于替用户推断。
 	if region != "" && !customerRegions[region] {
 		return nil, ErrCustomerRegionInvalid
+	}
+	// legal_subject.uscc 也存境外企业注册编号。仅国内主体适用统一社会信用代码格式。
+	var uscc *string
+	if number := strings.TrimSpace(in.USCC); number != "" {
+		if region == "CN" {
+			number = strings.ToUpper(number)
+			if !usccPattern.MatchString(number) {
+				return nil, ErrCustomerUSCCInvalid
+			}
+		} else if utf8.RuneCountInString(number) > 18 {
+			return nil, ErrCustomerRegistrationNumberTooLong
+		}
+		uscc = &number
 	}
 	wantAttribute, wantCurrency := SubjectAttributeOf(region), SettlementCurrencyOf(region)
 	if derived := strings.ToUpper(strings.TrimSpace(in.SubjectAttribute)); derived != "" && derived != wantAttribute {

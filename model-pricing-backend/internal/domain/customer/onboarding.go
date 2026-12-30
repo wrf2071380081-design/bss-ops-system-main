@@ -62,17 +62,17 @@ var (
 	ErrOnboardingRegionMismatch      = errors.New("供应资源的部署节点与客户主体区域不一致")
 	// ErrCustomerRegionMissing 客户还没填注册地区。与「不一致」分开：
 	// 前者是资料没补（运营去维护主体资料），后者是真冲突（要查资源/客户哪边错了）。
-	ErrCustomerRegionMissing         = errors.New("客户未设置注册地区，请先在「维护主体资料」补填")
+	ErrCustomerRegionMissing = errors.New("客户未设置注册地区，请先在「维护主体资料」补填")
 	// ErrOnboardingResourceRegionMissing 资源自身缺地区（数据异常，需供应商侧补）。
 	ErrOnboardingResourceRegionMissing = errors.New("供应资源缺少部署地区，无法判断是否可开通")
-	ErrOnboardingAssigneeRequired    = errors.New("请选择资源配置办理人")
-	ErrOnboardingContractAssignee    = errors.New("首单开通必须选择合同与授信办理人")
-	ErrOnboardingInProgress          = errors.New("该客户已有进行中的开通流程，请先完成后再发起")
-	ErrOnboardingFlowNotFound        = errors.New("该客户还没有开通流程")
-	ErrOnboardingNodeNotFound        = errors.New("开通节点不存在")
-	ErrOnboardingNodeCompleted       = errors.New("该开通节点已完成，不能重复提交")
-	ErrOnboardingNodeNotReady        = errors.New("前序节点尚未完成，暂不能办理该节点")
-	ErrOnboardingReasonRequired      = errors.New("请填写本次操作说明")
+	ErrOnboardingAssigneeRequired      = errors.New("请选择资源配置办理人")
+	ErrOnboardingContractAssignee      = errors.New("首单开通必须选择合同与授信办理人")
+	ErrOnboardingInProgress            = errors.New("该客户已有进行中的开通流程，请先完成后再发起")
+	ErrOnboardingFlowNotFound          = errors.New("该客户还没有开通流程")
+	ErrOnboardingNodeNotFound          = errors.New("开通节点不存在")
+	ErrOnboardingNodeCompleted         = errors.New("该开通节点已完成，不能重复提交")
+	ErrOnboardingNodeNotReady          = errors.New("前序节点尚未完成，暂不能办理该节点")
+	ErrOnboardingReasonRequired        = errors.New("请填写本次操作说明")
 	// ErrNotAssignee 节点只能由被分派的那个人完成（01 §127：已分派不可改派、超管不代办理）。
 	ErrNotAssignee = errors.New("只有本节点的办理人可以完成该节点")
 	// ErrOnboardingContractDocs 对齐原型：商务完成不是"点一下确认"，而是两份资料真的在档。
@@ -182,15 +182,23 @@ type OnboardingNode struct {
 
 // OnboardingModelRow 是流程里保存的模型明细（含展示用的名字）。
 type OnboardingModelRow struct {
-	StandardModelID int64  `json:"standard_model_id"`
-	ModelName       string `json:"model_name"`
-	ResourceID      int64  `json:"resource_id"`
-	SupplierName    string `json:"supplier_name"`
-	Region          string `json:"region"`
+	ActualAt        string     `json:"actual_at,omitempty"`
+	ActualBy        string     `json:"actual_by,omitempty"`
+	RecordedAt      *time.Time `json:"recorded_at,omitempty"`
+	RecordedBy      string     `json:"recorded_by,omitempty"`
+	ID              int64      `json:"id,string"`
+	Status          string     `json:"status"`
+	StandardModelID int64      `json:"standard_model_id"`
+	ModelName       string     `json:"model_name"`
+	ResourceID      int64      `json:"resource_id"`
+	SupplierName    string     `json:"supplier_name"`
+	Region          string     `json:"region"`
 }
 
 // OnboardingFlow 是客户开通流程的读模型。
 type OnboardingFlow struct {
+	QuoteNo           string               `json:"quote_no,omitempty"`
+	ApprovalID        int64                `json:"approval_id,omitempty"`
 	ID                int64                `json:"id"`
 	CustomerProfileID int64                `json:"customer_profile_id"`
 	Status            string               `json:"status"`
@@ -282,7 +290,7 @@ type OnboardingStore interface {
 	// CompleteContract 单事务完成 CONTRACT + 把 CONFIG 推到 IN_PROGRESS + 审计。
 	CompleteContract(ctx context.Context, in CompleteContractRecord) (*OnboardingFlow, error)
 	// GetFlow 读最近一条流程（含节点、模型、绑定）。
-	GetFlow(ctx context.Context, customerProfileID int64) (*OnboardingFlow, error)
+	GetFlow(ctx context.Context, customerProfileID, flowID int64) (*OnboardingFlow, error)
 	// AddFlowModels 把「模型 × 资源」追加到进行中的流程（不改节点状态）。
 	// op 是可选的操作登记（生产侧时间/人员/依据），只进审计，不参与业务判断。
 	AddFlowModels(ctx context.Context, flowID int64, models []OnboardingModelInput, op *OperationRecord, operatorID int64, requestID string) error
@@ -309,7 +317,7 @@ type OnboardingStore interface {
 	// CustomerBusinessDocsReady 判断客户的合同与授信资料是否已齐：
 	// 至少一份已归档合同 + 至少一条授信额度 > 0 的授信记录。
 	// 对齐原型「商务办理 = 两份资料传齐」，用来在完成 CONTRACT 节点前把关。
-	CustomerBusinessDocsReady(ctx context.Context, customerProfileID int64) (bool, error)
+	CustomerBusinessDocsReady(ctx context.Context, customerProfileID, flowID int64) (bool, error)
 }
 
 // OnboardingService 客户开通流程服务。
@@ -411,7 +419,7 @@ func (s *OnboardingService) AddModels(ctx context.Context, customerProfileID int
 	if err != nil {
 		return nil, err
 	}
-	flow, err := s.store.GetFlow(ctx, customerProfileID)
+	flow, err := s.store.GetFlow(ctx, customerProfileID, 0)
 	if err != nil {
 		return nil, err
 	}
@@ -459,7 +467,7 @@ func (s *OnboardingService) AddModels(ctx context.Context, customerProfileID int
 	if err := s.store.AddFlowModels(ctx, flow.ID, models, record, operatorID, requestID); err != nil {
 		return nil, err
 	}
-	next, err := s.store.GetFlow(ctx, customerProfileID)
+	next, err := s.store.GetFlow(ctx, customerProfileID, 0)
 	if err != nil {
 		return nil, err
 	}
@@ -487,7 +495,7 @@ func (s *OnboardingService) CancelModel(ctx context.Context, customerProfileID, 
 	if reason == "" {
 		return nil, ErrOnboardingReasonRequired
 	}
-	flow, err := s.store.GetFlow(ctx, customerProfileID)
+	flow, err := s.store.GetFlow(ctx, customerProfileID, 0)
 	if err != nil {
 		return nil, err
 	}
@@ -501,7 +509,7 @@ func (s *OnboardingService) CancelModel(ctx context.Context, customerProfileID, 
 		return nil, err
 	}
 	// 返回最新流程：前端拿它刷新节点/模型状态，不用再打一次 GET。
-	next, err := s.store.GetFlow(ctx, customerProfileID)
+	next, err := s.store.GetFlow(ctx, customerProfileID, 0)
 	if err != nil {
 		return nil, err
 	}
@@ -618,7 +626,7 @@ func (s *OnboardingService) CompleteNode(ctx context.Context, in CompleteNodeInp
 		// 对齐原型：商务完成 = 合同与授信两份资料真的在档（编号 + 附件 + 有效额度），
 		// 而不是「必须先点一次归档」。原型里没有归档动作，归档只是状态标签；
 		// 资料没齐仍然不放行，避免客户按「已归档」去配资源、实际没有合同依据。
-		ready, err := s.store.CustomerBusinessDocsReady(ctx, node.CustomerProfileID)
+		ready, err := s.store.CustomerBusinessDocsReady(ctx, node.CustomerProfileID, node.FlowID)
 		if err != nil {
 			return nil, err
 		}
@@ -639,13 +647,18 @@ func (s *OnboardingService) CompleteNode(ctx context.Context, in CompleteNodeInp
 
 // Get 读该客户最近一条开通流程。
 func (s *OnboardingService) Get(ctx context.Context, customerProfileID int64) (*OnboardingFlow, error) {
+	return s.GetByFlow(ctx, customerProfileID, 0)
+}
+
+// GetByFlow 从审批记录进入时读取该报价关联的批次，未指定时使用当前批次。
+func (s *OnboardingService) GetByFlow(ctx context.Context, customerProfileID, flowID int64) (*OnboardingFlow, error) {
 	if err := s.available(); err != nil {
 		return nil, err
 	}
 	if customerProfileID <= 0 {
 		return nil, ErrCustomerProfileNotFound
 	}
-	flow, err := s.store.GetFlow(ctx, customerProfileID)
+	flow, err := s.store.GetFlow(ctx, customerProfileID, flowID)
 	if err != nil {
 		return nil, err
 	}
@@ -669,7 +682,7 @@ func (s *OnboardingService) EnsureFlowFromTasks(ctx context.Context, customerPro
 	if customerProfileID <= 0 {
 		return nil, ErrCustomerProfileNotFound
 	}
-	current, err := s.store.GetFlow(ctx, customerProfileID)
+	current, err := s.store.GetFlow(ctx, customerProfileID, 0)
 	if err != nil {
 		return nil, err
 	}

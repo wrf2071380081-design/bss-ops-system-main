@@ -22,8 +22,8 @@ import (
 type PerformanceReportReader interface {
 	ForInternal(ctx context.Context, actorID, resourceID, reportID string) (*supply.PerformanceReport, error)
 	ForSupplier(ctx context.Context, supplierID, submissionID, reportID string) (*supply.PerformanceReport, error)
-	// ExternalJobID 把我们的报告号翻译成平台任务号（内部侧拼跳转链接用）。
-	ExternalJobID(ctx context.Context, actorID, resourceID, reportID string) (string, error)
+	PerformanceReportLinker
+	SubmissionExternalJobID(ctx context.Context, actorID, submissionID, rowID, jobID string) (string, error)
 }
 
 type performanceReportHandler struct {

@@ -54,6 +54,7 @@ type quoteEditItemRow struct {
 
 // officialPriceItem 是 standard_model.price_items 里的一项。
 type officialPriceItem struct {
+	Condition    string `json:"condition"`
 	ItemKey      string `json:"item_key"`
 	Label        string `json:"label"`
 	Amount       string `json:"amount"`
@@ -71,19 +72,25 @@ func (r *CustomerRepo) LoadQuoteForEdit(ctx context.Context, quoteID int64) (*cu
 	// 头部一条查完（含客户名）：回填编辑器要显示「关联客户」，只给 id 没法填。
 	const headQuery = `
 		SELECT q.id, q.customer_id, q.version_no, q.status, q.our_company, q.valid_until,
-		       COALESCE(ls.legal_name, '') AS customer_name
+		       COALESCE(q.exported_snapshot->>'customer_name',ls.legal_name, '') AS customer_name,
+		       COALESCE(q.snapshot->>'commercial_terms','') AS commercial_terms,
+		       COALESCE(q.snapshot->'pricing_basis','{}'::jsonb)::text AS pricing_basis,
+		       COALESCE(NULLIF(q.exported_snapshot, 'null'::jsonb)::text, '') AS exported
 		  FROM customer_quote q
 		  LEFT JOIN customer_profile cp ON cp.id = q.customer_id
 		  LEFT JOIN legal_subject ls ON ls.id = cp.subject_id
 		 WHERE q.id = ?`
 	var head struct {
-		ID           int64      `gorm:"column:id"`
-		CustomerID   int64      `gorm:"column:customer_id"`
-		VersionNo    int        `gorm:"column:version_no"`
-		Status       string     `gorm:"column:status"`
-		OurCompany   string     `gorm:"column:our_company"`
-		ValidUntil   *time.Time `gorm:"column:valid_until"`
-		CustomerName string     `gorm:"column:customer_name"`
+		CommercialTerms string
+		PricingBasis    string
+		Exported        string
+		ID              int64      `gorm:"column:id"`
+		CustomerID      int64      `gorm:"column:customer_id"`
+		VersionNo       int        `gorm:"column:version_no"`
+		Status          string     `gorm:"column:status"`
+		OurCompany      string     `gorm:"column:our_company"`
+		ValidUntil      *time.Time `gorm:"column:valid_until"`
+		CustomerName    string     `gorm:"column:customer_name"`
 	}
 	if err := r.txOf(ctx).Raw(headQuery, quoteID).Scan(&head).Error; err != nil {
 		return nil, fmt.Errorf("load quote head: %w", err)
@@ -92,15 +99,84 @@ func (r *CustomerRepo) LoadQuoteForEdit(ctx context.Context, quoteID int64) (*cu
 		return nil, nil
 	}
 	out := &customer.QuoteForEdit{
-		ID:           head.ID,
-		CustomerID:   head.CustomerID,
-		CustomerName: head.CustomerName,
-		VersionNo:    head.VersionNo,
-		Status:       head.Status,
-		OurCompany:   head.OurCompany,
-		ValidUntil:   head.ValidUntil,
+		CommercialTerms: head.CommercialTerms,
+		ID:              head.ID,
+		CustomerID:      head.CustomerID,
+		CustomerName:    head.CustomerName,
+		VersionNo:       head.VersionNo,
+		Status:          head.Status,
+		OurCompany:      head.OurCompany,
+		ValidUntil:      head.ValidUntil,
 	}
 
+	var bases map[string]customer.ResourceQuoteItem
+	if err := json.Unmarshal([]byte(head.PricingBasis), &bases); err != nil {
+		return nil, fmt.Errorf("read quote pricing basis: %w", err)
+	}
+	// 正式单只用导出时的资料，历史快照缺失的项不以现价填充。
+	if head.Exported != "" {
+		var snap customer.ExportedSnapshot
+		if err := json.Unmarshal([]byte(head.Exported), &snap); err != nil {
+			return nil, fmt.Errorf("read exported quote: %w", err)
+		}
+		busy, err := busyQuoteModels(r.txOf(ctx), head.CustomerID, quoteID)
+		if err != nil {
+			return nil, err
+		}
+		invalid, err := invalidQuoteModels(r.txOf(ctx), quoteID)
+		if err != nil {
+			return nil, err
+		}
+		var amounts []struct {
+			ResourceID                int64
+			PriceItemKey, AmountInput string
+		}
+		if err := r.txOf(ctx).Raw("SELECT resource_id,price_item_key,amount_input::text AS amount_input FROM customer_quote_item WHERE customer_quote_id=? AND pricing_mode='AMOUNT'", quoteID).Scan(&amounts).Error; err != nil {
+			return nil, err
+		}
+		out.SnapshotConflict, err = quoteSnapshotConflict(r.txOf(ctx), quoteID)
+		if err != nil {
+			return nil, err
+		}
+		out.QuoteNo = snap.QuoteNo
+		out.HasSnapshot = len(snap.Lines) > 0
+		out.OurCompany = snap.OurCompany
+		for _, frozen := range snap.Lines {
+			line := customer.QuoteForEditLine{
+				EvidenceInvalid: invalid[frozen.StandardModelID], ApprovalBusy: busy[frozen.StandardModelID],
+				StandardModelID: frozen.StandardModelID, ModelName: frozen.ModelName,
+				OfficialID: frozen.OfficialID, Region: frozen.Region, ResourceID: frozen.ResourceID,
+				SupplierName: frozen.SupplierName, QuotationCoefficient: frozen.QuotationCoefficient,
+			}
+			for _, amount := range amounts {
+				if amount.ResourceID == line.ResourceID {
+					line.PricingMode = customer.QuotePricingAmount
+					line.AmountInput = amount.AmountInput
+					line.AmountBaseKey = amount.PriceItemKey
+				}
+			}
+			for _, price := range frozen.PriceItems {
+				base := bases[fmt.Sprintf("%d:%s", frozen.ResourceID, price.PriceItemKey)]
+				if base.OfficialID != "" {
+					line.OfficialID = base.OfficialID
+				}
+				if base.Coefficient != "" {
+					line.Coefficient = base.Coefficient
+				}
+				amount := base.Amount
+				if amount == "" {
+					amount = price.OfficialPrice
+				}
+				line.PriceItems = append(line.PriceItems, customer.QuoteForEditPriceItem{
+					PurchasePrice: base.UnitCost, ItemKey: price.PriceItemKey, Label: base.Label, Condition: base.Condition,
+					Amount: amount, Currency: price.Currency, UnitCode: base.UnitCode,
+					UnitQuantity: base.UnitQuantity, UnitPrice: price.UnitPrice,
+				})
+			}
+			out.Lines = append(out.Lines, line)
+		}
+		return out, nil
+	}
 	const query = `
 		SELECT i.resource_id,
 		       i.price_item_key,
@@ -207,6 +283,11 @@ func (r *CustomerRepo) LoadQuoteForEdit(ctx context.Context, quoteID int64) (*cu
 		if row.PriceItemKey != nil {
 			key = *row.PriceItemKey
 		}
+		if row.PricingMode == customer.QuotePricingAmount {
+			lines[pos].PricingMode = row.PricingMode
+			lines[pos].AmountInput = row.AmountInput
+			lines[pos].AmountBaseKey = key
+		}
 		official := findOfficialItem(row.PriceItemsJSON, key)
 		item := customer.QuoteForEditPriceItem{
 			ItemKey:    key,
@@ -214,9 +295,10 @@ func (r *CustomerRepo) LoadQuoteForEdit(ctx context.Context, quoteID int64) (*cu
 			UnitPrice:  trimDecimal(row.UnitPrice),
 			FloorPrice: trimDecimal(row.FloorPrice),
 		}
-		if official != nil {
+		if official != nil && head.Status != customer.QuoteStatusFormal {
 			item.Amount = trimDecimal(official.Amount)
 			item.Label = official.Label
+			item.Condition = official.Condition
 			item.UnitCode = official.UnitCode
 			item.UnitQuantity = official.UnitQuantity
 			if item.Currency == "" {

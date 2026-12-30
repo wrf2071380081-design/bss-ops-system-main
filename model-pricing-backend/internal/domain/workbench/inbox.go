@@ -54,6 +54,7 @@ type InboxItem struct {
 	// CustomerProfileID 只在 CUSTOMER_QUOTE_APPROVAL 行上填充，**仅用于拼 deeplink**：
 	// 那类待办的 biz_id 是「开通申请（审批单）」id，跳转目标要的却是客户 id。
 	// 标 json:"-" 刻意不外泄：它是内部路由解析用的，不属于前端契约。
+	CustomerFlowID    int64 `json:"-"` // 技术与商务待办指向派单时的办理批次。
 	CustomerProfileID int64 `json:"-"`
 }
 
@@ -73,8 +74,9 @@ type InboxResult struct {
 
 // Person 人员选择器的一行。
 type Person struct {
-	ID   int64  `json:"id"`
-	Name string `json:"name"`
+	CustomerHandler bool   `json:"customer_handler"`
+	ID              int64  `json:"id"`
+	Name            string `json:"name"`
 }
 
 // PeopleResult 人员选择器结果。
@@ -403,22 +405,21 @@ func inboxDeeplink(item InboxItem) string {
 	case "QUOTE_APPROVAL":
 		return fmt.Sprintf("/internal/supplier-quotes?quote_id=%d", item.BizID)
 	case "CUSTOMER_QUOTE_APPROVAL":
-		// 客户模型开通申请：落到该客户的「接入模型」页——审批卡片就在那里。
-		//
-		// biz_id 是**审批单 id**，不是客户 id，所以仓储在待办查询里 JOIN 出
-		// customer_profile_id 一并带过来（见 CustomerProfileID）。
-		// 原来的 `?approval=` 深链在 e2c447e 删报价审批时已经不存在，别复活。
-		if item.CustomerProfileID > 0 {
-			return fmt.Sprintf("/internal/customers/%d?tab=models", item.CustomerProfileID)
+		// 报价审批按申请定位，同一客户可以同时有多张审批单。
+		if item.BizID > 0 && item.CustomerProfileID > 0 {
+			return fmt.Sprintf("/internal/customers?tab=quote&view=approvals&approval=%d", item.BizID)
 		}
 		return ""
-	case "CUSTOMER_MODELS":
-		// 客户报价审批通过后派的技术待办（000063）：落到客户详情「接入模型」，
-		// 和「客户模型开通」在建流程后的落点保持一致。
-		return fmt.Sprintf("/internal/customers/%d?tab=models", item.BizID)
-	case "CUSTOMER_CONTRACT":
-		// 商务待办：合同与授信在「档案与办理」页签。
-		return fmt.Sprintf("/internal/customers/%d?tab=onboarding", item.BizID)
+	case "CUSTOMER_MODELS", "CUSTOMER_CONTRACT":
+		tab := "models"
+		if item.BizType == "CUSTOMER_CONTRACT" {
+			tab = "onboarding"
+		}
+		path := fmt.Sprintf("/internal/customers/%d?tab=%s", item.BizID, tab)
+		if item.CustomerFlowID > 0 {
+			path += fmt.Sprintf("&flow_id=%d", item.CustomerFlowID)
+		}
+		return path
 	default:
 		return ""
 	}

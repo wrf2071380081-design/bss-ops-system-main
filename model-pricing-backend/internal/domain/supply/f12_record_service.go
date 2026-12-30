@@ -52,8 +52,8 @@ type F12RecordTransaction interface {
 	// CreditVersionByID 按主键读一行授信（不锁），只用于作废时定位「这行属于哪条链」。
 	// 真正的并发保护靠 SubjectForUpdate + CreditVersionsForUpdate 的行锁。
 	CreditVersionByID(context.Context, string) (*F12CreditVersion, error)
-	// ActiveContractExists 判断同主体是否已有未归档合同（一份有效合同的落实）。
-	ActiveContractExists(context.Context, string, string) (bool, error)
+	// ActiveContractExists 检查未归档合同。客户按适用平台防重，修订时排除原合同。
+	ActiveContractExists(context.Context, string, string, []string, string) (bool, error)
 	// CreditPlatformTaken 判断同主体同平台是否已有首次登记（version=1）的授信。
 	CreditPlatformTaken(context.Context, string, string, string) (bool, error)
 	AppendF12ContractVersion(context.Context, *F12ContractVersion) error
@@ -164,7 +164,7 @@ func (s *F12RecordService) CreateContract(ctx context.Context, meta WriteMeta, i
 		if err != nil {
 			return err
 		}
-		exists, err := tx.ActiveContractExists(ctx, canonical.SubjectType, canonical.SubjectID)
+		exists, err := tx.ActiveContractExists(ctx, canonical.SubjectType, canonical.SubjectID, canonical.AppliesToPlatforms, "")
 		if err != nil {
 			return err
 		}
@@ -252,6 +252,15 @@ func (s *F12RecordService) ReviseContract(ctx context.Context, meta WriteMeta, c
 		// 不该因为前端没带这个字段就把适用范围清空（v2 任务 02）。
 		if len(canonical.AppliesToPlatforms) == 0 {
 			canonical.AppliesToPlatforms = append([]string(nil), versions[maxVersion].AppliesToPlatforms...)
+		}
+		if canonical.SubjectType == "CUSTOMER" && len(canonical.AppliesToPlatforms) > 0 {
+			exists, err := tx.ActiveContractExists(ctx, canonical.SubjectType, canonical.SubjectID, canonical.AppliesToPlatforms, contractKey)
+			if err != nil {
+				return err
+			}
+			if exists {
+				return ErrContractActiveExists
+			}
 		}
 		expectedUploader := meta.ActorID
 		for _, version := range versions {

@@ -51,7 +51,7 @@ func (s *cancelHandlerStore) CompleteContract(context.Context, customer.Complete
 	panic("unexpected CompleteContract")
 }
 
-func (s *cancelHandlerStore) GetFlow(context.Context, int64) (*customer.OnboardingFlow, error) {
+func (s *cancelHandlerStore) GetFlow(context.Context, int64, int64) (*customer.OnboardingFlow, error) {
 	return s.flow, nil
 }
 
@@ -89,7 +89,7 @@ func (s *cancelHandlerStore) CancelOnboardingModelDetail(context.Context, custom
 	panic("unexpected CancelOnboardingModelDetail")
 }
 
-func (s *cancelHandlerStore) CustomerBusinessDocsReady(context.Context, int64) (bool, error) {
+func (s *cancelHandlerStore) CustomerBusinessDocsReady(context.Context, int64, int64) (bool, error) {
 	panic("unexpected CustomerBusinessDocsReady")
 }
 

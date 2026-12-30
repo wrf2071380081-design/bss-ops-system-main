@@ -45,6 +45,11 @@ function buildCountryOptions(): RegistrationCountryOption[] {
 
 export const REGISTRATION_COUNTRY_OPTIONS: RegistrationCountryOption[] = buildCountryOptions();
 
+// 商机与客户档案按原型使用中文地区名及拼音顺序。
+export const customerCountries = REGISTRATION_COUNTRY_OPTIONS
+  .map(({ code, label }) => ({ code, label: code === "CN" ? "中国" : label }))
+  .sort((a, b) => a.label.localeCompare(b.label, "zh-CN"));
+
 const COUNTRY_LABEL_MAP = new Map(REGISTRATION_COUNTRY_OPTIONS.map((item) => [item.code, item.label]));
 
 export function registrationCountryLabel(code?: string): string {

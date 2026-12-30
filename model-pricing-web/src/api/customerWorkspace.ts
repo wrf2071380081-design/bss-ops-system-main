@@ -50,6 +50,7 @@ export interface CustomerWorkspaceRow {
 }
 
 export interface CustomerQuoteRow {
+  created_by_name?: string;
   id: number;
   customer_id: number;
   customer_name: string;
@@ -162,3 +163,13 @@ export const customerWorkspaceApi = {
     return data.list;
   },
 };
+
+// 客户管理的筛选、组合排序及报价记录都在本地执行，需要完整列表。
+export async function allWorkspaceRows<T>(fetchPage: (page: number, size: number) => Promise<{ list: T[]; total: number }>) {
+  const rows: T[] = [];
+  for (let page = 1; ; page++) {
+    const { list, total } = await fetchPage(page, 200);
+    rows.push(...list);
+    if (!list.length || !total || rows.length >= total) return rows;
+  }
+}

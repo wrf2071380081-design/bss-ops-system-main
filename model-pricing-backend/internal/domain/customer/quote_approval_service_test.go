@@ -184,6 +184,25 @@ func TestDecideValidation(t *testing.T) {
 		}
 	})
 
+	t.Run("复用已有商务条件时忽略旧表单残留人选", func(t *testing.T) {
+		store := &fakeApprovalStore{current: newPendingApproval()}
+		svc := NewQuoteApprovalService(store)
+		detail, err := svc.Get(ctx, 7, scope)
+		if err != nil || detail.NeedsBusiness {
+			t.Fatalf("unexpected pending detail: %+v %v", detail, err)
+		}
+		_, err = svc.Decide(ctx, 7, DecideInput{Rows: approveAll(), Note: "同意", OpsAssigneeID: 9, BusinessAssigneeID: 11}, scope, 2, "req")
+		if err != nil || store.decided == nil || store.decided.BusinessAssigneeID != 0 {
+			t.Fatalf("duplicate commercial task: %+v %v", store.decided, err)
+		}
+	})
+	t.Run("普通成员不能保存审批进度", func(t *testing.T) {
+		store := &fakeApprovalStore{current: newPendingApproval(), notApprover: true}
+		_, err := NewQuoteApprovalService(store).SaveDraft(ctx, 7, DecideInput{}, scope, 2, "req")
+		if !errors.Is(err, ErrQuoteApprovalNotApprover) || store.savedDraft != nil {
+			t.Fatalf("unexpected result: %v", err)
+		}
+	})
 	t.Run("合同已归档时商务可不填", func(t *testing.T) {
 		store := &fakeApprovalStore{current: newPendingApproval()}
 		svc := NewQuoteApprovalService(store)

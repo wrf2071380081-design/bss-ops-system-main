@@ -27,6 +27,8 @@ const props = defineProps<{
   subjectType: PlatformAccountSubjectType;
   subjectId: string;
   canManage: boolean;
+  compact?: boolean;
+  expanded?: boolean;
 }>();
 
 interface DraftRow {
@@ -38,6 +40,14 @@ interface DraftRow {
 }
 
 const rows = ref<SubjectPlatformAccountDTO[]>([]);
+const emit = defineEmits<{ (event: "platforms", platforms: ProductionPlatform[]): void }>();
+watch(rows, accounts => {
+  if (props.compact) emit("platforms", Array.from(new Set(accounts.map(row => row.platform))));
+});
+const platformSummary = computed(() => PRODUCTION_PLATFORMS.map(({code, label}) => ({
+  code, label: code === "TOKENHUB_CN" ? "国内平台" : code === "TOKENHUB_OVERSEAS" ? "海外平台" : label,
+  accounts: rows.value.filter(row => row.platform === code),
+})).filter(row => row.code.startsWith("TOKENHUB_") || row.accounts.length));
 const draftRows = ref<DraftRow[]>([]);
 const editing = ref(false);
 const loading = ref(false);
@@ -214,10 +224,32 @@ watch(
 </script>
 
 <template>
-  <div class="platform-account-card">
+  <div class="platform-account-card" :class="{ compact }">
+    <template v-if="compact">
+      <header class="platform-heading">
+        <h3>生产平台关联</h3>
+      </header>
+      <div v-if="!error" v-loading="loading" class="platform-summary">
+        <section v-for="item in platformSummary" :key="item.code">
+          <div class="platform-state">
+            <strong>{{ item.label }}</strong>
+            <el-tag size="small" :type="item.accounts.length ? 'success' : 'info'">{{ item.accounts.length ? '已关联' : '未关联' }}</el-tag>
+          </div>
+          <details v-if="item.accounts.length && !expanded">
+            <summary>关联标识与核验依据</summary>
+            <div v-for="account in item.accounts" :key="account.id" class="platform-account">
+              <span>{{ platformLabelOf(account.platform) }} · {{ platformFieldLabelOf(account.platform, subjectType) }} · {{ account.identifier }}</span>
+              <span>{{ account.verification_status === "VERIFIED" ? "已核验" : "未核验（手工录入）" }}</span>
+              <el-button link type="primary" size="small" @click="copyIdentifier(account.platform, account.identifier)">复制</el-button>
+            </div>
+          </details>
+        </section>
+      </div>
+    </template>
+    <div v-if="!compact || expanded || error" :class="{ 'platform-details': compact }">
     <div class="card-heading">
       <div class="heading-main">
-        <h3>生产平台关联</h3>
+        <h3 v-if="!compact">生产平台关联</h3>
         <p class="sub">
           同一平台可登记多个不同账号；{{ usageHint }}
           手工录入不代表已核验；移除关联不会删除生产平台真实账号。
@@ -305,10 +337,20 @@ watch(
         </template>
       </el-table-column>
     </el-table>
+    </div>
   </div>
 </template>
 
 <style scoped>
+.platform-heading { display: flex; align-items: center; justify-content: space-between; height: 78px; padding: 0 16px; border-bottom: 1px solid var(--app-border); }
+.platform-heading h3 { margin: 0; font-size: 15px; }
+.platform-summary { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); padding: 16px; gap: 16px; }
+.platform-state { display: flex; gap: 8px; align-items: center; font-size: 14px; min-height: 22.5px; }
+.platform-state :deep(.el-tag) { font-size: 11px; height: 22px; border-radius: 5px; }
+.platform-summary summary { cursor: pointer; margin-top: 10px; }
+.platform-account { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; overflow-wrap: anywhere; margin-top: 8px; }
+.platform-details { padding: 16px; }
+@media(max-width: 480px) { .platform-summary { grid-template-columns: 1fr; } }
 .platform-account-card { margin-top: 0; }
 .card-heading { display: flex; align-items: flex-start; justify-content: space-between; gap: 16px; margin-bottom: 12px; }
 .heading-main { flex: 1; min-width: 0; }

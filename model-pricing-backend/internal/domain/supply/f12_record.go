@@ -14,8 +14,8 @@ var ErrCreditArchived = errors.New("该授信已作废")
 
 // v2 任务 02 的三条约束错误（中文可直接给用户看）。
 var (
-	// ErrContractActiveExists：一个主体只能有一份有效合同。
-	ErrContractActiveExists = errors.New("该主体已有未归档合同，请先归档旧合同再新建")
+	// ErrContractActiveExists：供应商按主体、客户按适用平台检查有效合同。
+	ErrContractActiveExists = errors.New("已有适用的未归档合同，请核对原合同")
 	// ErrCreditPlatformExists：同一主体同一业务平台只能有一条授信。
 	ErrCreditPlatformExists = errors.New("该主体在该业务平台已有授信，请走续版而不是新建")
 	// ErrSubjectOwnerMissing：主体没有采购人/责任人分配链，合同授信的写入口无法判定归属。

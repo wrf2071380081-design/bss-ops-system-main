@@ -283,6 +283,7 @@ func main() {
 	// 压测报告原件：只有出站可用（平台地址+token 齐全）时才注册路由。
 	if testPlatform != nil && testPlatform.PerformanceReports != nil {
 		supplyRoutes.PerformanceReports = testPlatform.PerformanceReports
+		supplyRoutes.ReportEmbedder = testPlatform.ReportEmbedder
 		supplyRoutes.TestPlatformBaseURL = cfg.TestPlatform.BaseURL
 		log.Info("performance report download enabled")
 	}

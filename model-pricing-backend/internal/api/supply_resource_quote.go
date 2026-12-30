@@ -44,40 +44,40 @@ func (a *supplyResourceQuoteAdapter) ListResourceQuoteCandidates(ctx context.Con
 	}
 	// 供应域按 flat 视图取资源；只保留 quote_readiness.eligible 的（可报价）。
 	// 分页在过滤之后做，保证 total 与 list 一致。
-	result, err := a.reader.List(ctx, supply.ResourceListQuery{
+	query := supply.ResourceListQuery{
 		View: "flat", Keyword: strings.TrimSpace(keyword), Region: strings.TrimSpace(region),
 		Page: 1, Size: 100,
 		SortBy: "id", Order: "asc", NullsLast: true, TieBreakBy: "id",
-	})
-	if err != nil {
-		return nil, fmt.Errorf("list resources: %w", err)
 	}
-	all := make([]customer.ResourceQuoteCandidate, 0, len(result.Resources))
-	for _, snapshot := range result.Resources {
-		if snapshot == nil || !snapshot.QuoteReadiness.Eligible {
-			continue
+	// 原始分页发生在可报价判定之前，同一模型的来源也可能分布在不同页。
+	list := make([]customer.ResourceQuoteCandidate, 0, size)
+	var total int64
+	start := int64(page-1) * int64(size)
+	for {
+		result, err := a.reader.List(ctx, query)
+		if err != nil {
+			return nil, fmt.Errorf("list resources: %w", err)
 		}
-		candidate, cerr := resourceQuoteCandidate(snapshot)
-		if errors.Is(cerr, customer.ErrResourceNotQuotable) {
-			continue
+		for _, snapshot := range result.Resources {
+			if snapshot == nil || !snapshot.QuoteReadiness.Eligible {
+				continue
+			}
+			candidate, cerr := resourceQuoteCandidate(snapshot)
+			if errors.Is(cerr, customer.ErrResourceNotQuotable) {
+				continue
+			}
+			if cerr != nil {
+				return nil, cerr
+			}
+			if total >= start && len(list) < size {
+				list = append(list, candidate)
+			}
+			total++
 		}
-		if cerr != nil {
-			return nil, cerr
+		if int64(query.Page*query.Size) >= result.Total {
+			break
 		}
-		all = append(all, candidate)
-	}
-	total := int64(len(all))
-	start := (page - 1) * size
-	if start > len(all) {
-		start = len(all)
-	}
-	end := start + size
-	if end > len(all) {
-		end = len(all)
-	}
-	list := all[start:end]
-	if list == nil {
-		list = []customer.ResourceQuoteCandidate{}
+		query.Page++
 	}
 	return &customer.ResourceQuoteCandidatePage{List: list, Total: total, Page: page, Size: size}, nil
 }
@@ -135,6 +135,8 @@ func (a *supplyResourceQuoteAdapter) LoadResourceQuoteItems(ctx context.Context,
 			}
 			key := fmt.Sprintf("%d:%s", ref.ResourceID, ref.PriceItemKey)
 			out[key] = customer.ResourceQuoteItem{
+				OfficialID: snapshot.OfficialID, ModelVersion: snapshot.QuoteReadiness.ModelVersionNo, ResourceRevision: snapshot.Revision,
+				Label: item.Label, Condition: item.Condition,
 				ResourceID: ref.ResourceID, PriceItemKey: ref.PriceItemKey,
 				Amount: item.Amount, Coefficient: snapshot.Coefficient,
 				UnitCost: cost.StringFixed(8), Currency: item.Currency, UnitCode: item.UnitCode, UnitQuantity: item.UnitQuantity,
@@ -161,6 +163,7 @@ func resourceQuoteCandidate(snapshot *supply.ResourceSnapshot) (customer.Resourc
 		return customer.ResourceQuoteCandidate{}, fmt.Errorf("供应商 ID %q 不是正整数", snapshot.SupplierID)
 	}
 	candidate := customer.ResourceQuoteCandidate{
+		StandardModelID: snapshot.StandardModelID, ResourceType: snapshot.ResourceType,
 		ResourceID: resourceID, ModelName: snapshot.ModelName, OfficialID: snapshot.OfficialID,
 		Company: snapshot.Company, ModelType: snapshot.ModelType,
 		SupplierID: supplierID, SupplierName: snapshot.SupplierName,
@@ -173,7 +176,9 @@ func resourceQuoteCandidate(snapshot *supply.ResourceSnapshot) (customer.Resourc
 	candidate.TestTPS = derefOrEmpty(snapshot.Test.Metrics.TPS)
 	candidate.TestCacheHitRate = snapshot.Test.CacheStats.HitPercent
 	candidate.TestCacheStatus = snapshot.Test.CacheStats.Status
-	if snapshot.Test.Status == "COMPLETED" && snapshot.Test.Valid {
+	if latest := snapshot.LatestConnectivity; latest != nil && latest.Passed != nil {
+		candidate.Connectivity = &customer.ResourceQuoteConnectivity{Passed: *latest.Passed, ConnectionMS: latest.ConnectionMS}
+	} else if snapshot.Test.Status == "COMPLETED" && snapshot.Test.Valid {
 		candidate.Connectivity = &customer.ResourceQuoteConnectivity{
 			Passed:       snapshot.Test.ConnectivityPassed,
 			ConnectionMS: snapshot.Test.Metrics.ConnectionMS,
@@ -185,7 +190,7 @@ func resourceQuoteCandidate(snapshot *supply.ResourceSnapshot) (customer.Resourc
 			return customer.ResourceQuoteCandidate{}, fmt.Errorf("资源 %d 价项 %s 成本: %w", resourceID, item.ItemKey, cerr)
 		}
 		candidate.PriceItems = append(candidate.PriceItems, customer.ResourcePriceItem{
-			ItemKey: item.ItemKey, Label: item.Label, TaskType: item.TaskType,
+			ItemKey: item.ItemKey, Label: item.Label, Condition: item.Condition, TaskType: item.TaskType,
 			Amount: item.Amount, Currency: item.Currency, UnitCode: item.UnitCode,
 			UnitQuantity: item.UnitQuantity, UnitCost: cost.StringFixed(8),
 		})

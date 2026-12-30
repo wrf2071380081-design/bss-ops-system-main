@@ -99,6 +99,7 @@ type SupplyDeps struct {
 	// PerformanceReports 取平台出具的「压测报告」原件（xlsx）。
 	// 与 ResourceReports 分开：前者返回我们自己的摘要，后者是平台原件。
 	PerformanceReports PerformanceReportReader
+	ReportEmbedder     ReportEmbedder
 	// TestPlatformBaseURL 是 llm-inspector 的对外地址，用于拼「查看平台任务」链接。
 	TestPlatformBaseURL        string
 	FormalConfigs              SupplyFormalConfigWriter
@@ -205,6 +206,9 @@ func mountSupplyRoutes(internal *gin.RouterGroup, deps SupplyDeps, accessLines *
 	resources.GET("/:id/uploaded-reports", rph.uploaded)
 	resources.POST("/:id/test-reports", idem, rph.upload)
 	resources.GET("/:id/test-reports/:reportId", rph.get)
+	embed := &reportEmbedHandler{linker: deps.PerformanceReports, embedder: deps.ReportEmbedder}
+	resources.POST("/:id/test-jobs/:testJobId/embed-ticket", embed.create)
+	internal.POST("/submissions/:id/rows/:rowId/test-jobs/:testJobId/embed-ticket", requireSupplyInternalStaff, embed.create)
 	resources.GET("/:id/test-reports/:reportId/files/:fileId", rph.file)
 	// 压测报告原件（平台 performance-report.xlsx）：实时向平台取，不落我方库。
 	prh := &performanceReportHandler{reader: deps.PerformanceReports}
@@ -294,10 +298,11 @@ func mountSupplyRoutes(internal *gin.RouterGroup, deps SupplyDeps, accessLines *
 	f12Attachments := internal.Group("/f12/attachments")
 	f12Attachments.Use(requireSupplyInternalStaff)
 	f12ah := &supplyF12AttachmentHandler{service: deps.F12Attachments}
+	// 同一文件可分别用于不同平台的资料。仅重放同一次上传，避免新记录引用其他资料的附件。
 	f12Attachments.POST("", func(c *gin.Context) {
 		c.Request.Body = http.MaxBytesReader(c.Writer, c.Request.Body, f12AttachmentRequestMaxBytes)
 		c.Next()
-	}, idem, f12ah.upload)
+	}, idemCommand, f12ah.upload)
 	// file_id 现在是 path 式 key（contracts/YYYY/MM/<hex>.<ext>），含斜杠；
 	// :fileID 只能匹配单段，会 404 在路由层。用 *fileID 兜住整段，handler 里去掉前导 "/"。
 	f12Attachments.GET("/*fileID", f12ah.download)

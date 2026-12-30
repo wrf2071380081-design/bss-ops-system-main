@@ -464,6 +464,11 @@ func registerPortal(api *gin.RouterGroup, portal string, deps Deps) {
 	// 移交仅主管（OPS/LEADER）且双确认；写接口必挂幂等（红线 5）。
 	if portal == "internal" && deps.CustomerSvc != nil {
 		ch := NewCustomerHandler(deps.CustomerSvc)
+		ch.registry = deps.CustomerRegistrySvc
+		ch.exporter = deps.CustomerExportSvc
+		protected.POST("/customer-quotes/resource/new-customer",
+			middleware.RequirePerm(perm.M8Edit), middleware.RequirePerm(perm.M9Edit),
+			middleware.Idempotency(deps.IdemStore, middleware.DefaultBizKey), ch.FirstCustomerQuote)
 		protected.GET("/customers",
 			middleware.RequirePerm(perm.M8View),
 			ch.ListCustomers,

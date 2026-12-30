@@ -105,6 +105,7 @@ export interface InboxPageDTO {
 }
 
 export interface WorkbenchPersonDTO {
+  customer_handler?: boolean;
   id: number;
   name: string;
 }

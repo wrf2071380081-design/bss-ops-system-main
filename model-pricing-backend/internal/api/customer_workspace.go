@@ -78,6 +78,7 @@ type CustomerWorkspaceRow struct {
 
 // CustomerQuoteRow 客户报价行。
 type CustomerQuoteRow struct {
+	CreatedByName    string `json:"created_by_name"`
 	ID               int64  `json:"id"`
 	CustomerID       int64  `json:"customer_id"`
 	CustomerName     string `json:"customer_name"`
@@ -151,11 +152,15 @@ func (rt *CustomerWorkspaceRuntime) ListCustomers(ctx context.Context, op *middl
 		       cp.credit_limit::text, cp.credit_used::text,
 		       -- region 可为 NULL（需求 11：商机可以没有注册地区），扫描目标是 string，
 		       -- 不 COALESCE 会直接 scan error 把整个列表打成 500。
-		       COALESCE(cp.region, ''), COALESCE(cp.registration_country, ''),
-		       -- 合同状态按 CONTRACT 节点推导（与供应商列表同一套口径），不再读 cp.contract_status：
-		       -- 那个字段只在建客户时写入默认值、全库没有任何更新路径，导致列表永远"待记录"，
-		       -- 与档案里已经登记的合同完全脱节。
-		       COALESCE(cf.contract_state, '暂无'),
+		       COALESCE(cp.region, ''), COALESCE(cp.registration_country, ''),COALESCE(cp.tax_rate::text,''),
+		       -- 在办优先。没有商务节点时，档案中有编号的现行合同也计入已归档。
+		       CASE WHEN cf.contract_state IS NOT NULL THEN cf.contract_state
+		            WHEN EXISTS (SELECT 1 FROM contract c WHERE c.subject_type='CUSTOMER'
+		               AND c.subject_id=cp.id AND c.status<>'ARCHIVED' AND btrim(c.document_no)<>''
+		               AND NOT EXISTS (SELECT 1 FROM contract newer WHERE newer.subject_type=c.subject_type
+		                 AND newer.subject_id=c.subject_id AND newer.contract_key IS NOT DISTINCT FROM c.contract_key
+		                 AND newer.version>c.version)) THEN '已归档'
+		            ELSE '暂无' END,
 		       COALESCE(q.active_cnt, 0), COALESCE(q.pending_cnt, 0),
 		       -- 已开通模型数：与原型一致；禁用/待处理/停供不计入（只算 archived=FALSE AND state='ACTIVE'）。
 		       -- 用 count(DISTINCT standard_model_id) 而不是数绑定行：与原型 new Set(...).size 同语义。
@@ -187,9 +192,9 @@ func (rt *CustomerWorkspaceRuntime) ListCustomers(ctx context.Context, op *middl
 		  LEFT JOIN (
 		        SELECT f.owner_id,
 		               CASE
-		                 WHEN count(*) FILTER (WHERE n.status IN ('IN_PROGRESS','WAITING_PREDECESSOR')) > 0 THEN '办理中'
+		                 WHEN count(*) FILTER (WHERE f.status='PROCESSING' AND n.status IN ('IN_PROGRESS','WAITING_PREDECESSOR')) > 0 THEN '办理中'
 		                 WHEN count(*) FILTER (WHERE n.status = 'COMPLETED') > 0 THEN '已归档'
-		                 ELSE '暂无'
+		                 ELSE NULL
 		               END AS contract_state
 		          FROM onboarding_flow f
 		          JOIN onboarding_node n ON n.flow_id = f.id AND n.node_key = 'CONTRACT' AND n.enabled
@@ -211,14 +216,17 @@ func (rt *CustomerWorkspaceRuntime) ListCustomers(ctx context.Context, op *middl
 		var hasPendingTasks bool
 		if err := rows.Scan(&row.ID, &row.Name, &row.InternalRemark, &row.LevelCode, &row.OwnerName, &row.OwnerSalesOperator,
 			&row.Status, &row.CreditLimit, &row.CreditUsed,
-			&row.Region, &row.RegistrationCountry, &row.ContractStatus,
+			&row.Region, &row.RegistrationCountry, &row.TaxRate, &row.ContractStatus,
 			&row.ActiveQuotes, &row.PendingQuotes, &row.OpenedModelCount, &row.Established, &hasPendingTasks); err != nil {
 			return nil, 0, err
 		}
 		// 币种别名 + 主体属性展示回退（只影响展示，不改库）。
 		row.RegistrationCountry = supply.NormalizeRegistrationCountry(row.RegistrationCountry)
 		attribute, currency, rate := registrationDefaults(row.RegistrationCountry)
-		row.SubjectAttribute, row.SettleCurrency, row.SettlementCurrency, row.TaxRate = attribute, currency, currency, registrationTaxText(rate)
+		row.SubjectAttribute, row.SettleCurrency, row.SettlementCurrency = attribute, currency, currency
+		if row.TaxRate == "" {
+			row.TaxRate = registrationTaxText(rate)
+		}
 		row.Source = ""
 		// 需求 11（本需求核心）：**合作阶段看 established 这个事实，不再看报价**。
 		//
@@ -331,6 +339,7 @@ func (rt *CustomerWorkspaceRuntime) ListQuotes(ctx context.Context, op *middlewa
 		args = append(args, customerID)
 		where = append(where, "cq.customer_id = $"+strconv.Itoa(len(args)))
 	}
+	where = append(where, "(cq.status <> 'DRAFT' OR cq.snapshot->>'exported_as' IS NULL)")
 	if status = strings.TrimSpace(status); status != "" {
 		args = append(args, status)
 		where = append(where, "cq.status = $"+strconv.Itoa(len(args)))
@@ -346,6 +355,7 @@ func (rt *CustomerWorkspaceRuntime) ListQuotes(ctx context.Context, op *middlewa
 		  JOIN legal_subject ls ON ls.id = cp.subject_id
 		  JOIN internal_staff st ON st.id = cq.owner_sales_operator_id
 		  LEFT JOIN internal_staff eb ON eb.id = cq.exported_by
+		  LEFT JOIN internal_staff author ON author.id = cq.created_by
 		 WHERE ` + cond
 
 	var total int
@@ -358,7 +368,7 @@ func (rt *CustomerWorkspaceRuntime) ListQuotes(ctx context.Context, op *middlewa
 
 	args = append(args, size, (page-1)*size)
 	rows, err := rt.raw.QueryContext(ctx, `
-		SELECT cq.id, cq.customer_id, ls.legal_name, cq.version_no, cq.quote_type, cq.status,
+		SELECT cq.id, cq.customer_id, COALESCE(NULLIF(cq.exported_snapshot->>'customer_name',''),ls.legal_name), cq.version_no, cq.quote_type, cq.status,
 		       cq.price_book_version, cq.valid_until, st.name,
 		       -- 报价记录列表这一列是「模型数」，不是价项行数：
 		       -- 一个模型有 8 个计费项，按 COUNT(*) 会显示 16（2026-12-04 反馈）。
@@ -368,7 +378,7 @@ func (rt *CustomerWorkspaceRuntime) ListQuotes(ctx context.Context, op *middlewa
 		         WHERE i.customer_quote_id = cq.id),
 		       cq.our_company, cq.exported_at, cq.created_at,
 		       COALESCE(cq.quote_no, ''),
-		       COALESCE(eb.name, '')`+from+`
+		       COALESCE(eb.name, ''), COALESCE(author.name, '')`+from+`
 		 -- 需求 07：按单号平铺（不再有"版本"层）。正式单按导出时间倒序在前，
 		 -- 草稿没有单号，排在后面等编辑。
 		 ORDER BY (cq.quote_no IS NULL), cq.exported_at DESC NULLS LAST, cq.created_at DESC, cq.id DESC
@@ -385,7 +395,7 @@ func (rt *CustomerWorkspaceRuntime) ListQuotes(ctx context.Context, op *middlewa
 		var validUntil, exported, created sql.NullTime
 		if err := rows.Scan(&row.ID, &row.CustomerID, &row.CustomerName, &row.VersionNo, &row.QuoteType,
 			&row.Status, &row.PriceBookVersion, &validUntil, &row.OwnerName, &row.ItemCount, &row.OurCompany, &exported, &created,
-			&row.QuoteNo, &row.ExportedByName); err != nil {
+			&row.QuoteNo, &row.ExportedByName, &row.CreatedByName); err != nil {
 			return nil, 0, err
 		}
 		row.ValidUntil = timeText(validUntil)

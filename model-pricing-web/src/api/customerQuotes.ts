@@ -18,10 +18,11 @@ function responseId(value: unknown) {
 }
 
 interface GeneratedQuoteWireDTO {
+  quote_no?: string;
   id: string | number;
   customer_id: string | number;
   version_no: number;
-  status: "DRAFT";
+  status: "DRAFT" | "FORMAL";
   quote_type: GeneratedCustomerQuoteDTO["quoteType"];
   item_count: number;
   below_floor_count: number;
@@ -49,6 +50,7 @@ const mapPreviewItem = (item: QuotePreviewItemWireDTO): CustomerQuotePreviewItem
 
 /** 「继续编辑」回填：一条价项（官方价 + 已存单价）。 */
 export interface QuoteForEditPriceItemDTO {
+  condition?: string;
   item_key: string;
   label: string;
   amount: string;
@@ -71,6 +73,9 @@ export interface QuoteForEditPriceItemDTO {
 
 /** 「继续编辑」回填：一行 = 一个模型 + 一个供应来源。 */
 export interface QuoteForEditLineDTO {
+  approval_busy?: boolean;
+  evidence_invalid?: boolean;
+  amount_base_key?: string;
   resource_id: number;
   standard_model_id: number;
   model_name: string;
@@ -102,6 +107,10 @@ export interface QuoteForEditLineDTO {
 
 /** 「继续编辑」回填的整张单。 */
 export interface QuoteForEditDTO {
+  quote_no?: string;
+  commercial_terms?: string;
+  has_snapshot?: boolean;
+  snapshot_conflict?: boolean;
   id: number;
   customer_id: number;
   customer_name: string;
@@ -156,14 +165,17 @@ export const customerQuotesApi = {
   getForEdit: (quoteID: string | number) =>
     apiRequest<QuoteForEditDTO>({ url: `${basePath}/${requestId(String(quoteID))}`, method: "GET" }),
 
-  generateResource: (draft: { customerId: string; validTo?: string; ourCompany?: string; items: Array<{
+  generateResource: (draft: { customerId: string; customerName?: string; formal?: boolean; commercialTerms?: string; platform?: string; validTo?: string; ourCompany?: string; exportSource?: boolean; items: Array<{
     resourceId: string; priceItemKey: string; unitPrice: string; coefficient: string;
     /** 需求 06：仅金额模式的基准价项带这两个字段；其他价项不传，按系数口径落库。 */
     pricingMode?: "AMOUNT" | "COEFFICIENT"; amountInput?: string;
   }> }) => {
     const payload = {
-      customer_id: requestId(draft.customerId),
+      ...(draft.customerId ? { customer_id: requestId(draft.customerId) } : { customer_name: draft.customerName }),
+      formal: draft.formal,
       ...(draft.validTo ? { valid_to: draft.validTo } : {}),
+      commercial_terms: draft.commercialTerms, platform: draft.platform,
+      ...(draft.exportSource ? { export_source: true } : {}),
       ...(draft.ourCompany ? { our_company: draft.ourCompany } : {}),
       items: draft.items.map(item => ({
         resource_id: requestId(item.resourceId), price_item_key: item.priceItemKey,
@@ -174,9 +186,9 @@ export const customerQuotesApi = {
         ...(item.amountInput ? { amount_input: item.amountInput } : {}),
       })),
     };
-    return apiRequest<GeneratedQuoteWireDTO>({ url: `${basePath}/resource`, method: "POST", data: payload,
+    return apiRequest<GeneratedQuoteWireDTO>({ url: `${basePath}/resource${draft.customerId ? "" : "/new-customer"}`, method: "POST", data: payload,
       idempotency: { scope: "customer-quote:generate-resource", payload } }).then((data): GeneratedCustomerQuoteDTO => ({
-        id: responseId(data.id), customerId: responseId(data.customer_id), versionNo: data.version_no,
+        id: responseId(data.id), quoteNo: data.quote_no, customerId: responseId(data.customer_id), versionNo: data.version_no,
         status: data.status, quoteType: data.quote_type, itemCount: data.item_count, belowFloorCount: data.below_floor_count,
         floorViolations: (data.floor_violations || []).map((item): FloorViolationDTO => ({
           ...(item.sku_id !== undefined ? { skuId: responseId(item.sku_id) } : {}),

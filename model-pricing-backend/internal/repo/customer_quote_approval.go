@@ -76,45 +76,51 @@ type quoteModelGroup struct {
 
 // quoteModelGroupQuery 是「报价单明细 → 按标准模型聚合」的唯一口径。
 //
-// price_detail 用相关子查询再扫一遍同模型价项：数量是「一个模型几行价项」，
-// 规模极小，换来的好处是审批行自带价目快照，不必在审批详情里回表读可能已被改动的报价单。
-//
-// 快照里带官方价（amount）与计价单位：审批人要看到「这个价相对官方价打了几折」，
-// 只给一串单价（2.266668、11.33334）看不出是贵还是便宜。报价系数由 Go 侧算
-// （coefficient = 客户单价 / 官方价），SQL 只负责取数，除零与精度都在 decimal 上处理。
+// 只用定稿单的明细与定价依据。当前产品库只核实资源的模型及平台身份。
 const quoteModelGroupQuery = `
-		SELECT COALESCE(r.standard_model_id, 0)                                      AS standard_model_id,
-		       COALESCE(NULLIF(sm.name, ''), cqi.price_item_key, '未命名模型')        AS model_name,
-		       COALESCE(sm.official_id, '')                                          AS official_id,
-		       COUNT(*)                                                              AS item_count,
-		       MIN(cqi.unit_price)::text                                             AS price_min,
-		       MAX(cqi.unit_price)::text                                             AS price_max,
-		       (SELECT jsonb_agg(jsonb_build_object('key', cqi2.price_item_key,
-		                                            'price', cqi2.unit_price::text,
-		                                            'currency', cqi2.currency,
-		                                            'amount', COALESCE(pi.amount, ''),
-		                                            'unit_code', COALESCE(pi.unit_code, ''),
-		                                            'unit_quantity', COALESCE(pi.unit_quantity, ''))
-		                         ORDER BY cqi2.price_item_key)::text
-		          FROM customer_quote_item cqi2
-		          LEFT JOIN resource r2 ON r2.id = cqi2.resource_id
-		          LEFT JOIN standard_model sm2 ON sm2.id = r2.standard_model_id
-		          LEFT JOIN LATERAL (
-		                SELECT e.elem->>'amount'        AS amount,
-		                       e.elem->>'unit_code'     AS unit_code,
-		                       e.elem->>'unit_quantity' AS unit_quantity
-		                  FROM jsonb_array_elements(COALESCE(sm2.price_items, '[]'::jsonb)) AS e(elem)
-		                 WHERE e.elem->>'item_key' = cqi2.price_item_key
-		                 LIMIT 1
-		          ) pi ON TRUE
-		         WHERE cqi2.customer_quote_id = cqi.customer_quote_id
-		           AND COALESCE(r2.standard_model_id, 0) = COALESCE(r.standard_model_id, 0)) AS price_detail
-		  FROM customer_quote_item cqi
-		  LEFT JOIN resource r ON r.id = cqi.resource_id
-		  LEFT JOIN standard_model sm ON sm.id = r.standard_model_id
-		 WHERE cqi.customer_quote_id = ?
-		 GROUP BY 1, 2, 3, r.standard_model_id, cqi.customer_quote_id
-		 ORDER BY 3 ASC, 1 ASC`
+ SELECT r.standard_model_id, frozen.line->>'model_name' AS model_name,
+        COALESCE(frozen.line->>'official_id',sm.official_id,'') AS official_id,
+        count(*) AS item_count, min(i.unit_price)::text AS price_min, max(i.unit_price)::text AS price_max,
+        jsonb_agg(jsonb_build_object('key',i.price_item_key,'price',i.unit_price::text,'currency',i.currency,
+            'coefficient',i.quotation_coefficient::text,'amount',basis.item->>'amount',
+            'unit_code',basis.item->>'unit_code','unit_quantity',basis.item->>'unit_quantity',
+            'label',basis.item->>'label','condition',basis.item->>'condition')
+            ORDER BY i.price_item_key)::text AS price_detail
+ FROM customer_quote_item i JOIN customer_quote q ON q.id=i.customer_quote_id
+ JOIN resource r ON r.id=i.resource_id LEFT JOIN standard_model sm ON sm.id=r.standard_model_id
+ CROSS JOIN LATERAL (SELECT q.snapshot->'pricing_basis'->(i.resource_id::text||':'||i.price_item_key) AS item) basis
+ JOIN LATERAL jsonb_array_elements(q.exported_snapshot->'lines') frozen(line)
+   ON frozen.line->>'resource_id'=r.id::text AND frozen.line->>'standard_model_id'=r.standard_model_id::text
+ WHERE q.id=? GROUP BY 1,2,3 ORDER BY 3,1`
+
+// 缺少或冲突的证据只影响相应模型。校验在查看和送审时共用，禁止只靠前端禁用。
+func invalidQuoteModels(tx *gorm.DB, quoteID int64) (map[int64]bool, error) {
+	var ids []int64
+	err := tx.Raw(`WITH frozen AS (
+ SELECT q.id, q.customer_id, q.quote_no, q.exported_snapshot snap, q.snapshot, x.line,
+  count(*) OVER (PARTITION BY x.line->>'standard_model_id') AS copies
+ FROM customer_quote q CROSS JOIN LATERAL jsonb_array_elements(q.exported_snapshot->'lines') x(line)
+ WHERE q.id=?)
+ SELECT DISTINCT r.standard_model_id FROM frozen f
+ JOIN resource r ON r.id::text=f.line->>'resource_id'
+ JOIN customer_quote_item i ON i.customer_quote_id=f.id AND i.resource_id=r.id
+ CROSS JOIN LATERAL (SELECT f.snapshot->'pricing_basis'->(r.id::text||':'||i.price_item_key) item) b
+ WHERE (f.copies=1 AND f.snap->>'customer_id'=f.customer_id::text AND f.snap->>'quote_no'=f.quote_no
+ AND f.line->>'standard_model_id'=r.standard_model_id::text AND f.line->>'region'=r.region
+ AND b.item->>'currency'=i.currency AND b.item->>'region'=r.region
+ AND b.item->>'unit_code'<>'' AND b.item->>'unit_quantity'<>''
+ AND i.quotation_coefficient>0 AND i.quotation_coefficient=CASE WHEN f.line->>'quotation_coefficient' ~ '^[0-9]+([.][0-9]+)?$' THEN (f.line->>'quotation_coefficient')::numeric END
+ AND jsonb_array_length(f.line->'price_items')=(SELECT count(*) FROM customer_quote_item ci WHERE ci.customer_quote_id=f.id AND ci.resource_id=r.id)
+ AND EXISTS (SELECT 1 FROM jsonb_array_elements(f.line->'price_items') p WHERE p->>'price_item_key'=i.price_item_key
+    AND p->>'currency'=i.currency AND p->>'official_price'=b.item->>'amount' AND p->>'official_price'<>''
+    AND p->>'quotation_coefficient'=f.line->>'quotation_coefficient'
+    AND i.unit_price=CASE WHEN p->>'unit_price' ~ '^[0-9]+([.][0-9]+)?$' THEN (p->>'unit_price')::numeric END)) IS NOT TRUE`, quoteID).Scan(&ids).Error
+	bad := make(map[int64]bool, len(ids))
+	for _, id := range ids {
+		bad[id] = true
+	}
+	return bad, err
+}
 
 // GroupQuoteItemsByModel 把一张报价单的明细按标准模型聚合（提交审批时的行来源）。
 //
@@ -147,11 +153,45 @@ func (r *CustomerSpecialRepo) LatestExportedQuoteID(ctx context.Context, custome
 	return id, nil
 }
 
-// SubmitQuoteApprovalTx 提交审批：DRAFT → PENDING，生成逐模型待决行。
+// 只拦截仍在审批、办理中的模型，以及本单曾经生效过的模型。
+// 调价会更新绑定上的 quote_id，因此还要查历史 OPENED 明细，避免旧单重新生效。
+// 正式单查看和提交共用这个范围，提交端还需在客户锁内复查。
+func busyQuoteModels(tx *gorm.DB, customerID, quoteID int64) (map[int64]bool, error) {
+	var ids []int64
+	if err := tx.Raw(`
+ SELECT ar.standard_model_id FROM customer_quote_approval_row ar
+ JOIN customer_quote_approval a ON a.id=ar.approval_id
+ JOIN customer_quote q ON q.id=a.customer_quote_id
+ WHERE q.customer_id=? AND a.status='PENDING' AND ar.result='PENDING'
+ UNION
+ SELECT m.standard_model_id FROM customer_onboarding_model m
+ JOIN onboarding_flow f ON f.id=m.flow_id
+ WHERE f.kind='CUSTOMER' AND f.owner_id=?
+   AND ((f.status='PROCESSING' AND m.status='PENDING') OR (f.customer_quote_id=? AND m.status='OPENED'))
+ UNION
+ SELECT standard_model_id FROM customer_resource_link
+ WHERE customer_profile_id=? AND quote_id=? AND NOT archived AND state IN ('ACTIVE','DISABLED')`, customerID, customerID, quoteID, customerID, quoteID).Scan(&ids).Error; err != nil {
+		return nil, err
+	}
+	busy := make(map[int64]bool, len(ids))
+	for _, id := range ids {
+		busy[id] = true
+	}
+	return busy, nil
+}
+
+// SubmitQuoteApprovalTx 根据客户确认的正式报价单，生成逐模型待决行。
 func (r *CustomerSpecialRepo) SubmitQuoteApprovalTx(ctx context.Context, quoteID, previousApprovalID int64, modelIDs []int64, operatorID int64, requestID string) (*customer.QuoteApproval, error) {
 	var result *customer.QuoteApproval
 	err := r.base.Transaction(func(tx *gorm.DB) error {
 		tx = tx.WithContext(ctx)
+		var isApprover bool
+		if err := tx.Raw("SELECT COALESCE(can_approve_customer_quote,false) FROM internal_staff WHERE id=?", operatorID).Row().Scan(&isApprover); err != nil {
+			return err
+		}
+		if isApprover {
+			return customer.ErrQuoteApprovalSubmitter
+		}
 		var quote quoteRowFull
 		if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).
 			Where("id = ?", quoteID).Take(&quote).Error; err != nil {
@@ -168,14 +208,15 @@ func (r *CustomerSpecialRepo) SubmitQuoteApprovalTx(ctx context.Context, quoteID
 		if !isFormal && quote.ExportedAt == nil {
 			return customer.ErrQuoteApprovalQuoteStatus
 		}
-		var pending int64
-		if err := tx.Table("customer_quote_approval").
-			Where("customer_quote_id = ? AND status = ?", quoteID, customer.QuoteApprovalPending).
-			Count(&pending).Error; err != nil {
-			return fmt.Errorf("count pending approval: %w", err)
+		if len(modelIDs) == 0 {
+			return customer.ErrQuoteApprovalNoModels
 		}
-		if pending > 0 {
-			return customer.ErrQuoteAlreadyPending
+		seen := make(map[int64]bool, len(modelIDs))
+		for _, id := range modelIDs {
+			if id <= 0 || seen[id] {
+				return customer.ErrQuoteApprovalModelNotInQuote
+			}
+			seen[id] = true
 		}
 		groups, err := r.groupWithTx(ctx, tx, quoteID)
 		if err != nil {
@@ -199,13 +240,41 @@ func (r *CustomerSpecialRepo) SubmitQuoteApprovalTx(ctx context.Context, quoteID
 				return err
 			}
 		}
-		// 2026-11-20：不再拦「同客户同模型还在办理」。
-		//
-		// 原来这条拦截是为了解决"审批照过、待办不新增"的静默失败，但它把
-		// 「同一模型的多通道」也一起挡掉了（业务要的正是同一客户同一模型多个报价）。
-		// 现在静默失败的根因从派单侧解决：流程与待办按**报价单**拆分
-		// （onboarding_flow.customer_quote_id / todo_task.flow_id），
-		// 每张报价各自一条流程、一条待办，互不影响，不需要在提交时串行化。
+		// 不同正式单的行锁互不冲突，所以按客户串行校验。只检查本次勾选的模型。
+		var locked int64
+		if err := tx.Raw("SELECT id FROM customer_profile WHERE id=? FOR UPDATE", quote.CustomerID).Row().Scan(&locked); err != nil {
+			return err
+		}
+		bad, err := invalidQuoteModels(tx, quoteID)
+		if err != nil {
+			return err
+		}
+		for _, id := range modelIDs {
+			if bad[id] {
+				return customer.ErrQuoteApprovalEvidence
+			}
+		}
+		busy, err := busyQuoteModels(tx, locked, quoteID)
+		if err != nil {
+			return err
+		}
+		for _, group := range groups {
+			if busy[group.StandardModelID] {
+				return fmt.Errorf("%w：%s", customer.ErrQuoteApprovalOnboardingBusy, group.ModelName)
+			}
+		}
+		var kinds int64
+		if err := tx.Raw(`SELECT count(DISTINCT EXISTS (
+           SELECT 1 FROM customer_resource_link l LEFT JOIN resource old ON old.id=l.resource_id LEFT JOIN customer_quote active_quote ON active_quote.id=l.quote_id AND active_quote.customer_id=l.customer_profile_id
+           WHERE l.customer_profile_id=? AND NOT l.archived AND l.state IN ('ACTIVE','DISABLED')
+           AND l.standard_model_id=src.standard_model_id AND COALESCE(old.region,active_quote.exported_snapshot->'lines'->0->>'region')=src.region))
+           FROM customer_quote_item qi JOIN resource src ON src.id=qi.resource_id
+           WHERE qi.customer_quote_id=? AND src.standard_model_id IN ?`, locked, quoteID, modelIDs).Row().Scan(&kinds); err != nil {
+			return err
+		}
+		if kinds > 1 {
+			return customer.ErrQuoteApprovalMixed
+		}
 		now := time.Now()
 		// 需求 07：审批引用"具体单号"，不再用「#id V2」这种版本说法。
 		label := fmt.Sprintf("#%d", quoteID)
@@ -481,6 +550,36 @@ func (r *CustomerSpecialRepo) DecideQuoteApprovalTx(ctx context.Context, approva
 		if approved > 0 && in.OpsAssigneeID > 0 {
 			opsAssignee = in.OpsAssigneeID
 		}
+		if approved > 0 {
+			var locked int64
+			if err := tx.Raw("SELECT id FROM customer_profile WHERE id=? FOR UPDATE", quote.CustomerID).Row().Scan(&locked); err != nil {
+				return err
+			}
+			needs, err := needsBusinessForQuote(tx, approval.QuoteID)
+			if err != nil {
+				return err
+			}
+			if needs && in.BusinessAssigneeID <= 0 {
+				return customer.ErrQuoteApprovalBizAssignee
+			}
+			if !needs {
+				in.BusinessAssigneeID = 0
+			}
+			for _, id := range []int64{in.OpsAssigneeID, in.BusinessAssigneeID} {
+				if id == 0 {
+					continue
+				}
+				var eligible bool
+				if err := tx.Raw(`SELECT EXISTS(SELECT 1 FROM internal_staff st JOIN role_grant g ON g.staff_id=st.id
+              JOIN role r ON r.id=g.role_id WHERE st.id=? AND st.status='ACTIVE' AND r.code IN ('OPS','BUSINESS')
+              AND (g.expires_at IS NULL OR g.expires_at>now()))`, id).Row().Scan(&eligible); err != nil {
+					return err
+				}
+				if !eligible {
+					return customer.ErrQuoteApprovalAssignee
+				}
+			}
+		}
 		if approved > 0 && in.BusinessAssigneeID > 0 {
 			bizAssignee = in.BusinessAssigneeID
 		}
@@ -503,9 +602,6 @@ func (r *CustomerSpecialRepo) DecideQuoteApprovalTx(ctx context.Context, approva
 
 		// 审批即派发：批准的模型立刻变成两条待办，落到刚指定的两个人头上。
 		if approved > 0 {
-			// 待办要能真的点进去办：先把**这张报价单**的接入流程建出来（业务口径：
-			// 一个报价就是一个办理事务，A 单卡住不影响 B 单）。流程按
-			// (客户, 报价单) 唯一，不再按客户唯一。
 			flowID, err := ensureCustomerFlow(tx, quote.CustomerID, approval.QuoteID, approvalID,
 				in.BusinessAssigneeID > 0, in.OpsAssigneeID, in.BusinessAssigneeID, operatorID, requestID)
 			if err != nil {
@@ -592,13 +688,15 @@ func (r *CustomerSpecialRepo) WithdrawQuoteApprovalTx(ctx context.Context, appro
 		if err := tx.Table("customer_quote_approval").Where("id = ?", approvalID).Updates(map[string]any{
 			"status":           customer.QuoteApprovalWithdrawn,
 			"withdrawn_reason": reason,
-			"updated_at":       now,
-			"request_id":       requestID,
+			"decided_at":       now, "decided_by": operatorID,
+			"draft": nil, "draft_saved_by": nil, "draft_saved_at": nil,
+			"updated_at": now,
+			"request_id": requestID,
 		}).Error; err != nil {
 			return fmt.Errorf("withdraw approval: %w", err)
 		}
 		if err := tx.Table("customer_quote").Where("id = ?", approval.QuoteID).Updates(map[string]any{
-			"status":     customer.QuoteStatusDraft,
+			"status":     gorm.Expr("CASE WHEN quote_no IS NOT NULL THEN ? ELSE ? END", customer.QuoteStatusFormal, customer.QuoteStatusDraft),
 			"updated_at": now,
 			"updated_by": operatorID,
 			"request_id": requestID,
@@ -623,6 +721,14 @@ func (r *CustomerSpecialRepo) WithdrawQuoteApprovalTx(ctx context.Context, appro
 
 // quoteApprovalHead 是「审批单 + 报价单当前状态」的联表读侧。
 type quoteApprovalHead struct {
+	Reprice            bool
+	FlowID             int64
+	QuoteNo            string
+	ExportedAt         *time.Time
+	SubmittedName      string
+	DecidedName        string
+	TaxRate            string
+	SubjectAttribute   string
 	ID                 int64      `gorm:"column:id"`
 	QuoteID            int64      `gorm:"column:customer_quote_id"`
 	Status             string     `gorm:"column:status"`
@@ -654,10 +760,31 @@ func (r *CustomerSpecialRepo) LoadQuoteApproval(ctx context.Context, approvalID 
 		        a.ops_assignee_id, a.business_assignee_id, a.withdrawn_reason, a.previous_approval_id,
 		        a.draft::text AS draft_json, a.draft_saved_by, a.draft_saved_at,
 		        q.customer_id, q.version_no AS quote_version, q.status AS quote_status,
-		        COALESCE(ls.legal_name, '') AS customer_name`).
+		        q.quote_no, q.exported_at, sub.name AS submitted_name, dec.name AS decided_name,
+		        q.snapshot->>'tax_rate' AS tax_rate, q.snapshot->>'subject_attribute' AS subject_attribute,
+		        (SELECT f.id FROM onboarding_flow f
+		          JOIN customer_onboarding_model m ON m.flow_id=f.id
+		          JOIN customer_quote_approval_row ar ON ar.approval_id=a.id AND ar.standard_model_id=m.standard_model_id
+		          WHERE f.kind='CUSTOMER' AND f.owner_id=q.customer_id AND f.customer_quote_id=q.id
+		            AND ar.result='APPROVED' AND m.created_at>=a.submitted_at
+                    AND NOT EXISTS (SELECT 1 FROM operation_log o WHERE o.entity_type='onboarding_flow' AND o.entity_id=f.id
+                      AND o.action='START' AND o."after"->>'approval_id'<>a.id::text)
+                    ORDER BY m.id LIMIT 1) AS flow_id,
+		        (SELECT bool_and(EXISTS (
+		          SELECT 1 FROM customer_resource_link l
+		          LEFT JOIN resource old ON old.id=l.resource_id LEFT JOIN customer_quote active_quote ON active_quote.id=l.quote_id AND active_quote.customer_id=l.customer_profile_id
+		          JOIN customer_quote_item qi ON qi.customer_quote_id=q.id
+		          JOIN resource src ON src.id=qi.resource_id AND src.region=COALESCE(old.region,active_quote.exported_snapshot->'lines'->0->>'region')
+		          WHERE l.customer_profile_id=q.customer_id AND l.standard_model_id=ar.standard_model_id
+		            AND src.standard_model_id=ar.standard_model_id AND l.created_at<a.submitted_at
+		            AND (NOT l.archived OR l.updated_at>a.submitted_at)))
+		         FROM customer_quote_approval_row ar WHERE ar.approval_id=a.id) AS reprice,
+		        COALESCE(NULLIF(q.exported_snapshot->>'customer_name',''), ls.legal_name, '') AS customer_name`).
 		Joins("JOIN customer_quote q ON q.id = a.customer_quote_id").
 		Joins("LEFT JOIN customer_profile cp ON cp.id = q.customer_id").
 		Joins("LEFT JOIN legal_subject ls ON ls.id = cp.subject_id").
+		Joins("LEFT JOIN internal_staff sub ON sub.id = a.submitted_by").
+		Joins("LEFT JOIN internal_staff dec ON dec.id = a.decided_by").
 		Where("a.id = ?", approvalID).
 		Take(&head).Error
 	if err != nil {
@@ -673,6 +800,9 @@ func (r *CustomerSpecialRepo) LoadQuoteApproval(ctx context.Context, approvalID 
 		return nil, fmt.Errorf("load approval rows: %w", err)
 	}
 	out := &customer.QuoteApproval{
+		Reprice: head.Reprice, FlowID: head.FlowID, QuoteNo: head.QuoteNo, ExportedAt: head.ExportedAt,
+		SubmittedName: head.SubmittedName, DecidedName: head.DecidedName,
+		TaxRate: head.TaxRate, SubjectAttribute: head.SubjectAttribute,
 		ID: head.ID, QuoteID: head.QuoteID, Status: head.Status, ModelCount: head.ModelCount,
 		SubmittedBy: head.SubmittedBy, SubmittedAt: head.SubmittedAt,
 		DecidedBy: head.DecidedBy, DecidedAt: head.DecidedAt,
@@ -703,10 +833,6 @@ func (r *CustomerSpecialRepo) LoadQuoteApproval(ctx context.Context, approvalID 
 	if head.WithdrawnReason != nil {
 		out.WithdrawReason = *head.WithdrawnReason
 	}
-	// 历史单（price_detail 是后加的列）没有价目快照：用当前报价单回算一份。
-	// 不回算的话审批详情只能显示「2.266668 ~ 11.33334」这种单价区间——
-	// 审批人看不出这是贵还是便宜，也看不到报价系数。
-	var fallback map[int64][]customer.ApprovalPriceItem
 	// 后续办理：批准过的模型是否已建立客户资源接入（按客户 + 标准模型取当条有效 link）。
 	// 读失败不阻断审批详情——办理状态是辅助信息，不能因为它让审批页打不开。
 	linkState := make(map[int64][2]string, len(rows))
@@ -738,29 +864,6 @@ func (r *CustomerSpecialRepo) LoadQuoteApproval(ctx context.Context, approvalID 
 	}
 
 	for _, row := range rows {
-		if len(row.PriceDetail) > 0 {
-			continue
-		}
-		if fallback != nil {
-			continue
-		}
-		fallback = map[int64][]customer.ApprovalPriceItem{}
-		groups, gerr := r.GroupQuoteItemsByModel(ctx, out.QuoteID)
-		if gerr != nil {
-			return nil, gerr
-		}
-		for _, group := range groups {
-			if group.PriceDetail == nil {
-				continue
-			}
-			items := parseApprovalPriceItems([]byte(*group.PriceDetail))
-			if len(items) > 0 {
-				fallback[group.StandardModelID] = items
-			}
-		}
-	}
-
-	for _, row := range rows {
 		item := customer.QuoteApprovalRow{
 			ID: row.ID, StandardModelID: row.StandardModelID, ModelName: row.ModelName,
 			OfficialID: row.OfficialID, ItemCount: row.ItemCount, Result: row.Result,
@@ -780,9 +883,6 @@ func (r *CustomerSpecialRepo) LoadQuoteApproval(ctx context.Context, approvalID 
 		}
 		if link, ok := linkState[row.StandardModelID]; ok {
 			item.HandlingState, item.ResourceID = link[0], link[1]
-		}
-		if len(item.PriceDetail) == 0 && fallback != nil {
-			item.PriceDetail = fallback[row.StandardModelID]
 		}
 		out.Rows = append(out.Rows, item)
 	}
@@ -805,7 +905,9 @@ func parseApprovalPriceItems(raw []byte) []customer.ApprovalPriceItem {
 	for i := range items {
 		items[i].Price = trimDecimal(items[i].Price)
 		items[i].Amount = trimDecimal(items[i].Amount)
-		items[i].Coefficient = customer.QuoteCoefficient(items[i].Price, items[i].Amount)
+		if items[i].Coefficient == "" {
+			items[i].Coefficient = customer.QuoteCoefficient(items[i].Price, items[i].Amount)
+		}
 	}
 	return items
 }
@@ -824,15 +926,39 @@ func (r *CustomerSpecialRepo) ListQuoteApprovals(ctx context.Context, q customer
 	}
 	tx := r.txOf(ctx).Table("customer_quote_approval a").
 		Select(`a.id, a.customer_quote_id AS quote_id, q.customer_id, a.status, a.model_count,
+                progress.approved_count, COALESCE(progress.reprice,false) AS reprice, COALESCE(progress.flow_status,'') AS flow_status,
 		        a.submitted_by, a.submitted_at, a.decided_by, a.decided_at,
-		        COALESCE(ls.legal_name, '') AS customer_name,
+		        COALESCE(NULLIF(q.exported_snapshot->>'customer_name',''), ls.legal_name, '') AS customer_name,
 		        COALESCE(sub.name, '') AS submitted_name,
 		        COALESCE(dec.name, '') AS decided_name`).
 		Joins("JOIN customer_quote q ON q.id = a.customer_quote_id").
 		Joins("LEFT JOIN customer_profile cp ON cp.id = q.customer_id").
 		Joins("LEFT JOIN legal_subject ls ON ls.id = cp.subject_id").
 		Joins("LEFT JOIN internal_staff sub ON sub.id = a.submitted_by").
-		Joins("LEFT JOIN internal_staff dec ON dec.id = a.decided_by")
+		Joins("LEFT JOIN internal_staff dec ON dec.id = a.decided_by").
+		// 审批明细只统计批准行。按当时的绑定判断销售改价，禁止用今天的状态覆盖历史。
+		Joins(`LEFT JOIN LATERAL (
+ SELECT count(*) AS approved_count,
+        bool_and(EXISTS (SELECT 1 FROM customer_resource_link l LEFT JOIN resource old ON old.id=l.resource_id LEFT JOIN customer_quote active_quote ON active_quote.id=l.quote_id AND active_quote.customer_id=l.customer_profile_id
+                        WHERE l.customer_profile_id=q.customer_id AND l.standard_model_id=ar.standard_model_id
+                        AND COALESCE(old.region,active_quote.exported_snapshot->'lines'->0->>'region')=work.region AND l.created_at<a.submitted_at
+                        AND (NOT l.archived OR l.updated_at>a.submitted_at))) AS reprice,
+        CASE WHEN bool_or(work.status='PENDING') THEN 'PROCESSING'
+             WHEN bool_or(work.status='OPENED') THEN 'COMPLETED'
+             WHEN bool_and(work.status='CANCELED') THEN 'CANCELED' END AS flow_status
+ FROM customer_quote_approval_row ar
+ LEFT JOIN LATERAL (
+   SELECT m.status,r.region FROM onboarding_flow f
+   JOIN customer_onboarding_model m ON m.flow_id=f.id
+   JOIN resource r ON r.id=m.resource_id
+   WHERE f.kind='CUSTOMER' AND f.owner_id=q.customer_id AND f.customer_quote_id=a.customer_quote_id
+     AND m.standard_model_id=ar.standard_model_id AND m.created_at>=a.submitted_at
+     AND NOT EXISTS (SELECT 1 FROM operation_log o WHERE o.entity_type='onboarding_flow' AND o.entity_id=f.id
+                      AND o.action='START' AND o."after"->>'approval_id'<>a.id::text)
+   ORDER BY m.id LIMIT 1
+ ) work ON true
+ WHERE ar.approval_id=a.id AND ar.result='APPROVED'
+) progress ON true`)
 	if q.CustomerID > 0 {
 		tx = tx.Where("q.customer_id = ?", q.CustomerID)
 	}
@@ -870,6 +996,9 @@ func (r *CustomerSpecialRepo) ListQuoteApprovals(ctx context.Context, q customer
 		CustomerName  string     `gorm:"column:customer_name"`
 		Status        string     `gorm:"column:status"`
 		ModelCount    int        `gorm:"column:model_count"`
+		ApprovedCount int        `gorm:"column:approved_count"`
+		Reprice       bool       `gorm:"column:reprice"`
+		FlowStatus    string     `gorm:"column:flow_status"`
 		SubmittedBy   int64      `gorm:"column:submitted_by"`
 		SubmittedName string     `gorm:"column:submitted_name"`
 		SubmittedAt   time.Time  `gorm:"column:submitted_at"`
@@ -877,14 +1006,14 @@ func (r *CustomerSpecialRepo) ListQuoteApprovals(ctx context.Context, q customer
 		DecidedName   string     `gorm:"column:decided_name"`
 		DecidedAt     *time.Time `gorm:"column:decided_at"`
 	}
-	if err := tx.Order("a.submitted_at DESC, a.id DESC").Limit(q.Limit).Find(&rows).Error; err != nil {
+	if err := tx.Order(timeField + " DESC NULLS LAST, a.id DESC").Limit(q.Limit).Find(&rows).Error; err != nil {
 		return nil, fmt.Errorf("list quote approvals: %w", err)
 	}
 	out := make([]customer.QuoteApprovalSummary, 0, len(rows))
 	for _, row := range rows {
 		out = append(out, customer.QuoteApprovalSummary{
 			ID: row.ID, QuoteID: row.QuoteID, CustomerID: row.CustomerID, CustomerName: row.CustomerName,
-			Status: row.Status, ModelCount: row.ModelCount,
+			Status: row.Status, ModelCount: row.ModelCount, ApprovedCount: row.ApprovedCount, Reprice: row.Reprice, FlowStatus: row.FlowStatus,
 			SubmittedBy: row.SubmittedBy, SubmittedName: row.SubmittedName, SubmittedAt: row.SubmittedAt,
 			DecidedBy: row.DecidedBy, DecidedName: row.DecidedName, DecidedAt: row.DecidedAt,
 		})
@@ -968,71 +1097,25 @@ func (r *CustomerSpecialRepo) StaffCanApproveCustomerQuote(ctx context.Context, 
 	return allowed, nil
 }
 
-// CustomerNeedsBusiness 判断这次批准是否必须同时派商务。
-//
-// 口径（对齐原型 cuNeedsBusiness）：客户合同还没归档就必须有人去办合同与授信；
-// 已归档则复用既有商务条件，不再重复派。
-//
-// 事实源用**开通流程的 CONTRACT 节点**，不用 customer_profile.contract_status：
-// 后者全库没有更新路径（只在建客户时写默认值，见 customer_workspace.go 的口径注释），
-// 读它等于永远「待记录」→ 永远强制选商务办理人，和客户列表显示的合同状态也对不上。
+// CustomerNeedsBusiness 按报价目标平台核对当前合同、授信与仍在办理的商务节点。
 func (r *CustomerSpecialRepo) CustomerNeedsBusiness(ctx context.Context, quoteID int64) (bool, error) {
-	// 2026-12-04 修正事实源：改用**资料归档状态**判断，而不是开通流程节点。
-	//
-	// 原实现要求该客户存在一条 CUSTOMER 流程且 CONTRACT 节点已 COMPLETED。
-	// 但客户第一次报价时还没走过开通流程（流程是审批通过后才建的），
-	// 于是永远 needsBusiness=true —— 用户明明已经上传并归档了合同，
-	// 仍被要求指派商务办理人，形成死循环。
-	//
-	// 产品语义是「合同授信资料已归档即复用既有商务条件」（04 §67：归档≠商务完成，
-	// 但归档后不再重复建商务待办）。所以看 contract.status='ARCHIVED' 与授信是否存在。
-	// 历史数据里若走完过开通流程（CONTRACT 完成），同样视为已具备商务条件。
-	// 2026-12-09 再修正（与供应商侧统一口径，见 domain/supply.SubjectBusinessCoverageSQL）：
-	//   ① 已有资料：合同带附件（status 为 PROCESSING 或 ARCHIVED，都算"有人在上传/已归档"）
-	//      或已有授信记录  → 沿用，不再派人
-	//   ② 已有进行中的办理：开通流程 CONTRACT 节点 IN_PROGRESS / COMPLETED → 等它办完，不再派人
-	//   ③ 都没有 → 首次，必须指定商务办理人
-	// 之前只看「合同已归档 + 有授信」与「CONTRACT 已完成」，于是"商务正在办、还没归档"
-	// 会被判成没有，客户第二次报价又被要求指派人。
-	const query = `
-		SELECT CASE
-		         WHEN EXISTS (SELECT 1 FROM contract c
-		                    WHERE c.subject_type = 'CUSTOMER' AND c.subject_id = q.customer_id
-		                      AND c.status IN ('PROCESSING','ARCHIVED')
-		                      AND coalesce(c.file_id,'') <> '') THEN FALSE
-		         WHEN EXISTS (SELECT 1 FROM credit_line l
-		                    WHERE l.subject_type = 'CUSTOMER' AND l.subject_id = q.customer_id) THEN FALSE
-		         WHEN EXISTS (
-		           SELECT 1 FROM onboarding_flow f
-		             JOIN onboarding_node n ON n.flow_id = f.id AND n.node_key = 'CONTRACT' AND n.enabled
-		            WHERE f.kind = 'CUSTOMER' AND f.owner_id = q.customer_id
-		              AND n.status IN ('IN_PROGRESS','COMPLETED')
-		         ) THEN FALSE
-		         ELSE TRUE
-		       END
-		  FROM customer_quote q
-		 WHERE q.id = ?`
-	var needs bool
-	if err := r.txOf(ctx).Raw(query, quoteID).Scan(&needs).Error; err != nil {
-		return false, fmt.Errorf("load customer contract status: %w", err)
-	}
-	return needs, nil
+	return needsBusinessForQuote(r.txOf(ctx), quoteID)
 }
 
-// ensureCustomerFlow 在审批事务内建**这张报价单**的客户接入流程（审批通过即派活）。
-//
-// 粒度（2026-11-20）：一个客户可以为不同报价单各开一条进行中流程。
-// 原来按客户唯一（uk_flow_customer_processing），第二张报价审批时必然撞索引，
-// 这里只能静默跳过，导致"审批过了、流程和待办都没动"——多通道场景下就是丢单。
-//
-// 模型明细直接按批准行写：报价单本身已经确定了供应来源（customer_quote_item.resource_id），
-// 不再需要技术后续在「接入模型 → 配置资源」里二次挑选。
-// customer_onboarding_model.resource_id 是 NOT NULL，这里正好有值可填。
-//
-// 节点顺序沿用既有开通语义（合同与授信、模型接入两条线并行办理）。
-//
-// 幂等：同一张报价单重复审批时直接复用已有流程（并发由
-// uk_flow_customer_quote_processing 兜底）。
+func needsBusinessForQuote(tx *gorm.DB, quoteID int64) (bool, error) {
+	query := `SELECT NOT (` + customer.BusinessCoverageSQL("contract", "credit_line", "q.customer_id", "src.region") + ` OR EXISTS (
+      SELECT 1 FROM onboarding_flow f JOIN onboarding_node n ON n.flow_id=f.id AND n.enabled
+      JOIN customer_onboarding_model m ON m.flow_id=f.id JOIN resource r ON r.id=m.resource_id
+      WHERE f.kind='CUSTOMER' AND f.owner_id=q.customer_id AND f.status='PROCESSING'
+      AND n.node_key='CONTRACT' AND n.status='IN_PROGRESS' AND r.region=src.region))
+      FROM customer_quote q JOIN customer_quote_item qi ON qi.customer_quote_id=q.id
+      JOIN resource src ON src.id=qi.resource_id WHERE q.id=? LIMIT 1`
+	var needs bool
+	err := tx.Raw(query, quoteID).Row().Scan(&needs)
+	return needs, err
+}
+
+// 每次审批创建独立办理批次。提交审批时已按客户加锁并校验模型互斥。
 func ensureCustomerFlow(tx *gorm.DB, customerID, quoteID, approvalID int64, needsBusiness bool, opsAssigneeID, bizAssigneeID, operatorID int64, requestID string) (int64, error) {
 	if customerID <= 0 {
 		return 0, nil
@@ -1045,23 +1128,10 @@ func ensureCustomerFlow(tx *gorm.DB, customerID, quoteID, approvalID int64, need
 	if quoteID > 0 {
 		quoteArg = quoteID
 	}
-	res := tx.Exec(`INSERT INTO onboarding_flow (kind, owner_id, status, current_node, customer_quote_id)
-	                VALUES ('CUSTOMER', ?, 'PROCESSING', ?, ?)
-	                ON CONFLICT DO NOTHING`, customerID, currentNode, quoteArg)
-	if res.Error != nil {
-		return 0, fmt.Errorf("insert customer flow: %w", res.Error)
-	}
-	created := res.RowsAffected > 0
 	var flowID int64
-	if err := tx.Raw(`SELECT id FROM onboarding_flow
-	                   WHERE kind = 'CUSTOMER' AND owner_id = ? AND status = 'PROCESSING'
-	                     AND COALESCE(customer_quote_id, 0) = ?
-	                   ORDER BY id DESC LIMIT 1`,
-		customerID, quoteID).Scan(&flowID).Error; err != nil {
-		return 0, fmt.Errorf("load customer flow id: %w", err)
-	}
-	if flowID == 0 {
-		return 0, nil
+	if err := tx.Raw(`INSERT INTO onboarding_flow (kind, owner_id, status, current_node, customer_quote_id)
+      VALUES ('CUSTOMER', ?, 'PROCESSING', ?, ?) RETURNING id`, customerID, currentNode, quoteArg).Row().Scan(&flowID); err != nil {
+		return 0, fmt.Errorf("insert customer flow: %w", err)
 	}
 	// 合同与授信、模型接入是两条**并行**的办理线（业务已明确：互不阻塞）。
 	// 以前首单把 CONFIG 挂成 WAITING_PREDECESSOR 等合同完成，技术代理人虽然拿到了
@@ -1092,18 +1162,14 @@ func ensureCustomerFlow(tx *gorm.DB, customerID, quoteID, approvalID int64, need
 			return 0, fmt.Errorf("seed onboarding models flow=%d: %w", flowID, err)
 		}
 	}
-	if !created {
-		// 同报价重复审批：流程、节点、模型明细都已存在，保持原样即可。
-		return flowID, nil
-	}
 	// 与开通模块的审计同一张表、同一 entity_type，审批详情里串起来看得到。
 	if err := tx.Exec(`INSERT INTO operation_log (entity_type, entity_id, action, operator_id, operator_name_snapshot,
 	                                           "after", request_id, created_at)
 	                   VALUES ('onboarding_flow', ?, 'START', ?,
 	                           (SELECT name FROM internal_staff WHERE id = ?), ?::jsonb, ?, now())`,
 		flowID, operatorID, operatorID,
-		fmt.Sprintf(`{"from":"quote-approval","customer_id":%d,"quote_id":%d,"first_order":%t,"current_node":%q}`,
-			customerID, quoteID, needsBusiness, currentNode),
+		fmt.Sprintf(`{"from":"quote-approval","customer_id":%d,"quote_id":%d,"approval_id":%d,"first_order":%t,"current_node":%q}`,
+			customerID, quoteID, approvalID, needsBusiness, currentNode),
 		nullableString(requestID)).Error; err != nil {
 		return 0, fmt.Errorf("audit customer flow start: %w", err)
 	}

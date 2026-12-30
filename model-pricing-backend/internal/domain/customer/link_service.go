@@ -378,7 +378,7 @@ func (s *ResourceLinkService) ListCustomerModels(ctx context.Context, customerPr
 		// 「非指定办理人看不到可点按钮」要挡的。
 		pendingRow := item.OnboardingStatus == OnboardingModelPending && item.OnboardingModelID > 0
 		isAssignee := operatorID > 0 && row.ConfigAssigneeID == operatorID
-		item.CanConfirm = pendingRow && item.ConfigReady && isAssignee
+		item.CanConfirm = pendingRow && !item.TechnicalConfirmed && item.ConfigReady && isAssignee
 		// 取消不要求配置已登记：配错了/配不下去了同样要能取消。
 		item.CanCancel = pendingRow && isAssignee
 		// 需求 09：重新报价入口（放开 08 留的桩）。
@@ -395,7 +395,7 @@ func (s *ResourceLinkService) ListCustomerModels(ctx context.Context, customerPr
 		}
 		pendingReprice := pendingRepriceModels[item.StandardModelID]
 		item.HasPendingReprice = pendingReprice
-		item.CanReprice = repriceableState && !pendingReprice
+		item.CanReprice = !pendingRow && repriceableState && !pendingReprice
 		if links, ok := byModel[item.StandardModelID]; ok {
 			item.Links = links
 		} else {

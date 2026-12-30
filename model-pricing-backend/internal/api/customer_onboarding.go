@@ -14,6 +14,7 @@ package api
 import (
 	"errors"
 	"fmt"
+	"io"
 	"strconv"
 	"strings"
 
@@ -67,7 +68,7 @@ func customerOnboardingErrToAppErr(err error) apperr.Error {
 		errors.Is(err, customer.ErrCustomerProfileNotFound),
 		errors.Is(err, customer.ErrLinkResourceNotFound):
 		return apperr.New(apperr.ErrNotFound.Code, err.Error(), apperr.ErrNotFound.Status) // 404
-	case errors.Is(err, customer.ErrOnboardingModelsRequired),
+	case errors.Is(err, customer.ErrRepriceExecution), errors.Is(err, customer.ErrOnboardingModelsRequired),
 		errors.Is(err, customer.ErrOnboardingQuoteRequired),
 		errors.Is(err, customer.ErrOnboardingModelNotInQuote),
 		errors.Is(err, customer.ErrOnboardingModelInvalid),
@@ -282,6 +283,7 @@ func (h *CustomerOnboardingHandler) StartOnboarding(c *gin.Context) {
 // @Failure 401 {object} api.APIResponse "code=10002 未认证"
 // @Failure 403 {object} api.APIResponse "code=10003 无 M8:V"
 // @Failure 404 {object} api.APIResponse "code=10004 该客户还没有开通流程"
+// @Param flow_id query int false "报价审批关联的开通批次"
 // @Router /api/internal/customers/{id}/onboarding [get]
 func (h *CustomerOnboardingHandler) GetOnboarding(c *gin.Context) {
 	if middleware.OperatorFrom(c) == nil {
@@ -293,7 +295,15 @@ func (h *CustomerOnboardingHandler) GetOnboarding(c *gin.Context) {
 		response.Error(c, apperr.New(apperr.ErrInvalidParams.Code, "customer id 非法", apperr.ErrInvalidParams.Status))
 		return
 	}
-	flow, err := h.svc.Get(c.Request.Context(), id)
+	var flowID int64
+	if raw, ok := c.GetQuery("flow_id"); ok {
+		flowID, err = strconv.ParseInt(raw, 10, 64)
+		if err != nil || flowID <= 0 {
+			response.Error(c, apperr.New(apperr.ErrInvalidParams.Code, "flow_id 非法", apperr.ErrInvalidParams.Status))
+			return
+		}
+	}
+	flow, err := h.svc.GetByFlow(c.Request.Context(), id, flowID)
 	if err != nil {
 		response.Error(c, customerOnboardingErrToAppErr(err))
 		return
@@ -409,10 +419,11 @@ func (h *CustomerOnboardingHandler) EnsureOnboardingFlow(c *gin.Context) {
 
 // confirmModelBody 单模型确认的请求体。
 //
-// **只有 note**：客户、标准模型、流程、资源全部由服务端按 onboarding_model_id 反查。
+// 接受说明和销售改价执行记录。客户、标准模型、流程、资源全部由服务端按 onboarding_model_id 反查。
 // 前端传了也不采信——否则可以造出"列表显示 A 资源、提交写了 B 资源"的错配。
 type confirmModelBody struct {
-	Note string `json:"note"`
+	Execution *customer.RepriceExecution `json:"execution"`
+	Note      string                     `json:"note"`
 }
 
 // ConfirmOnboardingModel 确认开通一个模型（需求 08，M8:E + 幂等）。
@@ -444,8 +455,11 @@ func (h *CustomerOnboardingHandler) ConfirmOnboardingModel(c *gin.Context) {
 		return
 	}
 	var body confirmModelBody
-	_ = c.ShouldBindJSON(&body)
-	result, err := h.svc.ConfirmModel(c.Request.Context(), id, body.Note, op.StaffID, requestIDOf(c))
+	if err := c.ShouldBindJSON(&body); err != nil && !errors.Is(err, io.EOF) {
+		response.Error(c, apperr.New(apperr.ErrInvalidParams.Code, "请核对确认参数和实际执行时间", apperr.ErrInvalidParams.Status))
+		return
+	}
+	result, err := h.svc.ConfirmModel(c.Request.Context(), id, body.Note, op.StaffID, requestIDOf(c), body.Execution)
 	if err != nil {
 		response.Error(c, customerOnboardingErrToAppErr(err))
 		return

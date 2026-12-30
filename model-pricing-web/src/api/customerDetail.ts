@@ -43,6 +43,7 @@ export interface CustomerProfileDTO {
   settle_currency?: string;
   /** 未填写时后端返回空串（不是 null）。税率是比率（0.06 = 6%）。 */
   tax_rate: string;
+  registered_tax_rate?: string;
   /** 原型「主体资料」：联系人 / 职务 / 电话 / 邮箱 / 网关用户名 / 备注，空串表示未填写。 */
   contact_name: string;
   contact_title?: string;
@@ -139,6 +140,7 @@ export interface CustomerModelServiceRow {
   resource_id?: string;
   /** 需求 08：生产配置是否已登记（决定能不能确认开通）。 */
   config_ready?: boolean;
+  technical_confirmed?: boolean;
   /** 需求 08：这条绑定是人工补录建的（POST /resource-links），列表打角标。 */
   manual_entry?: boolean;
   /** 需求 08：服务端算好的按钮权限，前端只读，不要自己按状态判。 */
@@ -232,7 +234,20 @@ export interface OnboardingNodeDTO {
   note?: string;
 }
 
+export interface RepriceExecution {
+  actual_at: string;
+  actual_by: string;
+  adjusted: boolean;
+  notified: boolean;
+}
+
 export interface OnboardingModelRowDTO {
+  actual_at?: string;
+  actual_by?: string;
+  recorded_at?: string;
+  recorded_by?: string;
+  id?: string;
+  status?: string;
   standard_model_id: number;
   model_name: string;
   resource_id: number;
@@ -261,6 +276,8 @@ export interface OnboardingOperationRecord {
 }
 
 export interface OnboardingFlowDTO {
+  quote_no?: string;
+  approval_id?: number;
   id: number;
   customer_profile_id: number;
   status: string;
@@ -363,7 +380,7 @@ export const customerDetailApi = {
     apiRequest<CustomerProfileDTO>({ url: `${basePath}/${customerIdParam(customerId)}`, method: "GET" }),
 
   /** 主体资料维护（联系人 / 职务 / 电话 / 邮箱 / 网关用户名 / 内部备注名 / 备注 / 注册国家或地区）。 */
-  updateProfile: (customerId: string, body: { contact_name: string; contact_title?: string; contact_phone?: string; contact_email?: string; gateway_username: string; remark: string; internal_remark?: string; reason: string; registration_country?: string }, lifecycle: string) =>
+  updateProfile: (customerId: string, body: { registered_tax_rate?: string; contact_name: string; contact_title?: string; contact_phone?: string; contact_email?: string; gateway_username: string; remark: string; internal_remark?: string; reason: string; registration_country?: string }, lifecycle: string) =>
     apiRequest<CustomerProfileDTO>({
       url: `${basePath}/${customerIdParam(customerId)}/profile`, method: "PUT", data: body,
       idempotency: { scope: `customer:profile:${customerId}`, payload: body, lifecycle },
@@ -382,16 +399,16 @@ export const customerDetailApi = {
     }).then(data => ({ list: data?.list ?? [] })),
 
   /** 客户销售计费明细（原型 d2OpenCustomerPrice）：倍率 + 冻结单价表。 */
-  saleBasis: (customerId: string, modelId: string | number, signal?: AbortSignal) =>
+  saleBasis: (customerId: string, modelId: string | number, signal?: AbortSignal, platform?: string) =>
     apiRequest<SaleBasisDTO>({
-      url: `${basePath}/${customerIdParam(customerId)}/models/${encodeURIComponent(String(modelId))}/sale-basis`,
+      url: `${basePath}/${customerIdParam(customerId)}/models/${encodeURIComponent(String(modelId))}/sale-basis${platform ? "?platform=" + encodeURIComponent(platform) : ""}`,
       method: "GET", signal,
     }),
 
   /** 没有流程时后端返回 404（不是空对象），调用方按「尚未发起开通」处理。 */
-  onboarding: (customerId: string, signal?: AbortSignal) =>
+  onboarding: (customerId: string, signal?: AbortSignal, flowID?: string) =>
     apiRequest<OnboardingFlowDTO>({
-      url: `${basePath}/${customerIdParam(customerId)}/onboarding`, method: "GET", signal,
+      url: `${basePath}/${customerIdParam(customerId)}/onboarding`, method: "GET", params: flowID ? { flow_id: flowID } : undefined, signal,
     }),
 
   /** filters 与原型「操作记录」的三个筛选一致：操作人 / 操作类型 / 时间区间（左闭右开）。 */
@@ -484,11 +501,11 @@ export const customerDetailApi = {
    * 同一流程里同一标准模型可以有多条明细（选了不同来源），按模型定位会误伤。
    * 后端会校验办理人/流程/明细状态/资源自洽/区域一致，前端不需要再传资源。
    */
-  confirmOnboardingModel: (onboardingModelId: string, note = "") =>
+  confirmOnboardingModel: (onboardingModelId: string, note = "", execution?: RepriceExecution) =>
     apiRequest<{ onboarding_model_id: string; link_id?: string }>({
       url: `/internal/customer-onboarding/models/${idParam(onboardingModelId, "开通明细 ID ")}/confirm`,
-      method: "POST", data: note.trim() ? { note: note.trim() } : {},
-      idempotency: { scope: `customer:onboarding:confirm:${onboardingModelId}`, payload: { note: note.trim() } },
+      method: "POST", data: note.trim() || execution ? { note: note.trim(), execution } : {},
+      idempotency: { scope: `customer:onboarding:confirm:${onboardingModelId}`, payload: { note: note.trim(), execution } },
     }),
 
   /**

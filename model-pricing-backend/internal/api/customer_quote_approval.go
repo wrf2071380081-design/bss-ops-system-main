@@ -42,7 +42,7 @@ func quoteApprovalErrToAppErr(err error) apperr.Error {
 	switch {
 	case errors.Is(err, customer.ErrQuoteApprovalNotFound), errors.Is(err, customer.ErrQuoteNotFound):
 		return apperr.New(apperr.ErrNotFound.Code, err.Error(), apperr.ErrNotFound.Status)
-	case errors.Is(err, customer.ErrCustomerOutOfScope),
+	case errors.Is(err, customer.ErrQuoteApprovalSubmitter), errors.Is(err, customer.ErrCustomerOutOfScope),
 		errors.Is(err, customer.ErrQuoteApprovalSelfReview),
 		errors.Is(err, customer.ErrQuoteApprovalNotApprover),
 		errors.Is(err, customer.ErrQuoteApprovalNotOwner):
@@ -54,8 +54,8 @@ func quoteApprovalErrToAppErr(err error) apperr.Error {
 		errors.Is(err, customer.ErrQuoteAlreadyPending),
 		errors.Is(err, customer.ErrQuoteApprovalQuoteStatus):
 		return apperr.New(apperr.ErrIdempotency.Code, err.Error(), apperr.ErrIdempotency.Status)
-	case errors.Is(err, customer.ErrQuoteApprovalNoModels),
-		errors.Is(err, customer.ErrQuoteApprovalRows),
+	case errors.Is(err, customer.ErrQuoteApprovalEvidence), errors.Is(err, customer.ErrQuoteApprovalNoModels),
+		errors.Is(err, customer.ErrQuoteApprovalAssignee), errors.Is(err, customer.ErrQuoteApprovalMixed), errors.Is(err, customer.ErrQuoteApprovalRows),
 		errors.Is(err, customer.ErrQuoteApprovalReason),
 		errors.Is(err, customer.ErrQuoteApprovalNoteRequired),
 		errors.Is(err, customer.ErrQuoteApprovalOpsAssignee),
@@ -108,9 +108,12 @@ func (h *QuoteApprovalHandler) SubmitQuoteApproval(c *gin.Context) {
 		response.Error(c, apperr.New(apperr.ErrInvalidParams.Code, "id 非法", apperr.ErrInvalidParams.Status))
 		return
 	}
-	// body 可为空（老前端只发 lifecycle），解析失败不阻断，走普通首次提交。
+	// 申请必须明确模型范围。
 	var body submitQuoteApprovalBody
-	_ = c.ShouldBindJSON(&body)
+	if err := c.ShouldBindJSON(&body); err != nil || len(body.ModelIDs) == 0 {
+		response.Error(c, apperr.ErrInvalidParams)
+		return
+	}
 	res, err := h.svc.Submit(c.Request.Context(), customer.SubmitInput{
 		QuoteID:            id,
 		PreviousApprovalID: body.PreviousApprovalID,
@@ -127,7 +130,9 @@ func (h *QuoteApprovalHandler) SubmitQuoteApproval(c *gin.Context) {
 // SubmitOpeningApplication 客户模型开通申请（M9:E）。
 //
 // 原型：客户模型开通申请 / {客户名}
-//      「申请人／销售：X。领导确认或调整下一节点办理人，审批后启动流程。」
+//
+//	「申请人／销售：X。领导确认或调整下一节点办理人，审批后启动流程。」
+//
 // 落库复用 customer_quote_approval(_row)，审批单挂在该客户最近一张已导出报价上。
 //
 //	@Summary	客户模型开通申请（M9:E）
@@ -191,6 +196,9 @@ func (h *QuoteApprovalHandler) GetQuoteApproval(c *gin.Context) {
 		return
 	}
 	res, err := h.svc.Get(c.Request.Context(), id, scopeOf(op))
+	if err == nil && res.Draft != nil && res.Draft.SavedBy != op.OperatorID {
+		res.Draft = nil
+	}
 	if err != nil {
 		response.Error(c, quoteApprovalErrToAppErr(err))
 		return
@@ -410,8 +418,8 @@ func (h *QuoteApprovalHandler) ListQuoteApprovals(c *gin.Context) {
 	}
 	if !allowed {
 		q.SubmittedBy = op.OperatorID
-		if customerID <= 0 {
-			// 跨客户的全局队列对销售没有意义：他自己的单在哪个客户下，他自己清楚。
+		if customerID <= 0 && submittedBy != op.OperatorID {
+			// 普通成员只能显式查询本人提交的申请，不开放全局审批队列。
 			response.Success(c, gin.H{"list": []customer.QuoteApprovalSummary{}})
 			return
 		}

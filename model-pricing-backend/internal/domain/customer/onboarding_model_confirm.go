@@ -56,8 +56,19 @@ type ModelDetailContext struct {
 	ConfigAssignee  int64
 }
 
+// RepriceExecution 只记录业务人员确认的实际操作，系统登记人及时间由审计日志提供。
+type RepriceExecution struct {
+	ActualAt time.Time `json:"actual_at"`
+	ActualBy string    `json:"actual_by"`
+	Adjusted bool      `json:"adjusted"`
+	Notified bool      `json:"notified"`
+}
+
+var ErrRepriceExecution = errors.New("请核对实际执行时间、人员、生产改价、客户通知及变更原因")
+
 // ConfirmModelRecord 是落库参数（校验在仓储事务里做，锁住行之后再判，避免 TOCTOU）。
 type ConfirmModelRecord struct {
+	Execution         *RepriceExecution
 	OnboardingModelID int64
 	OperatorID        int64
 	RequestID         string
@@ -103,7 +114,7 @@ type BatchConfirmResult struct {
 //  4. 资源与明细自洽（resource.standard_model_id 与明细一致）且已准入；
 //  5. 客户区域与资源区域一致（不一致是数据异常，不静默修正）；
 //  6. 该客户该模型当前没有 ACTIVE 绑定。
-func (s *OnboardingService) ConfirmModel(ctx context.Context, onboardingModelID int64, note string, operatorID int64, requestID string) (*ModelConfirmResult, error) {
+func (s *OnboardingService) ConfirmModel(ctx context.Context, onboardingModelID int64, note string, operatorID int64, requestID string, execution *RepriceExecution) (*ModelConfirmResult, error) {
 	if err := s.available(); err != nil {
 		return nil, err
 	}
@@ -113,7 +124,15 @@ func (s *OnboardingService) ConfirmModel(ctx context.Context, onboardingModelID 
 	if operatorID <= 0 {
 		return nil, ErrOnboardingOperatorRequired
 	}
+	if execution != nil {
+		execution.ActualBy = strings.TrimSpace(execution.ActualBy)
+		if execution.ActualAt.IsZero() || execution.ActualAt.After(time.Now()) || execution.ActualBy == "" ||
+			!execution.Adjusted || !execution.Notified || strings.TrimSpace(note) == "" {
+			return nil, ErrRepriceExecution
+		}
+	}
 	linkID, err := s.store.ConfirmOnboardingModel(ctx, ConfirmModelRecord{
+		Execution:         execution,
 		OnboardingModelID: onboardingModelID,
 		OperatorID:        operatorID,
 		RequestID:         requestID,
@@ -143,9 +162,6 @@ func (s *OnboardingService) CancelModelByDetail(ctx context.Context, onboardingM
 	}
 	// 产品文档：「已实际配置但尚未接入的资源，取消办理前须确认生产平台相应停用或清理」。
 	// TOP 没有生产平台状态数据 → 系统校验不了，只能把"须确认"做成硬门槛。
-	if !productionConfirmed {
-		return ErrOnboardingProductionNotConfirmed
-	}
 	reason = strings.TrimSpace(reason)
 	if reason == "" {
 		return ErrOnboardingReasonRequired
@@ -189,7 +205,7 @@ func (s *OnboardingService) BatchConfirm(ctx context.Context, onboardingModelIDs
 			continue
 		}
 		seen[id] = true
-		confirmed, err := s.ConfirmModel(ctx, id, note, operatorID, requestID)
+		confirmed, err := s.ConfirmModel(ctx, id, note, operatorID, requestID, nil)
 		if err != nil {
 			// 一行失败不影响其它行：把领域错误的原文当作 skipped 原因给前端直接展示。
 			result.Skipped = append(result.Skipped, ModelConfirmSkip{OnboardingModelID: id, Reason: confirmSkipReason(err)})

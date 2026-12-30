@@ -423,6 +423,9 @@ type UnitCostInfo struct {
 
 // GenerateQuoteTxInput 是 GenerateQuoteTx 的输入（已 floor 校验通过）。
 type GenerateQuoteTxInput struct {
+	ExportSource     bool
+	CommercialTerms  string
+	PricingBasis     map[string]ResourceQuoteItem
 	CustomerID       int64
 	QuoteType        string
 	SourceQuoteID    *int64

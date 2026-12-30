@@ -30,7 +30,9 @@ import (
 
 // CustomerHandler 客户域处理器。
 type CustomerHandler struct {
-	svc *customer.Service
+	registry *customer.RegistryService
+	exporter *customer.ExportService
+	svc      *customer.Service
 }
 
 // NewCustomerHandler 构造。
@@ -54,11 +56,16 @@ func customerErrToAppErr(err error) apperr.Error {
 		errors.Is(err, customer.ErrBelowFloor),
 		errors.Is(err, customer.ErrTransferToSelf):
 		return apperr.New(apperr.ErrIdempotency.Code, err.Error(), apperr.ErrIdempotency.Status) // 409 业务冲突
+	case errors.Is(err, customer.ErrResourcePriceItem):
+		return apperr.New(apperr.ErrInvalidParams.Code, "所选来源没有对应的官方计费项，请重新选择来源并核对报价", apperr.ErrInvalidParams.Status)
+	case errors.Is(err, customer.ErrResourceNotQuotable):
+		return apperr.New(apperr.ErrInvalidParams.Code, customer.ErrResourceNotQuotable.Error(), apperr.ErrInvalidParams.Status)
 	case errors.Is(err, customer.ErrInvalidQuoteType),
 		errors.Is(err, customer.ErrTempValidToRequired),
 		errors.Is(err, customer.ErrInvalidTransferTarget),
 		errors.Is(err, customer.ErrConfirmRequired),
 		// 跨区域报价是参数问题（客户与资源区域不一致），给 400 而不是 500。
+		errors.Is(err, customer.ErrResourceDuplicate),
 		errors.Is(err, customer.ErrResourceRegionMismatch),
 		// 需求 06：金额模式的反算校验——金额≤0 / 缺官方价 → 400；前端直传不一致的系数+单价 → 400。
 		// 这三条不加会掉进 default 变成 500（实测踩到）。

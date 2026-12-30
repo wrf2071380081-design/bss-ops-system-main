@@ -12,7 +12,7 @@ package api
 //     商业基准（内部确认的采购依据，带版本/确认人/差异）还没实现，不能硬造。
 //
 // 数据来源（写死在这里，避免后来人猜）：
-//   - 倍率：customer_quote_item.quotation_coefficient —— 该客户该模型**最新一条**报价明细，
+//   - 倍率：customer_quote_item.quotation_coefficient —— 该客户该模型当前绑定引用的正式报价明细，
 //     与「客户报价系数」列（customer_resource_link_store 的 quote_coefficient 子查询）同源同序；
 //   - 逐项价格：优先取同一张报价单里的冻结单价 customer_quote_item.unit_price；
 //     该单没有对应明细时退回 standard_model.price_items 的官方价，并在 price_source 里标注；
@@ -98,7 +98,7 @@ type officialSource struct {
 // saleBasis 读某客户在某标准模型上的销售计费依据。
 //
 // 可见性：客户对全部内部角色可见（2026-12-11「看全开」），不再按归属销售过滤。
-func (rt *CustomerWorkspaceRuntime) saleBasis(ctx context.Context, op *middleware.Operator, customerID, modelID int64) (*saleBasisDTO, error) {
+func (rt *CustomerWorkspaceRuntime) saleBasis(ctx context.Context, op *middleware.Operator, customerID, modelID int64, platform string) (*saleBasisDTO, error) {
 	dto := &saleBasisDTO{StandardModelID: strconv.FormatInt(modelID, 10), BasisKind: "OFFICIAL", Sources: []saleBasisSource{}, Items: []saleBasisItem{}}
 
 	// 1) 客户归属（行级过滤） + 模型官方资料
@@ -138,19 +138,21 @@ func (rt *CustomerWorkspaceRuntime) saleBasis(ctx context.Context, op *middlewar
 		dto.Sources = append(dto.Sources, saleBasisSource{Label: source.Label, URL: source.URL})
 	}
 
-	// 2) 最新一条带系数的报价明细（与「客户报价系数」列同源同序：qi.id DESC）
+	// 已接入服务的生效价与接入列表同源。参考来源允许不同，按标准模型和平台对齐。
 	var quoteID int64
 	var versionNo int
 	var exportedAt sql.NullTime
 	var coefficient string
 	err = rt.raw.QueryRowContext(ctx, `
 		SELECT q.id, q.version_no, q.exported_at, qi.quotation_coefficient::text
-		  FROM customer_quote_item qi
-		  JOIN customer_quote q ON q.id = qi.customer_quote_id
-		  JOIN resource r ON r.id = qi.resource_id
-		 WHERE q.customer_id=$1 AND r.standard_model_id=$2 AND qi.quotation_coefficient IS NOT NULL
-		 ORDER BY qi.id DESC
-		 LIMIT 1`, customerID, modelID).Scan(&quoteID, &versionNo, &exportedAt, &coefficient)
+          FROM customer_resource_link l
+          LEFT JOIN resource actual ON actual.id=l.resource_id
+          JOIN customer_quote q ON q.id=l.quote_id AND q.customer_id=l.customer_profile_id
+          JOIN customer_quote_item qi ON qi.customer_quote_id=q.id
+          JOIN resource r ON r.id=qi.resource_id AND r.standard_model_id=l.standard_model_id AND r.region=COALESCE(actual.region,q.exported_snapshot->'lines'->0->>'region') AND ($3='' OR r.region=$3)
+         WHERE l.customer_profile_id=$1 AND l.standard_model_id=$2 AND NOT l.archived AND qi.quotation_coefficient IS NOT NULL
+         ORDER BY (l.state='ACTIVE') DESC,l.id,qi.id DESC
+		 LIMIT 1`, customerID, modelID, platform).Scan(&quoteID, &versionNo, &exportedAt, &coefficient)
 	if errors.Is(err, sql.ErrNoRows) {
 		dto.Reason = "该客户还没有这个模型的报价系数"
 		return dto, nil
@@ -167,8 +169,9 @@ func (rt *CustomerWorkspaceRuntime) saleBasis(ctx context.Context, op *middlewar
 
 	// 3) 价格表：优先用该报价单里的冻结单价
 	rows, err := rt.raw.QueryContext(ctx, `
-		SELECT qi.price_item_key, qi.unit_price::text, qi.currency
-		  FROM customer_quote_item qi
+		SELECT qi.price_item_key, qi.unit_price::text, qi.currency,
+               COALESCE((q.snapshot->'pricing_basis'->(qi.resource_id::text || ':' || qi.price_item_key))::text, '{}')
+          FROM customer_quote_item qi JOIN customer_quote q ON q.id=qi.customer_quote_id
 		  JOIN resource r ON r.id = qi.resource_id
 		 WHERE qi.customer_quote_id=$1 AND r.standard_model_id=$2
 		 ORDER BY qi.price_item_key`, quoteID, modelID)
@@ -179,14 +182,16 @@ func (rt *CustomerWorkspaceRuntime) saleBasis(ctx context.Context, op *middlewar
 		key      string
 		unit     string
 		currency string
+		basis    string
 	}, 0, 8)
 	for rows.Next() {
 		var item struct {
 			key      string
 			unit     string
 			currency string
+			basis    string
 		}
-		if err := rows.Scan(&item.key, &item.unit, &item.currency); err != nil {
+		if err := rows.Scan(&item.key, &item.unit, &item.currency, &item.basis); err != nil {
 			rows.Close()
 			return nil, err
 		}
@@ -200,7 +205,13 @@ func (rt *CustomerWorkspaceRuntime) saleBasis(ctx context.Context, op *middlewar
 	if len(frozen) > 0 {
 		dto.PriceSource = "QUOTE_FROZEN"
 		for _, item := range frozen {
-			official := byKey[item.key]
+			var official officialPriceItem
+			if err := json.Unmarshal([]byte(item.basis), &official); err != nil {
+				return nil, err
+			}
+			if item.basis == "{}" {
+				official = byKey[item.key]
+			}
 			entry := saleBasisItem{
 				Label:     firstNonEmpty(official.Label, item.key),
 				UsageKey:  item.key,
@@ -280,7 +291,7 @@ func (rt *CustomerWorkspaceRuntime) SaleBasis(c *gin.Context, op *middleware.Ope
 		response.Error(c, apperr.ErrInvalidParams)
 		return
 	}
-	dto, err := rt.saleBasis(c.Request.Context(), op, customerID, modelID)
+	dto, err := rt.saleBasis(c.Request.Context(), op, customerID, modelID, c.Query("platform"))
 	if errors.Is(err, errSaleBasisNotFound) {
 		response.Error(c, apperr.ErrNotFound)
 		return

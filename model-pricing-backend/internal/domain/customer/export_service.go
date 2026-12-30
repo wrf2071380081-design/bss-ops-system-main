@@ -27,6 +27,7 @@ import (
 
 // 领域错误。
 var (
+	ErrMissingExportSnapshot   = errors.New("历史单缺少正式导出快照，不能还原原文件")
 	ErrExportFormatUnsupported = errors.New("导出格式暂不支持（本批仅支持 xlsx；pdf 登记为 9b-② 遗留）")
 	ErrQuoteExpired            = errors.New("临时报价已过期（valid_until < now），不能导出")
 	ErrQuoteForExportNotFound  = errors.New("客户报价不存在")
@@ -461,7 +462,7 @@ func (s *ExportService) resolveQuoteNo(ctx context.Context, requested string, da
 // DownloadQuote 生成「下载」用的文件。
 //
 // 已定稿（有 exported_snapshot）的单**只读快照**：改客户名、改供应商价、改名都不影响它。
-// 没有快照的历史单退回读当前数据（0.3.3 之前导出的单本来就没有快照，不补造）。
+// 缺少快照的历史单不能还原，禁止用当前数据代替。
 func (s *ExportService) DownloadQuote(ctx context.Context, scope OwnerScope, quoteID int64, format string) ([]byte, error) {
 	if format != "xlsx" && format != "detail" {
 		return nil, ErrExportFormatUnsupported
@@ -487,19 +488,7 @@ func (s *ExportService) DownloadQuote(ctx context.Context, scope OwnerScope, quo
 		}
 		return s.renderSnapshot(snapshot, format)
 	}
-	// 历史单（无快照）：按当前数据渲染，与旧行为一致。
-	items, err := s.store.LoadQuoteItemsDetail(ctx, quoteID)
-	if err != nil {
-		return nil, fmt.Errorf("load items: %w", err)
-	}
-	if format == "detail" {
-		header, headerErr := s.store.LoadQuoteHeaderInfo(ctx, quote.CustomerID, quote.OwnerSalesID)
-		if headerErr != nil {
-			header = QuoteHeaderInfo{}
-		}
-		return s.renderDetailXLSX(quote, header, items)
-	}
-	return s.renderXLSX(items)
+	return nil, ErrMissingExportSnapshot
 }
 
 // buildExportedSnapshot 冻结导出内容。

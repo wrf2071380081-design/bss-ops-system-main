@@ -23,6 +23,21 @@ func TestInboxDeeplinkDispatchesOnboardingNodeByKind(t *testing.T) {
 		want string
 	}{
 		{
+			name: "报价审批使用申请 ID 定位详情",
+			item: InboxItem{BizType: "CUSTOMER_QUOTE_APPROVAL", BizID: 31, CustomerProfileID: 450},
+			want: "/internal/customers?tab=quote&view=approvals&approval=31",
+		},
+		{
+			name: "技术待办锁定原批次",
+			item: InboxItem{BizType: "CUSTOMER_MODELS", BizID: 5, CustomerFlowID: 22},
+			want: "/internal/customers/5?tab=models&flow_id=22",
+		},
+		{
+			name: "商务待办锁定原批次",
+			item: InboxItem{BizType: "CUSTOMER_CONTRACT", BizID: 5, CustomerFlowID: 23},
+			want: "/internal/customers/5?tab=onboarding&flow_id=23",
+		},
+		{
 			name: "客户节点落客户详情接入模型 Tab",
 			item: InboxItem{BizType: "ONBOARDING_NODE", BizID: 11, BizObject: "蓝海电商", FlowKind: "CUSTOMER", FlowOwnerID: 5},
 			want: "/internal/customers/5?tab=models",
