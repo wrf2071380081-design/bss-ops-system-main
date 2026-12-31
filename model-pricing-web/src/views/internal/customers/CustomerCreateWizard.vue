@@ -1,20 +1,7 @@
 <script setup lang="ts">
 /**
- * 建客户向导（B3b 第 2 项）。
- *
- * **当前没有挂载点**：按原型（走查手册 3.9a）客户管理没有「新建客户」按钮，
- * 客户是在客户报价单「关联客户」选「+ 新建客户」时建档的
- * （见 `CustomerWorkspace.vue` 的 `ensureCustomer`）。文件保留是因为
- * 「建客户 + 立刻发起开通」这条串联逻辑本身没错，将来若要恢复独立入口不必重写。
- *
- * 为什么是"一个向导两步"而不是"建完跳详情再开通"：
- * 业务上「建了客户但没开通」= 客户不能用，两个动作必须连着做。
- * 后端两个接口、两个幂等键分开是对的，但 UI 要把"必须连着做"表达出来。
- *
- * 失败恢复（重点）：
- *   Step1 成功、Step2 失败时**客户已经建好了**。此时绝不从头再来——
- *   那会再建一个同名客户（后端 409，用户困惑）。向导保留 customerId，
- *   并给两个出口：① 用下面的表单重试发起开通（复用已建客户）② 稍后在详情页处理。
+ * 客户建档向导。已建档的客户可从正式报价发起开通申请，审批时指定办理人。
+ * 正式入口在 CustomerWorkspace.vue 的客户报价单。
  */
 import { onMounted, reactive, ref, watch } from "vue";
 import { useRouter } from "vue-router";
@@ -22,7 +9,6 @@ import { ElMessage } from "element-plus";
 import { customerDetailApi, type CustomerProfileDTO } from "../../../api/customerDetail";
 import { ApiError } from "../../../domain/common";
 import { workbenchApi, type WorkbenchPersonDTO } from "../../../modules/workbench/api/workbench";
-import CustomerOnboardingStartForm from "./CustomerOnboardingStartForm.vue";
 import SubjectDuplicateDialog from "../../../components/SubjectDuplicateDialog.vue";
 import { subjectConflictsFrom, type SubjectConflict } from "../../../domain/subjectConflict";
 
@@ -153,10 +139,6 @@ async function submitStep1() {
   }
 }
 
-function goStep2() {
-  if (created.value) step.value = 2;
-}
-
 // 明确出口：用户确实想放弃这个已创建的客户、重新建一个新的时才清空。
 // 没有这个出口，重开后会一直停在 Step2，用户被锁在"只能重试当前客户"里，同样是死路。
 function abandonAndRestart() {
@@ -179,11 +161,6 @@ function close() {
   }
 }
 
-function onStarted() {
-  ElMessage.success("客户已创建并完成开通发起。");
-  emit("update:visible", false);
-}
-
 onMounted(() => { void loadPeople(); });
 </script>
 
@@ -198,7 +175,7 @@ onMounted(() => { void loadPeople(); });
   >
     <el-steps :active="step - 1" finish-status="success" align-center class="steps">
       <el-step title="客户信息" description="建客户档案" />
-      <el-step title="发起开通" description="选来源并派办理人" />
+      <el-step title="建档完成" />
     </el-steps>
 
     <!-- ================= Step 1 ================= -->
@@ -244,17 +221,11 @@ onMounted(() => { void loadPeople(); });
         :closable="false"
         class="created-alert"
         :title="`客户「${created.legal_name}」已创建（#${created.id}）`"
-        description="下一步发起开通。若发起失败，客户不会重复创建——可直接在本页重试，或稍后到客户详情继续。"
-      />
-      <CustomerOnboardingStartForm
-        v-if="created"
-        :customer-id="String(created.id)"
-        :region="created.region"
-        @started="onStarted"
+        description="请从已导出的正式报价发起开通申请。"
       />
       <div class="step-actions">
         <el-button text @click="abandonAndRestart">放弃本次，重新建客户</el-button>
-        <el-button text @click="gotoDetailLater">稍后在客户详情处理</el-button>
+        <el-button text @click="gotoDetailLater">前往客户详情</el-button>
       </div>
     </template>
 
@@ -267,7 +238,6 @@ onMounted(() => { void loadPeople(); });
       </template>
       <template v-else>
         <el-button :disabled="submitting" @click="close">关闭</el-button>
-        <el-button v-if="created" text @click="goStep2">重试发起开通</el-button>
       </template>
     </template>
   </el-dialog>

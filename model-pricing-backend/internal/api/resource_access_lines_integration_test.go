@@ -19,12 +19,98 @@ import (
 	"model_bss/internal/domain/supply"
 	tp "model_bss/internal/domain/testplatform"
 	infradb "model_bss/internal/infra/db"
+	inframiddleware "model_bss/internal/infra/middleware"
 	"model_bss/internal/infra/supplypg"
 )
 
 type accessLineTestStarter struct {
 	tx   *sql.Tx
 	last tp.CreateCommand
+}
+
+func TestAccessLineSupplyKeepsOneLineEnabled(t *testing.T) {
+	db := openB3ATestDB(t)
+	ctx := context.Background()
+	tx, err := db.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback()
+	var resource, oldLine, oldRevision, newLine string
+	var staffID int64
+	if err := tx.QueryRow(`SELECT r.id::text,l.id::text,l.revision::text,
+    (SELECT staff.id FROM public.internal_staff staff
+     WHERE staff.status='ACTIVE' AND staff.id IS DISTINCT FROM r.buyer_id ORDER BY staff.id LIMIT 1)
+FROM public.resource r JOIN public.supplier s ON s.id=r.supplier_id AND s.status='ACTIVE'
+JOIN public.resource_access_line l ON l.resource_id=r.id AND l.formal_registered AND l.deleted_at IS NULL
+WHERE r.state='ADMITTED' AND r.ever_admitted AND NOT EXISTS (
+    SELECT 1 FROM public.resource_access_line other WHERE other.resource_id=r.id
+      AND other.formal_registered AND other.deleted_at IS NULL AND other.id<>l.id
+) ORDER BY r.id LIMIT 1`).Scan(&resource, &oldLine, &oldRevision, &staffID); err != nil {
+		t.Fatal(err)
+	}
+	gormDB, err := gorm.Open(postgres.New(postgres.Config{Conn: tx}), &gorm.Config{DisableAutomaticPing: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	gormDB.Statement.ConnPool = tx
+	h, err := NewResourceAccessLineHandler(supplypg.NewResourceAccessLineStore(db), nil, nil,
+		base64.StdEncoding.EncodeToString(make([]byte, 32)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := tx.QueryRow(`INSERT INTO public.resource_access_line(resource_id,name,supplier_model_id,base_url,sealed_api_key)
+VALUES($1,'replacement fixture','replacement-model','https://line.example/v1',$2) RETURNING id::text`,
+		resource, h.sealKey(resource, "fixture-key")).Scan(&newLine); err != nil {
+		t.Fatal(err)
+	}
+	gin.SetMode(gin.TestMode)
+	router := gin.New()
+	router.Use(inframiddleware.RequestID(), func(c *gin.Context) {
+		c.Set("auth.operator", &middleware.Operator{PortalType: "INTERNAL", OperatorType: "STAFF", StaffID: staffID})
+		c.Request = c.Request.WithContext(infradb.WithDB(c.Request.Context(), gormDB))
+	})
+	router.PUT("/resources/:id/access-lines/:lineId/supply", requireSupplyInternalStaff, h.setSupply)
+	update := func(line, revision string, enable, confirmed, risk bool, status int, bodyContains string) {
+		t.Helper()
+		path := "/resources/" + resource + "/access-lines/" + line + "/supply"
+		body := fmt.Sprintf(`{"expected_revision":%q,"enable":%t,"external_confirmed":%t,"risk_acknowledged":%t}`,
+			revision, enable, confirmed, risk)
+		req := httptest.NewRequest(http.MethodPut, path, strings.NewReader(body))
+		req.Header.Set("Content-Type", "application/json")
+		rec := httptest.NewRecorder()
+		router.ServeHTTP(rec, req)
+		if rec.Code != status || !strings.Contains(rec.Body.String(), bodyContains) {
+			t.Fatalf("HTTP %d, want %d with %q: %s", rec.Code, status, bodyContains, rec.Body)
+		}
+	}
+	assertEnabled := func(want int) {
+		t.Helper()
+		var count int
+		err := tx.QueryRow(`SELECT count(*) FROM public.resource_access_line WHERE resource_id=$1
+AND formal_registered AND deleted_at IS NULL`, resource).Scan(&count)
+		if err != nil || count != want {
+			t.Fatalf("enabled count %d, want %d: %v", count, want, err)
+		}
+	}
+	update(oldLine, oldRevision, false, true, false, http.StatusConflict, "先启用另一条线路")
+	update(newLine, "1", true, false, false, http.StatusBadRequest, "请确认已在生产平台")
+	update(newLine, "1", true, true, false, http.StatusConflict, "确认风险")
+	assertEnabled(1)
+	update(newLine, "1", true, true, true, http.StatusOK, `"formal_registered":true`)
+	assertEnabled(2)
+	update(newLine, "1", false, true, false, http.StatusConflict, "状态")
+	update(oldLine, oldRevision, false, true, false, http.StatusOK, `"formal_registered":false`)
+	update(newLine, "2", false, true, false, http.StatusConflict, "先启用另一条线路")
+	assertEnabled(1)
+	var events int
+	if err := tx.QueryRow(`SELECT count(*) FROM public.operation_log WHERE entity_type='resource' AND entity_id=$1
+AND created_at>=transaction_timestamp()
+AND ((action='ENABLE_ACCESS_LINE' AND "after"->>'line_id'=$2)
+  OR (action='DISABLE_ACCESS_LINE' AND "after"->>'line_id'=$3)) AND operator_id=$4`,
+		resource, newLine, oldLine, staffID).Scan(&events); err != nil || events != 2 {
+		t.Fatalf("expected both supply changes in the audit log, got %d: %v", events, err)
+	}
 }
 
 func TestPendingReviewTestUsesSavedSupplierTarget(t *testing.T) {

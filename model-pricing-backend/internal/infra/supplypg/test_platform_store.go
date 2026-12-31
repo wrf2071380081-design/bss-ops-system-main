@@ -69,13 +69,18 @@ func (s *TestPlatformStore) CreateJob(ctx context.Context, rec tpdomain.NewJobRe
 	}
 	var q rowQuerier = s.db
 	supplierTest := rec.Source == "SUPPLIER"
-	if rec.AccessLineID > 0 {
+	if rec.AccessLineID > 0 || rec.Source == tpdomain.SourceAccessLineDraft {
 		tx, err := s.db.BeginTx(ctx, nil)
 		if err != nil {
 			return "", false, err
 		}
 		defer tx.Rollback()
-		if err := lockAccessLineForTest(ctx, tx, rec.ResourceID, rec.AccessLineID, rec.ExpectedAccessLineRevision); err != nil {
+		if rec.AccessLineID > 0 {
+			err = lockAccessLineForTest(ctx, tx, rec.ResourceID, rec.ActorID, rec.AccessLineID, rec.ExpectedAccessLineRevision)
+		} else {
+			err = lockResourceAccessTarget(ctx, tx, rec.ResourceID, rec.ActorID)
+		}
+		if err != nil {
 			return "", false, err
 		}
 		q = tx
@@ -85,6 +90,19 @@ func (s *TestPlatformStore) CreateJob(ctx context.Context, rec tpdomain.NewJobRe
 			return "", false, err
 		}
 		defer tx.Rollback()
+		if rec.Source == "INTERNAL" && s.schema == "public" {
+			if err := lockResourceAccessSupplier(ctx, tx, rec.ResourceID); err != nil {
+				return "", false, err
+			}
+			var assigned bool
+			if err := tx.QueryRowContext(ctx, `SELECT `+resourceAccessAssigneeSQL+resourceAccessTargetFromSQL,
+				rec.ResourceID, rec.ActorID).Scan(&assigned); err != nil {
+				return "", false, err
+			}
+			if !assigned {
+				return "", false, supply.ErrForbidden
+			}
+		}
 		// 同撤回、送审共用单头锁，只在本地任务入队期间持有。
 		var status string
 		err = tx.QueryRowContext(ctx, `

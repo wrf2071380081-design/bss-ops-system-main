@@ -818,6 +818,12 @@ created_at, updated_at, submitted_at FROM `+s.table("submission")+` WHERE id=$1`
 	return &item, nil
 }
 
+// SubmissionStateHandlingLockKey serializes listing/delisting execution with
+// transfer of its assignment. Execution writes resource plans in separate transactions.
+func SubmissionStateHandlingLockKey(submissionID int64) string {
+	return fmt.Sprintf("submission_state_handling:%d", submissionID)
+}
+
 // FlowAssigneeForSubmission 读该申报审批时建立的办理流程与办理人。
 //
 // 权威来源是审批那一刻写下的 operation_log.after.flow_id（不是 resource.flow_id：

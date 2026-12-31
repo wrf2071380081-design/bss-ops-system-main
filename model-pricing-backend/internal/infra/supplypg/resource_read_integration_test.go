@@ -12,6 +12,70 @@ import (
 	"time"
 )
 
+func TestLoadSupplyConnectivityAggregatesOnlyCurrentSupplyLines(t *testing.T) {
+	db, err := sql.Open("pgx", integrationTestDSN(t, ""))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	tx, err := db.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback()
+
+	if _, err := tx.ExecContext(ctx, `
+CREATE TEMP TABLE resource_access_line (id bigint, resource_id bigint, formal_registered boolean, deleted_at timestamptz);
+CREATE TEMP TABLE test_job (id bigint, resource_id bigint, access_line_id bigint, access_line_test_current boolean, status text, category text);
+CREATE TEMP TABLE test_report (
+    id bigint, test_job_id bigint, resource_id bigint, source text, verdict text,
+    connection_passed boolean, connection_ms numeric(10,2)
+);
+INSERT INTO resource_access_line VALUES
+    (1, 21, true, NULL), (2, 21, true, NULL), (3, 21, false, NULL),
+    (4, 21, true, now()), (5, 21, true, NULL), (6, 21, true, NULL), (7, 21, true, NULL);
+INSERT INTO test_job VALUES
+    (1, 21, 1, true, 'SUCCEEDED', 'baseline'), (2, 21, 2, true, 'SUCCEEDED', 'protocolprobe'),
+    (3, 21, 3, true, 'SUCCEEDED', 'baseline'), (4, 21, 4, true, 'SUCCEEDED', 'baseline'),
+    (5, 21, 5, true, 'SUCCEEDED', 'baseline'), (6, 21, 5, true, 'SUCCEEDED', 'baseline'),
+    (7, 21, 6, false, 'SUCCEEDED', 'baseline'), (8, 21, 6, true, 'SUCCEEDED', 'baseline'),
+    (9, 21, 7, true, 'SUCCEEDED', 'baseline'), (10, 21, 2, true, 'SUCCEEDED', 'stress');
+INSERT INTO test_report VALUES
+    (1, 1, 21, 'INTERNAL', NULL, true, 86), (2, 2, 21, 'INTERNAL', NULL, true, 156),
+    (3, 3, 21, 'INTERNAL', NULL, true, 5), (4, 4, 21, 'INTERNAL', NULL, true, 950),
+    (5, 5, 21, 'INTERNAL', NULL, true, 20), (6, 6, 21, 'INTERNAL', NULL, false, 2),
+    (7, 7, 21, 'INTERNAL', NULL, true, 500), (8, 8, 21, 'SUPPLIER', NULL, true, 630),
+    (9, 9, 21, 'INTERNAL', 'inconclusive', true, 700), (10, 10, 21, 'INTERNAL', NULL, true, 840);
+`); err != nil {
+		t.Fatal(err)
+	}
+	records := []*supply.ResourceRecord{
+		{Resource: &supply.Resource{ID: "21"}},
+		{Resource: &supply.Resource{ID: "22"}},
+	}
+	store := &ResourceReadStore{schema: "pg_temp"}
+	check := func(passed int, min, max string) {
+		t.Helper()
+		if err := store.loadSupplyConnectivity(ctx, tx, records); err != nil {
+			t.Fatal(err)
+		}
+		summary := records[0].SupplyConnectivity
+		if summary.PassedCount != passed || summary.MinMS == nil || *summary.MinMS != min || summary.MaxMS == nil || *summary.MaxMS != max {
+			t.Fatalf("unexpected supply connectivity: %+v", summary)
+		}
+		if empty := records[1].SupplyConnectivity; empty.PassedCount != 0 || empty.MinMS != nil || empty.MaxMS != nil {
+			t.Fatalf("resource without supply lines has connectivity data: %+v", empty)
+		}
+	}
+	check(2, "86.00", "156.00")
+	if _, err := tx.ExecContext(ctx, "UPDATE resource_access_line SET formal_registered=false WHERE id=1"); err != nil {
+		t.Fatal(err)
+	}
+	check(1, "156.00", "156.00")
+}
+
 func TestLoadLatestConnectivityUsesOneReportPerResource(t *testing.T) {
 	db, err := sql.Open("pgx", integrationTestDSN(t, ""))
 	if err != nil {

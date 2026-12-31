@@ -185,13 +185,6 @@ func (r *CustomerSpecialRepo) SubmitQuoteApprovalTx(ctx context.Context, quoteID
 	var result *customer.QuoteApproval
 	err := r.base.Transaction(func(tx *gorm.DB) error {
 		tx = tx.WithContext(ctx)
-		var isApprover bool
-		if err := tx.Raw("SELECT COALESCE(can_approve_customer_quote,false) FROM internal_staff WHERE id=?", operatorID).Row().Scan(&isApprover); err != nil {
-			return err
-		}
-		if isApprover {
-			return customer.ErrQuoteApprovalSubmitter
-		}
 		var quote quoteRowFull
 		if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).
 			Where("id = ?", quoteID).Take(&quote).Error; err != nil {
@@ -496,6 +489,9 @@ func (r *CustomerSpecialRepo) DecideQuoteApprovalTx(ctx context.Context, approva
 		if approval.Status != customer.QuoteApprovalPending {
 			return customer.ErrQuoteApprovalNotPending
 		}
+		if approval.SubmittedBy == operatorID {
+			return customer.ErrQuoteApprovalSelfReview
+		}
 		var quote quoteRowFull
 		if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).
 			Where("id = ?", approval.QuoteID).Take(&quote).Error; err != nil {
@@ -570,9 +566,10 @@ func (r *CustomerSpecialRepo) DecideQuoteApprovalTx(ctx context.Context, approva
 					continue
 				}
 				var eligible bool
-				if err := tx.Raw(`SELECT EXISTS(SELECT 1 FROM internal_staff st JOIN role_grant g ON g.staff_id=st.id
-              JOIN role r ON r.id=g.role_id WHERE st.id=? AND st.status='ACTIVE' AND r.code IN ('OPS','BUSINESS')
-              AND (g.expires_at IS NULL OR g.expires_at>now()))`, id).Row().Scan(&eligible); err != nil {
+				if err := tx.Raw(`SELECT EXISTS(SELECT 1 FROM internal_staff st
+              WHERE st.id=? AND st.status='ACTIVE' AND NOT EXISTS (
+                SELECT 1 FROM role_grant g JOIN role r ON r.id=g.role_id WHERE g.staff_id=st.id
+                AND r.code IN ('LEADER','PLATFORM_ADMIN') AND (g.expires_at IS NULL OR g.expires_at>now())))`, id).Row().Scan(&eligible); err != nil {
 					return err
 				}
 				if !eligible {

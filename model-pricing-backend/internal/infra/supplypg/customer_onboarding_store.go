@@ -13,6 +13,7 @@ import (
 	"github.com/jackc/pgx/v5/pgconn"
 
 	"model_bss/internal/domain/customer"
+	"model_bss/internal/domain/supply"
 )
 
 // 客户开通流程的仓储（迁移 000050，G4-B2）。
@@ -266,7 +267,8 @@ func (s *CustomerOnboardingStore) AddFlowModels(ctx context.Context, flowID int6
 	defer func() { _ = tx.Rollback() }()
 
 	var status string
-	if err := tx.QueryRowContext(ctx, fmt.Sprintf(`SELECT status FROM %s WHERE id = $1 AND kind = 'CUSTOMER' FOR UPDATE`, s.table("onboarding_flow")), flowID).Scan(&status); err != nil {
+	var quoteID sql.NullInt64
+	if err := tx.QueryRowContext(ctx, fmt.Sprintf(`SELECT status, customer_quote_id FROM %s WHERE id = $1 AND kind = 'CUSTOMER' FOR UPDATE`, s.table("onboarding_flow")), flowID).Scan(&status, &quoteID); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return customer.ErrOnboardingFlowNotFound
 		}
@@ -274,6 +276,12 @@ func (s *CustomerOnboardingStore) AddFlowModels(ctx context.Context, flowID int6
 	}
 	if status != customer.OnboardingFlowProcessing {
 		return customer.ErrOnboardingConfigDone
+	}
+	if err := s.lockOnboardingAssignee(ctx, tx, flowID, customer.OnboardingNodeConfig, operatorID); err != nil {
+		return err
+	}
+	if quoteID.Valid {
+		return customer.ErrOnboardingModelNotReady
 	}
 
 	added := make([]map[string]any, 0, len(models))
@@ -344,6 +352,9 @@ SELECT owner_id, status FROM %s WHERE id = $1 AND kind = 'CUSTOMER' FOR UPDATE`,
 	}
 	if flowStatus != customer.OnboardingFlowProcessing {
 		return customer.ErrOnboardingConfigDone
+	}
+	if err := s.lockOnboardingAssignee(ctx, tx, flowID, customer.OnboardingNodeConfig, operatorID); err != nil {
+		return err
 	}
 
 	var modelStatus string
@@ -553,6 +564,22 @@ SELECT DISTINCT ON (res.standard_model_id) res.standard_model_id, res.id
 	return out, nil
 }
 
+func (s *CustomerOnboardingStore) lockOnboardingAssignee(ctx context.Context, tx *sql.Tx, flowID int64, nodeKey string, operatorID int64) error {
+	var assignee sql.NullInt64
+	err := tx.QueryRowContext(ctx, fmt.Sprintf(`SELECT assignee_id FROM %s WHERE flow_id=$1 AND node_key=$2 AND enabled FOR UPDATE`, s.table("onboarding_node")),
+		flowID, nodeKey).Scan(&assignee)
+	if errors.Is(err, sql.ErrNoRows) {
+		return customer.ErrOnboardingNodeNotFound
+	}
+	if err != nil {
+		return mapOnboardingError(err)
+	}
+	if !assignee.Valid || assignee.Int64 != operatorID {
+		return customer.ErrNotAssignee
+	}
+	return nil
+}
+
 func (s *CustomerOnboardingStore) CompleteConfig(ctx context.Context, in customer.CompleteConfigRecord) (*customer.OnboardingFlow, error) {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
@@ -581,9 +608,10 @@ SELECT owner_id, status, COALESCE(current_node, ''), customer_quote_id FROM %s W
 	}
 	var nodeID int64
 	var nodeStatus string
+	var assignee sql.NullInt64
 	if err := tx.QueryRowContext(ctx, fmt.Sprintf(`
-SELECT id, status FROM %s WHERE flow_id = $1 AND node_key = 'CONFIG' AND enabled FOR UPDATE`,
-		s.table("onboarding_node")), in.FlowID).Scan(&nodeID, &nodeStatus); err != nil {
+SELECT id, status, assignee_id FROM %s WHERE flow_id = $1 AND node_key = 'CONFIG' AND enabled FOR UPDATE`,
+		s.table("onboarding_node")), in.FlowID).Scan(&nodeID, &nodeStatus, &assignee); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return nil, customer.ErrOnboardingNodeNotFound
 		}
@@ -827,13 +855,17 @@ SELECT owner_id, status FROM %s WHERE id = $1 AND kind = 'CUSTOMER' FOR UPDATE`,
 	}
 
 	var status string
+	var assignee sql.NullInt64
 	if err := tx.QueryRowContext(ctx, fmt.Sprintf(`
-SELECT status FROM %s WHERE id = $1 AND flow_id = $2 AND node_key = 'CONTRACT' AND enabled FOR UPDATE`,
-		s.table("onboarding_node")), in.NodeID, in.FlowID).Scan(&status); err != nil {
+SELECT status, assignee_id FROM %s WHERE id = $1 AND flow_id = $2 AND node_key = 'CONTRACT' AND enabled FOR UPDATE`,
+		s.table("onboarding_node")), in.NodeID, in.FlowID).Scan(&status, &assignee); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return nil, customer.ErrOnboardingNodeNotFound
 		}
 		return nil, mapOnboardingError(err)
+	}
+	if !assignee.Valid || assignee.Int64 != in.OperatorID {
+		return nil, customer.ErrNotAssignee
 	}
 	if status == customer.OnboardingNodeCompleted {
 		return nil, customer.ErrOnboardingNodeCompleted
@@ -842,17 +874,12 @@ SELECT status FROM %s WHERE id = $1 AND flow_id = $2 AND node_key = 'CONTRACT' A
 		return nil, customer.ErrOnboardingNodeNotReady
 	}
 
-	var ready bool
-	if err := tx.QueryRowContext(ctx, s.docsQuery(), ownerID, in.FlowID).Scan(&ready); err != nil {
-		return nil, mapOnboardingError(err)
-	}
-	if !ready {
-		return nil, customer.ErrOnboardingContractDocs
+	contracts, credits, err := s.customerCompletionEvidence(ctx, tx, ownerID, in.FlowID)
+	if err != nil {
+		return nil, err
 	}
 	now := time.Now().UTC()
-	// 节点 note 同时记录「当前是按办理人确认完成的」这件事：
-	// 客户版 F12 provider 尚未实现，若不写清楚，后来人会以为这里漏了就绪校验。
-	note := strings.TrimSpace(in.Reason) + "\nF12 就绪能力待客户版 provider 就绪后启用（当前按办理人确认完成）"
+	note := strings.TrimSpace(in.Reason)
 	if _, err := tx.ExecContext(ctx, fmt.Sprintf(`
 UPDATE %s SET status = 'COMPLETED', completed_at = $2, note = $3 WHERE id = $1`,
 		s.table("onboarding_node")), in.NodeID, now, note); err != nil {
@@ -863,34 +890,8 @@ UPDATE %s SET status = 'IN_PROGRESS' WHERE flow_id = $1 AND enabled AND node_key
 		s.table("onboarding_node")), in.FlowID); err != nil {
 		return nil, mapOnboardingError(err)
 	}
-	// 先技术后商务：按明细读取确认事件，不触碰尚未确认或已经取消的行。
-	rows, err := tx.QueryContext(ctx, fmt.Sprintf(`SELECT m.id,ol.operator_id,COALESCE(ol.reason,'')
-    FROM %s m JOIN %s ol ON ol.entity_type='onboarding_flow' AND ol.entity_id=m.flow_id
-      AND ol.action='CONFIRM_TECH' AND ol."after"->>'onboarding_model_id'=m.id::text
-    JOIN %s f ON f.id=m.flow_id AND f.owner_id=$2 AND f.kind='CUSTOMER' AND f.status='PROCESSING'
-    WHERE m.status='PENDING' AND `+s.flowRegion("f.id")+` = `+s.flowRegion("$1")+` AND (m.flow_id=$1 OR NOT EXISTS(
-      SELECT 1 FROM %s n WHERE n.flow_id=f.id AND n.node_key='CONTRACT' AND n.enabled))
-    ORDER BY m.id`, s.table("customer_onboarding_model"), s.table("operation_log"), s.table("onboarding_flow"), s.table("onboarding_node")), in.FlowID, ownerID)
-	if err != nil {
-		return nil, mapOnboardingError(err)
-	}
-	var queued []customer.ConfirmModelRecord
-	for rows.Next() {
-		item := customer.ConfirmModelRecord{RequestID: in.RequestID}
-		if err := rows.Scan(&item.OnboardingModelID, &item.OperatorID, &item.Note); err != nil {
-			rows.Close()
-			return nil, mapOnboardingError(err)
-		}
-		queued = append(queued, item)
-	}
-	rows.Close()
-	if err := rows.Err(); err != nil {
-		return nil, mapOnboardingError(err)
-	}
-	for _, item := range queued {
-		if _, err := s.confirmDetail(ctx, tx, item, true, now); err != nil {
-			return nil, err
-		}
+	if err := s.resumeCustomerConfirmations(ctx, tx, ownerID, in, now); err != nil {
+		return nil, err
 	}
 	if err := s.finishConfirmedFlow(ctx, tx, in.FlowID, now); err != nil {
 		return nil, err
@@ -920,7 +921,8 @@ UPDATE %s SET current_node = 'CONFIG', updated_at = $2 WHERE id = $1`,
 	}
 	after := map[string]any{
 		"node_key": "CONTRACT", "node_status": "COMPLETED", "current_node": nextNode,
-		"confirmation": "合同与授信已归档（办理人确认，客户侧不走 F12 就绪快照）",
+		"confirmation": "办理人确认合同与授信完成",
+		"contracts":    contracts, "credits": credits,
 	}
 	if in.UnassignedNode {
 		after["unassigned_node"] = true
@@ -995,11 +997,40 @@ SELECT n.id, n.node_key, n.status, COALESCE(n.assignee_id, 0), COALESCE(st.name,
 		return nil, mapOnboardingError(err)
 	}
 	_ = rows.Close()
+	tasks, err := s.db.QueryContext(ctx, `SELECT f.id,COALESCE(n.assignee_id,0),COALESCE(st.name,''),COALESCE(`+s.flowRegion("f.id")+`,'')
+FROM `+s.table("onboarding_flow")+` f JOIN `+s.table("onboarding_node")+` n ON n.flow_id=f.id
+LEFT JOIN `+s.table("internal_staff")+` st ON st.id=n.assignee_id
+WHERE f.kind='CUSTOMER' AND f.owner_id=$1 AND f.status='PROCESSING'
+  AND n.enabled AND n.node_key='CONTRACT' AND n.status IN ('IN_PROGRESS','WAITING_PREDECESSOR')
+ORDER BY f.id DESC`, customerProfileID)
+	if err != nil {
+		return nil, mapOnboardingError(err)
+	}
+	for tasks.Next() {
+		var task customer.CommercialTask
+		if err := tasks.Scan(&task.FlowID, &task.AssigneeID, &task.AssigneeName, &task.Platform); err != nil {
+			tasks.Close()
+			return nil, mapOnboardingError(err)
+		}
+		flow.CommercialTasks = append(flow.CommercialTasks, task)
+	}
+	tasks.Close()
+	if err := tasks.Err(); err != nil {
+		return nil, mapOnboardingError(err)
+	}
+	for _, node := range flow.Nodes {
+		if node.Key == "CONTRACT" && node.Status == "IN_PROGRESS" {
+			if err := s.db.QueryRowContext(ctx, s.docsQuery(), customerProfileID, flow.ID).Scan(&flow.BusinessDocsReady); err != nil {
+				return nil, mapOnboardingError(err)
+			}
+			break
+		}
+	}
 
 	modelsQuery := fmt.Sprintf(`
 SELECT m.id, m.standard_model_id, COALESCE(sm.name, ''), m.resource_id, COALESCE(s.name, ''), COALESCE(r.region, ''),
- CASE WHEN m.status='PENDING' AND EXISTS (SELECT 1 FROM %s ol WHERE ol.entity_type='onboarding_flow' AND ol.entity_id=m.flow_id
- AND ol.action='CONFIRM_TECH' AND ol."after"->>'onboarding_model_id'=m.id::text) THEN 'WAITING_BUSINESS' ELSE m.status END,
+ CASE WHEN m.status='PENDING' AND (SELECT q.action FROM (%s) q)='CONFIRM_TECH'
+ THEN 'WAITING_BUSINESS' ELSE m.status END,
  COALESCE(log."after"->'execution'->>'actual_at',''), COALESCE(log."after"->'execution'->>'actual_by',''),
  log.created_at, COALESCE(log.operator_name_snapshot,'')
   FROM %s m
@@ -1012,7 +1043,7 @@ SELECT m.id, m.standard_model_id, COALESCE(sm.name, ''), m.resource_id, COALESCE
       AND ol."after"->>'onboarding_model_id'=m.id::text ORDER BY ol.id DESC LIMIT 1
   ) log ON true
  WHERE m.flow_id = $1 ORDER BY m.id`,
-		s.table("operation_log"), s.table("customer_onboarding_model"), s.table("standard_model"), s.table("resource"), s.table("supplier"), s.table("operation_log"))
+		customer.LatestTechnicalConfirmationSQL(s.table("operation_log"), "m.flow_id", "m.id"), s.table("customer_onboarding_model"), s.table("standard_model"), s.table("resource"), s.table("supplier"), s.table("operation_log"))
 	modelRows, err := s.db.QueryContext(ctx, modelsQuery, flow.ID)
 	if err != nil {
 		return nil, mapOnboardingError(err)
@@ -1180,7 +1211,7 @@ SELECT COALESCE(assignee_id, 0) FROM %s WHERE flow_id = $1 AND node_key = 'CONFI
 		s.table("onboarding_node")), flowID).Scan(&assignee); err != nil && !errors.Is(err, sql.ErrNoRows) {
 		return 0, mapOnboardingError(err)
 	}
-	if assignee > 0 && assignee != in.OperatorID {
+	if !resume && assignee > 0 && assignee != in.OperatorID {
 		return 0, customer.ErrNotAssignee
 	}
 	// ③ 资源与明细自洽 + 已准入
@@ -1194,6 +1225,7 @@ SELECT COALESCE(assignee_id, 0) FROM %s WHERE flow_id = $1 AND node_key = 'CONFI
 	if resRegion == "" {
 		return 0, customer.ErrOnboardingResourceRegionMissing
 	}
+	var waiting bool
 	if flowQuoteID.Valid {
 		if assignee <= 0 {
 			return 0, customer.ErrNotAssignee
@@ -1208,16 +1240,33 @@ SELECT COALESCE(assignee_id, 0) FROM %s WHERE flow_id = $1 AND node_key = 'CONFI
 		if !valid {
 			return 0, customer.ErrOnboardingModelMismatch
 		}
-		var confirmed, waiting bool
+		// Modern flows pin the approval that created them. Preserve legacy
+		// flows without that reference and verify the pinned decision when present.
+		if err := tx.QueryRowContext(ctx, fmt.Sprintf(`SELECT COALESCE((
+			SELECT EXISTS(SELECT 1 FROM %s a JOIN %s ar ON ar.approval_id=a.id
+			  WHERE a.id::text=started."after"->>'approval_id' AND a.customer_quote_id=$2
+			    AND a.status IN ('APPROVED','PARTIAL') AND ar.standard_model_id=$3 AND ar.result='APPROVED')
+			FROM %s started WHERE started.entity_type='onboarding_flow' AND started.entity_id=$1
+			  AND started.action='START' AND started."after" ? 'approval_id'
+			ORDER BY started.id DESC LIMIT 1),true)`,
+			s.table("customer_quote_approval"), s.table("customer_quote_approval_row"), s.table("operation_log")),
+			flowID, flowQuoteID.Int64, modelID).Scan(&valid); err != nil {
+			return 0, mapOnboardingError(err)
+		}
+		if !valid {
+			return 0, customer.ErrOnboardingModelMismatch
+		}
+		var confirmed bool
 		if err := tx.QueryRowContext(ctx, fmt.Sprintf(`
-        SELECT EXISTS(SELECT 1 FROM %s WHERE entity_type='onboarding_flow' AND entity_id=$1
-         AND action='CONFIRM_TECH' AND "after"->>'onboarding_model_id'=$2::bigint::text),
+        SELECT COALESCE((SELECT q.action='CONFIRM_TECH' AND (NOT $4::boolean OR q.operator_id=$5)
+         FROM (%s) q),false),
          EXISTS(SELECT 1 FROM %s n JOIN %s f ON f.id=n.flow_id
           WHERE n.node_key='CONTRACT' AND n.enabled AND n.status='IN_PROGRESS'
             AND f.kind='CUSTOMER' AND f.owner_id=$3 AND f.status='PROCESSING'
             AND `+s.flowRegion("f.id")+` = `+s.flowRegion("$1")+`
             AND (f.id=$1 OR NOT EXISTS (SELECT 1 FROM %s own WHERE own.flow_id=$1 AND own.node_key='CONTRACT' AND own.enabled)))`,
-			s.table("operation_log"), s.table("onboarding_node"), s.table("onboarding_flow"), s.table("onboarding_node")), flowID, in.OnboardingModelID, customerID).Scan(&confirmed, &waiting); err != nil {
+			customer.LatestTechnicalConfirmationSQL(s.table("operation_log"), "$1", "$2::bigint"),
+			s.table("onboarding_node"), s.table("onboarding_flow"), s.table("onboarding_node")), flowID, in.OnboardingModelID, customerID, resume, in.OperatorID).Scan(&confirmed, &waiting); err != nil {
 			return 0, mapOnboardingError(err)
 		}
 		if confirmed != resume {
@@ -1231,13 +1280,6 @@ SELECT COALESCE(assignee_id, 0) FROM %s WHERE flow_id = $1 AND node_key = 'CONFI
 			if !ready {
 				return 0, customer.ErrOnboardingContractDocs
 			}
-		}
-		if waiting {
-			err := s.auditFlow(ctx, tx, flowID, in.OperatorID, "CONFIRM_TECH", nil, map[string]any{"onboarding_model_id": in.OnboardingModelID, "status": "WAITING_BUSINESS"}, in.Note, in.RequestID)
-			if err != nil {
-				return 0, mapOnboardingError(err)
-			}
-			return 0, nil
 		}
 	} else {
 		var region string
@@ -1266,6 +1308,13 @@ SELECT COALESCE(assignee_id, 0) FROM %s WHERE flow_id = $1 AND node_key = 'CONFI
 	}
 	if existing > 0 && (!flowQuoteID.Valid || currentQuote == flowQuoteID) {
 		return 0, customer.ErrOnboardingModelActive
+	}
+	if waiting {
+		after := map[string]any{"onboarding_model_id": in.OnboardingModelID, "status": "WAITING_BUSINESS"}
+		if in.Execution != nil {
+			after["execution"] = in.Execution
+		}
+		return 0, mapOnboardingError(s.auditFlow(ctx, tx, flowID, in.OperatorID, "CONFIRM_TECH", nil, after, in.Note, in.RequestID))
 	}
 	// 写绑定：走同一套 createLinkWith（与完成节点一致的状态/字段口径）。
 	note := in.Note
@@ -1496,4 +1545,130 @@ UPDATE %s SET status = 'CANCELED', current_node = NULL, updated_at = $2 WHERE id
 		return mapOnboardingError(err)
 	}
 	return nil
+}
+
+func (s *CustomerOnboardingStore) resumeCustomerConfirmations(ctx context.Context, tx *sql.Tx, ownerID int64, in customer.CompleteContractRecord, now time.Time) error {
+	// 先技术后商务：按明细读取确认事件，不触碰尚未确认或已经取消的行。
+	rows, err := tx.QueryContext(ctx, fmt.Sprintf(`SELECT m.id,m.flow_id,COALESCE(ol.operator_id,0),COALESCE(ol.reason,''),ol."after"->'execution'
+    FROM %s m JOIN LATERAL (%s) ol ON ol.action='CONFIRM_TECH'
+    JOIN %s f ON f.id=m.flow_id AND f.owner_id=$2 AND f.kind='CUSTOMER' AND f.status='PROCESSING'
+    WHERE m.status='PENDING' AND `+s.flowRegion("f.id")+` = `+s.flowRegion("$1")+` AND (m.flow_id=$1 OR NOT EXISTS(
+      SELECT 1 FROM %s n WHERE n.flow_id=f.id AND n.node_key='CONTRACT' AND n.enabled))
+    ORDER BY m.id`, s.table("customer_onboarding_model"),
+		customer.LatestTechnicalConfirmationSQL(s.table("operation_log"), "m.flow_id", "m.id"),
+		s.table("onboarding_flow"), s.table("onboarding_node")), in.FlowID, ownerID)
+	if err != nil {
+		return mapOnboardingError(err)
+	}
+	type queuedConfirmation struct {
+		customer.ConfirmModelRecord
+		flowID    int64
+		execution []byte
+	}
+	var queued []queuedConfirmation
+	for rows.Next() {
+		item := queuedConfirmation{ConfirmModelRecord: customer.ConfirmModelRecord{RequestID: in.RequestID}}
+		if err := rows.Scan(&item.OnboardingModelID, &item.flowID, &item.OperatorID, &item.Note, &item.execution); err != nil {
+			rows.Close()
+			return mapOnboardingError(err)
+		}
+		queued = append(queued, item)
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return mapOnboardingError(err)
+	}
+	for _, item := range queued {
+		if _, err := tx.ExecContext(ctx, "SAVEPOINT resume_customer_model"); err != nil {
+			return mapOnboardingError(err)
+		}
+		var resumeErr error
+		if item.OperatorID <= 0 || (len(item.execution) != 0 && json.Unmarshal(item.execution, &item.Execution) != nil) {
+			resumeErr = customer.ErrRepriceExecution
+		} else {
+			_, resumeErr = s.confirmDetail(ctx, tx, item.ConfirmModelRecord, true, now)
+		}
+		if resumeErr != nil {
+			if !customerModelNeedsReview(resumeErr) {
+				return resumeErr
+			}
+			if _, err := tx.ExecContext(ctx, "ROLLBACK TO SAVEPOINT resume_customer_model"); err != nil {
+				return mapOnboardingError(err)
+			}
+			if err := s.auditFlow(ctx, tx, item.flowID, in.OperatorID, "CONFIRM_TECH_REVIEW", nil,
+				map[string]any{"onboarding_model_id": item.OnboardingModelID, "status": "PENDING"}, resumeErr.Error(), in.RequestID); err != nil {
+				return err
+			}
+		}
+		if _, err := tx.ExecContext(ctx, "RELEASE SAVEPOINT resume_customer_model"); err != nil {
+			return mapOnboardingError(err)
+		}
+	}
+	return nil
+}
+
+// ResumeAfterCommercialDocuments runs with the F12 subject lock. A previous
+// commercial confirmation is required before newly saved evidence can resume
+// technical work. Pending commercial nodes still require explicit completion.
+func (s *CustomerOnboardingStore) ResumeAfterCommercialDocuments(ctx context.Context, tx *sql.Tx, customerID, operatorID int64, platform, requestID string) error {
+	var flowID int64
+	err := tx.QueryRowContext(ctx, `SELECT f.id FROM `+s.table("onboarding_flow")+` f
+JOIN `+s.table("onboarding_node")+` n ON n.flow_id=f.id AND n.enabled AND n.node_key='CONTRACT'
+WHERE f.kind='CUSTOMER' AND f.owner_id=$1 AND n.status='COMPLETED'
+  AND `+s.flowRegion("f.id")+`=$2
+  AND EXISTS (SELECT 1 FROM `+s.table("operation_log")+` completed
+	WHERE completed.entity_type='onboarding_flow' AND completed.entity_id=f.id AND completed.action='COMPLETE_CONTRACT')
+  AND NOT EXISTS (
+	SELECT 1 FROM `+s.table("onboarding_flow")+` active
+	JOIN `+s.table("onboarding_node")+` task ON task.flow_id=active.id AND task.enabled
+	WHERE active.kind='CUSTOMER' AND active.owner_id=f.owner_id AND active.status='PROCESSING'
+	  AND task.node_key='CONTRACT' AND task.status IN ('IN_PROGRESS','WAITING_PREDECESSOR')
+	  AND `+s.flowRegion("active.id")+`=$2
+  )
+ORDER BY n.completed_at DESC NULLS LAST,n.id DESC LIMIT 1`, customerID, platform).Scan(&flowID)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil
+	}
+	if err != nil {
+		return mapOnboardingError(err)
+	}
+	var ready bool
+	if err := tx.QueryRowContext(ctx, s.docsQuery(), customerID, flowID).Scan(&ready); err != nil || !ready {
+		return mapOnboardingError(err)
+	}
+	return s.resumeCustomerConfirmations(ctx, tx, customerID, customer.CompleteContractRecord{
+		FlowID: flowID, OperatorID: operatorID, RequestID: requestID,
+	}, time.Now().UTC())
+}
+
+func (s *CustomerOnboardingStore) customerCompletionEvidence(ctx context.Context, tx *sql.Tx, ownerID, flowID int64) (json.RawMessage, json.RawMessage, error) {
+	platform := s.flowRegion("$2")
+	contracts := supply.ApplicableContractSQL(s.table("contract"), "'CUSTOMER'", "$1", platform)
+	credits := supply.ApplicableCreditSQL(s.table("credit_line"), "'CUSTOMER'", "$1", platform, "'US_TO_CUSTOMER'")
+	var contractVersions, creditVersions []byte
+	err := tx.QueryRowContext(ctx, `SELECT
+		(SELECT jsonb_agg(jsonb_build_object('contract_id',c.id,'version',c.version,'platform',`+platform+`) ORDER BY c.id) FROM (`+contracts+`) c),
+		(SELECT jsonb_agg(jsonb_build_object('credit_line_id',c.id,'version',c.version,'platform',c.platform,'currency',c.currency) ORDER BY c.id) FROM (`+credits+`) c)`, ownerID, flowID).
+		Scan(&contractVersions, &creditVersions)
+	if err != nil {
+		return nil, nil, mapOnboardingError(err)
+	}
+	if len(contractVersions) == 0 || len(creditVersions) == 0 {
+		return nil, nil, customer.ErrOnboardingContractDocs
+	}
+	return json.RawMessage(contractVersions), json.RawMessage(creditVersions), nil
+}
+
+func customerModelNeedsReview(err error) bool {
+	for _, reason := range []error{
+		customer.ErrOnboardingModelNotReady, customer.ErrOnboardingModelMismatch, customer.ErrOnboardingModelActive,
+		customer.ErrOnboardingModelNotFound, customer.ErrOnboardingModelCanceled, customer.ErrOnboardingModelAlreadyOpened,
+		customer.ErrOnboardingResourceRegionMissing, customer.ErrOnboardingContractDocs, customer.ErrRepriceExecution,
+		customer.ErrLinkDuplicateResource, customer.ErrLinkModelAlreadyActive, customer.ErrLinkReferenceMissing,
+	} {
+		if errors.Is(err, reason) {
+			return true
+		}
+	}
+	return false
 }

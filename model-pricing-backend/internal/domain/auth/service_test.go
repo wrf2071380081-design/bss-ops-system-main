@@ -169,7 +169,7 @@ func TestLogin_SuccessWithSnapshot(t *testing.T) {
 	require.Equal(t, "STAFF", snap.OperatorType)
 	require.Equal(t, int64(10), snap.StaffID)
 	require.Equal(t, int64(7), snap.MyOrgID)
-	require.ElementsMatch(t, []string{"M4:A", "M3:V", "M4:E"}, snap.Perms)
+	require.ElementsMatch(t, []string{"M4:A", "M3:V", "M4:E", "M8:V", "M8:E", "M9:V", "M9:E"}, snap.Perms)
 	// 非职能 + 负责人 + 声明 DEPT → min(DEPT, DEPT_SUB) = DEPT
 
 	// 库中只存 hash，且明文不在任何持久化字段
@@ -178,6 +178,22 @@ func TestLogin_SuccessWithSnapshot(t *testing.T) {
 	for h := range store.sessions {
 		require.NotEqual(t, res.Token, h, "raw token must not be stored")
 	}
+}
+
+func TestInternalLoginWithoutPositionsGetsSharedPermissions(t *testing.T) {
+	store := newFakeStore()
+	account := *staffAcct
+	account.PasswordHash = hashOf("secret")
+	store.account = &account
+	store.staff = &StaffRow{ID: account.OwnerID}
+
+	service := NewService(store, newFakeLimiter(), Config{})
+	result, err := service.Login(context.Background(), "INTERNAL", account.LoginID, "secret", "127.0.0.1")
+	require.NoError(t, err)
+	require.Empty(t, result.Snapshot.Roles)
+	require.ElementsMatch(t, []string{"M3:V", "M8:V", "M8:E", "M9:V", "M9:E"}, result.Snapshot.Perms)
+	require.False(t, result.Snapshot.CanApproveSupplier)
+	require.False(t, result.Snapshot.CanApproveCustomerQuote)
 }
 
 func TestLogin_WrongPasswordIncrementsFailCounter(t *testing.T) {

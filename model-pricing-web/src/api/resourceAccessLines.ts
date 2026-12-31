@@ -23,6 +23,7 @@ export interface AccessLine {
   configuration_locked: boolean;
   connection_passed: boolean | null;
   internal_connectivity_passed: boolean;
+  latest_internal_connectivity: boolean | null;
   has_stress_report: boolean;
   test_running: boolean;
 }
@@ -47,8 +48,21 @@ const base = (id: string) => `/internal/resources/${standardModelVersion(id)}/ac
 
 export const resourceAccessLinesApi = {
   list(id: string, signal?: AbortSignal) {
-    return apiRequest<{ resource_id: string; list: AccessLine[]; deleted: DeletedAccessLine[]; can_add: boolean; can_manage: boolean; can_test: boolean; unavailable_reason?: string }>({
+    return apiRequest<{ resource_id: string; list: AccessLine[]; deleted: DeletedAccessLine[]; can_add: boolean; can_manage: boolean; can_test: boolean; can_set_supply: boolean; unavailable_reason?: string }>({
       url: base(id), signal, keepServerMessage: true,
+    });
+  },
+  setSupply(id: string, line: AccessLine, enable: boolean, riskAcknowledged: boolean) {
+    const url = `${base(id)}/${standardModelVersion(line.id)}/supply`;
+    const data = {
+      expected_revision: standardModelVersion(line.revision),
+      enable,
+      external_confirmed: true,
+      ...(riskAcknowledged ? { risk_acknowledged: true } : {}),
+    };
+    return apiRequest<{ id: string; formal_registered: boolean }>({
+      method: "PUT", url, data, keepServerMessage: true,
+      idempotency: { scope: url, payload: data },
     });
   },
   protocols(signal?: AbortSignal) {

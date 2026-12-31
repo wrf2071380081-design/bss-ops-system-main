@@ -469,8 +469,7 @@ SELECT b.standard_model_id,
        b.onboarding_model_id,
        b.flow_id,
        b.detail_resource_id,
-       EXISTS (SELECT 1 FROM %s ol WHERE ol.entity_type='onboarding_flow' AND ol.entity_id=b.flow_id
-                 AND ol.action='CONFIRM_TECH' AND ol."after"->>'onboarding_model_id'=b.onboarding_model_id::text),
+       COALESCE((SELECT q.action='CONFIRM_TECH' FROM (%s) q),false),
        -- 生产配置是否已登记：待开通行看它自己那条明细的资源；
        -- 已绑定行看主绑定的资源（用来解释「为什么这行不能再次确认」）。
        --
@@ -516,7 +515,7 @@ SELECT b.standard_model_id,
 		s.table("customer_onboarding_model"), s.table("onboarding_flow"), s.table("resource"),
 		s.table("resource"),
 		s.table("customer_quote_item"), s.table("customer_quote"), s.table("resource"),
-		s.table("operation_log"),
+		customer.LatestTechnicalConfirmationSQL(s.table("operation_log"), "b.flow_id", "b.onboarding_model_id"),
 		// 需求 08 新增的 %s：config_ready 的 submission_row_with_config / resource / link，
 		// 然后 manual_entry 的 link、config_assignee 的 onboarding_node。
 		//

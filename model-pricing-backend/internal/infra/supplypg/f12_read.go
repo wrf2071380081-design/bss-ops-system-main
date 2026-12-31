@@ -405,6 +405,9 @@ func (s *F12ReadStore) ListF12ReadinessEvidence(ctx context.Context, request sup
 	if (request.SubjectType != "SUPPLIER" && request.SubjectType != "CUSTOMER") || !modelIdentity(request.SubjectID) || !modelIdentity(request.FlowID) || strings.TrimSpace(request.ModuleKey) == "" {
 		return nil, nil, supply.ErrReadContract
 	}
+	if request.Platform != "" {
+		return s.listApplicableF12Evidence(ctx, request)
+	}
 	var contractRows []*supply.F12ContractRecord
 	var creditRows []*supply.F12CreditRecord
 	err := (&ModelReadStore{schema: s.schema, read: s.read}).within(ctx, func(tx *sql.Tx) error {
@@ -493,4 +496,53 @@ ORDER BY c.direction,c.currency,c.platform`, request.SubjectType, request.Subjec
 		return nil, nil, mapF12StorageError(err)
 	}
 	return contractRows, creditRows, nil
+}
+
+func (s *F12ReadStore) listApplicableF12Evidence(ctx context.Context, req supply.F12ReadinessRequest) ([]*supply.F12ContractRecord, []*supply.F12CreditRecord, error) {
+	contracts := make([]*supply.F12ContractRecord, 0)
+	credits := make([]*supply.F12CreditRecord, 0)
+	err := (&ModelReadStore{schema: s.schema, read: s.read}).within(ctx, func(tx *sql.Tx) error {
+		if err := s.withSubject(ctx, tx, req.SubjectType, req.SubjectID); err != nil {
+			return err
+		}
+		rows, err := tx.QueryContext(ctx, `SELECT id::text,COALESCE(contract_key::text,id::text),status,document_no,file_id,version
+FROM (`+supply.ApplicableContractSQL(s.table("contract"), "$1", "$2", "$3")+`) matching ORDER BY id`, req.SubjectType, req.SubjectID, req.Platform)
+		if err != nil {
+			return err
+		}
+		defer rows.Close()
+		for rows.Next() {
+			row := &supply.F12ContractRecord{SubjectType: req.SubjectType, SubjectID: req.SubjectID, IsLatest: true, HasAttachment: true}
+			if err := rows.Scan(&row.ID, &row.ContractKey, &row.Status, &row.DocumentNo, &row.FileID, &row.Version); err != nil {
+				return err
+			}
+			contracts = append(contracts, row)
+		}
+		if err := rows.Err(); err != nil {
+			return err
+		}
+		if err := rows.Close(); err != nil {
+			return err
+		}
+
+		direction := "SUPPLIER_TO_US"
+		if req.SubjectType == "CUSTOMER" {
+			direction = "US_TO_CUSTOMER"
+		}
+		rows, err = tx.QueryContext(ctx, `SELECT id::text,amount::text,currency,document_no,file_id,version
+FROM (`+supply.ApplicableCreditSQL(s.table("credit_line"), "$1", "$2", "$3", "$4")+`) matching ORDER BY id`, req.SubjectType, req.SubjectID, req.Platform, direction)
+		if err != nil {
+			return err
+		}
+		defer rows.Close()
+		for rows.Next() {
+			row := &supply.F12CreditRecord{SubjectType: req.SubjectType, SubjectID: req.SubjectID, Direction: direction, Platform: req.Platform, HasAttachment: true}
+			if err := rows.Scan(&row.ID, &row.Amount, &row.Currency, &row.DocumentNo, &row.FileID, &row.Version); err != nil {
+				return err
+			}
+			credits = append(credits, row)
+		}
+		return rows.Err()
+	})
+	return contracts, credits, mapF12StorageError(err)
 }

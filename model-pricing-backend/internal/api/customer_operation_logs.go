@@ -31,16 +31,17 @@ import (
 // 前端不自己翻译：新增动作只要在这里补一行，所有端一致。
 // 未知码原样返回（宁可露出英文码，也不要让前端出现空白格）。
 var customerOperationActionLabels = map[string]string{
-	"CREATE":            "新建客户",
-	"START":             "发起开通流程",
-	"ASSIGN_OWNER":      "指定客户责任人",
-	"ADD_MODELS":        "添加接入模型",
-	"CONFIRM_TECH":      "确认技术配置",
-	"CONFIRM_MODEL":     "确认模型开通",
-	"CONFIRM_REPRICE":   "确认模型调价",
-	"CANCEL_MODEL":      "取消模型办理",
-	"COMPLETE_CONTRACT": "完成合同与授信",
-	"COMPLETE_CONFIG":   "完成资源配置（开通来源）",
+	"CREATE":              "新建客户",
+	"START":               "发起开通流程",
+	"ASSIGN_OWNER":        "指定客户责任人",
+	"ADD_MODELS":          "添加接入模型",
+	"CONFIRM_TECH":        "确认技术配置",
+	"CONFIRM_TECH_REVIEW": "开通明细待复核",
+	"CONFIRM_MODEL":       "确认模型开通",
+	"CONFIRM_REPRICE":     "确认模型调价",
+	"CANCEL_MODEL":        "取消模型办理",
+	"COMPLETE_CONTRACT":   "完成合同与授信",
+	"COMPLETE_CONFIG":     "完成资源配置（开通来源）",
 }
 
 // CustomerOperationLogRow 客户操作记录行。

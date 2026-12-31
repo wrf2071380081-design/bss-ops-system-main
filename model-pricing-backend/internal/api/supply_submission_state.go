@@ -26,6 +26,7 @@ import (
 
 	"model_bss/internal/api/middleware"
 	"model_bss/internal/domain/supply"
+	"model_bss/internal/infra/supplypg"
 	"model_bss/pkg/apperr"
 	"model_bss/pkg/response"
 )
@@ -47,7 +48,7 @@ type stateChangeBody struct {
 // execute 登记上下架申请的实际完成（M3 域，内部员工 + 必须是本批办理人）。
 //
 // @Summary 登记供应商上下架申请的实际完成
-// @Description 只有该申报审批时指定的「测试与资源配置」办理人可以登记。逐条资源生成 plan(kind=OFFLINE/ONLINE) 并当场执行（与内部计划页同一条执行链），资源状态真正变化后申报行置 COMPLETED；整单全部办完时流程与待办一起收口。审批后资源版本已变化的行会得到 409（计划进入 BLOCKED），需要重新申请。
+// @Description 只有该申报当前的「测试与资源配置」办理人可以登记。逐条资源生成 plan(kind=OFFLINE/ONLINE) 并当场执行（与内部计划页同一条执行链），资源状态真正变化后申报行置 COMPLETED；整单全部办完时流程与待办一起收口。审批后资源版本已变化的行会得到 409（计划进入 BLOCKED），需要重新申请。
 // @Tags 供应商申报
 // @Accept json
 // @Produce json
@@ -98,14 +99,22 @@ func (h *submissionStateChangeHandler) execute(c *gin.Context) {
 		response.Error(c, apperr.New(apperr.ErrIdempotency.Code, "该申请还没通过审批或已经办结，不能登记", 409))
 		return
 	}
-	flowID, _, assigneeID, err := h.svc.store.FlowAssigneeForSubmission(ctx, id)
+	tx, err := supplypg.GORMModelTxFromContext(ctx)
 	if err != nil {
 		writeSubmissionError(c, err)
 		return
 	}
-	_ = flowID
+	if _, err := tx.ExecContext(ctx, "SELECT pg_advisory_xact_lock(hashtextextended($1,0))", supplypg.SubmissionStateHandlingLockKey(id)); err != nil {
+		writeSubmissionError(c, err)
+		return
+	}
+	_, _, assigneeID, err := h.svc.store.FlowAssigneeForSubmission(ctx, id)
+	if err != nil {
+		writeSubmissionError(c, err)
+		return
+	}
 	if assigneeID != op.StaffID {
-		// 与「去办理」一致：只有审批时指定的办理人能登记，别人连是否存在都不提示。
+		// 与「去办理」一致：只有当前办理人能登记，别人连是否存在都不提示。
 		response.Error(c, apperr.ErrForbidden)
 		return
 	}

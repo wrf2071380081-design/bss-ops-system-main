@@ -147,6 +147,7 @@ func registerSubmissionRoutes(g *gin.RouterGroup, protected *gin.RouterGroup, po
 			lines.POST("/tests", middleware.Idempotency(deps.IdemStore, middleware.ClientKeyBizKey), deps.ResourceAccessLines.startTest)
 			lines.POST("", middleware.Idempotency(deps.IdemStore, middleware.DefaultBizKey), deps.ResourceAccessLines.save)
 			lines.PATCH("/:lineId", middleware.Idempotency(deps.IdemStore, middleware.DefaultBizKey), deps.ResourceAccessLines.update)
+			lines.PUT("/:lineId/supply", middleware.Idempotency(deps.IdemStore, middleware.ClientKeyBizKey), deps.ResourceAccessLines.setSupply)
 			lines.POST("/:lineId/delete", middleware.Idempotency(deps.IdemStore, middleware.DefaultBizKey), deps.ResourceAccessLines.remove)
 			lines.POST("/:lineId/tests", middleware.Idempotency(deps.IdemStore, middleware.ClientKeyBizKey), deps.ResourceAccessLines.retest)
 			lines.POST("/:lineId/copy", deps.ResourceAccessLines.copyField)
@@ -171,7 +172,7 @@ func registerSubmissionRoutes(g *gin.RouterGroup, protected *gin.RouterGroup, po
 				executor: deps.SupplyRoutes.PlanExecutor,
 			}
 			protected.POST("/submissions/:id/state-change",
-				requireSupplyInternalStaff,
+				requireInternalTaskHandler,
 				middleware.Idempotency(deps.IdemStore, middleware.DefaultBizKey),
 				sch.execute,
 			)
@@ -363,7 +364,7 @@ func (h *submissionTestHandler) options(c *gin.Context) {
 // writeTestStartError 把测试平台的失败翻译成对前端有意义的状态码。
 func writeTestStartError(c *gin.Context, err error) {
 	switch {
-	case errors.Is(err, supply.ErrRevisionConflict), errors.Is(err, supply.ErrTestInProgress):
+	case errors.Is(err, supply.ErrRevisionConflict), errors.Is(err, supply.ErrTestInProgress), errors.Is(err, supply.ErrForbidden):
 		supplyHTTPError(c, err)
 	case errors.Is(err, tpdomain.ErrInvalidCommand):
 		response.Error(c, apperr.New(apperr.ErrInvalidParams.Code, "发起测试的参数不完整", 400))

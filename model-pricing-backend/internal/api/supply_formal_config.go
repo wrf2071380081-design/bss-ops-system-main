@@ -17,6 +17,7 @@ type supplyFormalConfigHandler struct {
 	reader      SupplyFormalConfigReader
 	binder      SupplyResourceConfigBinder
 	accessLines *resourceAccessLineHandler
+	admission   *supplyResourceOperationHandler
 }
 
 type createFormalConfigRequest struct {
@@ -30,12 +31,13 @@ type createFormalConfigRequest struct {
 	// 前端绑定校验直接报「只能绑定同一供应商和区域」。
 	Region string `json:"region"`
 	// Note 是「说明」（任务 19 / D8-a），可选；只落 note 列，不参与任何校验。
-	Note                       string `json:"note"`
-	Reason                     string `json:"reason"`
-	BindResourceID             string `json:"bind_resource_id"`
-	ExpectedResourceRevision   string `json:"expected_resource_revision"`
-	AccessLineID               string `json:"access_line_id"`
-	ExpectedAccessLineRevision string `json:"expected_access_line_revision"`
+	Note                       string  `json:"note"`
+	Reason                     string  `json:"reason"`
+	BindResourceID             string  `json:"bind_resource_id"`
+	ExpectedResourceRevision   string  `json:"expected_resource_revision"`
+	AccessLineID               string  `json:"access_line_id"`
+	ExpectedAccessLineRevision string  `json:"expected_access_line_revision"`
+	AdmissionCompletionNote    *string `json:"admission_completion_note"`
 }
 
 type updateFormalConfigRequest struct {
@@ -111,6 +113,14 @@ func (h *supplyFormalConfigHandler) create(c *gin.Context) {
 		return
 	}
 	fromLine := req.AccessLineID != "" || req.ExpectedAccessLineRevision != ""
+	if req.AdmissionCompletionNote != nil && internalSuperAdmin(middleware.OperatorFrom(c)) {
+		supplyHTTPError(c, supply.ErrForbidden)
+		return
+	}
+	if req.AdmissionCompletionNote != nil && (!fromLine || strings.TrimSpace(*req.AdmissionCompletionNote) == "") {
+		supplyHTTPError(c, supplyRequestError("admission_completion_note", "a saved access line and completion evidence are required"))
+		return
+	}
 	if !req.ExternalConfirmed || (!fromLine && (req.APIKey == nil || strings.TrimSpace(*req.APIKey) == "")) {
 		supplyHTTPError(c, supplyRequestError("configuration", "a nonempty API key and explicit external confirmation are required"))
 		return
@@ -141,7 +151,8 @@ func (h *supplyFormalConfigHandler) create(c *gin.Context) {
 			return
 		}
 		expectedResourceRevision, err = planPositiveID(req.ExpectedResourceRevision)
-		if err != nil || expectedResourceRevision >= math.MaxInt64 {
+		if err != nil || expectedResourceRevision >= math.MaxInt64 ||
+			(req.AdmissionCompletionNote != nil && expectedResourceRevision >= math.MaxInt64-1) {
 			supplyHTTPError(c, supplyRequestError("expected_resource_revision", "invalid incrementable revision"))
 			return
 		}
@@ -208,6 +219,13 @@ func (h *supplyFormalConfigHandler) create(c *gin.Context) {
 		err = supplypg.RecordPreparedAccessLine(ctx, tx, meta, req.BindResourceID, view.ID,
 			uintString(view.Revision), req.AccessLineID, testJobID)
 	}
+	var admission resourceAdmissionReceipt
+	if err == nil && req.AdmissionCompletionNote != nil {
+		admission, err = h.admission.registerAdmission(ctx, meta, supply.ResourceAdmissionCommand{
+			ResourceID: req.BindResourceID, ExpectedRevision: expectedResourceRevision + 1,
+			ExternalConfirmed: req.ExternalConfirmed, CompletionNote: *req.AdmissionCompletionNote,
+		})
+	}
 	if err != nil {
 		if tx != nil {
 			if _, rollbackErr := tx.ExecContext(ctx, "ROLLBACK TO SAVEPOINT create_and_bind_config"); rollbackErr != nil {
@@ -220,6 +238,11 @@ func (h *supplyFormalConfigHandler) create(c *gin.Context) {
 	if tx != nil {
 		if _, err := tx.ExecContext(ctx, "RELEASE SAVEPOINT create_and_bind_config"); err != nil {
 			supplyHTTPError(c, err)
+			return
+		}
+		if req.AdmissionCompletionNote != nil {
+			middleware.SetIdempotencyResult(c, admission)
+			response.Success(c, admission)
 			return
 		}
 		result := struct {

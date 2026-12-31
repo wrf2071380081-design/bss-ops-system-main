@@ -328,7 +328,8 @@ func TestOnboardingCompleteNodeGuards(t *testing.T) {
 	baseFlow := func() *OnboardingNodeContext {
 		return &OnboardingNodeContext{
 			NodeID: 31, NodeKey: OnboardingNodeConfig, NodeStatus: OnboardingNodeInProgress,
-			FlowID: 7, FlowStatus: OnboardingFlowProcessing, CustomerProfileID: 5,
+			NodeAssigneeID: 42,
+			FlowID:         7, FlowStatus: OnboardingFlowProcessing, CustomerProfileID: 5,
 		}
 	}
 	cases := []struct {
@@ -367,7 +368,7 @@ func TestOnboardingCompleteNodeGuards(t *testing.T) {
 // TestOnboardingCompleteNodeRequiresAssignee 节点只能由被分派的人完成（01 §127）。
 //
 // 只挂 M8:E 不够：销售也持 M8:E，那样他能绕开前端直接调接口把审批流推过去。
-// assignee_id=0 的历史/补建节点仍然放行（否则永久卡死），但审计要留痕。
+// 历史节点缺少办理人时也不得代办。
 func TestOnboardingCompleteNodeRequiresAssignee(t *testing.T) {
 	node := func(assignee int64) *OnboardingNodeContext {
 		return &OnboardingNodeContext{
@@ -403,14 +404,14 @@ func TestOnboardingCompleteNodeRequiresAssignee(t *testing.T) {
 		}
 	})
 
-	t.Run("没有办理人的历史节点放行并留痕", func(t *testing.T) {
+	t.Run("历史节点没有办理人时拒绝完成", func(t *testing.T) {
 		store := &fakeOnboardingStore{nodeCtx: node(0)}
 		svc := newOnboardingServiceWith(store, nil)
-		if _, err := svc.CompleteNode(context.Background(), CompleteNodeInput{NodeID: 31, Reason: "完成", Operator: 42, Request: "req"}); err != nil {
-			t.Fatalf("unexpected: %v", err)
+		if _, err := svc.CompleteNode(context.Background(), CompleteNodeInput{NodeID: 31, Reason: "完成", Operator: 42, Request: "req"}); !errors.Is(err, ErrNotAssignee) {
+			t.Fatalf("期望 ErrNotAssignee，got %v", err)
 		}
-		if len(store.configCalls) != 1 || !store.configCalls[0].UnassignedNode {
-			t.Fatalf("无办理人节点应在记录上标记 UnassignedNode，got %+v", store.configCalls)
+		if len(store.configCalls) != 0 {
+			t.Fatal("没有指定办理人时不得写库")
 		}
 	})
 }
@@ -419,7 +420,8 @@ func TestOnboardingCompleteNodeRequiresAssignee(t *testing.T) {
 func TestOnboardingCompleteConfigDispatches(t *testing.T) {
 	store := &fakeOnboardingStore{nodeCtx: &OnboardingNodeContext{
 		NodeID: 31, NodeKey: OnboardingNodeConfig, NodeStatus: OnboardingNodeInProgress,
-		FlowID: 7, FlowStatus: OnboardingFlowProcessing, CustomerProfileID: 5,
+		NodeAssigneeID: 42,
+		FlowID:         7, FlowStatus: OnboardingFlowProcessing, CustomerProfileID: 5,
 	}}
 	svc := newOnboardingServiceWith(store, nil)
 	flow, err := svc.CompleteNode(context.Background(), CompleteNodeInput{NodeID: 31, Reason: "资源已配好", Operator: 42, Request: "req-9"})
@@ -445,7 +447,8 @@ func TestOnboardingCompleteConfigDispatches(t *testing.T) {
 func TestOnboardingCompleteContractUsesOperatorConfirmation(t *testing.T) {
 	store := &fakeOnboardingStore{nodeCtx: &OnboardingNodeContext{
 		NodeID: 30, NodeKey: OnboardingNodeContract, NodeStatus: OnboardingNodeInProgress,
-		FlowID: 7, FlowStatus: OnboardingFlowProcessing, CustomerProfileID: 5,
+		NodeAssigneeID: 42,
+		FlowID:         7, FlowStatus: OnboardingFlowProcessing, CustomerProfileID: 5,
 		ConfigNodeStatus: OnboardingNodeWaiting,
 	}}
 	svc := newOnboardingServiceWith(store, nil)
@@ -514,7 +517,8 @@ func TestOnboardingWithoutStoreFailsLoudly(t *testing.T) {
 func TestOnboardingCompleteContractRequiresDocs(t *testing.T) {
 	node := &OnboardingNodeContext{
 		NodeID: 31, NodeKey: OnboardingNodeContract, NodeStatus: OnboardingNodeInProgress,
-		FlowID: 7, FlowStatus: OnboardingFlowProcessing, CustomerProfileID: 5,
+		NodeAssigneeID: 42,
+		FlowID:         7, FlowStatus: OnboardingFlowProcessing, CustomerProfileID: 5,
 	}
 	in := CompleteNodeInput{NodeID: 31, Reason: "合同与授信已归档", Operator: 42, Request: "req"}
 
@@ -787,8 +791,9 @@ func TestOnboardingCancelModel(t *testing.T) {
 // 读不到模型，无论界面勾几个都报「请至少选择一个模型」。
 func TestEnsureFlowFromTasksWritesQuoteModels(t *testing.T) {
 	store := &fakeOnboardingStore{
-		region:      "CN",
-		quoteModels: []OnboardingModelInput{{StandardModelID: 11, ResourceID: 21}, {StandardModelID: 12, ResourceID: 22}},
+		modelsAssignee: 9,
+		region:         "CN",
+		quoteModels:    []OnboardingModelInput{{StandardModelID: 11, ResourceID: 21}, {StandardModelID: 12, ResourceID: 22}},
 	}
 	svc := newOnboardingServiceWith(store, nil)
 	if _, err := svc.EnsureFlowFromTasks(context.Background(), 5, 42, "req-ensure"); err != nil {
@@ -799,6 +804,9 @@ func TestEnsureFlowFromTasksWritesQuoteModels(t *testing.T) {
 	}
 	if got := len(store.started[0].Models); got != 2 {
 		t.Fatalf("补建流程必须写入 2 个模型明细，got %d", got)
+	}
+	if got := store.started[0].ConfigAssigneeID; got != 9 {
+		t.Fatalf("补建流程必须保留已分派的办理人，got %d", got)
 	}
 }
 

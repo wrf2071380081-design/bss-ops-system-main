@@ -60,8 +60,9 @@ onMounted(async () => {
       changeFlow.value = await customerDetailApi.onboarding(String(props.approval.customer_id), undefined, String(props.approval.flow_id));
     }
     if (editable.value) {
-      people.value = (await workbenchApi.people()).filter(person => person.customer_handler !== false).map(person => ({ id: Number(person.id), name: person.name }));
+      people.value = (await workbenchApi.people()).filter(person => person.customer_handler === true).map(person => ({ id: Number(person.id), name: person.name }));
       if (!people.value.some(person => person.id === ops.value)) ops.value = undefined;
+      if (!people.value.some(person => person.id === business.value)) business.value = undefined;
     }
   } catch (e) { error.value = message(e); }
   finally { loading.value = false; }

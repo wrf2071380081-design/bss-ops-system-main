@@ -3,6 +3,7 @@ package supplypg
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"strings"
@@ -11,6 +12,7 @@ import (
 
 	"github.com/jackc/pgx/v5/pgconn"
 	_ "github.com/jackc/pgx/v5/stdlib"
+	"github.com/stretchr/testify/require"
 
 	"model_bss/internal/domain/customer"
 )
@@ -272,6 +274,11 @@ func TestCustomerOnboardingStoreCompleteConfigWritesLinks(t *testing.T) {
 		t.Fatalf("start: %v", err)
 	}
 	config := findNode(flow, "CONFIG")
+	if _, err := svc.CompleteNode(ctx, customer.CompleteNodeInput{
+		NodeID: config.ID, Reason: "尝试代办", Operator: f.staffA, Request: "qa-onboarding-config-other",
+	}); !errors.Is(err, customer.ErrNotAssignee) {
+		t.Fatalf("非指定办理人应被拒绝，got %v", err)
+	}
 	done, err := svc.CompleteNode(ctx, customer.CompleteNodeInput{
 		NodeID: config.ID, Reason: "两个模型已配置完成", Operator: f.staffB, Request: "qa-onboarding-config-done",
 	})
@@ -676,4 +683,140 @@ SELECT status, cancel_reason FROM public.customer_onboarding_model
 	}
 	t.Logf("实测：customer_profile=%d 模型甲=%d 模型乙=%d 首条流程=%d 复开流程=%d",
 		f.customerID, f.modelID, f.modelBID, flow.ID, openedFlow.ID)
+}
+
+func TestCustomerConfirmationResumesWithOriginalActorAfterTransfer(t *testing.T) {
+	_, store, db := openOnboardingTestStore(t)
+	f := newOnboardingFixture(t, db)
+	ctx := context.Background()
+	tx, err := db.BeginTx(ctx, nil)
+	require.NoError(t, err)
+	defer tx.Rollback()
+	id := func(query string, args ...any) int64 {
+		t.Helper()
+		var value int64
+		require.NoError(t, tx.QueryRowContext(ctx, query, args...).Scan(&value))
+		return value
+	}
+	exec := func(query string, args ...any) {
+		t.Helper()
+		_, err := tx.ExecContext(ctx, query, args...)
+		require.NoError(t, err)
+	}
+
+	quote := id(`INSERT INTO customer_quote(customer_id,version_no,status,price_book_version,owner_sales_operator_id,created_by,quote_no,exported_at,exported_snapshot)
+VALUES ($1,1,'FORMAL',1,$2,$2,$3,now(),'{"lines":[{"region":"CN"}]}') RETURNING id`,
+		f.customerID, f.staffA, fmt.Sprintf("transfer-qa-%d", f.customerID))
+	priorQuote := id(`INSERT INTO customer_quote(customer_id,version_no,status,price_book_version,owner_sales_operator_id,created_by,quote_no,exported_at,exported_snapshot)
+VALUES ($1,2,'FORMAL',1,$2,$2,$3,now(),'{"lines":[{"region":"CN"}]}') RETURNING id`,
+		f.customerID, f.staffA, fmt.Sprintf("transfer-qa-%d-prior", f.customerID))
+	exec(`INSERT INTO customer_quote_item(customer_quote_id,resource_id,price_item_key,currency,unit_price,floor_price,quotation_coefficient)
+VALUES ($1,$2,'input','CNY',1,1,1),($1,$3,'input','CNY',1,1,1)`, quote, f.resA, f.resC)
+	link := id(`INSERT INTO customer_resource_link(customer_profile_id,standard_model_id,resource_id,quote_id,state,created_by)
+VALUES ($1,$2,$3,$4,'ACTIVE',$5) RETURNING id`, f.customerID, f.modelID, f.resA, priorQuote, f.staffA)
+	flow := id(`INSERT INTO onboarding_flow(kind,owner_id,customer_quote_id,current_node)
+VALUES ('CUSTOMER',$1,$2,'CONFIG') RETURNING id`, f.customerID, quote)
+	exec(`INSERT INTO onboarding_node(flow_id,node_key,status,assignee_id)
+VALUES ($1,'CONFIG','IN_PROGRESS',$2),($1,'CONTRACT','IN_PROGRESS',$2)`, flow, f.staffA)
+	first := id(`INSERT INTO customer_onboarding_model(flow_id,standard_model_id,resource_id)
+VALUES ($1,$2,$3) RETURNING id`, flow, f.modelID, f.resA)
+	second := id(`INSERT INTO customer_onboarding_model(flow_id,standard_model_id,resource_id)
+VALUES ($1,$2,$3) RETURNING id`, flow, f.modelBID, f.resC)
+
+	now := time.Now().UTC()
+	confirmation := customer.ConfirmModelRecord{
+		OnboardingModelID: first, OperatorID: f.staffA, Note: "已登记改价",
+		Execution: &customer.RepriceExecution{ActualAt: now, ActualBy: "原办理人", Adjusted: true, Notified: true},
+		RequestID: "transfer-qa",
+	}
+	_, err = store.confirmDetail(ctx, tx, confirmation, false, now)
+	require.NoError(t, err)
+	require.Equal(t, priorQuote, id("SELECT quote_id FROM customer_resource_link WHERE id=$1", link))
+
+	exec("UPDATE onboarding_node SET assignee_id=$1 WHERE flow_id=$2 AND node_key='CONFIG'", f.staffB, flow)
+	remaining := customer.ConfirmModelRecord{OnboardingModelID: second, OperatorID: f.staffA, RequestID: "transfer-qa"}
+	_, err = store.confirmDetail(ctx, tx, remaining, false, now)
+	require.ErrorIs(t, err, customer.ErrNotAssignee)
+	exec("UPDATE onboarding_node SET status='COMPLETED' WHERE flow_id=$1 AND node_key='CONTRACT'", flow)
+	exec(`UPDATE contract SET status='PROCESSING',applies_to_platforms='["CN"]' WHERE subject_type='CUSTOMER' AND subject_id=$1`, f.customerID)
+	exec("UPDATE credit_line SET platform='CN' WHERE subject_type='CUSTOMER' AND subject_id=$1", f.customerID)
+
+	// Check the stored confirmation retains the execution evidence used when
+	// commercial completion resumes the original technical actor's work.
+	var raw []byte
+	require.NoError(t, tx.QueryRowContext(ctx, `SELECT "after"->'execution' FROM operation_log
+WHERE entity_type='onboarding_flow' AND entity_id=$1 AND action='CONFIRM_TECH'`, flow).Scan(&raw))
+	require.NoError(t, json.Unmarshal(raw, &confirmation.Execution))
+	resumed, err := store.confirmDetail(ctx, tx, confirmation, true, now)
+	require.NoError(t, err)
+	require.Equal(t, link, resumed)
+	require.Equal(t, quote, id("SELECT quote_id FROM customer_resource_link WHERE id=$1", link))
+	require.Equal(t, f.staffA, id(`SELECT operator_id FROM operation_log WHERE entity_type='onboarding_flow'
+AND entity_id=$1 AND action='CONFIRM_REPRICE'`, flow))
+
+	remaining.OperatorID = f.staffB
+	_, err = store.confirmDetail(ctx, tx, remaining, false, now)
+	require.NoError(t, err)
+	require.Equal(t, f.staffB, id(`SELECT operator_id FROM operation_log WHERE entity_type='onboarding_flow'
+AND entity_id=$1 AND action='CONFIRM_MODEL'`, flow))
+}
+
+func TestCustomerCommercialCompletionKeepsIndependentModelFailure(t *testing.T) {
+	_, store, db := openOnboardingTestStore(t)
+	f := newOnboardingFixture(t, db)
+	ctx := context.Background()
+	tx, err := db.BeginTx(ctx, nil)
+	require.NoError(t, err)
+	defer tx.Rollback()
+
+	exec := func(query string, args ...any) {
+		t.Helper()
+		_, err := tx.ExecContext(ctx, query, args...)
+		require.NoError(t, err)
+	}
+	id := func(query string, args ...any) int64 {
+		t.Helper()
+		var value int64
+		require.NoError(t, tx.QueryRowContext(ctx, query, args...).Scan(&value))
+		return value
+	}
+	quote := id(`INSERT INTO customer_quote(customer_id,version_no,status,price_book_version,owner_sales_operator_id,created_by,quote_no,exported_at,exported_snapshot)
+VALUES ($1,1,'FORMAL',1,$2,$2,$3,now(),'{"lines":[{"region":"CN"}]}') RETURNING id`,
+		f.customerID, f.staffA, fmt.Sprintf("commercial-qa-%d", f.customerID))
+	exec(`INSERT INTO customer_quote_item(customer_quote_id,resource_id,price_item_key,currency,unit_price,floor_price,quotation_coefficient)
+VALUES ($1,$2,'input','CNY',1,1,1),($1,$3,'input','CNY',1,1,1)`, quote, f.resA, f.resC)
+	flow := id(`INSERT INTO onboarding_flow(kind,owner_id,customer_quote_id,current_node)
+VALUES ('CUSTOMER',$1,$2,'CONFIG') RETURNING id`, f.customerID, quote)
+	exec(`INSERT INTO onboarding_node(flow_id,node_key,status,assignee_id)
+VALUES ($1,'CONFIG','IN_PROGRESS',$2),($1,'CONTRACT','IN_PROGRESS',$3)`, flow, f.staffA, f.staffB)
+	first := id(`INSERT INTO customer_onboarding_model(flow_id,standard_model_id,resource_id)
+VALUES ($1,$2,$3) RETURNING id`, flow, f.modelID, f.resA)
+	second := id(`INSERT INTO customer_onboarding_model(flow_id,standard_model_id,resource_id)
+VALUES ($1,$2,$3) RETURNING id`, flow, f.modelBID, f.resC)
+
+	for _, row := range []int64{first, second} {
+		_, err := store.confirmDetail(ctx, tx, customer.ConfirmModelRecord{
+			OnboardingModelID: row, OperatorID: f.staffA, RequestID: "commercial-qa", Note: "技术确认完成",
+		}, false, time.Now().UTC())
+		require.NoError(t, err)
+	}
+	exec("UPDATE resource SET state='OFFLINE' WHERE id=$1", f.resA)
+	exec(`UPDATE contract SET status='PROCESSING',applies_to_platforms='["CN"]' WHERE subject_type='CUSTOMER' AND subject_id=$1`, f.customerID)
+	exec("UPDATE credit_line SET platform='CN' WHERE subject_type='CUSTOMER' AND subject_id=$1", f.customerID)
+	contracts, credits, err := store.customerCompletionEvidence(ctx, tx, f.customerID, flow)
+	require.NoError(t, err)
+	require.Contains(t, string(contracts), `"version": 1`)
+	require.Contains(t, string(credits), `"platform": "CN"`)
+
+	exec("UPDATE onboarding_node SET status='COMPLETED' WHERE flow_id=$1 AND node_key='CONTRACT'", flow)
+	require.NoError(t, store.resumeCustomerConfirmations(ctx, tx, f.customerID, customer.CompleteContractRecord{
+		FlowID: flow, OperatorID: f.staffB, RequestID: "commercial-qa",
+	}, time.Now().UTC()))
+
+	require.Equal(t, first, id("SELECT id FROM customer_onboarding_model WHERE id=$1 AND status='PENDING'", first))
+	require.Equal(t, second, id("SELECT id FROM customer_onboarding_model WHERE id=$1 AND status='OPENED'", second))
+	require.Equal(t, int64(1), id(`SELECT count(*) FROM operation_log WHERE entity_type='onboarding_flow' AND entity_id=$1
+AND action='CONFIRM_TECH_REVIEW' AND "after"->>'onboarding_model_id'=$2::bigint::text`, flow, first))
+	require.Equal(t, f.staffA, id(`SELECT operator_id FROM operation_log WHERE entity_type='onboarding_flow'
+AND entity_id=$1 AND action='CONFIRM_MODEL'`, flow))
 }

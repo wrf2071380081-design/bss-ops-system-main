@@ -35,7 +35,7 @@ func TestInboxDeeplinkDispatchesOnboardingNodeByKind(t *testing.T) {
 		{
 			name: "商务待办锁定原批次",
 			item: InboxItem{BizType: "CUSTOMER_CONTRACT", BizID: 5, CustomerFlowID: 23},
-			want: "/internal/customers/5?tab=onboarding&flow_id=23",
+			want: "/internal/customers/5?tab=onboarding&flow_id=23&section=contract",
 		},
 		{
 			name: "客户节点落客户详情接入模型 Tab",

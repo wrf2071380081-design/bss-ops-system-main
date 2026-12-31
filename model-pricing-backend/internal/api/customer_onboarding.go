@@ -99,15 +99,6 @@ func customerOnboardingErrToAppErr(err error) apperr.Error {
 	}
 }
 
-// startOnboardingBody 发起开通请求体。
-type startOnboardingBody struct {
-	FirstOrder         bool                            `json:"first_order"`
-	ContractAssigneeID int64                           `json:"contract_assignee_id"`
-	ConfigAssigneeID   int64                           `json:"config_assignee_id"`
-	Models             []customer.OnboardingModelInput `json:"models"`
-	Reason             string                          `json:"reason"`
-}
-
 // addOnboardingModelsBody 追加待配置模型请求体。
 //
 // Operation 是可选的生产侧操作登记（实际操作时间/人员/完成依据），
@@ -212,56 +203,6 @@ func (h *CustomerOnboardingHandler) CancelOnboardingModel(c *gin.Context) {
 		return
 	}
 	flow, err := h.svc.CancelModel(c.Request.Context(), id, modelID, body.Reason, op.StaffID, requestIDOf(c))
-	if err != nil {
-		response.Error(c, customerOnboardingErrToAppErr(err))
-		return
-	}
-	middleware.SetIdempotencyResult(c, flow)
-	response.Success(c, flow)
-}
-
-// StartOnboarding 发起客户开通（M8:E + 幂等）。
-//
-// @Summary 发起客户开通流程（M8:E）
-// @Description 首单顺序为 CONTRACT（合同与授信）→ CONFIG（资源配置）；非首单只有 CONFIG。一个客户同时只允许一条进行中流程（部分唯一索引兜底）。模型必须满足：资源存在、与所选标准模型一致、与客户同一部署节点、资源已准入。
-// @Tags 客户报价
-// @Accept json
-// @Produce json
-// @Security BearerAuth
-// @Param id path int64 true "customer_profile.id"
-// @Param Idempotency-Key header string true "幂等键"
-// @Param body body startOnboardingBody true "config_assignee_id / models 必填；first_order=true 时 contract_assignee_id 必填"
-// @Success 200 {object} api.APIResponse "code=0；data=OnboardingFlow"
-// @Failure 400 {object} api.APIResponse "code=10001 模型或办理人参数非法"
-// @Failure 401 {object} api.APIResponse "code=10002 未认证"
-// @Failure 403 {object} api.APIResponse "code=10003 无 M8:E"
-// @Failure 404 {object} api.APIResponse "code=10004 客户或资源不存在"
-// @Failure 409 {object} api.APIResponse "code=10008 该客户已有进行中的开通流程"
-// @Router /api/internal/customers/{id}/onboarding [post]
-func (h *CustomerOnboardingHandler) StartOnboarding(c *gin.Context) {
-	op := middleware.OperatorFrom(c)
-	if op == nil {
-		response.Error(c, apperr.ErrUnauthorized)
-		return
-	}
-	id, err := strconv.ParseInt(c.Param("id"), 10, 64)
-	if err != nil || id <= 0 {
-		response.Error(c, apperr.New(apperr.ErrInvalidParams.Code, "customer id 非法", apperr.ErrInvalidParams.Status))
-		return
-	}
-	var body startOnboardingBody
-	if err := c.ShouldBindJSON(&body); err != nil {
-		response.Error(c, apperr.New(apperr.ErrInvalidParams.Code, fmt.Sprintf("JSON 解析失败：%s", err.Error()), apperr.ErrInvalidParams.Status))
-		return
-	}
-	flow, err := h.svc.Start(c.Request.Context(), customer.StartOnboardingInput{
-		CustomerProfileID:  id,
-		FirstOrder:         body.FirstOrder,
-		ContractAssigneeID: body.ContractAssigneeID,
-		ConfigAssigneeID:   body.ConfigAssigneeID,
-		Models:             body.Models,
-		Reason:             body.Reason,
-	}, op.StaffID, requestIDOf(c))
 	if err != nil {
 		response.Error(c, customerOnboardingErrToAppErr(err))
 		return

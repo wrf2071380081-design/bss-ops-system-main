@@ -198,7 +198,7 @@ async function load() {
     ]);
     if (!active || current.signal.aborted) return;
     view.value = detail;
-    people.value = staff;
+    people.value = staff.filter(person => person.customer_handler === true);
     if (detail.can_approve) {
       // 已决策的行保持原结论，其余默认不勾。
       picked.value = Object.fromEntries(detail.rows.map(row => [row.id, row.decision === "APPROVED"]));

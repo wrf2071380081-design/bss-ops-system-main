@@ -125,6 +125,11 @@ func (r *SupplyChainRuntime) Reject(ctx context.Context, submissionID, expectedR
 	if err := tx.QueryRowContext(ctx, `SELECT can_approve_supplier AND status='ACTIVE' FROM public.internal_staff WHERE id=$1 FOR SHARE`, staffID).Scan(&qualified); err != nil || !qualified {
 		return supply.ErrForbidden
 	}
+	if own, err := isInternalSubmissionAuthor(ctx, tx, submissionID, staffID); err != nil {
+		return err
+	} else if own {
+		return supply.ErrForbidden
+	}
 
 	var revision int64
 	err = tx.QueryRowContext(ctx, `UPDATE public.submission
@@ -653,13 +658,23 @@ FROM projected p WHERE ` + where + fmt.Sprintf(` ORDER BY %s %s,p.id ASC LIMIT $
 
 func (r *SupplyChainRuntime) isApprover(ctx context.Context, staffID int64) (bool, error) {
 	var ok bool
-	if err := r.raw.QueryRowContext(ctx, `SELECT can_approve_supplier FROM public.internal_staff WHERE id=$1`, staffID).Scan(&ok); err != nil {
+	if err := r.raw.QueryRowContext(ctx, `SELECT can_approve_supplier AND status='ACTIVE' FROM public.internal_staff WHERE id=$1`, staffID).Scan(&ok); err != nil {
 		if err == sql.ErrNoRows {
 			return false, nil
 		}
 		return false, err
 	}
 	return ok, nil
+}
+
+func isInternalSubmissionAuthor(ctx context.Context, db interface {
+	QueryRowContext(context.Context, string, ...any) *sql.Row
+}, submissionID, staffID int64) (bool, error) {
+	var own bool
+	err := db.QueryRowContext(ctx, `SELECT EXISTS (
+SELECT 1 FROM public.submission s JOIN public.account a ON a.id=s.submitter_account_id
+WHERE s.id=$1 AND a.portal_type='INTERNAL' AND a.owner_type='STAFF' AND a.owner_id=$2)`, submissionID, staffID).Scan(&own)
+	return own, err
 }
 
 // Approve 领导通过申报并分配测试/合同办理人。
@@ -736,6 +751,11 @@ func (r *SupplyChainRuntime) approve(ctx context.Context, submissionID, expected
 	}
 	if status != "PENDING_APPROVAL" {
 		return supply.ErrRevisionConflict
+	}
+	if own, err := isInternalSubmissionAuthor(ctx, tx, submissionID, actorID); err != nil {
+		return err
+	} else if own {
+		return supply.ErrForbidden
 	}
 	var revision int64
 	if err := tx.QueryRowContext(ctx, `SELECT revision FROM public.submission WHERE id=$1`, submissionID).Scan(&revision); err != nil {
@@ -835,25 +855,23 @@ func (r *SupplyChainRuntime) approve(ctx context.Context, submissionID, expected
 		if staff <= 0 {
 			continue
 		}
-		var active bool
-		if err := tx.QueryRowContext(ctx, `SELECT status='ACTIVE' FROM public.internal_staff WHERE id=$1 FOR SHARE`, staff).Scan(&active); err != nil {
-			return supply.ErrForbidden
-		}
-		if !active {
-			return supply.ErrForbidden
+		var eligible bool
+		err := tx.QueryRowContext(ctx, `SELECT st.status='ACTIVE' AND NOT EXISTS (
+  SELECT 1 FROM public.role_grant g JOIN public.role r ON r.id=g.role_id
+  WHERE g.staff_id=st.id AND r.code IN ('LEADER','PLATFORM_ADMIN')
+  AND (g.expires_at IS NULL OR g.expires_at>now()))
+FROM public.internal_staff st WHERE st.id=$1 FOR SHARE`, staff).Scan(&eligible)
+		if err != nil || !eligible {
+			return &supply.FieldError{Path: "assignee_id", Reason: "请选择在职的普通内部成员"}
 		}
 	}
-	// 该供应商是否**已经有合同与授信**（主体级判断，不是"这个模型是不是第一次"）。
-	//
-	// 2026-12-09 修正：原来只看「CONTRACT 节点已完成」，于是"商务正在办、还没办完"
-	// 被当成"没办过"，同一供应商第二次申报又被要求选合同办理人。
-	// 口径见 domain/supply.SubjectBusinessCoverageSQL：已有资料 或 办理中 都算覆盖。
-	var coverageKind, coverageAssignee string
-	if err := tx.QueryRowContext(ctx, supply.SubjectBusinessCoverageSQL, "SUPPLIER", supplierID, "SUPPLIER").
-		Scan(&coverageKind, &coverageAssignee); err != nil {
-		return err
+	needsContract := false
+	if modelReview && approvedCount > 0 {
+		if err := tx.QueryRowContext(ctx, "SELECT "+supply.SupplierNeedsCommercialSQL("public.", "$1", "$2"),
+			supplierID, region).Scan(&needsContract); err != nil {
+			return err
+		}
 	}
-	needsContract := supply.BusinessCoverageNeedsAssignee(coverageKind)
 	if approvedCount > 0 && expected > 0 && needsContract && contractAssignee <= 0 {
 		return &supply.FieldError{Path: "contract_assignee_id", Reason: "first model requires a contract handler"}
 	}
@@ -931,10 +949,10 @@ internal_handling_note=NULLIF($2,''),public_rejection_reason=NULLIF($3,'') WHERE
 	//
 	// 依据产品《供应商申报相关规则解释》§3：
 	//   各获批批次独立分派技术办理人、计算办理范围及进度，允许多个批次并行办理，
-	//   正式分派后**不得改派或自动合并批次**。
+	//   审批建立独立批次。工作台交接只更新原批次尚未办结的节点。
 	//
 	// 原实现在「已有 CONFIG 未完成的流程」时复用同一 flow，并把未完成节点的 assignee
-	// 改成本次分派的人——那是合并批次 + 改派，与规则相反（2026-12-04 产品确认推翻）。
+	// 改成本次分派的人，会把两批的进度和责任混在一起。
 	if err := tx.QueryRowContext(ctx, `INSERT INTO public.onboarding_flow(kind,owner_id,status,current_node)
 VALUES ('SUPPLIER',$1,'PROCESSING','CONFIG')
 RETURNING id`, supplierID).Scan(&flowID); err != nil {
@@ -945,24 +963,10 @@ VALUES ($1,'CONFIG','IN_PROGRESS',$2)`, flowID, testAssignee); err != nil {
 		return err
 	}
 	if needsContract && contractAssignee > 0 {
-		// 商务（合同/授信）按供应商主体共享，不重复创建商务待办：§3
-		//   「合同授信等商务条件按供应商主体及实际适用范围共享……不重复创建商务待办」
-		// 只在「该供应商还没有未完成的 CONTRACT」时建，后续批次共享那一条。
-		var existingContract int64
-		err := tx.QueryRowContext(ctx, `SELECT n.id FROM public.onboarding_node n
-  JOIN public.onboarding_flow f ON f.id = n.flow_id
- WHERE f.kind='SUPPLIER' AND f.owner_id=$1 AND f.status='PROCESSING'
-   AND n.enabled AND n.node_key='CONTRACT' AND n.status IN ('WAITING_PREDECESSOR','IN_PROGRESS')
- ORDER BY n.id DESC LIMIT 1`, supplierID).Scan(&existingContract)
-		if errors.Is(err, sql.ErrNoRows) {
-			if _, err := tx.ExecContext(ctx, `INSERT INTO public.onboarding_node(flow_id,node_key,status,assignee_id)
+		if _, err := tx.ExecContext(ctx, `INSERT INTO public.onboarding_node(flow_id,node_key,status,assignee_id)
 VALUES ($1,'CONTRACT','IN_PROGRESS',$2)`, flowID, contractAssignee); err != nil {
-				return err
-			}
-		} else if err != nil {
 			return err
 		}
-		// 已有未完成商务：本批不建节点，收口时按「供应商级 CONTRACT」判断。
 	}
 	if _, err := tx.ExecContext(ctx, `INSERT INTO public.assignment_log(entity_type,entity_id,field,old_staff_id,new_staff_id,changed_by)
 SELECT 'supplier',$1,'buyer_id',NULL,$2,$3

@@ -45,10 +45,11 @@ type F12AttachmentVerifier interface {
 // F12RecordStore is an adapter for the proposed F12 record columns. It never
 // runs DDL; databases without the approved columns return a dependency error.
 type F12RecordStore struct {
-	schema          string
-	resolve         ModelTxResolver
-	flowAuthorizer  F12FlowWriteAuthorizer
-	attachmentCheck F12AttachmentVerifier
+	schema           string
+	resolve          ModelTxResolver
+	flowAuthorizer   F12FlowWriteAuthorizer
+	attachmentCheck  F12AttachmentVerifier
+	resumeCommercial func(context.Context, *sql.Tx, string, string, string, supply.WriteMeta) error
 }
 
 var _ supply.F12RecordUnitOfWork = (*F12RecordStore)(nil)
@@ -66,6 +67,10 @@ func NewF12RecordStore(schema string, resolve ModelTxResolver, flowAuthorizer F1
 }
 
 func (s *F12RecordStore) table(name string) string { return `"` + s.schema + `"."` + name + `"` }
+
+func (s *F12RecordStore) SetCommercialContinuation(resume func(context.Context, *sql.Tx, string, string, string, supply.WriteMeta) error) {
+	s.resumeCommercial = resume
+}
 
 // Within isolates each F12 domain write in a savepoint inside the caller's
 // idempotency transaction. A failed operation can roll back its partial record
@@ -280,6 +285,19 @@ func (t *f12RecordTransaction) AuthorizeF12Read(ctx context.Context, actorID, su
 }
 
 func (t *f12RecordTransaction) authorizeSubjectOwner(ctx context.Context, actorID, subjectType, subjectID string) error {
+	if subjectType != "SUPPLIER" && subjectType != "CUSTOMER" {
+		return supply.ErrReadContract
+	}
+	var admin bool
+	if err := t.tx.QueryRowContext(ctx, `SELECT EXISTS(
+		SELECT 1 FROM `+t.store.table("role_grant")+` g JOIN `+t.store.table("role")+` r ON r.id=g.role_id
+		WHERE g.staff_id=$1 AND r.code IN ('LEADER','PLATFORM_ADMIN') AND (g.expires_at IS NULL OR g.expires_at>now()))`,
+		actorID).Scan(&admin); err != nil {
+		return mapF12StorageError(err)
+	}
+	if admin {
+		return nil
+	}
 	var ownerID sql.NullString
 	switch subjectType {
 	case "SUPPLIER":
@@ -296,29 +314,21 @@ func (t *f12RecordTransaction) authorizeSubjectOwner(ctx context.Context, actorI
 		if err != nil {
 			return mapF12StorageError(err)
 		}
-		// 审批时派给「商务办理人」的合同与授信待办，就是让这个人来传资料。
-		// 而 customer_profile.owner_sales_operator_id 记的是销售，不可能是他——
-		// 只认 owner 会让商务点开办理弹窗后每次上传都 403。
-		// 所以：销售本人，或该客户进行中流程里 CONTRACT 节点的办理人，都算合法写入者。
-		if !ownerID.Valid || ownerID.String != actorID {
-			var handler bool
-			if err := t.tx.QueryRowContext(ctx, `SELECT EXISTS(
-				SELECT 1 FROM `+t.store.table("onboarding_flow")+` f
-				  JOIN `+t.store.table("onboarding_node")+` nd ON nd.flow_id = f.id
-				 WHERE f.kind = 'CUSTOMER' AND f.owner_id = $1 AND f.status = 'PROCESSING'
-				   AND nd.enabled AND nd.node_key = 'CONTRACT' AND nd.assignee_id = $2)`,
-				subjectID, actorID).Scan(&handler); err != nil {
-				return mapF12StorageError(err)
-			}
-			if !handler {
-				return supply.ErrForbidden
-			}
-		}
-		return nil
-	default:
-		return supply.ErrReadContract
 	}
-	if !ownerID.Valid || ownerID.String != actorID {
+	if ownerID.Valid && ownerID.String == actorID {
+		return nil
+	}
+	var handler bool
+	if err := t.tx.QueryRowContext(ctx, `SELECT EXISTS(
+		SELECT 1 FROM `+t.store.table("onboarding_flow")+` f
+		JOIN `+t.store.table("onboarding_node")+` n ON n.flow_id=f.id
+		WHERE f.kind=$1 AND f.owner_id=$2 AND f.status='PROCESSING'
+		  AND n.enabled AND n.node_key='CONTRACT' AND n.assignee_id=$3
+		  AND n.status IN ('IN_PROGRESS','WAITING_PREDECESSOR'))`,
+		subjectType, subjectID, actorID).Scan(&handler); err != nil {
+		return mapF12StorageError(err)
+	}
+	if !handler {
 		return supply.ErrForbidden
 	}
 	return nil
@@ -633,7 +643,21 @@ func (t *f12RecordTransaction) AppendF12Operation(ctx context.Context, op supply
 		}
 	}
 	_, err = t.tx.ExecContext(ctx, `INSERT INTO `+t.store.table("operation_log")+` (entity_type,entity_id,action,operator_id,operator_name_snapshot,"before","after",reason,request_id,created_at) VALUES($1,$2,$3,$4,(SELECT name FROM `+t.store.table("internal_staff")+` WHERE id=$4),$5::jsonb,$6::jsonb,$7,$8,$9)`, op.EntityType, op.EntityID, op.Action, op.ActorID, nullableF12JSON(before), nullableF12JSON(after), op.Reason, op.RequestID, op.OccurredAt.UTC())
-	return mapF12StorageError(err)
+	if err != nil || t.store.resumeCommercial == nil || op.Action == "ARCHIVE" {
+		return mapF12StorageError(err)
+	}
+	meta := supply.WriteMeta{ActorID: op.ActorID, Reason: op.Reason, RequestID: op.RequestID}
+	if record := op.AfterContract; record != nil && record.Status == "PROCESSING" {
+		for _, platform := range record.AppliesToPlatforms {
+			if err := t.store.resumeCommercial(ctx, t.tx, record.SubjectType, record.SubjectID, platform, meta); err != nil {
+				return err
+			}
+		}
+	}
+	if record := op.AfterCredit; record != nil && record.Status == "ACTIVE" && record.Platform != "" {
+		return t.store.resumeCommercial(ctx, t.tx, record.SubjectType, record.SubjectID, record.Platform, meta)
+	}
+	return nil
 }
 
 func nullableF12Text(value string) any {

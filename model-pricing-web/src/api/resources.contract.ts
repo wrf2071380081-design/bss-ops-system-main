@@ -26,6 +26,7 @@ export function buildResourceQuery(source: Partial<ResourceQuery>, expand?: { mo
   const view = expand ? "flat" : source.view || "grouped";
   const result: ResourceQuery = { view, page: expand ? expand.page ?? 1 : source.page ?? 1, size: expand ? expand.size ?? 20 : source.size ?? 20, sort_by: expand ? expand.sort_by || "coefficient" : source.sort_by || (view === "flat" ? "coefficient" : "name"), order: expand ? expand.order || "asc" : source.order || "asc" };
   if (view === "flat" && source.include_latest_connectivity) result.include_latest_connectivity = true;
+  if (view === "flat" && source.include_supply_connectivity) result.include_supply_connectivity = true;
   if (view === "flat" && source.include_resource_type) result.include_resource_type = true;
   for (const key of ["keyword", "company", "model_type", "supplier_id", "region", "state"] as const) if (source[key]) result[key] = source[key]!.trim();
   for (const [key, single] of [["companies", "company"], ["model_types", "model_type"], ["supplier_ids", "supplier_id"], ["regions", "region"], ["states", "state"]] as const) {
@@ -152,6 +153,15 @@ export function validateResourceRow(value: unknown, expectedID?: string): Resour
     const connectivity = object(row.latest_connectivity);
     if (connectivity.passed !== null && typeof connectivity.passed !== "boolean") invalid();
     resourceMetricDisplay(connectivity.connection_ms as string | null, "COMPLETED");
+  }
+  if (row.supply_connectivity !== undefined) {
+    const { passed_count, min_ms, max_ms } = object(row.supply_connectivity);
+    if (!integer(passed_count) || (min_ms === null) !== (max_ms === null)) invalid();
+    if (min_ms !== null) {
+      const low = resourceMetricDisplay(min_ms as string, "COMPLETED");
+      const high = resourceMetricDisplay(max_ms as string, "COMPLETED");
+      if (!passed_count || new Decimal(low).gt(high)) invalid();
+    }
   }
   if (row.resource_type !== undefined && typeof row.resource_type !== "string") invalid();
   if (!Array.isArray(row.official_price_items)) invalid();

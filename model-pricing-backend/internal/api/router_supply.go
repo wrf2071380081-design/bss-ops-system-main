@@ -10,8 +10,10 @@ import (
 	"model_bss/internal/infra/supplyfiles"
 	"model_bss/internal/infra/supplypg"
 	"model_bss/pkg/apperr"
+	"model_bss/pkg/perm"
 	"model_bss/pkg/response"
 	"net/http"
+	"slices"
 	"time"
 )
 
@@ -218,15 +220,15 @@ func mountSupplyRoutes(internal *gin.RouterGroup, deps SupplyDeps, accessLines *
 			(&performanceReportLinkHandler{linker: deps.PerformanceReports, platformBaseURL: deps.TestPlatformBaseURL}).link)
 	}
 	rwh := &supplyResourceOperationHandler{admitter: deps.ResourceAdmitter, confirmation: deps.ResourceConfirmation, binder: deps.ResourceConfigBinder}
-	resources.POST("/:id/admit", idem, rwh.admit)
+	resources.POST("/:id/admit", requireInternalTaskHandler, idem, rwh.admit)
 	resources.PUT("/:id/formal-config", idem, rwh.bindFormalConfig)
 	resources.GET("/:id/workflow-actions", resourceWorkflowHandler(deps.ResourceWorkflow))
-	resources.POST("/:id/apply-approved-price", idem, (&supplyApprovedPriceHandler{writer: deps.ApprovedPriceWriter}).apply)
+	resources.POST("/:id/apply-approved-price", requireInternalTaskHandler, idem, (&supplyApprovedPriceHandler{writer: deps.ApprovedPriceWriter}).apply)
 	resources.POST("/:id/refresh-test-evidence", idem, refreshResourceEvidenceHandler(deps.ResourceEvidence))
 	suppliers := internal.Group("/suppliers")
 	suppliers.Use(requireSupplyInternalStaff)
 	suppliers.GET("/:id/operations", h.supplierOperations)
-	fch := &supplyFormalConfigHandler{writer: deps.FormalConfigs, reader: deps.FormalConfigReader, binder: deps.ResourceConfigBinder, accessLines: accessLines}
+	fch := &supplyFormalConfigHandler{writer: deps.FormalConfigs, reader: deps.FormalConfigReader, binder: deps.ResourceConfigBinder, accessLines: accessLines, admission: rwh}
 	suppliers.GET("/:id/formal-configs", fch.list)
 	suppliers.POST("/:id/formal-configs", idem, fch.create)
 	suppliers.PUT("/:id/formal-configs/:configId", idem, fch.update)
@@ -342,6 +344,28 @@ func requireSupplyInternalStaff(c *gin.Context) {
 		return
 	}
 	c.Next()
+}
+
+func internalSuperAdmin(op *middleware.Operator) bool {
+	return op != nil && (slices.Contains(op.Roles, perm.RoleLeader) || slices.Contains(op.Roles, "PLATFORM_ADMIN"))
+}
+
+func requireInternalSuperAdmin(c *gin.Context) {
+	if !internalSuperAdmin(middleware.OperatorFrom(c)) {
+		response.Error(c, apperr.ErrForbidden)
+		c.Abort()
+		return
+	}
+	c.Next()
+}
+
+func requireInternalTaskHandler(c *gin.Context) {
+	if internalSuperAdmin(middleware.OperatorFrom(c)) {
+		response.Error(c, apperr.ErrForbidden)
+		c.Abort()
+		return
+	}
+	requireSupplyInternalStaff(c)
 }
 
 // registerSupplyRoutes is the entry called by the main branch public assembler.

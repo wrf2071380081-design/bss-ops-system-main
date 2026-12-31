@@ -107,7 +107,7 @@ func (h *StaffHandler) GetStaff(c *gin.Context) {
 // CreateStaff 新建员工（人 + 账号 + 角色 + 审计，单事务）。
 //
 //	@Summary	新建员工（M11:E + LEADER，必挂幂等）
-//	@Description	一体创建 internal_staff + account + role_grant + audit_log。login_id 4-32 位小写字母/数字/下划线且小写开头，INTERNAL 门户内唯一；mobile 11 位且唯一；password 8-64 字符；role_ids 至少 1 个且必须全部存在、全部为内部角色（SUPPLIER/CUSTOMER 必须走各自入驻流程），且相互不互斥（SALES↔OPS、SALES↔BUSINESS）。org_unit_id 必须存在。
+//	@Description	一体创建员工、账号、所选角色授权和审计记录。role_ids 可留空；传入的角色必须存在且属于内部门户。org_unit_id 必须存在。
 //	@Tags		账号管理
 //	@Accept		json
 //	@Produce	json
@@ -265,7 +265,7 @@ func (h *StaffHandler) ChangeStaffLoginID(c *gin.Context) {
 // GrantStaffRole 给员工追加角色。
 //
 //	@Summary	授权角色（M11:E + LEADER，必挂幂等）
-//	@Description	一次可授多个。重复授予已持有的角色 → 400；与外部门户角色 → 400；与已持角色互斥（SALES↔OPS、SALES↔BUSINESS）→ 400。role_grant 无唯一约束，仓储用 NOT EXISTS 兜底防重复行。
+//	@Description	一次可授多个内部角色。外部门户角色或重复授予已持有的角色返回 400。
 //	@Tags		账号管理
 //	@Accept		json
 //	@Produce	json
@@ -273,7 +273,7 @@ func (h *StaffHandler) ChangeStaffLoginID(c *gin.Context) {
 //	@Param		id		path		int64						true	"internal_staff.id"
 //	@Param		body	body		orgperm.GrantRoleInput	true	"授权请求体（role_ids 至少 1 个）"
 //	@Success	200		{object}	api.APIResponse	"code=0；data=StaffDetail"
-//	@Failure	400		{object}	api.APIResponse	"code=10001 角色不存在/外部门户/已授予/互斥"
+//	@Failure	400		{object}	api.APIResponse	"code=10001 角色不存在/外部门户/已授予"
 //	@Failure	403		{object}	api.APIResponse	"code=10003 无 M11:E 或角色不含 LEADER"
 //	@Failure	404		{object}	api.APIResponse	"code=10004 员工不存在"
 //	@Router		/api/internal/org-permissions/staff/{id}/roles [post]
@@ -404,7 +404,7 @@ func bindStaffJSON(c *gin.Context, v any) error {
 
 // staffErrToAppErr 把领域错误映射为 HTTP 错误码。
 //
-// 归类：不存在 → 404；业务规则（格式/唯一性/互斥/已授予/唯一管理员）→ 400；
+// 归类：不存在 → 404；业务规则（格式/唯一性/已授予/唯一管理员）→ 400；
 // 其余 → 500（不把内部错误细节透给前端）。
 func staffErrToAppErr(err error) apperr.Error {
 	switch {
@@ -419,7 +419,6 @@ func staffErrToAppErr(err error) apperr.Error {
 		errors.Is(err, orgperm.ErrOrgUnitNotFound),
 		errors.Is(err, orgperm.ErrRoleNotFound),
 		errors.Is(err, orgperm.ErrRoleNotInternal),
-		errors.Is(err, orgperm.ErrRoleMutexConflict),
 		errors.Is(err, orgperm.ErrRoleAlreadyGranted),
 		errors.Is(err, orgperm.ErrRoleNotGranted),
 		errors.Is(err, orgperm.ErrLastPlatformAdmin),

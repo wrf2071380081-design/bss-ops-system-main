@@ -4,7 +4,6 @@ import { ElMessage } from "element-plus";
 import type { CustomerQuoteRow } from "../../../api/customerWorkspace";
 import { customerQuotesApi, type QuoteForEditDTO, type QuoteForEditLineDTO } from "../../../api/customerQuotes";
 import { APPROVAL_STATUS_LABELS, priceUnitText, quoteApprovalApi, type QuoteApprovalSummaryDTO } from "../../../api/customerQuoteApproval";
-import { useSessionStore } from "../../../stores/session";
 import { usePermissionStore } from "../../../stores/permission";
 import { PERMISSIONS } from "../../../domain/permissions";
 import { formatDateTime } from "../../../domain/date";
@@ -18,8 +17,7 @@ const selection = ref<QuoteForEditLineDTO[]>([]);
 const error = ref("");
 const loading = ref(true);
 const sending = ref(false);
-const session = useSessionStore();
-const canApply = computed(() => !props.readonly && permissions.canAction(PERMISSIONS.CUSTOMER_QUOTE_EDIT) && quote.value?.has_snapshot && !session.user?.canApproveCustomerQuote && !error.value);
+const canApply = computed(() => !props.readonly && permissions.canAction(PERMISSIONS.CUSTOMER_QUOTE_EDIT) && quote.value?.has_snapshot && !error.value);
 const eligible = (line: QuoteForEditLineDTO) => !line.approval_busy && !line.evidence_invalid && line.standard_model_id > 0 && !!line.quotation_coefficient && !!line.price_items.length;
 const hasEligible = computed(() => quote.value?.lines.some(eligible));
 const margin = (line: QuoteForEditLineDTO) => {

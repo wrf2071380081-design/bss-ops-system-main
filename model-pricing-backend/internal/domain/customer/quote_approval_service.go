@@ -40,7 +40,6 @@ const (
 
 // 领域错误。
 var (
-	ErrQuoteApprovalSubmitter  = errors.New("仅普通内部成员可以提交报价审批")
 	ErrQuoteApprovalEvidence   = errors.New("原正式单计费依据缺失或冲突，仅可查看")
 	ErrQuoteApprovalNotFound   = errors.New("报价单审批不存在")
 	ErrQuoteApprovalNotPending = errors.New("该审批单已结束，不能重复处理")
@@ -55,7 +54,7 @@ var (
 	// 原型「处理意见必填」：整单一句结论说明，写进审批摘要。
 	ErrQuoteApprovalNoteRequired = errors.New("请填写处理意见")
 	// 原型「有批准模型时的技术办理人」必填：批准即派发，必须知道派给谁。
-	ErrQuoteApprovalAssignee    = errors.New("请选择在职的运营或商务办理人")
+	ErrQuoteApprovalAssignee    = errors.New("请选择在职的普通内部成员办理")
 	ErrQuoteApprovalMixed       = errors.New("新增接入和销售改价须分别申请")
 	ErrQuoteApprovalOpsAssignee = errors.New("请选择技术办理人（有批准模型时必填）")
 	// 原型「必要商务办理人」：客户合同未归档时必须指定，否则批完没人办合同。

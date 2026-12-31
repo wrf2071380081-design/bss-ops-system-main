@@ -14,6 +14,7 @@ import {
   type WorkbenchPersonDTO,
 } from "../../../modules/workbench/api/workbench";
 import { OPERATION_ACTION_LABELS, OPERATION_ENTITY_LABELS, OPERATION_ENTITY_CATEGORY, OPERATION_ENTITY_CATEGORY_ORDER, ROLE_LABELS } from "../../../domain/labels";
+import TaskTransferDialog from "./TaskTransferDialog.vue";
 import NoticeDetailDialog from "../resources/NoticeDetailDialog.vue";
 import SubmissionFlowDialog from "./SubmissionFlowDialog.vue";
 import CatalogReviewCard from "../models/CatalogReviewCard.vue";
@@ -60,6 +61,27 @@ const operations = ref<OperationItemDTO[]>([]);
 const opLoading = ref(false);
 const selectedSupplyNotice = ref<{ id: string; staffID?: string; readOnly: boolean }>();
 const selectedOperation = ref<OperationItemDTO>();
+const transferItem = ref<InboxItemDTO>();
+const isSuperAdmin = computed(() =>
+  session.user?.roleCodes?.some(role => role === "LEADER" || role === "PLATFORM_ADMIN") ?? false,
+);
+const transferTitle = computed(() => isSuperAdmin.value ? "调整办理人" : "转派办理人");
+
+function canTransfer(item: InboxItemDTO): boolean {
+  if (item.state !== "TODO" || !item.transfer_node_id || !session.user?.staffId) return false;
+  const isMine = item.assignee_id === session.user.staffId;
+  return isSuperAdmin.value ? !isMine : isMine;
+}
+
+async function refreshAfterTransfer() {
+  transferItem.value = undefined;
+  ElMessage.success(isSuperAdmin.value ? "已调整办理人" : "已转派办理人");
+  await loadInbox();
+  if (page.value > 1 && (page.value - 1) * size.value >= total.value && !error.value) {
+    page.value = Math.max(1, Math.ceil(total.value / size.value));
+    await loadInbox();
+  }
+}
 let inboxGeneration = 0, operationsGeneration = 0;
 
 // 待办表排序（原型要求五列都能升降序）。数据是「状态 × 人员」多路合并后在本地排的，
@@ -185,7 +207,7 @@ const errorMessage = (value: unknown) => value instanceof ApiError ? value.messa
 
 async function loadPeople() {
   try {
-    people.value = await workbenchApi.people();
+    people.value = await workbenchApi.people(isSuperAdmin.value);
   } catch {
     // 人员选择器是辅助能力，失败不影响本人收件箱。
     people.value = [];
@@ -373,7 +395,6 @@ async function openItem(item: InboxItemDTO) {
     await router.push({ path: `/internal/submissions/${item.biz_id}` });
     return;
   }
-  // 合同与授信按原型走「供应商档案页」：详情 → 档案与办理 → 页面底部「当前办理范围」→ 办理。
   if (item.biz_type === "SUBMISSION_CONTRACT") {
     await jumpToContract(item);
     return;
@@ -391,12 +412,6 @@ async function openItem(item: InboxItemDTO) {
   ElMessage.info("该事项暂无关联页面");
 }
 
-// 合同与授信：先解析出这条节点待办属于哪个供应商，再把用户送到该供应商的「档案与办理」页。
-// 原型 20261104 的路径是 工作台详情 → 供应商档案页 → 底部「当前办理范围」→ 办理原商务事项，
-// 落地页能同时看到基础资料、合同与授信档案和本批进度，比弹窗更有上下文。
-// 解析失败（流程已撤、接口异常）时退回原办理弹窗，由弹窗展示错误，避免点了没反应。
-// 注意：`?node_id=` 深链仍走弹窗——办理弹窗里「查看事项」切换节点要靠它，
-// 换成整页跳转会让弹窗内的节点切换把自己顶掉。
 async function jumpToContract(item: InboxItemDTO) {
   try {
     const view = await submissionFlowsApi.get(String(item.biz_id), true);
@@ -407,10 +422,11 @@ async function jumpToContract(item: InboxItemDTO) {
       });
       return;
     }
-  } catch {
-    // 取不到节点视图时退回办理弹窗，由弹窗展示错误。
+  } catch (value) {
+    ElMessage.error(errorMessage(value));
+    return;
   }
-  selectedFlow.value = { id: String(item.biz_id), node: true };
+  ElMessage.error("无法定位该商务待办关联的供应商，请刷新工作台。");
 }
 
 // 上下架在原申报登记；新增资源在供应商的「接入模型」页办理。
@@ -476,7 +492,7 @@ onBeforeUnmount(() => { ++inboxGeneration; ++operationsGeneration; });
               </label>
               <label v-for="person in filteredPeople" :key="person.id" class="wb-person-option">
                 <input type="checkbox" :checked="selectedPeopleIds.includes(person.id)" @change="togglePersonFromEvent(person.id, $event)">
-                {{ person.name }}
+                {{ person.name }}{{ person.inactive ? "（已停用）" : "" }}
               </label>
               <p v-if="!filteredPeople.length" class="wb-empty-people">没有匹配人员</p>
             </div>
@@ -518,8 +534,11 @@ onBeforeUnmount(() => { ++inboxGeneration; ++operationsGeneration; });
               <el-tag :type="stateTagType(row.state)" size="small">{{ stateLabel(row.state) }}</el-tag>
             </template>
           </el-table-column>
-          <el-table-column label="操作" width="80">
-            <template #default="{ row }"><el-button link type="primary" @click="openItem(row)">详情</el-button></template>
+          <el-table-column label="操作" width="158">
+            <template #default="{ row }">
+              <el-button link type="primary" @click="openItem(row)">详情</el-button>
+              <el-button v-if="canTransfer(row)" link type="primary" @click="transferItem = row">{{ transferTitle }}</el-button>
+            </template>
           </el-table-column>
           <template #empty>
             <el-empty description="当前没有事项" :image-size="64" />
@@ -643,6 +662,13 @@ onBeforeUnmount(() => { ++inboxGeneration; ++operationsGeneration; });
     </el-tabs>
   </section>
 
+  <TaskTransferDialog
+    v-if="transferItem"
+    :item="transferItem"
+    :title="transferTitle"
+    @close="transferItem = undefined"
+    @transferred="refreshAfterTransfer"
+  />
   <NoticeDetailDialog
     v-if="selectedSupplyNotice"
     :key="`${selectedSupplyNotice.id}:${selectedSupplyNotice.staffID}`"

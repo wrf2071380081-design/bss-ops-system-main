@@ -32,7 +32,7 @@ const quote = {
   customer_name: customer.name, owner_name: "陈乐", exported_at: "2026-12-29T00:01:22Z", item_count: 2,
 };
 const fixtures = {
-  "workbench/people": { list: [{ id: 7, name: "周婷" }, { id: 8, name: "顾言" }] },
+  "workbench/people": { list: [{ id: 7, name: "周婷", customer_handler: true }, { id: 8, name: "顾言", customer_handler: true }] },
   customers: { id: 1 },
   "customer-workspace/customers": { list: [customer], total: 1 },
   "customer-workspace/quotes": { list: [quote], total: 1 },

@@ -612,6 +612,7 @@ func registerPortal(api *gin.RouterGroup, portal string, deps Deps) {
 		protected.GET("/supply/suppliers", sch.ListSuppliers)
 		// 兼容已有驳回入口；正向审批只注册到原生 flows。
 		protected.POST("/approvals/submissions/:id/reject",
+			requireInternalSuperAdmin,
 			middleware.Idempotency(deps.IdemStore, middleware.DefaultBizKey),
 			sch.Reject,
 		)
@@ -666,12 +667,14 @@ func registerPortal(api *gin.RouterGroup, portal string, deps Deps) {
 			qah.GetQuoteApproval,
 		)
 		protected.POST("/customer-quote-approvals/:id/decision",
+			requireInternalSuperAdmin,
 			middleware.RequirePerm(perm.M9Approve),
 			middleware.Idempotency(deps.IdemStore, middleware.DefaultBizKey),
 			qah.DecideQuoteApproval,
 		)
 		// 保存进度（原型弹窗的「保存进度」）：只写草稿，不改审批状态。
 		protected.POST("/customer-quote-approvals/:id/draft",
+			requireInternalSuperAdmin,
 			middleware.RequirePerm(perm.M9Approve),
 			middleware.Idempotency(deps.IdemStore, middleware.DefaultBizKey),
 			qah.SaveQuoteApprovalDraft,

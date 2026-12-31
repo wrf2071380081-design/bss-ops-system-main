@@ -17,6 +17,7 @@ type ResourceListQuery struct {
 	NullsLast                                                                                    bool
 	TieBreakBy                                                                                   string
 	IncludeLatestConnectivity                                                                    bool
+	IncludeSupplyConnectivity                                                                    bool
 }
 
 // RegionCoefficient 是某部署节点内的采购系数区间。原型在列表里按节点分列展示
@@ -108,6 +109,7 @@ func normalizeResourceQuery(q ResourceListQuery) (ResourceListQuery, error) {
 	}
 	if q.View == "grouped" {
 		q.IncludeLatestConnectivity = false
+		q.IncludeSupplyConnectivity = false
 	}
 	if q.Region != "" && q.Region != "CN" && q.Region != "OVERSEAS" {
 		return q, invalid("region", "expected CN or OVERSEAS")
@@ -353,6 +355,7 @@ func (r *ResourceReader) List(ctx context.Context, q ResourceListQuery) (*Resour
 				return nil, err
 			}
 			row.LatestConnectivity = record.LatestConnectivity
+			row.SupplyConnectivity = record.SupplyConnectivity
 			if seen[row.ID] || !resourceMatches(row, q) {
 				continue
 			}
