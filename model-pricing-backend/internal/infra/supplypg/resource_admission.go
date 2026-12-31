@@ -201,7 +201,7 @@ func (t *resourceAdmissionTransaction) AppendAdmissionEffect(ctx context.Context
 	// 默认打开会把演示环境的「绑定 → 完成技术办理」整条链路卡死。
 	// 关闭时连查询都不发（连 SQL 都不执行），行为与任务 13 之前完全一致。
 	if t.line != nil {
-		pending, err := t.work.state.supplierBusinessPending(ctx, t.tx, before.SupplierID)
+		pending, err := t.work.state.supplierBusinessPending(ctx, t.tx, before.SupplierID, before.Region)
 		if err != nil {
 			return err
 		}

@@ -23,6 +23,7 @@ type F12ReadinessRequest struct {
 	SubjectID   string
 	FlowID      string
 	ModuleKey   string
+	Platform    string // resolved from the approval by the readiness service
 }
 
 type F12ReadinessRequirement struct {
@@ -36,6 +37,7 @@ type F12BusinessContext struct {
 	FlowID        string
 	ModuleKey     string
 	FlowRevision  uint64
+	Platform      string
 	RequiredItems []F12ReadinessRequirement
 }
 
@@ -58,6 +60,7 @@ type F12ReadinessSnapshot struct {
 	FlowID         string                    `json:"source_flow_id"`
 	ModuleKey      string                    `json:"source_module_key"`
 	FlowRevision   uint64                    `json:"source_flow_revision,string"`
+	Platform       string                    `json:"platform,omitempty"`
 	RequiredItems  []F12ReadinessRequirement `json:"required_items"`
 	Ready          bool                      `json:"ready"`
 	Contracts      []F12ContractVersionRef   `json:"contracts"`
@@ -112,6 +115,7 @@ func (s *F12ReadinessService) Get(ctx context.Context, request F12ReadinessReque
 	if err := validateF12BusinessContext(request, first); err != nil {
 		return nil, err
 	}
+	request.Platform = first.Platform
 	contracts, credits, err := s.evidence.ListF12ReadinessEvidence(ctx, request)
 	if err != nil {
 		return nil, err
@@ -123,7 +127,7 @@ func (s *F12ReadinessService) Get(ctx context.Context, request F12ReadinessReque
 	if err := validateF12BusinessContext(request, last); err != nil {
 		return nil, err
 	}
-	if first.FlowRevision != last.FlowRevision || !sameF12Requirements(first.RequiredItems, last.RequiredItems) {
+	if first.FlowRevision != last.FlowRevision || first.Platform != last.Platform || !sameF12Requirements(first.RequiredItems, last.RequiredItems) {
 		return nil, ErrRevisionConflict
 	}
 	return evaluateF12Readiness(last, contracts, credits)
@@ -131,6 +135,9 @@ func (s *F12ReadinessService) Get(ctx context.Context, request F12ReadinessReque
 
 func validateF12BusinessContext(request F12ReadinessRequest, facts *F12BusinessContext) error {
 	if facts == nil || facts.SubjectType != request.SubjectType || facts.SubjectID != request.SubjectID || facts.FlowID != request.FlowID || facts.ModuleKey != request.ModuleKey || facts.FlowRevision == 0 || facts.FlowRevision > math.MaxInt32 || len(facts.RequiredItems) == 0 {
+		return ErrReadContract
+	}
+	if facts.Platform != "" && facts.Platform != "CN" && facts.Platform != "OVERSEAS" {
 		return ErrReadContract
 	}
 	seen := make(map[string]bool, len(facts.RequiredItems))
@@ -163,6 +170,12 @@ func validateF12BusinessContext(request F12ReadinessRequest, facts *F12BusinessC
 	return nil
 }
 
+func f12EvidenceSourceMatches(facts *F12BusinessContext, flowID, module string, revision uint64) bool {
+	// A platform-scoped read selects current evidence by subject and platform.
+	// Its source can be subject maintenance or an earlier approved batch.
+	return facts.Platform != "" || (flowID == facts.FlowID && module == facts.ModuleKey && revision > 0 && revision <= facts.FlowRevision)
+}
+
 func sameF12Requirements(left, right []F12ReadinessRequirement) bool {
 	if len(left) != len(right) {
 		return false
@@ -185,8 +198,8 @@ func evaluateF12Readiness(facts *F12BusinessContext, contracts []*F12ContractRec
 	snapshot := &F12ReadinessSnapshot{
 		SubjectType: facts.SubjectType, SubjectID: facts.SubjectID, FlowID: facts.FlowID,
 		ModuleKey: facts.ModuleKey, FlowRevision: facts.FlowRevision, Ready: true,
-		RequiredItems: append([]F12ReadinessRequirement(nil), facts.RequiredItems...),
-		Contracts:     []F12ContractVersionRef{}, Credits: []F12CreditVersionRef{}, MissingReasons: []string{},
+		Platform: facts.Platform, RequiredItems: append([]F12ReadinessRequirement(nil), facts.RequiredItems...),
+		Contracts: []F12ContractVersionRef{}, Credits: []F12CreditVersionRef{}, MissingReasons: []string{},
 	}
 	for _, item := range facts.RequiredItems {
 		switch item.Item {
@@ -194,10 +207,10 @@ func evaluateF12Readiness(facts *F12BusinessContext, contracts []*F12ContractRec
 			matches := make([]*F12ContractRecord, 0)
 			seenKeys := make(map[string]bool)
 			for _, row := range contracts {
-				if row == nil || !validID(row.ID) || !validID(row.ContractKey) || row.Version == 0 || row.Version > math.MaxInt32 || row.SubjectType != facts.SubjectType || row.SubjectID != facts.SubjectID || row.SourceFlowID != facts.FlowID || row.SourceModuleKey != facts.ModuleKey || row.SourceFlowRevision == 0 || row.SourceFlowRevision > facts.FlowRevision {
+				if row == nil || !validID(row.ID) || !validID(row.ContractKey) || row.Version == 0 || row.Version > math.MaxInt32 || row.SubjectType != facts.SubjectType || row.SubjectID != facts.SubjectID || !f12EvidenceSourceMatches(facts, row.SourceFlowID, row.SourceModuleKey, row.SourceFlowRevision) {
 					return nil, ErrReadContract
 				}
-				if row.IsLatest && row.Status == "PROCESSING" && row.HasAttachment && strings.TrimSpace(row.FileID) != "" && row.DocumentName != "" && row.DocumentNo != "" {
+				if row.IsLatest && row.Status == "PROCESSING" && row.HasAttachment && strings.TrimSpace(row.FileID) != "" && (facts.Platform != "" || row.DocumentName != "") && row.DocumentNo != "" {
 					if seenKeys[row.ContractKey] {
 						return nil, ErrRevisionConflict
 					}
@@ -217,10 +230,10 @@ func evaluateF12Readiness(facts *F12BusinessContext, contracts []*F12ContractRec
 			matches := make([]*F12CreditRecord, 0)
 			seenCreditChains := make(map[string]bool)
 			for _, row := range credits {
-				if row == nil || !validID(row.ID) || row.Version == 0 || row.Version > math.MaxInt32 || row.SubjectType != facts.SubjectType || row.SubjectID != facts.SubjectID || row.SourceFlowID != facts.FlowID || row.SourceModuleKey != facts.ModuleKey || row.SourceFlowRevision == 0 || row.SourceFlowRevision > facts.FlowRevision || row.Direction != f12CreditDirection(facts.SubjectType) || !currencyCode.MatchString(row.Currency) {
+				if row == nil || !validID(row.ID) || row.Version == 0 || row.Version > math.MaxInt32 || row.SubjectType != facts.SubjectType || row.SubjectID != facts.SubjectID || !f12EvidenceSourceMatches(facts, row.SourceFlowID, row.SourceModuleKey, row.SourceFlowRevision) || row.Direction != f12CreditDirection(facts.SubjectType) || !currencyCode.MatchString(row.Currency) {
 					return nil, ErrReadContract
 				}
-				if (item.Currency == "" || row.Currency == item.Currency) && row.HasAttachment && strings.TrimSpace(row.FileID) != "" && row.DocumentName != "" && row.DocumentNo != "" {
+				if (item.Currency == "" || row.Currency == item.Currency) && row.HasAttachment && strings.TrimSpace(row.FileID) != "" && (facts.Platform != "" || row.DocumentName != "") && row.DocumentNo != "" {
 					amount, err := decimal.NewFromString(row.Amount)
 					if err != nil || !amount.IsPositive() {
 						continue

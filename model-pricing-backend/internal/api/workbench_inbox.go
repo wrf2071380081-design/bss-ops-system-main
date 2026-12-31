@@ -61,7 +61,8 @@ func (h *WorkbenchInboxHandler) People(c *gin.Context) {
 		response.Error(c, apperr.ErrUnauthorized)
 		return
 	}
-	res, err := h.svc.People(c.Request.Context())
+	includeInactive := c.Query("include_inactive") == "true" && internalSuperAdmin(middleware.OperatorFrom(c))
+	res, err := h.svc.People(c.Request.Context(), includeInactive)
 	if err != nil {
 		response.Error(c, apperr.ErrSystem)
 		return

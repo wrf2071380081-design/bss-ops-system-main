@@ -1,10 +1,8 @@
 <script setup lang="ts">
 import SubjectRegistrationFields from "../subjects/SubjectRegistrationFields.vue";
 import { registrationCountryLabel } from "../../../domain/registrationCountries";
-import { computed, h, nextTick, onBeforeUnmount, onMounted, reactive, ref, watch } from "vue";
+import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref, watch } from "vue";
 import { supplierResourceActionsApi } from "../../../api/supplierResourceActions";
-import { resourceOperationsApi } from "../../../api/resourceOperations";
-import { canAdmitResource } from "../../../api/resourceOperations.contract";
 import { ElMessage, ElMessageBox, type UploadFile } from "element-plus";
 import { useRoute, useRouter } from "vue-router";
 import { supplierEntitiesApi } from "../../../api/supplierEntities";
@@ -12,7 +10,7 @@ import SupplierPlatformServicesCard from "./SupplierPlatformServicesCard.vue";
 import type { SupplierEntityDTO, SupplierEntityForm, SupplierQualificationDTO } from "../../../api/supplierEntities.contract";
 import type { SupplierLicenseDTO } from "../../../api/supplierAccount.types";
 import { resourcesApi } from "../../../api/resources";
-import { buildResourceQuery, resourceConnectivityConclusion, resourceConnectivityLatency, resourceRegionLabels, resourceStateLabels } from "../../../api/resources.contract";
+import { buildResourceQuery, resourceRegionLabels, resourceStateLabels } from "../../../api/resources.contract";
 import {submissionFlowsApi,type SubmissionFlowView,type SupplierProgressNode} from '../../../api/submissionFlows';
 import type { F12FlowWriteContext } from "../../../api/f12SupplierRecords";
 import { supplierSourceOperationsApi } from "../../../api/supplierSourceOperations";
@@ -23,14 +21,15 @@ import type { ResourceRow } from "../../../api/resources.types";
 import { ApiError } from "../../../domain/common";
 import { formatDateTime } from "../../../domain/date";
 import ResourceDetailDrawer from "../resources/ResourceDetailDrawer.vue";
-import ResourceOperationsPanel from "../resources/ResourceOperationsPanel.vue";
+import ResourceReportsPanel from "../resources/ResourceReportsPanel.vue";
 import ResourceStateRegisterDialog from "../resources/ResourceStateRegisterDialog.vue";
 import ResourceAccessLinesDialog from "./ResourceAccessLinesDialog.vue";
 import F12SubjectPanel from "../subjects/F12SubjectPanel.vue";
 import SupplierAccessBatchPanel from './SupplierAccessBatchPanel.vue';
-import SubmissionFlowDialog from '../workbench/SubmissionFlowDialog.vue';
+import CommercialCompletionForm from "../subjects/CommercialCompletionForm.vue";
+import { useSessionStore } from "../../../stores/session";
+const session = useSessionStore();
 const batchSelected=ref<ResourceRow[]>([]);
-// 原型「接入模型」的四个筛选：模型公司 / 模型类型 / 状态 + 关键词（平台模型名称或接口模型 ID）。
 const modelFilters=reactive({ company: "", modelType: "", state: "", keyword: "" });
 const modelCompanies=computed(()=>[...new Set(rows.value.map(row=>row.company).filter(Boolean))].sort((a,b)=>a.localeCompare(b,"zh-CN")));
 const filteredRows=computed(()=>{
@@ -39,11 +38,17 @@ const filteredRows=computed(()=>{
     (!modelFilters.company||row.company===modelFilters.company)
     &&(!modelFilters.modelType||row.model_type===modelFilters.modelType)
     &&(!modelFilters.state||accessState(row)===modelFilters.state)
-    &&(!keyword||`${row.model_name} ${row.supplier_model_id} ${row.official_id||""}`.toLowerCase().includes(keyword)));
+    &&(!keyword || row.official_id.toLowerCase().includes(keyword) || row.standard_model_id.includes(keyword)));
 });
 function resetModelFilters(){ Object.assign(modelFilters,{company:"",modelType:"",state:"",keyword:""}); }
 // 系数按有效位展示（1.0000 → 1），与模型广场一致。
 const coefficientText = (raw: string) => raw && raw.includes(".") ? raw.replace(/0+$/, "").replace(/\.$/, "") : raw;
+function supplyLatency(row: ResourceRow) {
+  const summary = row.supply_connectivity;
+  if (!summary?.min_ms || !summary.max_ms) return "—";
+  const min = coefficientText(summary.min_ms), max = coefficientText(summary.max_ms);
+  return min === max ? min : `${min}–${max}`;
+}
 function isPendingAccess(state: string) {
   return state === "PENDING_TEST" || state === "PENDING_ACCESS";
 }
@@ -88,13 +93,13 @@ async function pollMetrics() {
   try {
     const supplier = standardModelVersion(supplierID.value);
     const region = queryString(route.query.region);
-    const query = buildResourceQuery({ view: "flat", page: 1, size: 100, sort_by: "supplier_name", order: "asc", supplier_id: supplier, region, include_latest_connectivity: true, include_resource_type: true });
+    const query = buildResourceQuery({ view: "flat", page: 1, size: 100, sort_by: "supplier_name", order: "asc", supplier_id: supplier, region, include_supply_connectivity: true, include_resource_type: true });
     const next = await resourcesApi.allRows(query);
     for (const item of next) {
       const row = rows.value.find(entry => entry.id === item.id);
       if (row) {
         Object.assign(row.test, item.test);
-        row.latest_connectivity = item.latest_connectivity;
+        row.supply_connectivity = item.supply_connectivity;
         row.resource_type = item.resource_type;
       }
     }
@@ -105,7 +110,16 @@ async function pollMetrics() {
 const error = ref("");
 const activeTab = ref("models");
 const accessLinesRow = ref<ResourceRow>();
+const reportsRow = ref<ResourceRow>();
+const reportsOpen = computed({
+  get: () => reportsRow.value?.supplier_id === supplierID.value,
+  set: (open: boolean) => { if (!open) reportsRow.value = undefined; },
+});
 function closeAccessLines() { accessLinesRow.value = undefined; void load(); }
+function accessLinesUpdated(admission: boolean) {
+  if (admission && accessLinesRow.value) flashRow(accessLinesRow.value.id);
+  void load();
+}
 const profile = ref<SupplierEntityDTO>();
 const profileFormOpen = ref(false), profileSaving = ref(false), reloadingProfileConflict = ref(false), profileSaveError = ref(""), profileSaveConflict = ref(false), profileReloadKey = ref(0);
 // 档案改成页面内表单（原型样式）：编辑内容先落在草稿里，点「保存修改」才入库并写审计。
@@ -213,17 +227,6 @@ function accessState(row: ResourceRow) {
   }
   return row.state;
 }
-// 原型「接口配置」是页内弹窗（两段配置 + 复制 + 完成当前模型技术登记），
-// 不再跳走单条资源的详情抽屉——那样看不到同批其他模型，也没法对照办理进度。
-// 三个字段与「完成当前模型技术登记」都由 ResourceOperationsPanel 渲染，这里只维护开关与当前行。
-const ifaceOpen = ref(false), ifaceRow = ref<ResourceRow>();
-/**
- * 资源操作里的「登记接入」/「取消接入」——原型 `registeredAction` 的等价实现。
- *
- * 原型条件：资源处于「待接入」、未接入过、流程进行中、且操作人是该流程的 CONFIG 办理人。
- * 登记接入还要求已绑定正式配置，办理人由服务端校验。
- */
-const accessBusyID = ref("");
 /**
  * 登记接入后的"刚刚变化"提示（3 秒淡背景，随后自动消失）。
  *
@@ -250,69 +253,8 @@ function accessStateLabel(row: ResourceRow) {
   if (state === "PENDING_BUSINESS") return "待商务办理";
   return state === "CANCELED" ? "已取消" : resourceStateLabels[state] || state || "—";
 }
-function canRegisterAccess(row: ResourceRow) {
-  return isPendingAccess(accessState(row)) && canAdmitResource(row);
-}
 function canCancelAccess(row: ResourceRow) {
   return !row.ever_admitted && isPendingAccess(row.state) && accessState(row) !== "CANCELED";
-}
-
-async function registerAccess(selectedRow: ResourceRow) {
-  if (accessBusyID.value) return;
-  accessBusyID.value = selectedRow.id;
-  try {
-    const row = await resourcesApi.get(selectedRow.id, selectedRow.region);
-    const workflow = await resourceOperationsApi.workflow(row.id);
-    const line = workflow.prepared_access_line;
-    if (!line?.internal_connectivity_passed) {
-      ElMessage.warning("请先在「正式配置」选择当前配置已通过内部连通性测试的线路。");
-      return;
-    }
-    const fields = [
-      ["供应商", row.supplier_name], ["标准模型", row.model_name], ["资源 ID", `#${row.id}`],
-      ["接入线路", line.name], ["接口模型 ID", line.supplier_model_id], ["平台", resourceRegionLabels[row.region] || row.region],
-      ["采购系数", coefficientText(row.coefficient)], ["生产 Base URL", line.base_url], ["API Key", "已设置（脱敏）"],
-      ...(line.protocols?.length ? [["接口协议", line.protocols.map(item => item.path ? `${item.id} ${item.path}` : item.id).join("，")]] : []),
-      ["内部连通性测试", "已通过"],
-    ];
-    let productionConfirmed = false;
-    const message = h("div", [
-      h("dl", { style: { display: "grid", gridTemplateColumns: "max-content minmax(0, 1fr)", gap: "6px 16px", margin: "12px 0 0" } },
-        fields.flatMap(([label, value]) => [h("dt", label), h("dd", { style: { margin: 0, overflowWrap: "anywhere" } }, value || "—")]),
-      ),
-      line.has_stress_report ? null : h("p", { style: { color: "var(--el-color-danger)" } }, "这条线路的当前配置暂无压测记录。"),
-      h("label", { style: { display: "flex", gap: "8px", marginTop: "16px" } }, [
-        h("input", { type: "checkbox", onChange: (event: Event) => {
-          productionConfirmed = (event.target as HTMLInputElement).checked;
-        } }),
-        "我已核对线路信息，并在生产平台完成配置",
-      ]),
-    ]);
-    try {
-      await ElMessageBox.confirm(message, "登记接入", {
-        confirmButtonText: "确认登记", cancelButtonText: "取消", type: "warning",
-        beforeClose(action, _instance, done) {
-          if (action === "confirm" && !productionConfirmed) {
-            ElMessage.warning("请勾选确认已在生产平台完成配置。");
-            return;
-          }
-          done();
-        },
-      });
-    } catch { return; }
-    const result = await resourceOperationsApi.admit(row, {
-      reason: `登记 ${row.model_name} 接入`,
-      externalConfirmed: true,
-      completionNote: `已核对 ${row.model_name} 的生产配置`,
-    }, crypto.randomUUID());
-    ElMessage.success(result.state === "PENDING_BUSINESS" ? "已确认生产配置，商务办理完成后自动接入。" : "已登记接入");
-    flashRow(row.id);
-    await load();
-  } catch (value) {
-    ElMessage.error(value instanceof Error ? value.message : "登记接入失败，请重试。");
-  } finally {
-    accessBusyID.value = "";
-  }
 }
 
 async function cancelAccess(row: ResourceRow) {
@@ -338,9 +280,6 @@ async function cancelAccess(row: ResourceRow) {
   }
 }
 
-function openInterfaceConfig(row: ResourceRow) { ifaceRow.value = row; ifaceOpen.value = true; }
-/** 配置登记/接入完成后刷新列表与进度（弹窗不关，方便接着看下一项）。 */
-function afterInterfaceChange() { void load(); }
 // 原型：勾选行 → 顶部「上架 / 下架」。与模型广场用同一张登记单（一次点击即登记完成）。
 const registerVisible = ref(false), registerKind = ref<"down" | "up">("down"), registerRows = ref<ResourceRow[]>([]);
 function openRegister(kind: "down" | "up") {
@@ -371,11 +310,6 @@ const stateActionLabel = (action: string) => action === "ONLINE" || action === "
 // 原型「未完成申请」：还在办理中的开通流程要在这页露出来（技术 x/y · 已接入 x/y · 商务）。
 const openNode = computed(() => progress.value.find(node => node.status !== "COMPLETED" && node.status !== "CANCELED"));
 const hasOpenOnboarding = computed(() => Boolean(openNode.value));
-// 原型：首次接入的两个模块没办完之前，「新增」只提示不给开单。
-const addBlockedReason = computed(() => hasOpenOnboarding.value ? "请先在首次接入流程完成两个模块，再新增后续资料" : "");
-// 「合同与授信」办理上下文：从工作台待办点「详情」进来时带 ?contract_flow=<节点 id>。
-// 原型 20261104 的路径是 详情 → 本页「档案与办理」→ 页面底部「当前办理范围」→ 办理弹窗，
-// 这里就落在同一个位置；资料写入仍由办理弹窗的 flowContext 绑定到本批次。
 /**
  * 本批次唯一适用的业务平台：取该供应商现有资源的部署节点。
  *
@@ -395,8 +329,19 @@ const batchPlatform = computed<"CN" | "OVERSEAS" | "">(() => {
 const contractFlowID = ref("");
 const contractFlow = ref<SubmissionFlowView>();
 const contractFlowLoading = ref(false), contractFlowError = ref("");
-const contractDialogOpen = ref(false);
-const contractAnchor = ref<HTMLElement>();
+const contractReady = ref(false);
+const commercialHistory = ref(false);
+const contractSubmitting = ref(false);
+const contractSubmitError = ref("");
+const contractLifecycle = ref(crypto.randomUUID());
+const contractOptions = computed(() => [...new Map(progress.value
+  .filter(node => node.key === "CONTRACT" && ["IN_PROGRESS", "WAITING_PREDECESSOR"].includes(node.status))
+  .map(node => [node.node_id, node])).values()]);
+const canMaintainCommercial = computed(() => {
+  const user = session.user;
+  return Boolean(contractCanHandle.value || (user?.staffId && String(user.staffId) === profile.value?.buyer_id)
+    || user?.roleCodes?.some(role => role === "LEADER" || role === "PLATFORM_ADMIN"));
+});
 let contractSequence = 0;
 // 与办理弹窗同一套字段：flowID + moduleKey + expectedRevision，缺一不可，
 // 缺了写库就不带流程锚点，资料会被记到主体档案而不是本批次。
@@ -443,20 +388,32 @@ async function loadContractFlow() {
   }
 }
 
-/** 办理弹窗关掉之后：批次状态、页签进度、档案都可能变了，一起刷新。 */
-function onContractChanged() {
-  void loadContractFlow();
-  void load();
-  void loadProfile();
+async function confirmSupplierBusiness(reason: string) {
+  const view = contractFlow.value;
+  if (!view?.can_complete_contract || !contractReady.value || contractSubmitting.value) return;
+  const epoch = supplierEpoch;
+  contractSubmitting.value = true;
+  contractSubmitError.value = "";
+  try {
+    await submissionFlowsApi.completeContract(view, reason, contractLifecycle.value);
+    if (epoch !== supplierEpoch) return;
+    ElMessage.success("商务办理已完成");
+    await Promise.all([loadContractFlow(), load(), loadProfile()]);
+  } catch (value) {
+    if (epoch === supplierEpoch) contractSubmitError.value = value instanceof Error ? value.message : "商务办理失败，请重试。";
+  } finally {
+    contractSubmitting.value = false;
+  }
 }
 
-/** 从工作台跳进来时把视线送到「当前办理范围」。 */
+async function refreshCommercialRecords() {
+  await Promise.all([loadProfile(), load(), loadContractFlow()]);
+}
+
 async function focusContractScope() {
-  activeTab.value = "profile";
-  await nextTick();
-  await Promise.all([loadProfile(), loadQualifications(), loadProgress(), loadContractFlow()]);
-  await nextTick();
-  contractAnchor.value?.scrollIntoView({ behavior: "smooth", block: "start" });
+  const epoch = supplierEpoch;
+  await showBusinessSection("contract");
+  if (epoch === supplierEpoch) f12Anchor.value?.scrollIntoView({ block: "start" });
 }
 let request: AbortController | undefined;
 let profileRequest: AbortController | undefined, qualificationRequest: AbortController | undefined, operationRequest: AbortController | undefined, quoteRequest: AbortController | undefined;
@@ -863,7 +820,7 @@ async function load() {
     const modelValue = queryString(route.query.model_id);
     const region = queryString(route.query.region);
     const hasResourceContext = Boolean(resourceValue || modelValue || region);
-    const query = buildResourceQuery({ view: "flat", page: 1, size: 100, sort_by: "supplier_name", order: "asc", supplier_id: supplier, region, include_latest_connectivity: true, include_resource_type: true });
+    const query = buildResourceQuery({ view: "flat", page: 1, size: 100, sort_by: "supplier_name", order: "asc", supplier_id: supplier, region, include_supply_connectivity: true, include_resource_type: true });
     const [result] = await Promise.all([resourcesApi.allRows(query, current.signal), loadProgress()]);
     if (!active || current.signal.aborted) return;
     if (result.some(isTestRunning)) scheduleMetricsPoll();
@@ -877,7 +834,7 @@ async function load() {
       selectedID.value = selectedRow.id;
     }
     rows.value = result;
-    if (ifaceRow.value) ifaceRow.value = result.find(row => row.id === ifaceRow.value?.id) ?? ifaceRow.value;
+    if (accessLinesRow.value) accessLinesRow.value = result.find(row => row.id === accessLinesRow.value?.id) ?? accessLinesRow.value;
     // 从工作台「供应资源接入」进来时带 ?highlight=<资源 ID>：落到对应行，省得再找。
     // 注意：参数缺省时不能拿空串去解析（standardModelVersion("") 会直接抛校验错）。
     const highlightRaw = queryString(route.query.highlight);
@@ -898,6 +855,8 @@ function clearSelected() { selectedID.value = ""; }
 function onSupplierChanged() {
   ++supplierEpoch;
   request?.abort(); profileRequest?.abort(); qualificationRequest?.abort(); operationRequest?.abort(); quoteRequest?.abort();
+  accessLinesRow.value = undefined;
+  reportsRow.value = undefined;
   profile.value = undefined; profileLoading.value = false; profileError.value = "";
   progress.value=[];progressError.value='';
   profileFormOpen.value = false; profileSaving.value = false; reloadingProfileConflict.value = false; profileSaveError.value = ""; profileSaveConflict.value = false;
@@ -908,9 +867,10 @@ function onSupplierChanged() {
   operationRows.value = []; operationPage.value = 1; operationTotal.value = 0; operationLoading.value = false; operationError.value = "";
   operationCategory.value = ""; operationDetail.value = undefined; operationDetailOpen.value = false;
   pendingQuotes.value = []; quoteRows.value = []; quotePage.value = 1; quoteTotal.value = 0; quoteLoading.value = false; quoteError.value = "";
-  contractFlow.value = undefined; contractFlowError.value = ""; contractFlowLoading.value = false; contractDialogOpen.value = false;
+  contractFlow.value = undefined; contractFlowError.value = ""; contractFlowLoading.value = false; contractReady.value = false; contractSubmitError.value = "";
   void load();
-  if (activeTab.value === "profile") { void loadProfile(); void loadQualifications(1); void loadContractFlow(); }
+  contractFlowID.value = queryString(route.query.contract_flow);
+  if (activeTab.value === "profile") { void loadProfile(); void loadQualifications(1); if (contractFlowID.value) void loadContractFlow(); }
   else if (activeTab.value === "operations") void loadOperations();
   else if (activeTab.value === "quotes") void loadQuotes();
 }
@@ -935,18 +895,22 @@ onMounted(() => {
   if (tab === "profile") void showBusinessSection(queryString(route.query.section));
 });
 watch(supplierID, onSupplierChanged);
-// 同一供应商可能有多批合同授信待办：只换 query 不换路由参数时也要重新定位。
-watch(
-  () => queryString(route.query.contract_flow),
-  (value) => {
-    const next = value || "";
-    if (next === contractFlowID.value) return;
-    contractFlowID.value = next;
-    contractDialogOpen.value = false;
-    if (next) void focusContractScope();
-    else { contractFlow.value = undefined; contractFlowError.value = ""; }
-  },
-);
+watch(() => queryString(route.query.contract_flow), value => {
+  contractFlowID.value = value;
+  if (value) void focusContractScope();
+});
+watch(contractOptions, options => {
+  if (queryString(route.query.contract_flow) || contractFlowID.value || !options.length) return;
+  const mine = options.find(node => node.assignee_id === String(session.user?.staffId || ""));
+  contractFlowID.value = (mine ?? options[0]).node_id;
+});
+watch(contractFlowID, () => {
+  contractFlow.value = undefined;
+  contractReady.value = false;
+  contractSubmitError.value = "";
+  contractLifecycle.value = crypto.randomUUID();
+  void loadContractFlow();
+});
 onBeforeUnmount(() => { active = false; stopMetricsPoll(); if (flashTimer) window.clearTimeout(flashTimer); request?.abort(); profileRequest?.abort(); qualificationRequest?.abort(); operationRequest?.abort(); quoteRequest?.abort(); --contractSequence; });
 </script>
 
@@ -993,7 +957,7 @@ onBeforeUnmount(() => { active = false; stopMetricsPoll(); if (flashTimer) windo
           <div class="model-filters">
             <label>模型公司<el-select v-model="modelFilters.company" clearable placeholder="全部" aria-label="模型公司" style="width:150px"><el-option v-for="company in modelCompanies" :key="company" :label="company" :value="company"/></el-select></label>
             <label>模型类型<el-select v-model="modelFilters.modelType" clearable placeholder="全部" aria-label="模型类型" style="width:130px"><el-option v-for="(name,key) in modelTypeLabels" :key="key" :label="name" :value="key"/></el-select></label>
-            <el-input v-model="modelFilters.keyword" clearable placeholder="搜索平台模型名称 / 供应商接口模型 ID" aria-label="搜索模型名称或接口模型 ID" style="width:280px" />
+            <el-input v-model="modelFilters.keyword" clearable placeholder="搜索官方模型 ID / 标准模型库 ID" aria-label="搜索官方模型 ID 或标准模型库 ID" style="width:280px" />
             <el-button @click="resetModelFilters">重置</el-button>
             <span v-if="rows.length" class="muted">共 {{ filteredRows.length }} / {{ rows.length }} 条</span>
           </div>
@@ -1002,12 +966,11 @@ onBeforeUnmount(() => { active = false; stopMetricsPoll(); if (flashTimer) windo
             <el-table-column label="标准模型 / 官方 ID" min-width="190"><template #default="{ row }"><strong>{{ row.model_name }}</strong><span class="muted">{{ row.official_id }}</span></template></el-table-column>
             <el-table-column label="模型公司" min-width="130"><template #default="{ row }">{{ row.company || "未记录" }}</template></el-table-column>
             <el-table-column label="模型类型" min-width="110"><template #default="{ row }">{{ modelTypeLabels[row.model_type] || row.model_type || "未记录" }}</template></el-table-column>
-            <el-table-column label="供应商接口模型 ID" min-width="180"><template #default="{ row }"><code>{{ row.supplier_model_id }}</code></template></el-table-column>
             <el-table-column label="部署区域／上架平台" min-width="180"><template #default="{ row }">{{ deploymentPlatform(row) }}</template></el-table-column>
             <el-table-column label="资源类型" min-width="120"><template #default="{ row }">{{ row.resource_type || "未填写" }}</template></el-table-column>
             <el-table-column label="采购系数" width="110"><template #default="{ row }">{{ coefficientText(row.coefficient) }}</template></el-table-column>
-            <el-table-column label="连通结论" width="110"><template #default="{ row }">{{ resourceConnectivityConclusion(row.latest_connectivity) }}</template></el-table-column>
-            <el-table-column label="连通耗时（ms）" width="130" align="left"><template #default="{ row }">{{ resourceConnectivityLatency(row.latest_connectivity) }}</template></el-table-column>
+            <el-table-column label="连通结论" width="110"><template #default="{ row }">{{ row.supply_connectivity ? `${row.supply_connectivity.passed_count} 条通过` : "—" }}</template></el-table-column>
+            <el-table-column label="连通耗时（ms）" width="130" align="left"><template #default="{ row }">{{ supplyLatency(row) }}</template></el-table-column>
             <el-table-column label="评级" width="90"><template #default>未评级</template></el-table-column>
             <el-table-column label="最近上架时间" width="170"><template #default="{ row }">{{ row.admitted_at ? formatDateTime(row.admitted_at) : "未记录" }}</template></el-table-column>
             <el-table-column label="接入状态" width="110" fixed="right">
@@ -1015,17 +978,15 @@ onBeforeUnmount(() => { active = false; stopMetricsPoll(); if (flashTimer) windo
                 <el-tag size="small" :type="stateTagType(accessState(row))">{{ accessStateLabel(row) }}</el-tag>
               </template>
             </el-table-column>
-            <el-table-column label="接入信息与测试" width="140" fixed="right">
+            <el-table-column label="测试与报告" width="120" fixed="right">
               <template #default="{ row }">
-                <el-button size="small" class="resource-action resource-action-neutral" @click.stop="accessLinesRow = row">接入信息与测试</el-button>
+                <el-button size="small" class="resource-action resource-action-neutral" @click.stop="reportsRow = row">测试与报告</el-button>
               </template>
             </el-table-column>
-            <el-table-column label="资源操作" width="272" fixed="right">
+            <el-table-column label="资源操作" width="172" fixed="right">
               <template #default="{ row }">
                 <div class="resource-actions">
-                  <el-button size="small" class="resource-action resource-action-neutral" @click.stop="openInterfaceConfig(row)">正式配置</el-button>
-                  <el-button v-if="canRegisterAccess(row)" size="small" class="resource-action resource-action-neutral"
-                    :loading="accessBusyID === row.id" @click.stop="registerAccess(row)">登记接入</el-button>
+                  <el-button size="small" class="resource-action resource-action-neutral" @click.stop="accessLinesRow = row">接入信息</el-button>
                   <el-button v-if="canCancelAccess(row)" size="small" class="resource-action" type="danger" plain
                     @click.stop="cancelAccess(row)">取消接入</el-button>
                 </div>
@@ -1116,15 +1077,7 @@ onBeforeUnmount(() => { active = false; stopMetricsPoll(); if (flashTimer) windo
                 </el-table>
                 <p v-else class="muted">暂无已上传的企业证明</p>
               </div>
-              <!-- 合同与授信紧跟基础资料（原型顺序）；接入模型与办理状态在「接入模型」页签，这里不再重复。
-                   从工作台合同授信待办进来时带上 flowContext：此时这里上传的资料绑定本批次，
-                   并对非本批办理人自动转为只读（权限由 F12 面板按 flowContext 判定）。 -->
-              <!-- 说明：这张表是供应商**档案级**的合同/授信历史，不是本批次办理记录。
-                 本批次要在下方「当前办理范围」里新增，别在这里改历史。 -->
-            <p class="muted" style="margin:0 0 8px;font-size:12px">以下是该供应商的历史合同与授信记录（档案）；本次申报的办理请在下方「当前办理范围」中新增。</p>
-            <div ref="f12Anchor"><F12SubjectPanel v-if="profile" subject-type="SUPPLIER" :subject-id="profile.id" :can-manage="profile.can_edit" :flow-context="contractFlowContext" :flow-can-manage="contractCanHandle" :deployment-node="profile?.deployment_node || ''" :batch-platform="batchPlatform" layout="merged" :add-blocked-reason="addBlockedReason" @changed="loadProfile" /></div>
-
-              <!-- 原型页脚的「未完成申请」：还在办理中的开通流程，可跳审批记录与操作流水。 -->
+                            <!-- 原型页脚的「未完成申请」：还在办理中的开通流程，可跳审批记录与操作流水。 -->
               <template v-if="hasOpenOnboarding">
                 <h3 class="open-flow-title">未完成申请</h3>
                 <div class="open-flow">
@@ -1142,55 +1095,30 @@ onBeforeUnmount(() => { active = false; stopMetricsPoll(); if (flashTimer) windo
                 </div>
               </template>
             </template>
-            <!-- 档案接口异常时的兜底：合同与授信是按主体 id 独立取数的，
-                 不该被基础资料的加载失败连坐——从待办进来的人要的是先把商务办完。 -->
-            <template v-else-if="contractFlowID">
-              <div ref="f12Anchor">
-                <F12SubjectPanel
-                  v-if="contractFlow"
-                  subject-type="SUPPLIER"
-                  :subject-id="contractFlow.supplier_id || supplierID"
-                  :can-manage="false"
-                  :flow-context="contractFlowContext"
-                  :flow-can-manage="contractCanHandle"
-                  :batch-platform="batchPlatform"
-                  layout="merged"
-                  @changed="loadContractFlow"
-                />
-              </div>
-            </template>
-
-            <!-- 原型的「当前办理范围」：从工作台合同授信待办进来的落点，也是办理入口。
-                 放在档案模板之外：档案接口异常时办理入口仍要在，否则待办点进来是一片错误提示。 -->
-            <template v-if="contractFlowID">
-              <h3 ref="contractAnchor" class="open-flow-title">当前办理范围</h3>
-              <div v-loading="contractFlowLoading" class="contract-scope">
-                <el-alert v-if="contractFlowError" :title="contractFlowError" type="error" show-icon :closable="false">
-                  <el-button text @click="loadContractFlow">重试</el-button>
-                </el-alert>
-                <template v-else-if="contractFlow">
-                  <p class="contract-scope-text">
-                    申请 {{ contractFlow.id }}
-                    · 技术 {{ flowSummary.admitted }}/{{ flowSummary.total }}
-                    · 已接入 {{ flowSummary.admitted }}/{{ flowSummary.total }}
-                    · 已取消 {{ flowSummary.canceled }}
-                    · 商务：{{ contractDone ? "已完成" : "待完成" }}<template v-if="!contractDone && contractAssignee"> · 办理人 {{ contractAssignee }}</template>
-                  </p>
-                  <p class="contract-scope-hint">
-                    本平台只登记办理结果：合同签署与授信开立在主体侧完成后，在这里上传资料并登记完成。
-                    <template v-if="contractFlowContext">资料会记录到本批次（流程 R{{ contractFlowContext.expectedRevision }}）。</template>
-                  </p>
-                  <div class="contract-scope-actions">
-                    <el-button v-if="!contractDone" type="primary" :disabled="!contractCanHandle" @click="contractDialogOpen = true">办理原商务事项</el-button>
-                    <el-button v-else type="success" plain disabled>商务已完成</el-button>
-                    <el-button link type="primary" @click="router.push({ path: `/internal/suppliers/${supplierID}/models`, query: { tab: 'operations' } })">查看办理记录</el-button>
-                  </div>
-                  <p v-if="!contractDone && !contractCanHandle" class="contract-scope-hint">
-                    当前账号不是本批次商务办理人，只读查看；办理入口只对指定办理人开放。
-                  </p>
+            <div ref="f12Anchor" v-loading="contractFlowLoading">
+              <F12SubjectPanel subject-type="SUPPLIER" :subject-id="supplierID" :can-manage="canMaintainCommercial"
+                :readiness-context="contractDone ? undefined : contractFlowContext"
+                :deployment-node="profile?.deployment_node || ''" :batch-platform="batchPlatform" :layout="commercialHistory ? 'full' : 'merged'"
+                @readiness-change="contractReady = $event" @changed="refreshCommercialRecords">
+                <template #actions>
+                  <el-button size="small" @click="commercialHistory = !commercialHistory">{{ commercialHistory ? "返回合同与授信" : "全部历史与维护" }}</el-button>
+                  <el-select v-if="contractOptions.length > 1 && !route.query.contract_flow"
+                    v-model="contractFlowID" aria-label="商务办理批次" :disabled="contractSubmitting" style="width: 230px">
+                    <el-option v-for="node in contractOptions" :key="node.node_id" :value="node.node_id"
+                      :label="'S' + String(node.submission_id).padStart(8, '0') + ' · ' + (node.assignee_name || '待分派')" />
+                  </el-select>
                 </template>
-              </div>
-            </template>
+              </F12SubjectPanel>
+              <el-alert v-if="contractFlowError" :title="contractFlowError" type="error" :closable="false">
+                <el-button text @click="loadContractFlow">重试</el-button>
+              </el-alert>
+              <p v-if="contractFlow">商务办理 · {{ contractDone ? "已完成" : "待完成" }} · {{ contractAssignee || "待分派" }}
+                · {{ resourceRegionLabels[contractFlow.region as keyof typeof resourceRegionLabels] || contractFlow.region }}
+              </p>
+              <CommercialCompletionForm v-if="contractFlow?.can_complete_contract && contractNode"
+                :node-id="contractNode.id" :ready="contractReady" :busy="contractSubmitting" :error="contractSubmitError"
+                @confirm="confirmSupplierBusiness" />
+            </div>
           </div>
         </el-tab-pane>
         <el-tab-pane label="申报与审批记录" name="quotes" lazy>
@@ -1259,16 +1187,6 @@ onBeforeUnmount(() => { active = false; stopMetricsPoll(); if (flashTimer) windo
     <p v-if="operationDetail?.entity_type === 'supplier_formal_config'" class="muted">正式配置维护请从接入模型的配置入口进入。</p>
     <template #footer><el-button @click="operationDetailOpen = false">关闭</el-button><el-button v-if="operationDetail && operationDetail.entity_type !== 'supplier_formal_config'" type="primary" @click="openOperationBusiness(operationDetail)">{{ operationDetail.resource_id ? '查看关联资源 / 计划' : '查看业务资料' }}</el-button></template>
   </el-dialog>
-  <!-- 原型的「办理原商务事项」弹窗：上传合同/授信资料 + 完成说明 + 登记完成，
-       与工作台原来的办理弹窗是同一个组件，保证两条入口的行为一致。 -->
-  <SubmissionFlowDialog
-    v-if="contractDialogOpen && contractFlowID"
-    :key="`${contractFlowID}:${contractFlowContext?.expectedRevision ?? 0}`"
-    :id="contractFlowID"
-    node
-    @close="contractDialogOpen = false"
-    @changed="onContractChanged"
-  />
   <el-dialog v-model="qualificationDialogOpen" append-to-body :title="editingQualification ? '维护供应商资质' : '上传供应商资质'" width="min(560px, 94vw)" :close-on-click-modal="false" :close-on-press-escape="!qualificationSaving && !qualificationReloading" :show-close="!qualificationSaving && !qualificationReloading">
     <el-form label-position="top" :disabled="qualificationSaving || qualificationReloading">
       <el-form-item label="资质名称"><el-input v-model="qualificationName" maxlength="128" :disabled="qualificationSaving" /></el-form-item>
@@ -1286,20 +1204,18 @@ onBeforeUnmount(() => { active = false; stopMetricsPoll(); if (flashTimer) windo
     <template #footer><el-button :disabled="qualificationSaving || qualificationReloading" @click="qualificationDialogOpen = false">取消</el-button><el-button type="primary" :loading="qualificationSaving" :disabled="qualificationSaving || qualificationReloading || qualificationConflict && !qualificationConflictReady" @click="saveQualification">{{ qualificationConflictReady ? '按最新修订重试' : '保存资质' }}</el-button></template>
   </el-dialog>
 
-    <!-- 原型「接口配置 · 模型名」：三个字段与登记动作都由下面的面板渲染，弹窗只负责标题与证据入口。 -->
-    <el-dialog v-if="ifaceRow" v-model="ifaceOpen" class="iface-dialog" :title="`正式配置 · ${ifaceRow.model_name}`" width="min(940px, 96vw)" top="6vh" append-to-body destroy-on-close :close-on-click-modal="false">
-      <ResourceOperationsPanel :key="ifaceRow.id" :resource="ifaceRow" variant="plain" @updated="afterInterfaceChange" />
-      <template #footer>
-        <!-- 原型底部只有「关闭」+「完成当前模型技术登记」（后者在面板内），
-             不再放「历史版本与证据」入口。 -->
-        <el-button @click="ifaceOpen = false">关闭</el-button>
-      </template>
+    <el-dialog v-if="reportsRow" v-model="reportsOpen" :title="`测试与报告 · ${reportsRow.model_name}`"
+      width="min(1080px, 96vw)" top="6vh" append-to-body destroy-on-close :close-on-click-modal="false">
+      <ResourceReportsPanel :key="reportsRow.id" :resource-i-d="reportsRow.id"
+        :current-report-i-d="reportsRow.test.report_id" :show-access-lines="true" />
+      <template #footer><el-button @click="reportsOpen = false">关闭</el-button></template>
     </el-dialog>
 
     <ResourceStateRegisterDialog v-if="registerVisible && registerRows.length" :key="`${registerKind}:${registerRows.map(row => row.id).join(',')}`" :rows="registerRows" :kind="registerKind" @close="registerVisible = false" @done="registerDone" />
 
     <ResourceAccessLinesDialog v-if="accessLinesRow && accessLinesRow.supplier_id === supplierID"
-      :key="accessLinesRow.id" :resource="accessLinesRow" @close="closeAccessLines" />
+      :key="accessLinesRow.id" :resource="accessLinesRow" :access-state="accessState(accessLinesRow)"
+      @close="closeAccessLines" @updated="accessLinesUpdated" @show-reports="reportsRow = accessLinesRow" />
     <ResourceDetailDrawer v-if="resourceDetailPanelEnabled && selected && activeTab === 'models'" :key="`${selected.id}:${selected.region}`" :id="selected.id" :region="selected.region" presentation="page" :expected-supplier-i-d="selected.supplier_id" :expected-model-i-d="selected.standard_model_id" initial-tab="profile" @close="clearSelected" @changed="load" />
   </section>
 </template>
@@ -1326,7 +1242,6 @@ onBeforeUnmount(() => { active = false; stopMetricsPoll(); if (flashTimer) windo
 .profile-grid .span-2{grid-column:1 / -1}
 @media(max-width:820px){.profile-grid{grid-template-columns:1fr}}.qualification-validity{display:grid;grid-template-columns:1fr 1fr;gap:12px}
 .supplier-qualification-heading{display:flex;align-items:baseline;justify-content:space-between;gap:12px;margin-top:24px}.supplier-qualification-heading h3{margin:0 0 10px}.qualification-list{min-height:90px}
-.iface-form { margin-top: 14px; }
 .state-history-title { margin: 22px 0 10px; font-size: 14px; }
 .open-flow-title { margin: 26px 0 10px; font-size: 14px; }
 .open-flow { display: flex; align-items: center; justify-content: space-between; gap: 16px; flex-wrap: wrap; padding: 14px 16px; border: 1px solid var(--el-border-color-light); border-radius: 8px; background: var(--el-fill-color-lighter); }
@@ -1345,8 +1260,6 @@ onBeforeUnmount(() => { active = false; stopMetricsPoll(); if (flashTimer) windo
 </style>
 
 <style>
-/* 接口配置弹窗内嵌了配置与接入面板：限制高度、内部滚动（弹窗被 teleport 到 body，需全局选择器）。 */
-.iface-dialog .el-dialog__body { max-height: 68vh; overflow-y: auto; }
 /* 刚登记接入的行：3 秒淡绿底，随后自动恢复（只是"刚刚变化"的提示，不是状态） */
 :deep(.el-table .row-just-changed > td) { background: var(--el-color-success-light-9, #f0f9eb) !important; transition: background-color .6s ease; }
 </style>

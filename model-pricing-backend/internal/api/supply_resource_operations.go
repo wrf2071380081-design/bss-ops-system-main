@@ -1,6 +1,7 @@
 package api
 
 import (
+	"context"
 	"math"
 	"strconv"
 	"strings"
@@ -86,32 +87,40 @@ func (h *supplyResourceOperationHandler) admit(c *gin.Context) {
 	command := supply.ResourceAdmissionCommand{
 		ResourceID: resourceID, ExpectedRevision: expected, ExternalConfirmed: req.ExternalConfirmed, CompletionNote: req.CompletionNote,
 	}
-	ctx := c.Request.Context()
+	receipt, err := h.registerAdmission(c.Request.Context(), meta, command)
+	if err != nil {
+		supplyHTTPError(c, err)
+		return
+	}
+	middleware.SetIdempotencyResult(c, receipt)
+	response.Success(c, receipt)
+}
+
+func (h *supplyResourceOperationHandler) registerAdmission(ctx context.Context, meta supply.WriteMeta, command supply.ResourceAdmissionCommand) (resourceAdmissionReceipt, error) {
+	if h == nil || h.admitter == nil {
+		return resourceAdmissionReceipt{}, supply.ErrDependencyUnavailable
+	}
 	var resource *supply.Resource
 	var awaitingBusiness bool
+	var err error
 	if h.confirmation != nil {
 		resource, awaitingBusiness, err = h.confirmation.Confirm(ctx, meta, command)
 	} else {
 		resource, err = h.admitter.Admit(ctx, meta, command)
 	}
 	if err != nil {
-		supplyHTTPError(c, err)
-		return
+		return resourceAdmissionReceipt{}, err
 	}
-	if resource == nil || resource.ID != resourceID || resource.UpdatedAt.IsZero() {
-		supplyHTTPError(c, supply.ErrReadContract)
-		return
+	if resource == nil || resource.ID != command.ResourceID || resource.UpdatedAt.IsZero() {
+		return resourceAdmissionReceipt{}, supply.ErrReadContract
 	}
 	state := resource.State
-	if awaitingBusiness && !resource.EverAdmitted && resource.Revision == expected {
+	if awaitingBusiness && !resource.EverAdmitted && resource.Revision == command.ExpectedRevision {
 		state = supplypg.PendingBusinessStatus
-	} else if awaitingBusiness || state != "ADMITTED" || !resource.EverAdmitted || resource.Revision != expected+1 {
-		supplyHTTPError(c, supply.ErrReadContract)
-		return
+	} else if awaitingBusiness || state != "ADMITTED" || !resource.EverAdmitted || resource.Revision != command.ExpectedRevision+1 {
+		return resourceAdmissionReceipt{}, supply.ErrReadContract
 	}
-	receipt := resourceAdmissionReceipt{ResourceID: resource.ID, State: state, EverAdmitted: resource.EverAdmitted, Revision: uintString(resource.Revision), UpdatedAt: resource.UpdatedAt.UTC()}
-	middleware.SetIdempotencyResult(c, receipt)
-	response.Success(c, receipt)
+	return resourceAdmissionReceipt{ResourceID: resource.ID, State: state, EverAdmitted: resource.EverAdmitted, Revision: uintString(resource.Revision), UpdatedAt: resource.UpdatedAt.UTC()}, nil
 }
 
 func (h *supplyResourceOperationHandler) bindFormalConfig(c *gin.Context) {

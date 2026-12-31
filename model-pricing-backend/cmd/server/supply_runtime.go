@@ -8,6 +8,7 @@ import (
 	"log"
 	stdlog "log"
 	"os"
+	"strconv"
 	"strings"
 	"time"
 
@@ -290,6 +291,24 @@ func newSupplyRuntimeDeps(db *gorm.DB, idem middleware.IdempotencyStore, workflo
 	// The transaction work validates selected, version-matched report evidence;
 	// no standalone read outside that transaction can authorize admission.
 	api.WireSupplyResourceWorkflow(&deps, state, configs, supplypg.GORMModelTxFromContext, report, appendSupplyOutbox, providers)
+	customerOnboarding, _, err := newCustomerOnboardingStore(raw)
+	if err != nil {
+		return api.SupplyDeps{}, err
+	}
+	f12RecordStore.SetCommercialContinuation(func(ctx context.Context, tx *sql.Tx, kind, subject, platform string, meta supply.WriteMeta) error {
+		if kind == "SUPPLIER" && deps.ResourceConfirmation != nil {
+			return deps.ResourceConfirmation.ResumeAfterCommercialDocuments(ctx, tx, subject, platform, meta)
+		}
+		if kind != "CUSTOMER" {
+			return nil
+		}
+		customerID, customerErr := strconv.ParseInt(subject, 10, 64)
+		operatorID, operatorErr := strconv.ParseInt(meta.ActorID, 10, 64)
+		if customerErr != nil || operatorErr != nil {
+			return supply.ErrReadContract
+		}
+		return customerOnboarding.ResumeAfterCommercialDocuments(ctx, tx, customerID, operatorID, platform, meta.RequestID)
+	})
 	deps.ResourceStages = supplypg.NewResourceStageWriter(state, supplypg.GORMModelTxFromContext, deps.ResourceConfigBinder, deps.ResourceAdmitter)
 	deps.Plans = supply.NewPlanReader(planStore)
 	planWriter := supply.NewPlanMaintenanceService(planStore, time.Now)

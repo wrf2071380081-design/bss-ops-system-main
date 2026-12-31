@@ -68,12 +68,13 @@ type supplyResourcePageDTO struct {
 // @Param sort_by query string false "随view校验的排序白名单"
 // @Param order query string false "asc/desc"
 // @Param include_latest_connectivity query bool false "在 flat 视图附带最近一次连通性检验结果"
+// @Param include_supply_connectivity query bool false "在 flat 视图附带供货线路连通汇总"
 // @Param include_resource_type query bool false "在 flat 视图附带原申报的资源类型"
 // @Success 200 {object} response.Body{data=supplyResourcePageDTO}
 // @Failure 400,401,403,503 {object} response.Body
 // @Router /api/internal/resources [get]
 func (h *supplyResourceHandler) list(c *gin.Context) {
-	values, err := supplyQuery(c, "view", "page", "size", "company", "model_type", "supplier_id", "standard_model_id", "region", "state", "keyword", "sort_by", "order", "companies", "model_types", "supplier_ids", "regions", "states", "coefficient_min", "coefficient_max", "connection_min", "connection_max", "rps_min", "rps_max", "tps_min", "tps_max", "include_latest_connectivity", "include_resource_type")
+	values, err := supplyQuery(c, "view", "page", "size", "company", "model_type", "supplier_id", "standard_model_id", "region", "state", "keyword", "sort_by", "order", "companies", "model_types", "supplier_ids", "regions", "states", "coefficient_min", "coefficient_max", "connection_min", "connection_max", "rps_min", "rps_max", "tps_min", "tps_max", "include_latest_connectivity", "include_resource_type", "include_supply_connectivity")
 	if err != nil {
 		supplyHTTPError(c, err)
 		return
@@ -105,6 +106,7 @@ func (h *supplyResourceHandler) list(c *gin.Context) {
 	query.TPSMin = values.Get("tps_min")
 	query.TPSMax = values.Get("tps_max")
 	query.IncludeLatestConnectivity = values.Get("include_latest_connectivity") == "true"
+	query.IncludeSupplyConnectivity = values.Get("include_supply_connectivity") == "true"
 	query.IncludeResourceType = values.Get("include_resource_type") == "true"
 	result, err := h.reader.List(c.Request.Context(), query)
 	if err != nil {

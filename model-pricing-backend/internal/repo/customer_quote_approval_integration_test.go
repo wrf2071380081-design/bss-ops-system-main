@@ -3,14 +3,101 @@ package repo
 import (
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"testing"
 	"time"
+
+	"github.com/stretchr/testify/require"
 
 	"model_bss/internal/domain/customer"
 	"model_bss/internal/infra/config"
 	infradb "model_bss/internal/infra/db"
 )
+
+func TestInternalQuoteApprovalAssignmentIntegration(t *testing.T) {
+	wantDB := os.Getenv("BSS_QUOTE_ASSIGNMENT_TEST_DB")
+	if wantDB == "" {
+		t.Skip("explicit local database opt-in required")
+	}
+	cfg, err := config.Load()
+	require.NoError(t, err)
+	require.Equal(t, wantDB, cfg.Database.DBName)
+	require.Contains(t, []string{"localhost", "127.0.0.1", "::1"}, cfg.Database.Host)
+	client, err := infradb.New(cfg.Database)
+	require.NoError(t, err)
+	defer client.Close()
+	tx := client.DB.Begin()
+	require.NoError(t, tx.Error)
+	defer tx.Rollback()
+
+	var customerID, resourceID, modelID int64
+	var region string
+	require.NoError(t, tx.Raw(`SELECT c.id, r.id, r.standard_model_id, r.region FROM customer_profile c
+JOIN resource r ON r.region=c.region AND r.state='ADMITTED'
+WHERE NOT EXISTS (SELECT 1 FROM customer_quote q WHERE q.customer_id=c.id)
+  AND NOT EXISTS (SELECT 1 FROM onboarding_flow f WHERE f.kind='CUSTOMER' AND f.owner_id=c.id)
+LIMIT 1`).Row().Scan(&customerID, &resourceID, &modelID, &region))
+
+	var orgID, leaderRoleID int64
+	require.NoError(t, tx.Raw(`SELECT id FROM org_unit ORDER BY id LIMIT 1`).Row().Scan(&orgID))
+	require.NoError(t, tx.Raw(`SELECT id FROM role WHERE code='LEADER'`).Row().Scan(&leaderRoleID))
+	newStaff := func(name string, admin bool) int64 {
+		var id int64
+		require.NoError(t, tx.Raw(`INSERT INTO internal_staff(name, mobile, org_unit_id, status) VALUES (?, '', ?, 'ACTIVE') RETURNING id`, name, orgID).Row().Scan(&id))
+		if admin {
+			require.NoError(t, tx.Exec(`INSERT INTO role_grant(staff_id,role_id,granted_by) VALUES (?,?,?)`, id, leaderRoleID, id).Error)
+			require.NoError(t, syncApproverFlags(tx, id))
+		}
+		return id
+	}
+	applicant := newStaff("审批回归申请人", true)
+	approver := newStaff("审批回归审批人", true)
+	handler := newStaff("审批回归普通成员", false)
+
+	quoteNo := fmt.Sprintf("IT-%d", time.Now().UnixNano())
+	var quoteID int64
+	require.NoError(t, tx.Raw(`INSERT INTO customer_quote(customer_id,version_no,status,price_book_version,owner_sales_operator_id,created_by,quote_no,exported_at,exported_snapshot,snapshot)
+VALUES (?,1,'FORMAL',1,?,?,?,now(),jsonb_build_object('customer_id',?::bigint::text,'quote_no',?::text,'lines',jsonb_build_array(jsonb_build_object(
+  'resource_id',?::bigint::text,'standard_model_id',?::bigint::text,'region',?::text,'quotation_coefficient','1',
+  'price_items',jsonb_build_array(jsonb_build_object('price_item_key','input','currency','CNY','official_price','1','quotation_coefficient','1','unit_price','1'))))),
+jsonb_build_object('pricing_basis',jsonb_build_object(?::text,jsonb_build_object('currency','CNY','region',?::text,'unit_code','TOKEN','unit_quantity','1','amount','1'))))
+RETURNING id`, customerID, applicant, applicant, quoteNo, customerID, quoteNo, resourceID, modelID, region,
+		fmt.Sprintf("%d:input", resourceID), region).Row().Scan(&quoteID))
+	require.NoError(t, tx.Exec(`INSERT INTO customer_quote_item(customer_quote_id,resource_id,price_item_key,currency,unit_price,floor_price,quotation_coefficient)
+VALUES (?,?,'input','CNY',1,1,1)`, quoteID, resourceID).Error)
+
+	ctx := context.Background()
+	svc := customer.NewQuoteApprovalService(NewCustomerSpecialRepo(tx))
+	approval, err := svc.Submit(ctx, customer.SubmitInput{QuoteID: quoteID, ModelIDs: []int64{modelID}}, customer.OwnerScope{StaffID: applicant}, applicant, "roles-submit")
+	require.NoError(t, err)
+	require.Equal(t, applicant, approval.SubmittedBy)
+	require.Len(t, approval.Rows, 1)
+	in := customer.DecideInput{
+		Rows:               []customer.ApprovalDecision{{RowID: approval.Rows[0].ID, Result: customer.ApprovalRowApproved}},
+		Note:               "权限回归",
+		OpsAssigneeID:      handler,
+		BusinessAssigneeID: handler,
+	}
+	_, err = svc.Decide(ctx, approval.ID, in, customer.OwnerScope{StaffID: applicant}, applicant, "roles-self")
+	require.ErrorIs(t, err, customer.ErrQuoteApprovalSelfReview)
+	_, err = svc.Decide(ctx, approval.ID, in, customer.OwnerScope{StaffID: handler}, handler, "roles-ordinary")
+	require.ErrorIs(t, err, customer.ErrQuoteApprovalNotApprover)
+	adminAsHandler := in
+	adminAsHandler.OpsAssigneeID = approver
+	_, err = svc.Decide(ctx, approval.ID, adminAsHandler, customer.OwnerScope{StaffID: approver}, approver, "roles-admin-handler")
+	require.ErrorIs(t, err, customer.ErrQuoteApprovalAssignee)
+
+	decided, err := svc.Decide(ctx, approval.ID, in, customer.OwnerScope{StaffID: approver}, approver, "roles-decide")
+	require.NoError(t, err)
+	require.Equal(t, customer.QuoteApprovalApproved, decided.Status)
+	require.NotNil(t, decided.OpsAssigneeID)
+	require.Equal(t, handler, *decided.OpsAssigneeID)
+	var assigned int64
+	require.NoError(t, tx.Raw(`SELECT n.assignee_id FROM onboarding_node n JOIN onboarding_flow f ON f.id=n.flow_id
+WHERE f.customer_quote_id=? AND n.node_key='CONFIG'`, quoteID).Row().Scan(&assigned))
+	require.Equal(t, handler, assigned)
+}
 
 // 报价审批「部分批准 + 审批即派发」的落库验证（迁移 000063）。
 //
@@ -33,7 +120,7 @@ func TestDecideQuoteApprovalPartialDispatchIntegration(t *testing.T) {
 	r := NewCustomerSpecialRepo(client.DB)
 
 	// 取一个真实客户与两个真实员工，避免造主体数据。
-	var customerID, salesID, opsID, bizID int64
+	var customerID, salesID, opsID, bizID, approverID int64
 	if err := client.DB.Raw(`SELECT id FROM customer_profile ORDER BY id LIMIT 1`).Scan(&customerID).Error; err != nil || customerID == 0 {
 		t.Skipf("no customer_profile fixture: %v", err)
 	}
@@ -45,6 +132,10 @@ func TestDecideQuoteApprovalPartialDispatchIntegration(t *testing.T) {
 	}
 	if err := client.DB.Raw(`SELECT id FROM internal_staff ORDER BY id LIMIT 1 OFFSET 3`).Scan(&bizID).Error; err != nil || bizID == 0 {
 		t.Skipf("no third staff fixture: %v", err)
+	}
+	if err := client.DB.Raw(`SELECT id FROM internal_staff WHERE id<>? AND status='ACTIVE' AND can_approve_customer_quote ORDER BY id LIMIT 1`, salesID).
+		Scan(&approverID).Error; err != nil || approverID == 0 {
+		t.Skipf("no separate approver fixture: %v", err)
 	}
 
 	now := time.Now()
@@ -86,7 +177,7 @@ func TestDecideQuoteApprovalPartialDispatchIntegration(t *testing.T) {
 		Note:               "2 个模型批 1 驳 1",
 		OpsAssigneeID:      opsID,
 		BusinessAssigneeID: bizID,
-	}, salesID+0, "it-req")
+	}, approverID, "it-req")
 	if err != nil {
 		t.Fatalf("decide: %v", err)
 	}

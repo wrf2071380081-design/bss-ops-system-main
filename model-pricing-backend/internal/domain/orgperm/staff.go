@@ -9,8 +9,7 @@
 //     授权只靠路由级 RequirePerm(M11:E) + 服务层角色兜底（见 Service 方法注释）。
 //  2. **单事务**。建人 = internal_staff + account + role_grant + audit_log 四连写，
 //     事务边界在 repo（红线 8：与业务写同事务）。
-//  3. **role_mutex 必须拦**。库里 SALES↔OPS、SALES↔BUSINESS 互斥，
-//     授权前查全量已授角色做两两比对，不允许半途提交。
+//  3. **业务岗位可兼任或留空**（v0.4.5 §8.1）。
 //  4. **不许把最后一个 LEADER 收掉/停用**。否则平台无人可管理，属不可逆事故。
 //  5. **外部门户角色（SUPPLIER / CUSTOMER）不允许在这里授**——那两个角色的 owner
 //     是 subject_operator 而不是 internal_staff，必须走供应商/客户自己的入驻流程。
@@ -25,8 +24,6 @@ import (
 	"strconv"
 	"strings"
 	"unicode/utf8"
-
-	"model_bss/pkg/perm"
 )
 
 // ============================================================
@@ -54,16 +51,14 @@ var (
 	ErrRoleNotFound = errors.New("角色不存在")
 	// ErrRoleNotInternal 试图授予外部门户角色。
 	ErrRoleNotInternal = errors.New("供应商/客户角色必须走各自入驻流程，不能在此授予")
-	// ErrRoleMutexConflict 与已授角色互斥。
-	ErrRoleMutexConflict = errors.New("角色与已授予的角色互斥，不能同时持有")
 	// ErrRoleAlreadyGranted 角色已授予。
 	ErrRoleAlreadyGranted = errors.New("该角色已授予，无需重复操作")
 	// ErrRoleNotGranted 角色未授予。
 	ErrRoleNotGranted = errors.New("该角色未授予，无法回收")
 	// ErrLastPlatformAdmin 试图收掉/停用最后一个平台管理员。
 	ErrLastPlatformAdmin = errors.New("不允许回收最后一个平台管理员角色或停用唯一平台管理员")
-	// ErrNoRolesGiven 建人时未授予任何角色。
-	ErrNoRolesGiven = errors.New("新建员工必须至少授予一个角色")
+	// ErrNoRolesGiven 追加授权时未选择角色。
+	ErrNoRolesGiven = errors.New("请至少选择一个要授予的角色")
 )
 
 // 口径常量（避免裸字符串在多处漂移）。
@@ -96,10 +91,10 @@ var (
 
 // StaffRoleRef 是员工持有的一个角色（精简视图，不给全权限点明细）。
 type StaffRoleRef struct {
-	ID        string `json:"id"`
-	Code      string `json:"code"`
-	Name      string `json:"name"`
-	Portal    string `json:"portal"` // 由 role.code 推导，见 service.portalOf
+	ID     string `json:"id"`
+	Code   string `json:"code"`
+	Name   string `json:"name"`
+	Portal string `json:"portal"` // 由 role.code 推导，见 service.portalOf
 }
 
 // StaffAccountRef 是员工的账号信息。
@@ -150,7 +145,7 @@ type CreateStaffInput struct {
 	OrgUnitID int64   `json:"org_unit_id"`
 	LoginID   string  `json:"login_id"`
 	Password  string  `json:"password"`
-	RoleIDs   []int64 `json:"role_ids"` // 至少 1 个
+	RoleIDs   []int64 `json:"role_ids"`
 }
 
 // UpdateStaffInput 修改员工（不含账号与角色——那两条有专门接口）。
@@ -335,9 +330,6 @@ func (s *Service) CreateStaff(ctx context.Context, in CreateStaffInput, op Opera
 	if err := ValidatePassword(in.Password); err != nil {
 		return nil, err
 	}
-	if len(in.RoleIDs) == 0 {
-		return nil, ErrNoRolesGiven
-	}
 	if in.OrgUnitID <= 0 {
 		return nil, ErrOrgUnitNotFound
 	}
@@ -369,9 +361,6 @@ func (s *Service) CreateStaff(ctx context.Context, in CreateStaffInput, op Opera
 
 	roles, err := s.loadInternalRoles(ctx, in.RoleIDs)
 	if err != nil {
-		return nil, err
-	}
-	if err := checkMutex(roleCodes(roles), nil); err != nil {
 		return nil, err
 	}
 
@@ -536,15 +525,6 @@ func (s *Service) GrantRole(ctx context.Context, id int64, in GrantRoleInput, op
 			}
 		}
 	}
-	// 与已持角色做互斥比对
-	heldCodes := make([]string, 0, len(cur.Roles))
-	for _, h := range cur.Roles {
-		heldCodes = append(heldCodes, h.Code)
-	}
-	if err := checkMutex(roleCodes(roles), heldCodes); err != nil {
-		return err
-	}
-
 	return s.staffStore.GrantRolesTx(ctx, GrantRolesTxParams{
 		StaffID:  id,
 		Roles:    roles,
@@ -625,45 +605,6 @@ func (s *Service) loadInternalRoles(ctx context.Context, ids []int64) ([]RoleRef
 	return rows, nil
 }
 
-// checkMutex 校验候选角色与已持角色之间无互斥。
-//
-// 互斥表来自 role_mutex（当前库内互斥对：SALES↔OPS、SALES↔BUSINESS）。
-// 互斥是**无向**的，两边都要比。
-func checkMutex(candidateCodes, heldCodes []string) error {
-	for _, c := range candidateCodes {
-		for _, other := range candidateCodes {
-			if c == other {
-				continue
-			}
-			if isMutexPair(c, other) {
-				return ErrRoleMutexConflict
-			}
-		}
-		for _, held := range heldCodes {
-			if isMutexPair(c, held) {
-				return ErrRoleMutexConflict
-			}
-		}
-	}
-	return nil
-}
-
-// isMutexPair 判断两个角色 code 是否互斥。
-// 与 000007_seed 的 role_mutex 种子保持同步；新增互斥对必须同步此处并补单测。
-func isMutexPair(a, b string) bool {
-	pairs := [][2]string{
-		// 内控互斥（与迁移 000107 的 role_mutex 同口径）：销售 ↔ 运营、销售 ↔ 商务。
-		{perm.RoleSales, perm.RoleOps},
-		{perm.RoleSales, perm.RoleBusiness},
-	}
-	for _, p := range pairs {
-		if (a == p[0] && b == p[1]) || (a == p[1] && b == p[0]) {
-			return true
-		}
-	}
-	return false
-}
-
 // ensureNotLastAdmin 确认该员工不是最后一个在职持 LEADER 的人。
 func (s *Service) ensureNotLastAdmin(ctx context.Context, row *StaffRow) error {
 	isAdmin := false
@@ -692,10 +633,10 @@ func toStaffSummary(r *StaffRow) StaffSummary {
 	roles := make([]StaffRoleRef, 0, len(r.Roles))
 	for i := range r.Roles {
 		roles = append(roles, StaffRoleRef{
-			ID:        strconv.FormatInt(r.Roles[i].ID, 10),
-			Code:      r.Roles[i].Code,
-			Name:      r.Roles[i].Name,
-			Portal:    portalOf(r.Roles[i].Code),
+			ID:     strconv.FormatInt(r.Roles[i].ID, 10),
+			Code:   r.Roles[i].Code,
+			Name:   r.Roles[i].Name,
+			Portal: portalOf(r.Roles[i].Code),
 		})
 	}
 	var acct *StaffAccountRef
@@ -722,15 +663,6 @@ func staffBeforeValue(r *StaffRow) map[string]any {
 		"org_unit_id": r.OrgUnitID,
 		"status":      r.Status,
 	}
-}
-
-// roleCodes 取角色 code 列表（互斥比对与审计留痕用）。
-func roleCodes(roles []RoleRefRow) []string {
-	out := make([]string, 0, len(roles))
-	for _, r := range roles {
-		out = append(out, r.Code)
-	}
-	return out
 }
 
 // ============================================================

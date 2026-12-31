@@ -22,16 +22,17 @@ type InboxQuery struct {
 
 // InboxItem 收件箱单行。
 type InboxItem struct {
-	BizType    string    `json:"biz_type"`
-	BizID      int64     `json:"biz_id"`
-	ItemType   string    `json:"item_type"` // TODO / READ
-	State      string    `json:"state"`     // TODO / DONE / READ / READ_DONE
-	Title      string    `json:"title"`
-	BizObject  string    `json:"biz_object"`
-	Region     string    `json:"region,omitempty"`
-	Priority   string    `json:"priority"`
-	OccurredAt time.Time `json:"occurred_at"`
-	PlanID     int64     `json:"plan_id,omitempty"`
+	BizType        string    `json:"biz_type"`
+	BizID          int64     `json:"biz_id"`
+	ItemType       string    `json:"item_type"` // TODO / READ
+	State          string    `json:"state"`     // TODO / DONE / READ / READ_DONE
+	Title          string    `json:"title"`
+	BizObject      string    `json:"biz_object"`
+	Region         string    `json:"region,omitempty"`
+	Priority       string    `json:"priority"`
+	OccurredAt     time.Time `json:"occurred_at"`
+	TransferNodeID int64     `json:"transfer_node_id,omitempty"`
+	PlanID         int64     `json:"plan_id,omitempty"`
 	// 责任人：原型工作台的「责任人」列（姓名 + 关系副标题）。
 	AssigneeID   int64  `json:"assignee_id"`
 	AssigneeName string `json:"assignee_name"`
@@ -77,6 +78,7 @@ type Person struct {
 	CustomerHandler bool   `json:"customer_handler"`
 	ID              int64  `json:"id"`
 	Name            string `json:"name"`
+	Inactive        bool   `json:"inactive,omitempty"`
 }
 
 // PeopleResult 人员选择器结果。
@@ -282,8 +284,18 @@ func inboxItemDeeplink(item InboxItem) string {
 	return inboxDeeplink(item)
 }
 
-// People 人员选择器（只读查看他人收件箱用）。
-func (s *InboxService) People(ctx context.Context) (*PeopleResult, error) {
+type inboxPeopleStore interface {
+	ListInboxPeople(context.Context) ([]Person, error)
+}
+
+// People 人员选择器。超管可查找仍有任务的停用人员。
+func (s *InboxService) People(ctx context.Context, includeInactive bool) (*PeopleResult, error) {
+	if includeInactive {
+		if store, ok := s.store.(inboxPeopleStore); ok {
+			list, err := store.ListInboxPeople(ctx)
+			return &PeopleResult{List: list}, err
+		}
+	}
 	list, err := s.store.ListPeople(ctx)
 	if err != nil {
 		return nil, fmt.Errorf("list people: %w", err)
@@ -418,6 +430,9 @@ func inboxDeeplink(item InboxItem) string {
 		path := fmt.Sprintf("/internal/customers/%d?tab=%s", item.BizID, tab)
 		if item.CustomerFlowID > 0 {
 			path += fmt.Sprintf("&flow_id=%d", item.CustomerFlowID)
+		}
+		if item.BizType == "CUSTOMER_CONTRACT" {
+			path += "&section=contract"
 		}
 		return path
 	default:

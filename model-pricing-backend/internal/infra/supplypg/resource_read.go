@@ -616,6 +616,11 @@ func (s *ResourceReadStore) ListResourceRows(ctx context.Context, q supply.Resou
 				return err
 			}
 		}
+		if q.IncludeSupplyConnectivity {
+			if err := s.loadSupplyConnectivity(ctx, tx, result); err != nil {
+				return err
+			}
+		}
 		if q.IncludeResourceType {
 			return s.loadResourceTypes(ctx, tx, result)
 		}
@@ -657,6 +662,39 @@ ORDER BY p.resource_id,p.tested_at DESC NULLS LAST,p.id DESC`, ids)
 			return err
 		}
 		byID[id].LatestConnectivity = &result
+	}
+	return rows.Err()
+}
+
+func (s *ResourceReadStore) loadSupplyConnectivity(ctx context.Context, tx *sql.Tx, records []*supply.ResourceRecord) error {
+	ids := make([]string, 0, len(records))
+	byID := make(map[string]*supply.SupplyConnectivitySummary, len(records))
+	for _, record := range records {
+		id := record.Resource.ID
+		record.SupplyConnectivity = &supply.SupplyConnectivitySummary{}
+		ids = append(ids, id)
+		byID[id] = record.SupplyConnectivity
+	}
+	rows, err := tx.QueryContext(ctx, `
+SELECT l.resource_id::text, count(*) FILTER (WHERE test.passed IS TRUE),
+       min(test.connection_ms) FILTER (WHERE test.passed IS TRUE AND test.connection_ms >= 0)::text,
+       max(test.connection_ms) FILTER (WHERE test.passed IS TRUE AND test.connection_ms >= 0)::text
+FROM `+s.table("resource_access_line")+` l
+LEFT JOIN LATERAL (`+latestAccessLineConnectivitySQL(s.table("test_job"), s.table("test_report"),
+		accessLineConnectivityVerdictSQL+` AS passed, p.connection_ms`)+`) test ON TRUE
+WHERE l.resource_id=ANY($1::text[]::bigint[]) AND l.formal_registered AND l.deleted_at IS NULL
+GROUP BY l.resource_id`, ids)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var id string
+		var summary supply.SupplyConnectivitySummary
+		if err := rows.Scan(&id, &summary.PassedCount, &summary.MinMS, &summary.MaxMS); err != nil {
+			return err
+		}
+		*byID[id] = summary
 	}
 	return rows.Err()
 }

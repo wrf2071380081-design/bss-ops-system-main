@@ -42,7 +42,7 @@ func quoteApprovalErrToAppErr(err error) apperr.Error {
 	switch {
 	case errors.Is(err, customer.ErrQuoteApprovalNotFound), errors.Is(err, customer.ErrQuoteNotFound):
 		return apperr.New(apperr.ErrNotFound.Code, err.Error(), apperr.ErrNotFound.Status)
-	case errors.Is(err, customer.ErrQuoteApprovalSubmitter), errors.Is(err, customer.ErrCustomerOutOfScope),
+	case errors.Is(err, customer.ErrCustomerOutOfScope),
 		errors.Is(err, customer.ErrQuoteApprovalSelfReview),
 		errors.Is(err, customer.ErrQuoteApprovalNotApprover),
 		errors.Is(err, customer.ErrQuoteApprovalNotOwner):

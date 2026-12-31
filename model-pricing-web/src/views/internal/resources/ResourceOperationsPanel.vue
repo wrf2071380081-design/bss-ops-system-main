@@ -10,7 +10,7 @@ import type { ResourceRow } from "../../../api/resources.types";
 import type { ResourceWorkflowActions } from "../../../api/resourceWorkflow.contract";
 import { copyText } from "../../../utils/clipboard";
 
-const props = defineProps<{ resource: ResourceRow; variant?: "card" | "plain" }>();
+const props = defineProps<{ resource: ResourceRow; variant?: "card" | "plain"; approvedPriceOnly?: boolean }>();
 const emit = defineEmits<{ updated: [] }>();
 const configs = ref<FormalConfigOption[]>([]), selectedConfigID = ref(""), loadingConfigs = ref(false), configError = ref("");
 const bindReason = ref(""), bindBusy = ref(false), bindMessage = ref(""), bindError = ref("");
@@ -252,9 +252,14 @@ async function admit() {
 }
 
 // 配置列表始终加载：既用于「接口配置」预填/复用，也用于已接入资源的只读摘要。
-onMounted(() => { void loadWorkflow(); void loadConfigs(); });
-watch(() => props.resource.revision, () => { void loadWorkflow(); void loadConfigs(); });
+function reloadOperations() {
+  void loadWorkflow();
+  if (!props.approvedPriceOnly) void loadConfigs();
+}
+onMounted(reloadOperations);
+watch(() => props.resource.revision, reloadOperations);
 watch(() => props.resource.id, () => {
+  if (props.approvedPriceOnly) return;
   accessLinesRequest?.abort();
   accessLines.value = [];
   selectedLineID.value = "";
@@ -277,10 +282,10 @@ onBeforeUnmount(() => { active = false; configRequest?.abort(); workflowRequest?
 
 <template>
   <section class="resource-operations" :class="{ 'is-plain': props.variant === 'plain' }">
-    <p class="operation-context">{{ resource.supplier_name }} · {{ resource.model_name }} · {{ resourceRegionLabels[resource.region] }}</p>
+    <p v-if="!approvedPriceOnly" class="operation-context">{{ resource.supplier_name }} · {{ resource.model_name }} · {{ resourceRegionLabels[resource.region] }}</p>
     <el-alert v-if="props.variant !== 'plain'" type="info" :closable="false" title="服务端将按当前流程节点校验办理人；此页面不指定办理人。" />
     <el-alert v-if="workflowError" type="warning" :closable="false" :title="workflowError"><el-button text :loading="workflowBusy" @click="loadWorkflow">刷新办理信息</el-button></el-alert>
-    <section v-if="showQuickAccess" class="operation-card quick-access">
+    <section v-if="!approvedPriceOnly && showQuickAccess" class="operation-card quick-access">
       <h3>生产接入线路</h3>
       <el-form label-position="top" :disabled="accessBusy" @submit.prevent>
         <el-form-item label="接入信息">
@@ -292,7 +297,7 @@ onBeforeUnmount(() => { active = false; configRequest?.abort(); workflowRequest?
       <el-alert v-if="accessLinesError" type="error" :closable="false" :title="accessLinesError">
         <el-button text @click="loadAccessLines">重新加载</el-button>
       </el-alert>
-      <p v-else-if="!accessLinesBusy && !accessLines.length" class="muted">暂无线路，请先在「接入信息与测试」录入。</p>
+      <p v-else-if="!accessLinesBusy && !accessLines.length" class="muted">暂无线路，请先在「接入信息」录入。</p>
       <template v-if="selectedLine">
         <el-descriptions :column="1" border>
           <el-descriptions-item label="接口模型 ID">{{ selectedLine.supplier_model_id }}</el-descriptions-item>
@@ -309,14 +314,14 @@ onBeforeUnmount(() => { active = false; configRequest?.abort(); workflowRequest?
             </el-tag>
           </el-descriptions-item>
         </el-descriptions>
-        <p v-if="!selectedLine.internal_connectivity_passed" class="access-stress-warning">请先在「接入信息与测试」完成该线路的内部连通性测试。</p>
+        <p v-if="!selectedLine.internal_connectivity_passed" class="access-stress-warning">请先在「接入信息」完成该线路的内部连通性测试。</p>
       </template>
       <el-alert v-if="accessError" type="error" :closable="false" :title="accessError" />
       <el-button type="primary" :loading="accessBusy" :disabled="accessLinesBusy || !selectedLine?.internal_connectivity_passed || !selectedLine?.key_set" @click="completeAccess">完成当前模型登记</el-button>
     </section>
 
     <!-- 已登记或非本人办理：同一组字段只读展示 -->
-    <section v-else-if="showAccessSummary" class="operation-card">
+    <section v-else-if="!approvedPriceOnly && showAccessSummary" class="operation-card">
       <h3>接口配置</h3>
       <p class="muted">
         <template v-if="resource.ever_admitted || resource.formal_config_id">当前模型已有有效生产配置。</template>
@@ -363,7 +368,7 @@ onBeforeUnmount(() => { active = false; configRequest?.abort(); workflowRequest?
       <el-button type="primary" :loading="priceBusy" :disabled="!priceForm.source || !priceForm.confirmed || !priceForm.note.trim() || !priceForm.reason.trim()" @click="applyPrice">登记批准改价完成</el-button>
     </section>
 
-    <el-alert v-if="!showQuickAccess && !showAccessSummary && workflow && !workflow.approved_prices.length" type="info" :closable="false" title="当前账号没有此资源待执行的配置关联、接入或批准改价任务。" />
+    <el-alert v-if="!approvedPriceOnly && !showQuickAccess && !showAccessSummary && workflow && !workflow.approved_prices.length" type="info" :closable="false" title="当前账号没有此资源待执行的配置关联、接入或批准改价任务。" />
   </section>
 
   <el-dialog v-model="configDialogOpen" append-to-body :title="editingConfig ? '修改正式配置' : '新建正式配置'" width="min(560px, 94vw)" :close-on-click-modal="false">

@@ -22,6 +22,7 @@ func NewResourceAccessLineStore(db *sql.DB) *ResourceAccessLineStore {
 type ResourceAccessTarget struct {
 	SupplierName string
 	CanAdd       bool
+	CanSetSupply bool
 }
 
 type ResourceAccessLine struct {
@@ -38,6 +39,7 @@ type ResourceAccessLine struct {
 	ConfigurationLocked        bool          `json:"configuration_locked"`
 	ConnectionPassed           *bool         `json:"connection_passed"`
 	InternalConnectivityPassed bool          `json:"internal_connectivity_passed"`
+	LatestInternalConnectivity *bool         `json:"latest_internal_connectivity"`
 	HasStressReport            bool          `json:"has_stress_report"`
 	TestRunning                bool          `json:"test_running"`
 }
@@ -53,20 +55,35 @@ type SaveResourceAccessLine struct {
 	Protocols                                                                []tp.Protocol
 }
 
-const resourceAccessTargetSQL = `
-SELECT s.name, s.status='ACTIVE' AND r.state IN ('PENDING_TEST','PENDING_ACCESS','ADMITTED','OFFLINE')
+const resourceAccessManageSQL = `s.status='ACTIVE' AND r.state IN ('PENDING_TEST','PENDING_ACCESS','ADMITTED','OFFLINE')
        AND (r.ever_admitted OR EXISTS (
            SELECT 1 FROM public.submission_row_with_config sr
            JOIN public.submission h ON h.id=sr.submission_id
            WHERE sr.resource_id=r.id AND h.supplier_id=r.supplier_id AND sr.standard_model_id=r.standard_model_id
              AND h.region=r.region AND h.kind='MODEL_NEW' AND h.status IN ('PROCESSING','COMPLETED')
              AND sr.decision='APPROVED' AND sr.row_status NOT IN ('REJECTED','CANCELED')
-       ))
-FROM public.resource r JOIN public.supplier s ON s.id=r.supplier_id WHERE r.id=$1`
+       ))`
 
-func (s *ResourceAccessLineStore) Target(ctx context.Context, resource string) (ResourceAccessTarget, error) {
+const resourceAccessTargetFromSQL = ` FROM public.resource r JOIN public.supplier s ON s.id=r.supplier_id WHERE r.id=$1`
+
+// Existing resources retain their maintenance rules. First admission follows
+// the CONFIG assignee of the approved batch.
+const resourceAccessAssigneeSQL = `(r.ever_admitted OR COALESCE((
+    SELECT n.assignee_id IS NOT DISTINCT FROM $2::bigint AND n.enabled AND n.status='IN_PROGRESS'
+    FROM public.onboarding_node n
+    WHERE n.flow_id=r.flow_id AND n.node_key='CONFIG' AND EXISTS (
+        SELECT 1 FROM public.operation_log l WHERE l.entity_type='submission' AND l.action='APPROVE'
+          AND l."after"->>'contract'='supply.handling_approval' AND l."after"->>'node_id'=n.id::text
+    )
+),true))`
+
+const resourceAccessTargetSQL = `SELECT s.name,(` + resourceAccessManageSQL + ` AND ` + resourceAccessAssigneeSQL + `)`
+
+func (s *ResourceAccessLineStore) Target(ctx context.Context, resource, actor string) (ResourceAccessTarget, error) {
 	var target ResourceAccessTarget
-	err := s.db.QueryRowContext(ctx, resourceAccessTargetSQL, resource).Scan(&target.SupplierName, &target.CanAdd)
+	err := s.db.QueryRowContext(ctx, resourceAccessTargetSQL+
+		`,s.status='ACTIVE' AND r.state='ADMITTED' AND r.ever_admitted`+resourceAccessTargetFromSQL, resource, actor).
+		Scan(&target.SupplierName, &target.CanAdd, &target.CanSetSupply)
 	if errors.Is(err, sql.ErrNoRows) {
 		return target, supply.ErrNotFound
 	}
@@ -79,7 +96,7 @@ SELECT l.id::text,l.name,l.revision::text,l.supplier_model_id,l.base_url,l.proto
        l.sealed_api_key IS NOT NULL,`+accessLineSourceKeySQL+`,
        `+accessLineCopyKeySQL+`,
        l.formal_registered,`+accessLineConfigurationLockedSQL+`,t.connection_passed, `+accessLineTestRunningSQL+`,
-       (`+accessLinePassingJobSQL+`) IS NOT NULL, `+accessLineHasStressReportSQL+`
+       (`+accessLinePassingJobSQL+`) IS NOT NULL, (`+accessLineLatestInternalConnectivitySQL+`), `+accessLineHasStressReportSQL+`
 FROM public.resource_access_line l
 JOIN public.resource r ON r.id=l.resource_id
 `+accessLineCredentialJoins+`
@@ -103,7 +120,7 @@ WHERE l.resource_id=$1 AND l.deleted_at IS NULL ORDER BY l.id`, resource, actor)
 		var sourceKey string
 		if err := rows.Scan(&line.ID, &line.Name, &line.Revision, &line.SupplierModelID, &line.BaseURL, &protocols,
 			&line.KeyEncrypted, &sourceKey, &line.CanCopyKey, &line.FormalRegistered, &line.ConfigurationLocked,
-			&line.ConnectionPassed, &line.TestRunning, &line.InternalConnectivityPassed, &line.HasStressReport); err != nil {
+			&line.ConnectionPassed, &line.TestRunning, &line.InternalConnectivityPassed, &line.LatestInternalConnectivity, &line.HasStressReport); err != nil {
 			return nil, err
 		}
 		line.KeySet = line.KeyEncrypted || usableAccessLineSourceKey(sourceKey) || line.BaseURL == "demo"
@@ -167,18 +184,41 @@ const accessLineConfigurationLockedSQL = `(
     )
 )`
 
-func lockAccessLineForTest(ctx context.Context, tx *sql.Tx, resource string, lineID int64, expectedRevision string) error {
-	var supplier string
-	var allowed bool
-	err := tx.QueryRowContext(ctx, resourceAccessTargetSQL+` FOR SHARE OF r,s`, resource).Scan(&supplier, &allowed)
-	if errors.Is(err, sql.ErrNoRows) || (err == nil && !allowed) {
-		return supply.ErrRevisionConflict
+func lockResourceAccessSupplier(ctx context.Context, tx *sql.Tx, resource string) error {
+	var supplierID string
+	err := tx.QueryRowContext(ctx, `SELECT s.id::text`+resourceAccessTargetFromSQL+` FOR SHARE OF s`, resource).Scan(&supplierID)
+	if errors.Is(err, sql.ErrNoRows) {
+		return supply.ErrNotFound
 	}
+	return err
+}
+
+func lockResourceAccessTarget(ctx context.Context, tx *sql.Tx, resource, actor string) error {
+	if err := lockResourceAccessSupplier(ctx, tx, resource); err != nil {
+		return err
+	}
+	// Read the assignee in a fresh statement after any concurrent transfer.
+	var manageable, assigned bool
+	err := tx.QueryRowContext(ctx, `SELECT `+resourceAccessManageSQL+`,`+resourceAccessAssigneeSQL+
+		resourceAccessTargetFromSQL+` FOR SHARE OF r`, resource, actor).Scan(&manageable, &assigned)
 	if err != nil {
 		return err
 	}
+	if !assigned {
+		return supply.ErrForbidden
+	}
+	if !manageable {
+		return supply.ErrRevisionConflict
+	}
+	return nil
+}
+
+func lockAccessLineForTest(ctx context.Context, tx *sql.Tx, resource, actor string, lineID int64, expectedRevision string) error {
+	if err := lockResourceAccessTarget(ctx, tx, resource, actor); err != nil {
+		return err
+	}
 	var revision string
-	err = tx.QueryRowContext(ctx, `
+	err := tx.QueryRowContext(ctx, `
 SELECT l.revision::text FROM public.resource_access_line l
 WHERE l.id=$1 AND l.resource_id=$2 AND l.deleted_at IS NULL FOR UPDATE`, lineID, resource).Scan(&revision)
 	if errors.Is(err, sql.ErrNoRows) || (err == nil && revision != expectedRevision) {
@@ -216,24 +256,15 @@ func (s *ResourceAccessLineStore) Change(ctx context.Context, input ResourceAcce
 }
 
 func changeResourceAccessLine(ctx context.Context, tx *sql.Tx, input ResourceAccessLineChange) error {
-	var allowed bool
-	var supplier string
-	err := tx.QueryRowContext(ctx, resourceAccessTargetSQL+` FOR SHARE OF r,s`, input.ResourceID).Scan(&supplier, &allowed)
-	if errors.Is(err, sql.ErrNoRows) {
-		return supply.ErrNotFound
-	}
-	if err != nil {
+	if err := lockResourceAccessTarget(ctx, tx, input.ResourceID, input.ActorID); err != nil {
 		return err
-	}
-	if !allowed {
-		return supply.ErrRevisionConflict
 	}
 
 	var name, revision string
 	var formal bool
 	var deleted sql.NullTime
 	// Lock the line before checking for tests or updating its settings.
-	err = tx.QueryRowContext(ctx, `
+	err := tx.QueryRowContext(ctx, `
 SELECT l.name,l.revision::text,`+accessLineConfigurationLockedSQL+`,l.deleted_at
 FROM public.resource_access_line l JOIN public.resource r ON r.id=l.resource_id
 WHERE l.id=$1 AND l.resource_id=$2 FOR UPDATE OF l`, input.LineID, input.ResourceID).
@@ -397,16 +428,8 @@ func (s *ResourceAccessLineStore) CopyField(ctx context.Context, input ResourceA
 }
 
 func copyAccessLineField(ctx context.Context, tx *sql.Tx, input ResourceAccessLineChange, field string, openKey func(string, string) (string, error)) (string, error) {
-	var supplier string
-	var allowed bool
-	if err := tx.QueryRowContext(ctx, resourceAccessTargetSQL+` FOR SHARE OF r,s`, input.ResourceID).Scan(&supplier, &allowed); err != nil {
-		if errors.Is(err, sql.ErrNoRows) {
-			return "", supply.ErrNotFound
-		}
+	if err := lockResourceAccessTarget(ctx, tx, input.ResourceID, input.ActorID); err != nil {
 		return "", err
-	}
-	if !allowed {
-		return "", supply.ErrForbidden
 	}
 
 	var revision, model, baseURL, sealedKey, sourceKey string
@@ -526,22 +549,13 @@ func (s *ResourceAccessLineStore) Save(ctx context.Context, input SaveResourceAc
 }
 
 func saveResourceAccessLine(ctx context.Context, tx *sql.Tx, input SaveResourceAccessLine) (string, error) {
-	var target ResourceAccessTarget
-	err := tx.QueryRowContext(ctx, resourceAccessTargetSQL+` FOR SHARE OF r,s`, input.ResourceID).
-		Scan(&target.SupplierName, &target.CanAdd)
-	if errors.Is(err, sql.ErrNoRows) {
-		return "", supply.ErrNotFound
-	}
-	if err != nil {
+	if err := lockResourceAccessTarget(ctx, tx, input.ResourceID, input.ActorID); err != nil {
 		return "", err
-	}
-	if !target.CanAdd {
-		return "", supply.ErrRevisionConflict
 	}
 	var test ResourceAccessTest
 	var fingerprint string
 	var savedLineID sql.NullInt64
-	err = tx.QueryRowContext(ctx, resourceAccessTestSQL+` FOR UPDATE OF j`,
+	err := tx.QueryRowContext(ctx, resourceAccessTestSQL+` FOR UPDATE OF j`,
 		input.JobID, input.ResourceID, input.ActorID, tp.SourceAccessLineDraft).
 		Scan(&test.JobID, &test.Status, &test.ConnectionPassed, &fingerprint, &savedLineID)
 	if errors.Is(err, sql.ErrNoRows) {

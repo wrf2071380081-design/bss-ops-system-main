@@ -79,6 +79,7 @@ type ResourceRecord struct {
 	DisplayReport *ResourceReportSummary
 
 	LatestConnectivity *ResourceConnectivityResult
+	SupplyConnectivity *SupplyConnectivitySummary
 	ResourceType       string
 }
 
@@ -86,6 +87,11 @@ type ResourceRecord struct {
 type ResourceConnectivityResult struct {
 	Passed       *bool   `json:"passed"`
 	ConnectionMS *string `json:"connection_ms"`
+}
+type SupplyConnectivitySummary struct {
+	PassedCount int     `json:"passed_count"`
+	MinMS       *string `json:"min_ms"`
+	MaxMS       *string `json:"max_ms"`
 }
 type ResourceTestView struct {
 	ReportID           string                `json:"report_id,omitempty"`
@@ -133,6 +139,7 @@ type ResourceSnapshot struct {
 	AdmittedAt           *time.Time             `json:"admitted_at"`
 
 	LatestConnectivity *ResourceConnectivityResult `json:"latest_connectivity,omitempty"`
+	SupplyConnectivity *SupplyConnectivitySummary  `json:"supply_connectivity,omitempty"`
 
 	ResourceType string `json:"resource_type,omitempty"`
 }

@@ -276,6 +276,8 @@ export interface OnboardingOperationRecord {
 }
 
 export interface OnboardingFlowDTO {
+  business_docs_ready?: boolean;
+  commercial_tasks?: Array<{ flow_id: number; assignee_id: number; assignee_name: string; platform: string }>;
   quote_no?: string;
   approval_id?: number;
   id: number;

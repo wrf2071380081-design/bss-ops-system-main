@@ -116,7 +116,6 @@ export const orgPermissionHandlers = [
       if (!MOBILE_RE.test(mobile)) throw new ApiError(400, "手机号格式非法");
       if (!LOGIN_ID_RE.test(loginId)) throw new ApiError(400, "登录名须 4-32 位小写字母/数字/下划线且小写字母开头");
       if (password.length < 8 || password.length > 64) throw new ApiError(400, "口令长度须为 8-64 个字符");
-      if (!roleIds.length) throw new ApiError(400, "新建员工必须至少授予一个角色");
       if (staff.some((row) => row.account?.loginId === loginId)) throw new ApiError(400, "登录名已存在");
       if (staff.some((row) => row.mobile === mobile)) throw new ApiError(400, "手机号已存在");
       const unknown = roleIds.find((id) => !roleById(id) || roleById(id)?.portal !== "internal");

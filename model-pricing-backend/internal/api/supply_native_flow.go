@@ -120,7 +120,7 @@ func (r *SupplyChainRuntime) nativeFlowView(ctx context.Context, id, actor strin
 		id = sub
 	}
 	var v nativeFlowView
-	err := r.raw.QueryRowContext(ctx, `SELECT s.id::text,s.supplier_id::text,sp.name,s.revision::text,s.status,s.kind,s.region,NOT EXISTS(SELECT 1 FROM public.resource r WHERE r.supplier_id=s.supplier_id AND r.ever_admitted),NOT EXISTS (SELECT 1 FROM public.contract c WHERE c.subject_type='SUPPLIER' AND c.subject_id=s.supplier_id AND c.status IN ('PROCESSING','ARCHIVED') AND coalesce(c.file_id,'') <> '') AND NOT EXISTS (SELECT 1 FROM public.credit_line l WHERE l.subject_type='SUPPLIER' AND l.subject_id=s.supplier_id) AND NOT EXISTS (SELECT 1 FROM public.onboarding_node n JOIN public.onboarding_flow f ON f.id=n.flow_id WHERE f.owner_id=s.supplier_id AND f.kind='SUPPLIER' AND n.enabled AND n.node_key='CONTRACT' AND n.status IN ('IN_PROGRESS','COMPLETED')),s.created_at,s.submitted_at,coalesce(s.submitter_name,''),coalesce(s.reason,'') FROM public.submission s JOIN public.supplier sp ON sp.id=s.supplier_id WHERE s.id=$1`, id).Scan(&v.ID, &v.SupplierID, &v.SupplierName, &v.Revision, &v.Status, &v.Kind, &v.Region, &v.FirstModel, &v.NeedsContract, &v.CreatedAt, &v.SubmittedAt, &v.Submitter, &v.Reason)
+	err := r.raw.QueryRowContext(ctx, `SELECT s.id::text,s.supplier_id::text,sp.name,s.revision::text,s.status,s.kind,s.region,NOT EXISTS(SELECT 1 FROM public.resource r WHERE r.supplier_id=s.supplier_id AND r.ever_admitted),false,s.created_at,s.submitted_at,coalesce(s.submitter_name,''),coalesce(s.reason,'') FROM public.submission s JOIN public.supplier sp ON sp.id=s.supplier_id WHERE s.id=$1`, id).Scan(&v.ID, &v.SupplierID, &v.SupplierName, &v.Revision, &v.Status, &v.Kind, &v.Region, &v.FirstModel, &v.NeedsContract, &v.CreatedAt, &v.SubmittedAt, &v.Submitter, &v.Reason)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, supply.ErrNotFound
 	}
@@ -132,18 +132,23 @@ func (r *SupplyChainRuntime) nativeFlowView(ctx context.Context, id, actor strin
 		return nil, err
 	}
 	v.CanApprove = approver && v.Status == "PENDING_APPROVAL"
+	if v.CanApprove {
+		own, err := isInternalSubmissionAuthor(ctx, r.raw, mustFlowInt(id), mustFlowInt(actor))
+		if err != nil {
+			return nil, err
+		}
+		v.CanApprove = !own
+	}
 	if v.Kind == "MODEL_NEW" {
 		if err := r.raw.QueryRowContext(ctx, `SELECT COALESCE(internal_handling_note,''),COALESCE(public_rejection_reason,'')
 FROM public.submission WHERE id=$1`, id).Scan(&v.InternalHandlingNote, &v.PublicRejectionReason); err != nil {
 			return nil, err
 		}
 		if v.CanApprove {
-			var coverage, assignee string
-			if err := r.raw.QueryRowContext(ctx, supply.SubjectBusinessCoverageSQL, "SUPPLIER", mustFlowInt(v.SupplierID), "SUPPLIER").
-				Scan(&coverage, &assignee); err != nil {
+			if err := r.raw.QueryRowContext(ctx, "SELECT "+supply.SupplierNeedsCommercialSQL("public.", "$1", "$2"),
+				mustFlowInt(v.SupplierID), v.Region).Scan(&v.NeedsContract); err != nil {
 				return nil, err
 			}
-			v.NeedsContract = supply.BusinessCoverageNeedsAssignee(coverage)
 		}
 	}
 	v.SelectedNodeID = selected
@@ -177,11 +182,13 @@ FROM public.submission WHERE id=$1`, id).Scan(&v.InternalHandlingNote, &v.Public
 			return nil, err
 		}
 		nodes.Close()
+		v.CanHandleContract = v.CanHandleContract && !approver
 		v.CanCompleteContract = v.CanHandleContract && contractActive && r.f12Readiness != nil
 	}
 	if err := r.raw.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM public.operation_log l JOIN public.onboarding_node n ON n.id::text=l."after"->>'node_id' JOIN public.onboarding_flow f ON f.id=n.flow_id WHERE l.entity_type='submission' AND l.entity_id=$1 AND l.action='APPROVE' AND l."after"->>'contract'='supply.handling_approval' AND n.enabled AND n.status='IN_PROGRESS' AND n.assignee_id=$2 AND f.status='PROCESSING' AND f.current_node='CONFIG')`, id, actor).Scan(&v.CanHandle); err != nil {
 		return nil, err
 	}
+	v.CanHandle = v.CanHandle && !approver
 	// 指标取「该资源最近一次实际测试」。
 	// 不能用 r.latest_test_report_id：那是「当前生效、可作为准入依据」的报告指针，
 	// 压力测试没过（或办理重开）时它会被清空，于是测过的也会显示成「未测试」。
@@ -370,10 +377,12 @@ func RegisterNativeSupplyFlowRoutes(internal *gin.RouterGroup, runtime *SupplyCh
 	group.GET("/submissions/:id", get(false))
 	group.GET("/nodes/:id", get(true))
 	idem := func(c *gin.Context) { supplyHTTPError(c, supply.ErrDependencyUnavailable); c.Abort() }
+	completeIdem := idem
 	if store != nil {
 		idem = middleware.Idempotency(store, middleware.DefaultBizKey)
+		completeIdem = middleware.Idempotency(store, middleware.ClientKeyBizKey)
 	}
-	group.POST("/submissions/:id/reject", idem, func(c *gin.Context) {
+	group.POST("/submissions/:id/reject", requireInternalSuperAdmin, idem, func(c *gin.Context) {
 		if runtime == nil {
 			supplyHTTPError(c, supply.ErrDependencyUnavailable)
 			return
@@ -407,7 +416,7 @@ func RegisterNativeSupplyFlowRoutes(internal *gin.RouterGroup, runtime *SupplyCh
 		}
 		nativeDecisionReceipt(c, id, "REJECTED")
 	})
-	group.POST("/nodes/:id/complete-contract", idem, func(c *gin.Context) {
+	group.POST("/nodes/:id/complete-contract", requireInternalTaskHandler, completeIdem, func(c *gin.Context) {
 		if runtime == nil {
 			supplyHTTPError(c, supply.ErrDependencyUnavailable)
 			return
@@ -443,7 +452,7 @@ func RegisterNativeSupplyFlowRoutes(internal *gin.RouterGroup, runtime *SupplyCh
 		middleware.SetIdempotencyResult(c, receipt)
 		response.Success(c, receipt)
 	})
-	group.POST("/submissions/:id/approve", idem, func(c *gin.Context) {
+	group.POST("/submissions/:id/approve", requireInternalSuperAdmin, idem, func(c *gin.Context) {
 		if runtime == nil {
 			supplyHTTPError(c, supply.ErrDependencyUnavailable)
 			return
@@ -549,7 +558,7 @@ func RegisterNativeSupplyFlowRoutes(internal *gin.RouterGroup, runtime *SupplyCh
 			// UAT-009：正式分派后办理人固定、不可转派（规则 16）。
 			// 撞 revision 冲突时可能正是「已经分派过了」，给一句能看懂的话，而不是通用幂等文案。
 			if errors.Is(err, supply.ErrRevisionConflict) {
-				response.Error(c, apperr.New(apperr.ErrIdempotency.Code, "该申报已分派办理人，不可改派或转派（规则 16）", 409))
+				response.Error(c, apperr.New(apperr.ErrIdempotency.Code, "该申报已经通过审批。请在工作台的待办中调整办理人", 409))
 				return
 			}
 			supplyHTTPError(c, err)

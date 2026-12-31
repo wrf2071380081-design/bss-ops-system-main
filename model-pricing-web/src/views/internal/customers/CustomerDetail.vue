@@ -15,7 +15,7 @@ import { customerCountries, registrationCountryLabel, registrationNumberLabel } 
  *  - 每个 Tab **首次进入才请求**（`loaded` 标记），来回切换不重复拉；也不做 v-show 全量预渲染；
  *  - 报价编辑器**不搬**（380 行，见工单坑 3）：「该客户报价」Tab 只读，新建报价跳回列表页复用编辑器。
  */
-import { computed, reactive, ref, watch } from "vue";
+import { computed, nextTick, reactive, ref, watch } from "vue";
 import { useRoute, useRouter } from "vue-router";
 import { ElMessage, ElMessageBox } from "element-plus";
 import {
@@ -44,8 +44,7 @@ import { useSessionStore } from "../../../stores/session";
 import F12SubjectPanel from "../subjects/F12SubjectPanel.vue";
 import { platformLabelOf, type ProductionPlatform } from "../../../api/subjectPlatformAccounts";
 import SubjectPlatformAccountsCard from "../subjects/SubjectPlatformAccountsCard.vue";
-import CustomerOnboardingStartForm from "./CustomerOnboardingStartForm.vue";
-import CustomerContractDialog from "./CustomerContractDialog.vue";
+import CommercialCompletionForm from "../subjects/CommercialCompletionForm.vue";
 
 const TABS = ["models", "onboarding", "quotes", "records"] as const;
 type TabKey = (typeof TABS)[number];
@@ -157,8 +156,9 @@ const profileError = ref("");
 const canManageF12 = computed(() => {
   if (!profile.value || !session.user?.staffId) return false;
   const me = String(session.user.staffId);
-  if (String(profile.value.owner_sales_operator_id) === me) return true;
+  if (isSuperAdmin.value || String(profile.value.owner_sales_operator_id) === me) return true;
   const current = flow.value;
+  if (current?.commercial_tasks?.some(task => String(task.assignee_id) === me)) return true;
   if (!current || current.status !== "PROCESSING") return false;
   return (current.nodes || []).some(node =>
     node.key === "CONTRACT" && (node.status === "IN_PROGRESS" || node.status === "WAITING_PREDECESSOR") && String(node.assignee_id) === me);
@@ -391,7 +391,7 @@ function isReprice(row: CustomerModelServiceRow) {
 const flowStatusLabel = (status?: string) => ({
   WAITING_BUSINESS: "待商务完成", OPENED: "已开通", CANCELED: "已取消", PENDING: "待技术确认",
 } as Record<string, string>)[status || ""] || "待核对";
-const assignedToMe = (node: OnboardingNodeDTO) => canEdit.value && !!session.user?.staffId && String(node.assignee_id) === String(session.user.staffId);
+const assignedToMe = (node: OnboardingNodeDTO) => !isSuperAdmin.value && !!session.user?.staffId && String(node.assignee_id) === String(session.user.staffId);
 function modelStatus(row: CustomerModelServiceRow) {
   if (row.onboarding_status === "CANCELED") return "已取消";
   if (row.technical_confirmed) return "待商务完成";
@@ -794,36 +794,6 @@ async function loadFlow() {
   }
 }
 
-const startVisible = ref(false);
-/**
- * 从「接入模型」的待配置行进入发起开通时，把模型范围带进来。
- *
- * 为什么需要：审批通过后模型已经出现在接入模型里，但还没有开通流程。
- * 这时候点「配置资源」，原型是直接给这个模型挑来源；我们没有独立的配源弹窗，
- * 只能复用「发起开通」，所以要把模型范围传下去，让候选来源按模型收窄，
- * 避免顺手给一个没报过价的模型开客户。
- */
-const pendingPresetModels = ref<Array<{ standard_model_id: number; model_name: string }>>([]);
-/** 已有进行中流程时为流程 id：表单走「追加模型」，不再新建流程。 */
-const pendingFlowId = ref<number | null>(null);
-function openStart(preset: Array<{ standard_model_id: number; model_name: string }> = [], flowId: number | null = null) {
-  pendingPresetModels.value = preset;
-  pendingFlowId.value = flowId;
-  startVisible.value = true;
-}
-function onStarted(next: OnboardingFlowDTO) {
-  flow.value = next;
-  flowMissing.value = false;
-  flowLoaded.value = true;
-  startVisible.value = false;
-  pendingPresetModels.value = [];
-  pendingFlowId.value = null;
-  // 开通发起后「接入模型」的行会从「已批准待配源」变成「进行中申请待配源」，
-  // 两边的 region/coefficient 来源不同，必须重拉一次，不能只看流程节点变了。
-  modelLoaded.value = false;
-  void loadModels();
-  void loadProfile();
-}
 
 // 完成节点：CONTRACT 必须填说明（作为「合同与授信已归档」的确认依据），可选填 F12 凭据。
 const completeVisible = ref(false);
@@ -863,12 +833,27 @@ const completeReference = ref("");
 const completeSubmitting = ref(false);
 const completeError = ref("");
 
-/** 合同与授信办理（对齐原型弹窗）：不走"完成节点"那句说明，而是登记合同/授信后一并完成。 */
-const contractVisible = ref(false);
-const contractNodeId = ref<number | null>(null);
-const pendingContract = computed(() => flow.value?.status === "PROCESSING"
-  ? flow.value.nodes.find(node => node.key === "CONTRACT" && node.status === "IN_PROGRESS" && assignedToMe(node))
-  : undefined);
+const businessAnchor = ref<HTMLElement>();
+const businessSubmitting = ref(false);
+const businessError = ref("");
+const contractTask = computed(() => flow.value?.nodes.find(node => node.key === "CONTRACT"));
+const commercialTasks = computed(() => flow.value?.commercial_tasks ?? []);
+const pendingContract = computed(() => {
+  const node = contractTask.value;
+  return flow.value?.status === "PROCESSING" && node?.status === "IN_PROGRESS" && assignedToMe(node) ? node : undefined;
+});
+
+async function focusBusiness() {
+  activeTab.value = "onboarding";
+  await nextTick();
+  businessAnchor.value?.scrollIntoView({ block: "start" });
+}
+watch(() => route.query.section, value => {
+  if (value === "contract") void focusBusiness();
+}, { immediate: true });
+watch(businessAnchor, anchor => {
+  if (anchor && route.query.section === "contract") anchor.scrollIntoView({ block: "start" });
+});
 /** 兜底补建流程：审批已派活但没流程（000063 之前的单），按待办责任人建出来。 */
 const ensuringFlow = ref(false);
 async function ensureFlow() {
@@ -886,22 +871,45 @@ async function ensureFlow() {
   }
 }
 
-function openContract(node: OnboardingNodeDTO) {
-  contractNodeId.value = node.id;
-  contractVisible.value = true;
-  // 弹窗要摆「本次开通的模型」（报价批准即出现的那批）。直接从 `?tab=onboarding` 进来时
-  // 模型投影还没加载过，这里补一次，否则商务看到的是空表。
-  void loadModels();
+function openContract() {
+  void focusBusiness();
 }
 
-function onContractCompleted(next: OnboardingFlowDTO) {
-  flow.value = next;
-  contractVisible.value = false;
-  // 合同完成后 CONFIG 会从"等待前序"变"办理中"，模型与绑定状态也可能变。
+function selectCommercialFlow(id: number) {
+  if (!commercialTasks.value.some(task => task.flow_id === id) || businessSubmitting.value) return;
+  businessError.value = "";
+  void router.replace({ query: { ...route.query, tab: "onboarding", section: "contract", flow_id: String(id) } });
+}
+
+async function refreshBusinessRecords() {
+  void loadProfile();
+  flowLoaded.value = false;
+  flowLoading.value = false;
   modelLoaded.value = false;
   void loadModels();
-  void loadProfile();
-  recordsRevision.value++;
+  await loadFlow();
+}
+
+async function confirmBusiness(reason: string) {
+  const node = pendingContract.value;
+  if (!node || businessSubmitting.value || !flow.value?.business_docs_ready) return;
+  const currentCustomer = customerId.value;
+  businessSubmitting.value = true;
+  businessError.value = "";
+  try {
+    const next = await customerDetailApi.completeNode(node.id, { reason });
+    if (currentCustomer !== customerId.value) return;
+    flow.value = next;
+    modelLoaded.value = false;
+    recordsRevision.value++;
+    void loadModels();
+    void loadProfile();
+    ElMessage.success("商务办理已完成");
+  } catch (value) {
+    if (currentCustomer === customerId.value) businessError.value = message(value);
+  } finally {
+    businessSubmitting.value = false;
+  }
 }
 const recordsRevision = ref(0);
 
@@ -1648,7 +1656,6 @@ function backToList() {
               <label v-if="canEdit" class="span-all">操作说明<input v-model="profileForm.reason" maxlength="200" :readonly="profileSaving" /></label>
               <div v-if="canEdit && flowMissing" class="span-all">
                 <el-button size="small" :loading="ensuringFlow" @click="ensureFlow">按审批补建流程</el-button>
-                <el-button size="small" @click="openStart()">手工发起开通</el-button>
               </div>
             </template>
             <el-alert v-if="profileFormError" class="span-all" :title="profileFormError" type="error" :closable="false" />
@@ -1659,13 +1666,24 @@ function backToList() {
           </form>
         </section>
         <SubjectPlatformAccountsCard :key="customerId" compact :expanded="moreProfile" @platforms="linkedPlatforms = $event" subject-type="CUSTOMER" :subject-id="customerId" :can-manage="canEdit" />
-        <F12SubjectPanel :key="customerId + '-' + recordsRevision + '-' + fullRecords" :operators="openingStaff" :batch-platform="fullRecords ? '' : singlePlatform" :layout="fullRecords ? 'full' : 'merged'"
-          subject-type="CUSTOMER" :subject-id="customerId" :can-manage="canManageF12" @changed="loadProfile">
-          <template #actions>
-            <el-button v-if="moreProfile" size="small" @click="fullRecords = !fullRecords">{{ fullRecords ? "返回合同与授信" : "全部历史与维护" }}</el-button>
-            <el-button v-if="pendingContract" size="small" @click="openContract(pendingContract)">办理</el-button>
-          </template>
-        </F12SubjectPanel>
+        <div ref="businessAnchor">
+          <F12SubjectPanel :key="customerId + '-' + recordsRevision + '-' + fullRecords" :operators="openingStaff"
+            :batch-platform="fullRecords ? '' : singlePlatform" :layout="fullRecords ? 'full' : 'merged'"
+            subject-type="CUSTOMER" :subject-id="customerId" :can-manage="canManageF12" @changed="refreshBusinessRecords">
+            <template #actions>
+              <el-select v-if="commercialTasks.length > 1" :model-value="flow?.id" aria-label="商务办理批次"
+                :disabled="businessSubmitting" style="width: 240px" @change="selectCommercialFlow">
+                <el-option v-for="task in commercialTasks" :key="task.flow_id" :value="task.flow_id"
+                  :label="`${task.platform === 'CN' ? '国内' : task.platform === 'OVERSEAS' ? '海外' : '平台待核对'} · 批次 ${task.flow_id} · ${task.assignee_name || '待分派'}`" />
+              </el-select>
+              <el-button v-if="moreProfile" size="small" @click="fullRecords = !fullRecords">{{ fullRecords ? "返回合同与授信" : "全部历史与维护" }}</el-button>
+            </template>
+          </F12SubjectPanel>
+          <el-alert v-if="route.query.section === 'contract' && flowError" :title="flowError" type="error" :closable="false" />
+          <p v-if="contractTask">商务办理 · {{ contractTask.status === "COMPLETED" ? "已完成" : "待完成" }} · {{ contractTask.assignee_name || "待分派" }}</p>
+          <CommercialCompletionForm v-if="pendingContract" :node-id="pendingContract.id" :ready="Boolean(flow?.business_docs_ready)"
+            :busy="businessSubmitting" :error="businessError" @confirm="confirmBusiness" />
+        </div>
       </div>
 
       <div v-if="moreProfile && flow" class="card">
@@ -1705,7 +1723,7 @@ function backToList() {
                   v-if="assignedToMe(row) && row.key === 'CONTRACT' && row.status === 'IN_PROGRESS'"
                   link
                   type="primary"
-                  @click="openContract(row)"
+                  @click="openContract()"
                 >办理</el-button>
                 <el-button
                   v-else-if="assignedToMe(row) && row.status === 'IN_PROGRESS' && flow.models.length"
@@ -2001,35 +2019,6 @@ function backToList() {
         <el-button type="primary" :loading="ownerSaving" @click="submitOwnerChange">确认更换</el-button>
       </template>
     </el-dialog>
-
-    <!-- 发起开通弹窗（表单与向导 Step2 共用） -->
-    <el-dialog
-      v-model="startVisible"
-      :title="pendingFlowId ? '配置资源（逐模型选来源）' : '发起客户开通'"
-      width="min(980px, 96vw)"
-      :close-on-click-modal="false"
-    >
-      <CustomerOnboardingStartForm
-        :customer-id="customerId"
-        :region="profile?.region || 'CN'"
-        :preset-models="pendingPresetModels"
-        :flow-id="pendingFlowId ?? undefined"
-        @started="onStarted"
-      />
-    </el-dialog>
-
-    <!-- 合同与授信办理弹窗（原型：上传合同/授信资料 + 说明 + 确认商务完成） -->
-    <CustomerContractDialog
-      v-model:visible="contractVisible"
-      :customer-id="customerId"
-      :customer-name="profile?.legal_name || ''"
-      :flow-id="flow?.id"
-      :node-id="contractNodeId"
-      :nodes="flow?.nodes ?? []"
-      :models="flow?.models ?? []"
-      :can-manage="canEdit"
-      @completed="onContractCompleted"
-    />
 
     <!-- 完成节点弹窗 -->
     <el-dialog

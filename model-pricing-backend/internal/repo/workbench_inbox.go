@@ -30,18 +30,19 @@ func (r *WorkbenchInboxRepo) txOf(ctx context.Context) *gorm.DB {
 }
 
 type inboxRow struct {
-	BizType      string    `gorm:"column:biz_type"`
-	BizID        int64     `gorm:"column:biz_id"`
-	ItemType     string    `gorm:"column:item_type"`
-	State        string    `gorm:"column:state"`
-	Title        string    `gorm:"column:title"`
-	BizObject    *string   `gorm:"column:biz_object"`
-	Region       *string   `gorm:"column:region"`
-	Priority     *string   `gorm:"column:priority"`
-	OccurredAt   time.Time `gorm:"column:occurred_at"`
-	PlanID       int64     `gorm:"column:plan_id"`
-	AssigneeID   int64     `gorm:"column:assignee_id"`
-	AssigneeName *string   `gorm:"column:assignee_name"`
+	BizType        string    `gorm:"column:biz_type"`
+	BizID          int64     `gorm:"column:biz_id"`
+	ItemType       string    `gorm:"column:item_type"`
+	State          string    `gorm:"column:state"`
+	Title          string    `gorm:"column:title"`
+	BizObject      *string   `gorm:"column:biz_object"`
+	Region         *string   `gorm:"column:region"`
+	Priority       *string   `gorm:"column:priority"`
+	OccurredAt     time.Time `gorm:"column:occurred_at"`
+	TransferNodeID int64
+	PlanID         int64   `gorm:"column:plan_id"`
+	AssigneeID     int64   `gorm:"column:assignee_id"`
+	AssigneeName   *string `gorm:"column:assignee_name"`
 	// AssigneeRole 是「责任角色」：审批类待办在产品口径里责任是角色（超级管理员），
 	// 落库的人只是「当前有审批权的某个人」。NULL = 没有角色，按人名显示。
 	AssigneeRole *string `gorm:"column:assignee_role"`
@@ -58,17 +59,31 @@ type inboxRow struct {
 // migration/view contract.
 // workbenchInboxSource 是收件箱的取数投影。
 //
-// 外层多包一层只为补 `customer_profile_id`：CUSTOMER_QUOTE_APPROVAL 的 biz_id 是
-// **审批单 id**，跳转要的是客户 id；直接在 UNION 的每个分支加列要改七八处、
-// 且大多数分支只能填 NULL。这里用一个按主键的标量子查询补，语义集中、不碰各分支。
-const workbenchInboxSource = `(
+// 外层补客户审批跳转所需的客户 ID，以及未完成执行事项对应的办理节点 ID。
+var workbenchInboxSource = `(
 SELECT w.*,
        CASE WHEN w.biz_type = 'CUSTOMER_QUOTE_APPROVAL'
             THEN (SELECT q.customer_id
                     FROM customer_quote_approval a
                     JOIN customer_quote q ON q.id = a.customer_quote_id
                    WHERE a.id = w.biz_id)
-            ELSE NULL END::bigint AS customer_profile_id
+            ELSE NULL END::bigint AS customer_profile_id,
+       CASE WHEN w.state='TODO' AND w.biz_type='SUBMISSION_CONTRACT' THEN w.biz_id
+            WHEN w.state='TODO' AND w.biz_type='SUBMISSION_HANDLING' AND EXISTS (
+                SELECT 1 FROM operation_log approval JOIN submission_row_with_config r ON r.submission_id=approval.entity_id
+                WHERE approval.entity_type='submission' AND approval.action='APPROVE'
+                  AND approval."after"->>'contract'='supply.handling_approval'
+                  AND approval."after"->>'node_id'=w.biz_id::text
+                  AND (approval."after"->'rows') @> jsonb_build_array(jsonb_build_object('id',r.id::text))
+                  AND ` + supplierRemainingRowSQL + `
+            ) THEN w.biz_id
+            WHEN w.state='TODO' AND w.biz_type IN ('CUSTOMER_MODELS','CUSTOMER_CONTRACT') THEN (
+                SELECT node_id FROM (
+                   SELECT (` + customerTransferNodeSQL + `) AS node_id
+                   FROM (SELECT w.biz_id,w.biz_type,w.assignee_id,w.customer_flow_id AS flow_id) t
+                ) candidate
+            )
+       END AS transfer_node_id
 FROM (
 SELECT assignee_id, item_type, state, biz_type, biz_id, title, biz_object, region, priority, occurred_at,
        NULL::bigint AS plan_id,
@@ -350,7 +365,7 @@ func (r *WorkbenchInboxRepo) ListInbox(ctx context.Context, q workbench.InboxQue
 	// 不再出现「最后一页空页」。
 	var rows []inboxRow
 	err := apply(source(r.txOf(ctx))).
-		Select("v_work_item.biz_type, v_work_item.biz_id, v_work_item.item_type, v_work_item.state, v_work_item.title, v_work_item.biz_object, v_work_item.region, v_work_item.priority, v_work_item.occurred_at, v_work_item.plan_id, v_work_item.assignee_id, v_work_item.assignee_role, v_work_item.customer_profile_id, v_work_item.customer_flow_id, st.name AS assignee_name").
+		Select("v_work_item.biz_type, v_work_item.biz_id, v_work_item.item_type, v_work_item.state, v_work_item.title, v_work_item.biz_object, v_work_item.region, v_work_item.priority, v_work_item.occurred_at, v_work_item.plan_id, v_work_item.assignee_id, v_work_item.assignee_role, v_work_item.customer_profile_id, v_work_item.customer_flow_id, v_work_item.transfer_node_id, st.name AS assignee_name").
 		Order("v_work_item.occurred_at DESC, v_work_item.biz_id DESC, v_work_item.plan_id DESC NULLS LAST").
 		Scan(&rows).Error
 	if err != nil {
@@ -360,14 +375,15 @@ func (r *WorkbenchInboxRepo) ListInbox(ctx context.Context, q workbench.InboxQue
 	list := make([]workbench.InboxItem, 0, len(rows))
 	for _, row := range rows {
 		item := workbench.InboxItem{
-			BizType:    row.BizType,
-			BizID:      row.BizID,
-			ItemType:   row.ItemType,
-			State:      row.State,
-			Title:      row.Title,
-			OccurredAt: row.OccurredAt,
-			PlanID:     row.PlanID,
-			AssigneeID: row.AssigneeID,
+			BizType:        row.BizType,
+			BizID:          row.BizID,
+			ItemType:       row.ItemType,
+			State:          row.State,
+			Title:          row.Title,
+			OccurredAt:     row.OccurredAt,
+			PlanID:         row.PlanID,
+			TransferNodeID: row.TransferNodeID,
+			AssigneeID:     row.AssigneeID,
 		}
 		if row.AssigneeName != nil {
 			item.AssigneeName = *row.AssigneeName
@@ -417,8 +433,14 @@ func dedupeInbox(list []workbench.InboxItem) []workbench.InboxItem {
 			if dedupeTitle(out[i]) != dedupeTitle(item) || out[i].State != item.State {
 				continue
 			}
+			if (item.TransferNodeID > 0 && out[i].TransferNodeID > 0 && item.TransferNodeID != out[i].TransferNodeID) ||
+				(item.CustomerFlowID > 0 && out[i].CustomerFlowID > 0 && item.CustomerFlowID != out[i].CustomerFlowID) ||
+				(item.PlanID > 0 && out[i].PlanID > 0 && item.PlanID != out[i].PlanID) {
+				continue
+			}
 			if strings.HasPrefix(item.BizObject, out[i].BizObject) || strings.HasPrefix(out[i].BizObject, item.BizObject) {
-				if len(item.BizObject) > len(out[i].BizObject) {
+				if (item.TransferNodeID > 0 && out[i].TransferNodeID == 0) ||
+					(item.TransferNodeID == out[i].TransferNodeID && len(item.BizObject) > len(out[i].BizObject)) {
 					out[i] = item
 				}
 				merged = true
@@ -451,16 +473,32 @@ type personRow struct {
 	CustomerHandler bool   `gorm:"column:customer_handler"`
 	ID              int64  `gorm:"column:id"`
 	Name            string `gorm:"column:name"`
+	Inactive        bool
 }
 
 // ListPeople 人员选择器：所有在用内部人员。
 func (r *WorkbenchInboxRepo) ListPeople(ctx context.Context) ([]workbench.Person, error) {
+	return r.listPeople(ctx, false)
+}
+
+func (r *WorkbenchInboxRepo) ListInboxPeople(ctx context.Context) ([]workbench.Person, error) {
+	return r.listPeople(ctx, true)
+}
+
+func (r *WorkbenchInboxRepo) listPeople(ctx context.Context, includeInactive bool) ([]workbench.Person, error) {
 	var rows []personRow
-	err := r.txOf(ctx).Table("internal_staff").
-		Select(`id, name, EXISTS(SELECT 1 FROM role_grant g JOIN role r ON r.id=g.role_id
-             WHERE g.staff_id=internal_staff.id AND r.code IN ('OPS','BUSINESS')
+	tx := r.txOf(ctx).Table("internal_staff")
+	if includeInactive {
+		tx = tx.Where(`status = 'ACTIVE' OR EXISTS (
+			SELECT 1 FROM onboarding_node n JOIN onboarding_flow f ON f.id=n.flow_id
+			WHERE n.assignee_id=internal_staff.id AND n.enabled AND n.node_key IN ('CONFIG','CONTRACT')
+			  AND n.status IN ('IN_PROGRESS','WAITING_PREDECESSOR') AND f.status='PROCESSING')`)
+	} else {
+		tx = tx.Where("status = 'ACTIVE'")
+	}
+	err := tx.Select(`id, name, status <> 'ACTIVE' AS inactive, status = 'ACTIVE' AND NOT EXISTS(SELECT 1 FROM role_grant g JOIN role r ON r.id=g.role_id
+             WHERE g.staff_id=internal_staff.id AND r.code IN ('LEADER','PLATFORM_ADMIN')
              AND (g.expires_at IS NULL OR g.expires_at>now())) AS customer_handler`).
-		Where("status = ?", "ACTIVE").
 		Order("name ASC, id ASC").
 		Scan(&rows).Error
 	if err != nil {
@@ -468,7 +506,7 @@ func (r *WorkbenchInboxRepo) ListPeople(ctx context.Context) ([]workbench.Person
 	}
 	list := make([]workbench.Person, 0, len(rows))
 	for _, row := range rows {
-		list = append(list, workbench.Person{ID: row.ID, Name: row.Name, CustomerHandler: row.CustomerHandler})
+		list = append(list, workbench.Person{ID: row.ID, Name: row.Name, CustomerHandler: row.CustomerHandler, Inactive: row.Inactive})
 	}
 	return list, nil
 }

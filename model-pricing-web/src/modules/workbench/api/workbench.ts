@@ -94,6 +94,7 @@ export interface InboxItemDTO {
   /** 责任人身份副标题（审批人 / 办理人 / 处理人…），纯展示，与 assignee_role 不是一回事。 */
   assignee_identity?: string;
   deeplink?: string;
+  transfer_node_id?: number;
   readable: boolean;
 }
 
@@ -106,8 +107,22 @@ export interface InboxPageDTO {
 
 export interface WorkbenchPersonDTO {
   customer_handler?: boolean;
+  inactive?: boolean;
   id: number;
   name: string;
+}
+
+export interface TaskTransferPeople {
+  assignee_id: number;
+  recipient_id: number;
+}
+
+export interface TaskTransferPreview {
+  assignee_id: number;
+  assignee_name: string;
+  recipient_name: string;
+  items: Array<{ id: number; label: string; status: string }>;
+  version: string;
 }
 
 export interface InboxQuery {
@@ -210,8 +225,29 @@ export const workbenchApi = {
       },
     }),
 
-  people: async (): Promise<WorkbenchPersonDTO[]> => {
-    const data = await apiRequest<{ list: WorkbenchPersonDTO[] }>({ url: "/internal/workbench/people", method: "GET" });
+  previewTaskTransfer: (nodeId: number, people: TaskTransferPeople) =>
+    apiRequest<TaskTransferPreview>({
+      url: `/internal/workbench/tasks/${nodeId}/transfer`,
+      method: "GET",
+      params: people,
+    }),
+
+  confirmTaskTransfer: (nodeId: number, people: TaskTransferPeople, version: string) => {
+    const data = { ...people, version };
+    return apiRequest<TaskTransferPreview>({
+      url: `/internal/workbench/tasks/${nodeId}/transfer`,
+      method: "POST",
+      data,
+      idempotency: { scope: `workbench:task-transfer:${nodeId}`, payload: data },
+    });
+  },
+
+  people: async (includeInactive = false): Promise<WorkbenchPersonDTO[]> => {
+    const data = await apiRequest<{ list: WorkbenchPersonDTO[] }>({
+      url: "/internal/workbench/people",
+      method: "GET",
+      params: includeInactive ? { include_inactive: true } : undefined,
+    });
     return data.list;
   },
 

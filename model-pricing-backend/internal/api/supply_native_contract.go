@@ -30,8 +30,8 @@ func (r *SupplyChainRuntime) completeNativeContract(ctx context.Context, meta su
 	if _, err := tx.ExecContext(ctx, `SELECT id FROM public.supplier WHERE id=$1 FOR UPDATE`, supplier); err != nil {
 		return err
 	}
-	var subStatus string
-	if err := tx.QueryRowContext(ctx, `SELECT status FROM public.submission WHERE id=$1 FOR UPDATE`, submission).Scan(&subStatus); err != nil {
+	var subStatus, platform string
+	if err := tx.QueryRowContext(ctx, `SELECT status,region FROM public.submission WHERE id=$1 FOR UPDATE`, submission).Scan(&subStatus, &platform); err != nil {
 		return err
 	}
 	err = tx.QueryRowContext(ctx, `SELECT coalesce(n.assignee_id::text,''),n.status,f.status FROM public.onboarding_node n JOIN public.onboarding_flow f ON f.id=n.flow_id WHERE n.id=$1 AND n.enabled FOR UPDATE OF n,f`, nodeID).Scan(&actor, &status, &flowStatus)
@@ -56,7 +56,7 @@ func (r *SupplyChainRuntime) completeNativeContract(ctx context.Context, meta su
 	if err != nil {
 		return err
 	}
-	if snapshot == nil || snapshot.SubjectType != "SUPPLIER" || snapshot.SubjectID != supplier || snapshot.FlowID != flow || snapshot.ModuleKey != "CONTRACT" || snapshot.FlowRevision != decision {
+	if snapshot == nil || snapshot.SubjectType != "SUPPLIER" || snapshot.SubjectID != supplier || snapshot.FlowID != flow || snapshot.ModuleKey != "CONTRACT" || snapshot.FlowRevision != decision || (snapshot.Platform != "" && snapshot.Platform != platform) {
 		return supply.ErrRevisionConflict
 	}
 	if !snapshot.Ready || len(snapshot.Contracts) == 0 || len(snapshot.Credits) == 0 {
@@ -99,7 +99,7 @@ func (r *SupplyChainRuntime) completeNativeContract(ctx context.Context, meta su
 	}
 	_, err = tx.ExecContext(ctx, `INSERT INTO public.operation_log(entity_type,entity_id,action,operator_id,operator_name_snapshot,"after",reason,request_id,created_at) VALUES('onboarding_node',$1,'COMPLETE_CONTRACT',$2,(SELECT name FROM public.internal_staff WHERE id=$2),$3::jsonb,$4,$5,$6)`, strconv.FormatUint(nodeID, 10), meta.ActorID, string(raw), meta.Reason, meta.RequestID, now)
 	if err == nil && r.resourceConfirmation != nil {
-		err = r.resourceConfirmation.CompleteBusiness(ctx, supplier, meta)
+		err = r.resourceConfirmation.CompleteBusiness(ctx, supplier, platform, meta)
 	}
 	return err
 }

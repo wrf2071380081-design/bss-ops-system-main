@@ -19,7 +19,7 @@ import { canManageF12Subject } from "../../../domain/f12Permissions";
 const props = defineProps<{
   subjectType: F12SubjectType; subjectId: string; canManage: boolean; flowContext?: F12FlowWriteContext;
   operators?: Array<{ id: number; name: string }>;
-  flowCanManage?: boolean; layout?: "full" | "merged"; addBlockedReason?: string; deploymentNode?: string;
+  flowCanManage?: boolean; readinessContext?: F12FlowWriteContext; layout?: "full" | "merged"; addBlockedReason?: string; deploymentNode?: string;
   /**
    * 本批次唯一适用的业务平台。由父组件按「该批次资源部署节点」算出：
    * 只有一个平台时传入 → 新增资料默认使用且锁定；多平台时传空 → 下拉可选（必选）。
@@ -30,6 +30,7 @@ const props = defineProps<{
 }>();
 const emit = defineEmits<{ (event: "refresh-flow-context"): void; (event: "changed"): void; (event: "readiness-change", ready: boolean): void }>();
 // These flags only control the UI. Every write and attachment read is authorized again by the server.
+const readinessContext = computed(() => props.readinessContext ?? props.flowContext);
 const canManage = computed(() => canManageF12Subject(props.canManage, Boolean(props.flowContext), props.flowCanManage));
 /**
  * 原型口径：按钮始终可见，无权限时点击给出明确提示（而不是整块消失）。
@@ -152,7 +153,7 @@ function clearCreditConflict() { creditConflict.value = false; creditConflictRea
 function clearArchiveConflict() { archiveConflict.value = false; archiveConflictReady.value = false; archiveDataRefreshed.value = false; }
 function clearCreditArchiveConflict() { creditArchiveConflict.value = false; creditArchiveConflictReady.value = false; creditArchiveDataRefreshed.value = false; }
 
-watch(() => [props.flowContext?.flowID, props.flowContext?.moduleKey, props.flowContext?.expectedRevision] as const, ([flowID, moduleKey, revision], previous) => {
+watch(() => [readinessContext.value?.flowID, readinessContext.value?.moduleKey, readinessContext.value?.expectedRevision] as const, ([flowID, moduleKey, revision], previous) => {
   if (flowID === previous[0] && moduleKey === previous[1] && revision === previous[2]) return;
   readiness.value = null; readinessError.value = "";
   if (flowID !== previous[0] || moduleKey !== previous[1]) clearSubjectDrafts();
@@ -217,7 +218,7 @@ async function load() {
     loadedDeploymentNode.value = supplier?.deployment_node || "";
     readiness.value = null;
     readinessError.value = "";
-    const flowContext = props.flowContext;
+    const flowContext = readinessContext.value;
     if (flowContext) {
       try {
         const result = await f12SubjectRecordsApi.readiness(props.subjectType, props.subjectId, flowContext, current.signal);
@@ -859,7 +860,9 @@ onBeforeUnmount(() => { ++sequence; ++subjectEpoch; request?.abort(); });
         <el-button size="small" :disabled="loading || saving || !!error" @click="requireManage() && openCreateContract()">上传合同资料</el-button>
         <el-button size="small" type="primary" :disabled="loading || saving || !!error" @click="requireManage() && openCreditDialog()">上传授信资料</el-button>
       </template>
-      <el-button v-else-if="customerArchive" size="small" :disabled="loading || saving || !!error" @click="createFromMenu('contract')">新增</el-button>
+      <template v-else-if="customerArchive">
+        <el-button v-if="canManage" size="small" :disabled="loading || saving || !!error" @click="createFromMenu('contract')">新增</el-button>
+      </template>
       <template v-else-if="isMerged">
         <!-- 首次接入没办完时「新增」只提示（原型同样只弹提示，不给开单），所以不展开菜单。 -->
         <el-button v-if="addBlockedReason" size="small" @click="requireManage() && createFromMenu('contract')">新增</el-button>
@@ -878,8 +881,8 @@ onBeforeUnmount(() => { ++sequence; ++subjectEpoch; request?.abort(); });
       <el-button v-if="customerArchive" text @click="load">重试</el-button>
     </el-alert>
     <el-alert v-if="!canManage && !customerArchive" type="info" title="当前为只读查看；合同/授信的新增与修改仅向主体责任人或当前办理人开放，附件查看与下载不受限制。" :closable="false" />
-    <el-alert v-if="flowContext && readinessError" type="warning" :title="readinessError" :closable="false" show-icon />
-    <el-alert v-else-if="flowContext && readiness" :type="readiness.ready ? 'success' : 'warning'" :title="readiness.ready ? `办理资料已齐备 · 流程 R${readiness.source_flow_revision}` : `办理资料待补齐 · 流程 R${readiness.source_flow_revision}`" :closable="false" show-icon>
+    <el-alert v-if="readinessContext && readinessError" type="warning" :title="readinessError" :closable="false" show-icon />
+    <el-alert v-else-if="readinessContext && readiness" :type="readiness.ready ? 'success' : 'warning'" :title="readiness.ready ? `办理资料已齐备 · 流程 R${readiness.source_flow_revision}` : `办理资料待补齐 · 流程 R${readiness.source_flow_revision}`" :closable="false" show-icon>
       <ul v-if="readiness.missing_reasons.length"><li v-for="reason in readiness.missing_reasons" :key="reason">{{ readinessReasonLabel(reason) }}</li></ul>
       <span v-else>合同版本 {{ readiness.contracts.map(row => `V${row.version}`).join("、") || "—" }}；授信版本 {{ readiness.credits.map(row => `${row.currency} V${row.version}`).join("、") || "—" }}</span>
     </el-alert>

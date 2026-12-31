@@ -13,6 +13,19 @@ import type { ResourceRow } from "./resources.types";
 import type { AccessLine } from "./resourceAccessLines";
 import { buildApprovedPrice, parseResourceWorkflow, type ApprovedPriceOption } from "./resourceWorkflow.contract";
 
+function accessLineConfigData(resource: ResourceRow, line: AccessLine, groupID?: string) {
+  return {
+    scope: `${resource.model_name} 生产配置`,
+    reason: `登记 ${resource.model_name} 生产配置`,
+    external_confirmed: true,
+    bind_resource_id: standardModelVersion(resource.id),
+    expected_resource_revision: standardModelVersion(resource.revision),
+    access_line_id: standardModelVersion(line.id),
+    expected_access_line_revision: standardModelVersion(line.revision),
+    ...(groupID ? { config_group_id: Number(groupID) } : {}),
+  };
+}
+
 export const resourceOperationsApi = {
   async refreshEvidence(resource: ResourceRow, reason: string, lifecycle: string) {
     if(!reason.trim())throw new Error('请填写同步原因。');
@@ -69,16 +82,7 @@ export const resourceOperationsApi = {
   async prepareAccessLine(resource: ResourceRow, line: AccessLine, groupID: string | undefined, lifecycle: string) {
     const supplierID = standardModelVersion(resource.supplier_id);
     const url = `/internal/suppliers/${supplierID}/formal-configs`;
-    const data = {
-      scope: `${resource.model_name} 生产配置`,
-      reason: `登记 ${resource.model_name} 生产配置`,
-      external_confirmed: true,
-      bind_resource_id: standardModelVersion(resource.id),
-      expected_resource_revision: standardModelVersion(resource.revision),
-      access_line_id: standardModelVersion(line.id),
-      expected_access_line_revision: standardModelVersion(line.revision),
-      ...(groupID ? { config_group_id: Number(groupID) } : {}),
-    };
+    const data = accessLineConfigData(resource, line, groupID);
     const result = await apiRequest<{ resource_revision: unknown }>({
       method: "POST", url, data, keepServerMessage: true,
       idempotency: { scope: url, payload: data, lifecycle },
@@ -89,6 +93,16 @@ export const resourceOperationsApi = {
       throw new Error("配置已提交，请刷新资源核对最新绑定。");
     }
     return { config, revision };
+  },
+  async registerAccessLine(resource: ResourceRow, line: AccessLine, groupID: string | undefined, completionNote: string, lifecycle: string) {
+    const url = `/internal/suppliers/${standardModelVersion(resource.supplier_id)}/formal-configs`;
+    const data = { ...accessLineConfigData(resource, line, groupID), admission_completion_note: completionNote };
+    const receipt = await apiRequest<unknown>({
+      method: "POST", url, data, keepServerMessage: true,
+      idempotency: { scope: url, payload: data, lifecycle },
+    });
+    const boundRevision = (BigInt(data.expected_resource_revision) + 1n).toString();
+    return validateResourceAdmissionReceipt(receipt, resource, boundRevision);
   },
   async createFormalConfig(supplierID: string, input: { scope: string; base_url: string; api_key: string; reason: string; region?: string; config_group_id?: string; bind_resource_id?: string; expected_resource_revision?: string }, lifecycle: string): Promise<FormalConfigOption & { resource_revision?: string }> {
     supplierID = standardModelVersion(supplierID);

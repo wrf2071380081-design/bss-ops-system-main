@@ -28,6 +28,11 @@ func registerTradeRoutes(g *gin.RouterGroup, protected *gin.RouterGroup, portal 
 	if deps.WorkbenchInboxSvc != nil {
 		wh := NewWorkbenchInboxHandler(deps.WorkbenchInboxSvc)
 		protected.GET("/workbench/inbox", wh.Inbox)
+		protected.GET("/workbench/tasks/:nodeId/transfer", wh.PreviewTaskTransfer)
+		protected.POST("/workbench/tasks/:nodeId/transfer",
+			middleware.Idempotency(deps.IdemStore, middleware.ClientKeyBizKey),
+			wh.ConfirmTaskTransfer,
+		)
 		protected.GET("/workbench/people", wh.People)
 		protected.GET("/workbench/operations", wh.Operations)
 		protected.GET("/workbench/operations/options", wh.OperationOptions)
@@ -114,20 +119,15 @@ func registerTradeRoutes(g *gin.RouterGroup, protected *gin.RouterGroup, portal 
 	// 供应商流程代码一行不动。
 	if deps.CustomerOnboardingSvc != nil {
 		coh := NewCustomerOnboardingHandler(deps.CustomerOnboardingSvc)
-		protected.POST("/customers/:id/onboarding",
-			middleware.RequirePerm(perm.M8Edit),
-			middleware.Idempotency(deps.IdemStore, middleware.DefaultBizKey),
-			coh.StartOnboarding,
-		)
 		protected.POST("/customers/:id/onboarding/models",
-			middleware.RequirePerm(perm.M8Edit),
+			requireInternalTaskHandler,
 			middleware.Idempotency(deps.IdemStore, middleware.DefaultBizKey),
 			coh.AddOnboardingModels,
 		)
 		// 取消办理（15-ux §79）：只撤本次开通里还没开通的模型，并留原因。
 		// 独立入口而不是靠「确认开通时少勾选」——那条要等下一次提交才能生效。
 		protected.POST("/customers/:id/onboarding/models/:modelId/cancel",
-			middleware.RequirePerm(perm.M8Edit),
+			requireInternalTaskHandler,
 			middleware.Idempotency(deps.IdemStore, middleware.DefaultBizKey),
 			coh.CancelOnboardingModel,
 		)
@@ -145,26 +145,26 @@ func registerTradeRoutes(g *gin.RouterGroup, protected *gin.RouterGroup, portal 
 		// 路径参数是 **customer_onboarding_model.id**（明细 id），不是标准模型 id——
 		// 同一流程里同一模型可以有多条明细（不同供货来源），按模型定位会误伤。
 		protected.POST("/customer-onboarding/models/:onboardingModelId/confirm",
-			middleware.RequirePerm(perm.M8Edit),
+			requireInternalTaskHandler,
 			middleware.Idempotency(deps.IdemStore, middleware.DefaultBizKey),
 			coh.ConfirmOnboardingModel,
 		)
 		// 取消必须带 production_confirmed=true（已确认生产平台停用或已清理）+ 原因。
 		protected.POST("/customer-onboarding/models/:onboardingModelId/cancel",
-			middleware.RequirePerm(perm.M8Edit),
+			requireInternalTaskHandler,
 			middleware.Idempotency(deps.IdemStore, middleware.DefaultBizKey),
 			coh.CancelOnboardingModelByDetail,
 		)
 		// 批量确认：不能写成 /models/batch-confirm——gin 同一路径段不能既注册静态段
 		// 又注册参数段（会 panic），所以单开一个前缀。
 		protected.POST("/customer-onboarding/batch-confirm",
-			middleware.RequirePerm(perm.M8Edit),
+			requireInternalTaskHandler,
 			middleware.Idempotency(deps.IdemStore, middleware.DefaultBizKey),
 			coh.BatchConfirmOnboardingModels,
 		)
 		protected.POST("/customer-nodes/:id/complete",
-			middleware.RequirePerm(perm.M8Edit),
-			middleware.Idempotency(deps.IdemStore, middleware.DefaultBizKey),
+			requireInternalTaskHandler,
+			middleware.Idempotency(deps.IdemStore, middleware.ClientKeyBizKey),
 			coh.CompleteCustomerNode,
 		)
 	}

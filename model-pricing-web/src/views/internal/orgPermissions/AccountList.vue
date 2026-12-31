@@ -182,7 +182,6 @@ function validate(): string {
     if (!LOGIN_ID_RE.test(form.loginId.trim()))
       return "登录名须 4-32 位，只含小写字母 / 数字 / 下划线，且以小写字母开头。";
     if (form.password.length < 8 || form.password.length > 64) return "初始口令长度须为 8-64 个字符。";
-    if (!form.roleIds.length) return "请至少选择一个角色。";
   }
   return "";
 }
@@ -446,7 +445,7 @@ async function revokeRole(roleId: string, roleName: string) {
           <el-tag v-for="role in row.roles" :key="role.id" class="account-role-tag" size="small" effect="plain">
             {{ role.name }}
           </el-tag>
-          <span v-if="!row.roles.length" class="muted">未授权</span>
+          <span v-if="!row.roles.length" class="muted">未设置</span>
         </template>
       </el-table-column>
       <el-table-column label="状态" width="95">
@@ -509,12 +508,12 @@ async function revokeRole(roleId: string, roleName: string) {
         <el-form-item label="初始口令" required>
           <el-input v-model="form.password" type="password" show-password maxlength="64" placeholder="8-64 个字符" />
         </el-form-item>
-        <el-form-item label="角色" required>
-          <el-select v-model="form.roleIds" multiple placeholder="至少选择一个角色" style="width: 100%">
+        <el-form-item label="角色">
+          <el-select v-model="form.roleIds" multiple placeholder="可留空" style="width: 100%">
             <el-option v-for="role in assignableRoles" :key="role.id" :label="role.name" :value="role.id" />
           </el-select>
           <div class="muted">
-            选「超级管理员」等于授予账号管理权与全部权限点；只做业务选「员工」或对应职能角色。
+            运营、商务、销售可兼任，也可留空。
           </div>
         </el-form-item>
       </template>
@@ -593,7 +592,7 @@ async function revokeRole(roleId: string, roleName: string) {
         <el-option v-for="role in grantCandidates" :key="role.id" :label="role.name" :value="role.id" />
       </el-select>
       <div class="muted">
-        外部门户角色（供应商 / 客户）不在此授予；角色互斥组合（销售 ↔ 定价运营、销售 ↔ 采购）会被后端拒绝。
+        运营、商务、销售可兼任。
       </div>
       <div class="account-form-actions">
         <el-button type="primary" :loading="roleLoading" @click="submitGrant">授予</el-button>

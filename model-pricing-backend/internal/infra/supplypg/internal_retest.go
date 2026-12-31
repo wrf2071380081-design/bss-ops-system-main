@@ -60,10 +60,14 @@ func (s *TestPlatformStore) InternalRetestResource(ctx context.Context, actorID,
  FROM `+s.table("submission_row_with_config")+` sr
  JOIN `+s.table("submission")+` sub ON sub.id=sr.submission_id
  JOIN `+s.table("onboarding_flow")+` f ON f.owner_id=sub.supplier_id AND f.kind='SUPPLIER' AND f.status='PROCESSING'
+   AND NOT EXISTS (
+       SELECT 1 FROM `+s.table("operation_log")+` l
+       WHERE l.entity_type='submission' AND l.entity_id=sub.id AND l.action='APPROVE'
+         AND l."after"->>'contract'='supply.handling_approval' AND l."after"->>'flow_id'<>f.id::text
+   )
  JOIN `+s.table("onboarding_node")+` n ON n.flow_id=f.id AND n.node_key='CONFIG' AND n.status='IN_PROGRESS' AND n.enabled
  WHERE sr.id=$1 AND sr.resource_id=$2 AND sr.standard_model_id=$3
- AND sub.supplier_id=$4 AND sub.region=$5 AND sub.status='PROCESSING' AND sr.row_status<>'CANCELED'
- FOR SHARE OF sub,f,n`, originRow.Int64, resourceID, standardModelID, supplierID, region)
+ AND sub.supplier_id=$4 AND sub.region=$5 AND sub.status='PROCESSING' AND sr.row_status<>'CANCELED'`, originRow.Int64, resourceID, standardModelID, supplierID, region)
 	if err != nil {
 		return nil, err
 	}

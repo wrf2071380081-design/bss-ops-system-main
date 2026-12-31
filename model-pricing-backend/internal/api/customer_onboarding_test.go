@@ -67,22 +67,18 @@ func TestRouterCustomerOnboardingMounts(t *testing.T) {
 		return m[1]
 	}
 
-	require.Equal(t, "M8Edit", mountOf("POST", "/customers/:id/onboarding"), "发起开通必须 M8:E")
 	require.Equal(t, "M8View", mountOf("GET", "/customers/:id/onboarding"), "读进度必须 M8:V")
-	require.Equal(t, "M8Edit", mountOf("POST", "/customer-nodes/:id/complete"), "完成节点必须 M8:E")
-	// 取消办理是写动作（落 CANCELED + 审计），权限点必须与「确认开通」同一档；
-	// 给它更宽的权限等于让只读角色能撤单。
-	require.Equal(t, "M8Edit", mountOf("POST", "/customers/:id/onboarding/models/:modelId/cancel"), "取消办理必须 M8:E")
-
-	// 两条写接口必须挂幂等（红线 5）。
 	for _, route := range []string{
-		"/customers/:id/onboarding",
+		"/customers/:id/onboarding/models",
 		"/customer-nodes/:id/complete",
 		"/customers/:id/onboarding/models/:modelId/cancel",
+		"/customer-onboarding/models/:onboardingModelId/confirm",
+		"/customer-onboarding/models/:onboardingModelId/cancel",
+		"/customer-onboarding/batch-confirm",
 	} {
 		re := regexp.MustCompile(`(?s)protected\.POST\("` + regexp.QuoteMeta(route) + `",\s*` +
-			`middleware\.RequirePerm\(perm\.\w+\),\s*middleware\.Idempotency\(`)
-		require.NotNilf(t, re.FindString(text), "POST %s 必须挂 middleware.Idempotency", route)
+			`requireInternalTaskHandler,\s*middleware\.Idempotency\(`)
+		require.NotNilf(t, re.FindString(text), "POST %s 必须验证普通办理人并保持幂等", route)
 	}
 }
 
@@ -117,7 +113,6 @@ func TestRegisterTradeRoutesWithOnboardingDoesNotConflict(t *testing.T) {
 		registered[route.Method+" "+route.Path] = true
 	}
 	for _, want := range []string{
-		"POST /api/internal/customers/:id/onboarding",
 		"GET /api/internal/customers/:id/onboarding",
 		"POST /api/internal/customer-nodes/:id/complete",
 		// 「/models」是静态叶子、「/models/:modelId/cancel」是它下面的通配子节点：
@@ -126,5 +121,6 @@ func TestRegisterTradeRoutesWithOnboardingDoesNotConflict(t *testing.T) {
 	} {
 		require.Truef(t, registered[want], "%s 未注册", want)
 	}
+	require.False(t, registered["POST /api/internal/customers/:id/onboarding"], "手工发起不能绕过审批分派")
 	require.Equal(t, "M8:E", perm.M8Edit)
 }

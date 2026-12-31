@@ -96,7 +96,7 @@ func (f *fakeStaffStore) CreateStaffTx(_ context.Context, p CreateStaffTxParams)
 	// 与真实 repo 对齐：建完回查一次，所以 Roles 是查回来的而不是入参回显
 	roles := make([]StaffRoleRow, 0, len(p.Roles))
 	for _, r := range p.Roles {
-		roles = append(roles, StaffRoleRow{ID: r.ID, Code: r.Code, Name: r.Name, })
+		roles = append(roles, StaffRoleRow{ID: r.ID, Code: r.Code, Name: r.Name})
 	}
 	f.staff[id] = &StaffRow{
 		ID: id, Name: p.Name, Mobile: p.Mobile, OrgUnitID: p.OrgID,
@@ -143,13 +143,13 @@ func newSvc(fs *fakeStaffStore) *Service {
 }
 
 func seedRoles(fs *fakeStaffStore) {
-	fs.roles[1] = RoleRefRow{ID: 1, Code: perm.RoleLeader, Name: "平台管理员", }
-	fs.roles[2] = RoleRefRow{ID: 2, Code: perm.RoleOps, Name: "模型运营", }
-	fs.roles[3] = RoleRefRow{ID: 3, Code: perm.RoleOps, Name: "定价运营", }
-	fs.roles[4] = RoleRefRow{ID: 4, Code: perm.RoleSales, Name: "销售", }
-	fs.roles[5] = RoleRefRow{ID: 5, Code: perm.RoleBusiness, Name: "采购", }
-	fs.roles[6] = RoleRefRow{ID: 6, Code: perm.RoleSupplier, Name: "供应商", }
-	fs.roles[7] = RoleRefRow{ID: 7, Code: perm.RoleCustomer, Name: "客户", }
+	fs.roles[1] = RoleRefRow{ID: 1, Code: perm.RoleLeader, Name: "平台管理员"}
+	fs.roles[2] = RoleRefRow{ID: 2, Code: perm.RoleOps, Name: "模型运营"}
+	fs.roles[3] = RoleRefRow{ID: 3, Code: perm.RoleOps, Name: "定价运营"}
+	fs.roles[4] = RoleRefRow{ID: 4, Code: perm.RoleSales, Name: "销售"}
+	fs.roles[5] = RoleRefRow{ID: 5, Code: perm.RoleBusiness, Name: "采购"}
+	fs.roles[6] = RoleRefRow{ID: 6, Code: perm.RoleSupplier, Name: "供应商"}
+	fs.roles[7] = RoleRefRow{ID: 7, Code: perm.RoleCustomer, Name: "客户"}
 	fs.orgs[1] = OrgUnitRefRow{ID: 1, Name: "总部"}
 }
 
@@ -257,49 +257,6 @@ func TestValidateNameAndStatus(t *testing.T) {
 }
 
 // ============================================================
-// 互斥：每个互斥对 + 非互斥组合都要覆盖
-// ============================================================
-
-func TestIsMutexPair(t *testing.T) {
-	cases := []struct {
-		a, b string
-		want bool
-	}{
-		{perm.RoleSales, perm.RoleOps, true},
-		{perm.RoleOps, perm.RoleSales, true}, // 无向
-		{perm.RoleSales, perm.RoleBusiness, true},
-		{perm.RoleBusiness, perm.RoleSales, true}, // 无向
-		{perm.RoleOps, perm.RoleBusiness, false},
-		{perm.RoleOps, perm.RoleOps, false},
-		{perm.RoleFinance, perm.RoleOps, false},
-		{perm.RoleLeader, perm.RoleOps, false},
-	}
-	for _, c := range cases {
-		t.Run(c.a+"|"+c.b, func(t *testing.T) {
-			require.Equal(t, c.want, isMutexPair(c.a, c.b))
-		})
-	}
-}
-
-func TestCheckMutex(t *testing.T) {
-	t.Run("候选内部互斥", func(t *testing.T) {
-		err := checkMutex([]string{perm.RoleSales, perm.RoleOps}, nil)
-		require.ErrorIs(t, err, ErrRoleMutexConflict)
-	})
-	t.Run("候选与已持互斥", func(t *testing.T) {
-		err := checkMutex([]string{perm.RoleSales}, []string{perm.RoleBusiness})
-		require.ErrorIs(t, err, ErrRoleMutexConflict)
-	})
-	t.Run("无冲突", func(t *testing.T) {
-		err := checkMutex([]string{perm.RoleOps, perm.RoleOps}, []string{perm.RoleFinance})
-		require.NoError(t, err)
-	})
-	t.Run("空输入合法", func(t *testing.T) {
-		require.NoError(t, checkMutex(nil, nil))
-	})
-}
-
-// ============================================================
 // CreateStaff
 // ============================================================
 
@@ -318,6 +275,32 @@ func TestCreateStaff_Success(t *testing.T) {
 	require.Equal(t, "new_sales", fs.created.LoginID)
 }
 
+func TestCreateStaff_OptionalPositions(t *testing.T) {
+	cases := []struct {
+		name    string
+		roleIDs []int64
+		codes   []string
+	}{
+		{name: "未设置岗位"},
+		{name: "兼任运营商务销售", roleIDs: []int64{2, 4, 5}, codes: []string{perm.RoleOps, perm.RoleSales, perm.RoleBusiness}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			fs := newFakeStaffStore()
+			seedRoles(fs)
+			got, err := newSvc(fs).CreateStaff(context.Background(), CreateStaffInput{
+				Name: "新员工", OrgUnitID: 1, LoginID: "new_staff", Password: "Test@1234", RoleIDs: tc.roleIDs,
+			}, testOp)
+			require.NoError(t, err)
+			require.Equal(t, "new_staff", got.Account.LoginID)
+			require.Len(t, got.Roles, len(tc.codes))
+			for i, code := range tc.codes {
+				require.Equal(t, code, got.Roles[i].Code)
+			}
+		})
+	}
+}
+
 func TestCreateStaff_Validation(t *testing.T) {
 	base := func() CreateStaffInput {
 		return CreateStaffInput{
@@ -334,12 +317,10 @@ func TestCreateStaff_Validation(t *testing.T) {
 		{"手机号非法", func(in *CreateStaffInput) { in.Mobile = "123" }, ErrMobileInvalid},
 		{"登录名非法", func(in *CreateStaffInput) { in.LoginID = "AB" }, ErrLoginIDInvalid},
 		{"口令太短", func(in *CreateStaffInput) { in.Password = "short" }, ErrPasswordTooWeak},
-		{"无角色", func(in *CreateStaffInput) { in.RoleIDs = nil }, ErrNoRolesGiven},
 		{"组织不存在", func(in *CreateStaffInput) { in.OrgUnitID = 99 }, ErrOrgUnitNotFound},
 		{"角色不存在", func(in *CreateStaffInput) { in.RoleIDs = []int64{999} }, ErrRoleNotFound},
 		{"外部门户角色", func(in *CreateStaffInput) { in.RoleIDs = []int64{6} }, ErrRoleNotInternal},
 		{"客户角色", func(in *CreateStaffInput) { in.RoleIDs = []int64{7} }, ErrRoleNotInternal},
-		{"角色互斥", func(in *CreateStaffInput) { in.RoleIDs = []int64{4, 3} }, ErrRoleMutexConflict},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
@@ -399,13 +380,15 @@ func TestGrantRole(t *testing.T) {
 		require.ErrorIs(t, err, ErrRoleAlreadyGranted)
 		require.Nil(t, fs.granted)
 	})
-	t.Run("与已持角色互斥", func(t *testing.T) {
+	t.Run("已有销售岗位时可加运营和商务", func(t *testing.T) {
 		fs := newFakeStaffStore()
 		seedRoles(fs)
 		fs.staff[100] = &StaffRow{ID: 100, Roles: []StaffRoleRow{{ID: 4, Code: perm.RoleSales}}}
-		err := newSvc(fs).GrantRole(context.Background(), 100, GrantRoleInput{RoleIDs: []int64{3}}, testOp)
-		require.ErrorIs(t, err, ErrRoleMutexConflict)
-		require.Nil(t, fs.granted)
+		err := newSvc(fs).GrantRole(context.Background(), 100, GrantRoleInput{RoleIDs: []int64{2, 5}}, testOp)
+		require.NoError(t, err)
+		require.Len(t, fs.granted.Roles, 2)
+		require.Equal(t, perm.RoleOps, fs.granted.Roles[0].Code)
+		require.Equal(t, perm.RoleBusiness, fs.granted.Roles[1].Code)
 	})
 	t.Run("员工不存在", func(t *testing.T) {
 		fs := newFakeStaffStore()
@@ -423,13 +406,10 @@ func TestGrantRole(t *testing.T) {
 }
 
 func TestRevokeRole(t *testing.T) {
-	t.Run("成功", func(t *testing.T) {
+	t.Run("可回收最后一个业务岗位", func(t *testing.T) {
 		fs := newFakeStaffStore()
 		seedRoles(fs)
-		fs.staff[100] = &StaffRow{ID: 100, Roles: []StaffRoleRow{
-			{ID: 1, Code: perm.RoleLeader}, {ID: 2, Code: perm.RoleOps},
-		}}
-		fs.adminCount = 2
+		fs.staff[100] = &StaffRow{ID: 100, Roles: []StaffRoleRow{{ID: 2, Code: perm.RoleOps}}}
 		err := newSvc(fs).RevokeRole(context.Background(), 100, 2, testOp)
 		require.NoError(t, err)
 		require.Equal(t, int64(2), fs.revoked.RoleID)

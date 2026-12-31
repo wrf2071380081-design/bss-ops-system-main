@@ -230,6 +230,7 @@ func (n *NativeHandling) Proof(ctx context.Context, tx *sql.Tx, r *supply.Resour
 	if err != nil {
 		return nil, err
 	}
+	assigned = admissionConfirmationActor(ctx, r.ID, row.ID, assigned)
 	return &supply.AdmissionProof{FlowID: a.FlowID, NodeID: a.NodeID, SupplierID: r.SupplierID, ResourceID: r.ID, Region: r.Region, OriginRowID: r.OriginRowID, AssigneeID: assigned, FlowRevision: version, OriginRowVersion: a.SourceRevision, TargetVersion: r.TargetVersion, FlowInProgress: true, NodeInProgress: true, PrerequisitesReady: true}, nil
 }
 func (n *NativeHandling) lockAssignment(ctx context.Context, tx *sql.Tx, a NativeApproval, row NativeApprovedRow) (string, error) {
@@ -285,6 +286,9 @@ func (n *NativeHandling) complete(ctx context.Context, tx *sql.Tx, rowID, actor,
 	if err != nil {
 		return err
 	}
+	if status == "ADMITTED" {
+		assigned = admissionConfirmationActor(ctx, row.ResourceID, row.ID, assigned)
+	}
 	if assigned != actor {
 		return supply.ErrForbidden
 	}
@@ -309,32 +313,20 @@ SET enabled=false,status='CANCELED',note=$2 WHERE flow_id=$1 AND node_key='CONTR
 AND NOT EXISTS (
     SELECT 1 FROM `+n.State.table("submission")+` sub
     JOIN `+n.State.table("submission_row_with_config")+` sr ON sr.submission_id=sub.id
-    WHERE sub.supplier_id=$3 AND sub.id<>$4 AND sub.kind='MODEL_NEW' AND sub.status='PROCESSING'
+    WHERE sub.supplier_id=$3 AND sub.id<>$4 AND sub.kind='MODEL_NEW' AND sub.status='PROCESSING' AND sub.region=$5
       AND sr.decision='APPROVED' AND sr.row_status NOT IN ('ADMITTED','COMPLETED','CANCELED','REJECTED')
-)`, a.FlowID, note, a.SupplierID, a.SubmissionID); err != nil {
+)`, a.FlowID, note, a.SupplierID, a.SubmissionID, a.Region); err != nil {
 			return err
 		}
 	}
 	if _, err := tx.ExecContext(ctx, `UPDATE `+n.State.table("onboarding_node")+` SET status='COMPLETED',completed_at=now(),note=$2 WHERE id=$1`, a.NodeID, note); err != nil {
 		return err
 	}
-	// 技术条线完成。商务条线是并行推进的（原型「技术完成 x/y · 商务待完成 · 办理人」），
-	// 所以这里不再把合同节点从前序等待里推起来，只判断两条腿是否都完成。
-	// 未完成节点 = 本批次自己的节点 + 该供应商其他批次的未完成商务节点。
-	//
-	// 商务（CONTRACT）按供应商主体共享，只挂在第一批（产品《供应商申报相关规则解释》§3
-	// 「合同授信等商务条件按供应商主体及实际适用范围共享，不重复创建商务待办」）。
-	// 后续批次自己不带 CONTRACT 节点，若只数本批节点，商务还没办完批次就会收口——
-	// 所以这里要把供应商级未完成的 CONTRACT 一起算进来。
+	// Rows waiting for shared commercial work are still incomplete and return
+	// above. At this point only the batch's own enabled nodes can keep it open.
 	var pending int
 	if err := tx.QueryRowContext(ctx, `SELECT count(*) FROM `+n.State.table("onboarding_node")+` nd
-  JOIN `+n.State.table("onboarding_flow")+` f ON f.id = nd.flow_id
- WHERE nd.enabled AND nd.status<>'COMPLETED'
-   AND (
-     nd.flow_id = $1
-     OR (nd.node_key='CONTRACT' AND f.kind='SUPPLIER'
-         AND f.owner_id = (SELECT owner_id FROM `+n.State.table("onboarding_flow")+` WHERE id=$1))
-   )`, a.FlowID).Scan(&pending); err != nil {
+ WHERE nd.flow_id=$1 AND nd.enabled AND nd.status NOT IN ('COMPLETED','DONE','CANCELED')`, a.FlowID).Scan(&pending); err != nil {
 		return err
 	}
 	if pending > 0 {

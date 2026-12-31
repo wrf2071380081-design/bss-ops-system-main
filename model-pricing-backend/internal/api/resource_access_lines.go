@@ -89,7 +89,7 @@ func (h *resourceAccessLineHandler) list(c *gin.Context) {
 		return
 	}
 	ctx := c.Request.Context()
-	target, err := h.store.Target(ctx, resourceID)
+	target, err := h.store.Target(ctx, resourceID, actorID)
 	if err != nil {
 		supplyHTTPError(c, err)
 		return
@@ -107,6 +107,7 @@ func (h *resourceAccessLineHandler) list(c *gin.Context) {
 	capabilities := gin.H{
 		"resource_id": resourceID, "list": lines, "deleted": deleted, "can_manage": target.CanAdd,
 		"can_add": target.CanAdd && h.sealer != nil && h.starter != nil, "can_test": target.CanAdd && h.starter != nil,
+		"can_set_supply": target.CanSetSupply,
 	}
 	for i := range lines {
 		lines[i].CanCopyKey = target.CanAdd && lines[i].CanCopyKey && (!lines[i].KeyEncrypted || h.sealer != nil)
@@ -219,7 +220,7 @@ func (h *resourceAccessLineHandler) startTest(c *gin.Context) {
 		return
 	}
 	ctx := c.Request.Context()
-	target, err := h.store.Target(ctx, resourceID)
+	target, err := h.store.Target(ctx, resourceID, actorID)
 	if err != nil {
 		supplyHTTPError(c, err)
 		return
@@ -331,7 +332,7 @@ func (h *resourceAccessLineHandler) retest(c *gin.Context) {
 		return
 	}
 	ctx := c.Request.Context()
-	resource, err := h.store.Target(ctx, input.ResourceID)
+	resource, err := h.store.Target(ctx, input.ResourceID, input.ActorID)
 	if err != nil {
 		supplyHTTPError(c, err)
 		return
@@ -533,5 +534,58 @@ func (h *resourceAccessLineHandler) change(c *gin.Context, input supplypg.Resour
 		supplyHTTPError(c, err)
 	default:
 		response.Success(c, gin.H{"id": input.LineID})
+	}
+}
+
+func (h *resourceAccessLineHandler) setSupply(c *gin.Context) {
+	identity, err := accessLineChangeIDs(c)
+	if err != nil {
+		supplyHTTPError(c, err)
+		return
+	}
+	var req struct {
+		ExpectedRevision  string `json:"expected_revision"`
+		Enable            *bool  `json:"enable"`
+		ExternalConfirmed bool   `json:"external_confirmed"`
+		RiskAcknowledged  bool   `json:"risk_acknowledged"`
+	}
+	if err := decodeSupplyRequestLimit(c, &req, []string{"expected_revision", "enable", "external_confirmed"}, 4096); err != nil {
+		supplyHTTPError(c, err)
+		return
+	}
+	if _, err := planPositiveID(req.ExpectedRevision); err != nil {
+		supplyHTTPError(c, err)
+		return
+	}
+	if req.Enable == nil || !req.ExternalConfirmed {
+		response.Error(c, apperr.New(apperr.ErrInvalidParams.Code, "请确认已在生产平台完成对应操作", 400))
+		return
+	}
+	reason := "停用正式供货"
+	if *req.Enable {
+		reason = "设为正式供货"
+	}
+	meta, err := supplyWriteMeta(c, reason)
+	if err != nil {
+		supplyHTTPError(c, err)
+		return
+	}
+	err = h.store.SetSupply(c.Request.Context(), meta, supplypg.ResourceAccessLineSupplyChange{
+		ResourceID: identity.ResourceID, LineID: identity.LineID, ExpectedRevision: req.ExpectedRevision,
+		Enable: *req.Enable, RiskAcknowledged: req.RiskAcknowledged, CanOpenSavedKey: h.sealer != nil,
+	})
+	switch {
+	case errors.Is(err, supplypg.ErrLastSupplyLine):
+		response.Error(c, apperr.New(apperr.ErrInvalidParams.Code, "已接入资源至少保留一条供货线路，请先启用另一条线路", 409))
+	case errors.Is(err, supplypg.ErrSupplyLineRiskConfirmation):
+		response.Error(c, apperr.New(apperr.ErrInvalidParams.Code, "连通性结果需要重新核对，请刷新线路后确认风险", 409))
+	case errors.Is(err, supplypg.ErrSupplyLineConfig):
+		response.Error(c, apperr.New(apperr.ErrInvalidParams.Code, "请先保存生产接口地址和可用的 API Key", 409))
+	case err != nil:
+		supplyHTTPError(c, err)
+	default:
+		receipt := gin.H{"id": identity.LineID, "formal_registered": *req.Enable}
+		middleware.SetIdempotencyResult(c, receipt)
+		response.Success(c, receipt)
 	}
 }

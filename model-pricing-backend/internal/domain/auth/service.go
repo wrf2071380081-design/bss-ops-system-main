@@ -17,6 +17,7 @@ import (
 
 	"golang.org/x/crypto/bcrypt"
 	"model_bss/internal/domain/supply"
+	"model_bss/pkg/perm"
 )
 
 // FailLimiter 抽象登录失败计数（pkg/cache 实现）。
@@ -621,6 +622,8 @@ func (s *Service) buildSnapshot(ctx context.Context, acct *Account) (*Snapshot, 
 			return nil, fmt.Errorf("find staff: %w", err)
 		}
 		if staff != nil {
+			// 供应商档案与客户协作的入口对内部成员开放，业务层仍校验单据和办理人。
+			snap.Perms = append(snap.Perms, perm.M3View, perm.M8View, perm.M8Edit, perm.M9View, perm.M9Edit)
 			snap.StaffID = staff.ID
 			snap.MyOrgID = staff.OrgUnitID
 			snap.StaffName = staff.Name

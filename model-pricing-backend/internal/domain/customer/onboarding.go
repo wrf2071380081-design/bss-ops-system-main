@@ -73,7 +73,7 @@ var (
 	ErrOnboardingNodeCompleted         = errors.New("该开通节点已完成，不能重复提交")
 	ErrOnboardingNodeNotReady          = errors.New("前序节点尚未完成，暂不能办理该节点")
 	ErrOnboardingReasonRequired        = errors.New("请填写本次操作说明")
-	// ErrNotAssignee 节点只能由被分派的那个人完成（01 §127：已分派不可改派、超管不代办理）。
+	// ErrNotAssignee 节点只能由当前办理人完成。
 	ErrNotAssignee = errors.New("只有本节点的办理人可以完成该节点")
 	// ErrOnboardingContractDocs 对齐原型：商务完成不是"点一下确认"，而是两份资料真的在档。
 	ErrOnboardingContractDocs = errors.New("客户合同与授信资料未齐：请先在「档案与办理」归档合同并登记授信额度")
@@ -198,6 +198,8 @@ type OnboardingModelRow struct {
 // OnboardingFlow 是客户开通流程的读模型。
 type OnboardingFlow struct {
 	QuoteNo           string               `json:"quote_no,omitempty"`
+	BusinessDocsReady bool                 `json:"business_docs_ready"`
+	CommercialTasks   []CommercialTask     `json:"commercial_tasks,omitempty"`
 	ApprovalID        int64                `json:"approval_id,omitempty"`
 	ID                int64                `json:"id"`
 	CustomerProfileID int64                `json:"customer_profile_id"`
@@ -211,6 +213,13 @@ type OnboardingFlow struct {
 	Links []ResourceLink `json:"links"`
 	// Deeplink 由后端拼好，前端直接用，避免各端各拼一套。
 	Deeplink string `json:"deeplink"`
+}
+
+type CommercialTask struct {
+	FlowID       int64  `json:"flow_id"`
+	AssigneeID   int64  `json:"assignee_id"`
+	AssigneeName string `json:"assignee_name"`
+	Platform     string `json:"platform"`
 }
 
 // StartFlowRecord 是建流程的落库参数（领域层产出，仓储不做业务判断）。
@@ -598,14 +607,7 @@ func (s *OnboardingService) CompleteNode(ctx context.Context, in CompleteNodeInp
 		return nil, ErrOnboardingNodeCompleted
 	}
 
-	// 节点必须由**被分派的那个人**完成（01 §127：「已分派不可改派、转交或重新分派」，
-	// 超管也「不代接入 Flow 普通办理」）。只挂 M8:E 是不够的——销售也持 M8:E，
-	// 那样审批流就能被绕过前端直接调接口推过去。
-	//
-	// assignee_id = 0 的节点（历史数据/补建流程没写办理人）仍然放行持 M8:E 的人，
-	// 否则这些流程会永久卡死；但会在审计 after 里记 unassigned_node=true 留痕。
-	unassigned := node.NodeAssigneeID <= 0
-	if !unassigned && node.NodeAssigneeID != in.Operator {
+	if node.NodeAssigneeID <= 0 || node.NodeAssigneeID != in.Operator {
 		return nil, ErrNotAssignee
 	}
 
@@ -616,7 +618,7 @@ func (s *OnboardingService) CompleteNode(ctx context.Context, in CompleteNodeInp
 		}
 		return s.store.CompleteConfig(ctx, CompleteConfigRecord{
 			FlowID: node.FlowID, OperatorID: in.Operator, RequestID: in.Request, Reason: reason,
-			ModelIDs: in.ModelIDs, UnassignedNode: unassigned,
+			ModelIDs: in.ModelIDs,
 		})
 	case OnboardingNodeContract:
 		if node.NodeStatus != OnboardingNodeInProgress {
@@ -637,8 +639,7 @@ func (s *OnboardingService) CompleteNode(ctx context.Context, in CompleteNodeInp
 		return s.store.CompleteContract(ctx, CompleteContractRecord{
 			FlowID: node.FlowID, NodeID: node.NodeID, OperatorID: in.Operator,
 			RequestID: in.Request, Reason: reason,
-			F12Reference:   strings.TrimSpace(in.F12Reference),
-			UnassignedNode: unassigned,
+			F12Reference: strings.TrimSpace(in.F12Reference),
 		})
 	default:
 		return nil, ErrOnboardingNodeNotFound
@@ -704,9 +705,8 @@ func (s *OnboardingService) EnsureFlowFromTasks(ctx context.Context, customerPro
 	if err != nil {
 		return nil, err
 	}
-	// 兜底：待办都被关掉时用当前操作人，至少让流程可以被推进（办理人之后能改派）。
 	if modelsAssignee <= 0 {
-		modelsAssignee = operatorID
+		return nil, ErrOnboardingAssigneeRequired
 	}
 	// 有「合同与授信」待办 → 首单：CONTRACT 先办、CONFIG 等合同完成后再办。
 	firstOrder := contractAssignee > 0

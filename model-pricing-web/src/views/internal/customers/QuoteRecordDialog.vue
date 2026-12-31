@@ -21,7 +21,7 @@ const error = ref("");
 const loading = ref(true);
 const sending = ref(false);
 const session = useSessionStore();
-const canApply = computed(() => !props.readonly && permissions.canAction(PERMISSIONS.CUSTOMER_QUOTE_EDIT) && quote.value?.has_snapshot && !session.user?.canApproveCustomerQuote && !error.value);
+const canApply = computed(() => !props.readonly && permissions.canAction(PERMISSIONS.CUSTOMER_QUOTE_EDIT) && quote.value?.has_snapshot && !error.value);
 const canHandle = (item: QuoteApprovalSummaryDTO) => !props.readonly && item.status === "PENDING" &&
   (Number(session.user?.staffId) === Number(item.submitted_by)
     ? permissions.canAction(PERMISSIONS.CUSTOMER_QUOTE_EDIT)
