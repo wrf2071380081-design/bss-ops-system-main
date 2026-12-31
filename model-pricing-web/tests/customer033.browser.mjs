@@ -46,7 +46,9 @@ const fixtures = {
   },
   "quote-candidates": { total: 2, list: [source, second] },
   "customer-quotes/19": { ...quote, has_snapshot: true, lines: [
-    { ...source, standard_model_id: 101, quotation_coefficient: "0.834", approval_busy: true },
+    { ...source, standard_model_id: 101, quotation_coefficient: "0.834", approval_busy: true,
+      pricing_mode: "AMOUNT", amount_input: "1.000000", amount_base_key: "input",
+      price_items: [{ ...item, purchase_price: "0.6", gross_margin: "40.05" }] },
     { ...second, standard_model_id: 102, quotation_coefficient: "0.65" },
   ] },
   "customer-quotes/resource": { id: 42, customer_id: 1, owner_sales_operator_id: 1 },
@@ -62,6 +64,7 @@ try {
   browser = await chromium.launch({ channel: process.env.PLAYWRIGHT_CHANNEL || "msedge" });
   const page = await browser.newPage({ viewport: { width: 1440, height: 900 } });
   page.setDefaultTimeout(12000);
+  page.setDefaultNavigationTimeout(45000);
   const errors = [], writes = [];
   page.on("pageerror", e => errors.push(e.message));
   await page.route(origin + "/api/**", route => {
@@ -110,6 +113,14 @@ try {
   assert.equal(draft.items[0].unit_price, "1.0008");
   await click("报价记录");
   await click("查看");
+  const sheet = page.locator(".quote-sheet");
+  await sheet.getByText("该报价单尚无审批申请。").waitFor();
+  await sheet.locator("summary").first().click();
+  const snapshot = sheet.locator(".billing-snapshot").first();
+  await snapshot.getByText(/实际基准单价 1.0008.*取整差异 0.0008/).waitFor();
+  const recorded = await snapshot.innerText();
+  assert.match(recorded, /40\.05%/);
+  assert.ok(await snapshot.locator(".scroll").evaluate(el => el.scrollWidth <= el.clientWidth));
   const [download] = await Promise.all([page.waitForEvent("download"), click("保存报价详单")]);
   assert.equal(download.suggestedFilename(), quote.quote_no + "_detail.xlsx");
   assert.equal(writes.length, 1);
@@ -138,6 +149,7 @@ try {
   assert.match(await panel.innerText(), /处理意见 通过验收/);
   await click("查看计费明细");
   assert.match(await panel.innerText(), /估算供货来源 栖岭云算/);
+  assert.equal(await panel.locator(".billing-snapshot").innerText(), recorded);
   await click("收起计费明细");
   await click("查看原正式报价");
   await page.locator(".el-dialog:visible").getByText("关闭", { exact: true }).click();
@@ -285,6 +297,52 @@ try {
   const itemsText = await page.locator(".item-detail-inline").innerText();
   for (const expected of ["USD", "1.0008", "0.970776", "3.00%"]) assert.ok(itemsText.includes(expected), itemsText);
   assert.match(await page.locator(".price-grid").innerText(), /毛利率 ≤ 3%/);
+
+  // 在另一个会话完成操作后，旧页提交审批、保存草稿或撤回都会收到 409。
+  const approved = fixtures["customer-quote-approvals/31"];
+  const application = "customer-quote-approvals/32";
+  const openPending = async (reviewer) => {
+    fixtures[application] = {
+      ...approved, id: 32, status: "PENDING", flow_id: null, note: "", decided_at: null,
+      rows: approved.rows.map(row => ({ ...row, result: "PENDING" })),
+    };
+    await page.evaluate(async isReviewer => {
+      const { useSessionStore } = await import("/src/stores/session.ts");
+      const user = useSessionStore().user;
+      user.staffId = isReviewer ? 8 : 7;
+      user.canApproveCustomerQuote = isReviewer;
+    }, reviewer);
+    await page.goto(origin + "/#/internal/customers?tab=quote&view=approvals&approval=32");
+    await panel.locator(".heading").getByText("待审批").waitFor();
+  };
+  await page.route(origin + "/api/internal/" + application + "/*", route =>
+    route.fulfill({ status: 409, json: { code: 10005, message: "该审批单已结束，不能重复处理" } }));
+  for (const action of ["提交逐模型审批", "保存进度"]) {
+    await openPending(true);
+    await panel.getByLabel("运营", { exact: true }).selectOption("7");
+    await panel.getByLabel("处理意见").fill("同意");
+    fixtures[application] = { ...fixtures[application], status: "WITHDRAWN", withdraw_reason: "客户要求复核" };
+    await click(action);
+    await panel.getByText("已撤回", { exact: true }).waitFor();
+    await panel.getByText("撤回原因 客户要求复核").waitFor();
+    assert.equal(await panel.locator(".opening-form, .review-table select").count(), 0);
+    assert.equal(await panel.getByText("查看办理").count(), 0);
+    await click("返回报价审批");
+    await panel.waitFor({ state: "detached" });
+  }
+  await openPending(false);
+  await click("撤回申请");
+  const withdrawal = page.getByRole("dialog", { name: "撤回客户接入申请" });
+  const sendWithdrawal = withdrawal.getByRole("button", { name: "提交撤回" });
+  assert.ok(await sendWithdrawal.isDisabled());
+  await withdrawal.getByLabel("撤回原因").fill("客户要求复核");
+  fixtures[application] = { ...approved, id: 32 };
+  await sendWithdrawal.click();
+  await withdrawal.waitFor({ state: "hidden" });
+  await panel.getByText("已分派", { exact: true }).waitFor();
+  await panel.getByText("查看办理").waitFor();
+  assert.equal(await panel.getByText("撤回申请", { exact: true }).count(), 0);
+  assert.match(page.url(), /[?&]approval=32(?:&|$)/);
   assert.deepEqual(errors, []);
   console.log("客户侧新增商机、档案与办理、报价、详单下载、送审、审批结果与原批次办理回归通过");
 } finally {

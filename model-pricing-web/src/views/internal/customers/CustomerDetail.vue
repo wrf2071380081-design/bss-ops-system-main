@@ -1757,7 +1757,7 @@ function backToList() {
     </template>
 
     <!-- ============ Tab 3 · 该客户报价（只读） ============ -->
-    <QuoteRecordDialog v-if="quoteRecord" @approval="id => { quoteRecord = undefined; viewHandling(id); }" :row="quoteRecord" readonly @close="quoteRecord = undefined" @submitted="loadQuotes(true); loadModels(true); loadProfile()" />
+    <QuoteRecordDialog v-if="quoteRecord" @handling="openApplicationFlow" @approval="id => { quoteRecord = undefined; viewHandling(id); }" :row="quoteRecord" readonly @close="quoteRecord = undefined" @submitted="loadQuotes(true); loadModels(true); loadProfile()" />
     <template v-if="activeTab === 'quotes'">
       <div class="card">
         <el-alert v-if="quoteError" :title="quoteError" type="error" show-icon :closable="false" />
